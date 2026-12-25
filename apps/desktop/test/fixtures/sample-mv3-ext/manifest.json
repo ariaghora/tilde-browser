@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Tilde Sample MV3 Extension",
+  "version": "1.2.3",
+  "description": "Minimal Manifest V3 verification fixture for Tilde desktop extension runtime.",
+  "permissions": ["storage"],
+  "action": {
+    "default_title": "Tilde Sample Action",
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

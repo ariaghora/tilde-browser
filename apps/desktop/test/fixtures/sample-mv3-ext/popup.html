@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tilde Sample MV3 Popup</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 320px;
+      height: 220px;
+      background: #16171b;
+      color: #ededf0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+      overflow: hidden;
+    }
+    main {
+      box-sizing: border-box;
+      width: 320px;
+      height: 220px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    p {
+      margin: 0;
+      font-size: 12px;
+      color: #a0a2ab;
+    }
+    code {
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 11px;
+      color: #93b4ff;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="ext-name">Tilde Sample MV3 Extension</h1>
+    <p id="ext-version">Version: loading...</p>
+    <p>Popup status: <code id="ext-status">booting</code></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
