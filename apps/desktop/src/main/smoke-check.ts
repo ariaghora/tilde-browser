@@ -1392,22 +1392,43 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           2500,
           40,
         );
-        // Dispatch real DOM dragover with altKey: true and verify dropEffect === 'copy'
-        const domDragOverRes = await evaluate<{ prevented: boolean; dropEffect: string }>(
+        // Dispatch real DOM dragover with altKey: true/false and verify macOS-compatible dropEffect
+        // (`'copy'` when Option is held, `'link'` otherwise). Note: Chromium's synthetic
+        // `new DataTransfer()` ignores `dropEffect` writes outside a trusted OS drag session,
+        // so we attach a DataTransfer-shaped spy object to observe the exact value assigned.
+        const domDragOverRes = await evaluate<{
+          prevented: boolean;
+          altDropEffect: string;
+          normalDropEffect: string;
+        }>(
           overlayWcForLink,
           `(() => {
-            const dt = new DataTransfer();
-            dt.effectAllowed = 'all';
-            const ev = new DragEvent('dragover', {
+            const dtNormal = { effectAllowed: 'all', dropEffect: 'none', types: ['text/uri-list'], getData: () => '' };
+            const evNormal = new DragEvent('dragover', {
+              bubbles: true,
+              cancelable: true,
+              clientX: 660,
+              clientY: 360,
+              altKey: false,
+            });
+            Object.defineProperty(evNormal, 'dataTransfer', { value: dtNormal });
+            window.dispatchEvent(evNormal);
+
+            const dtAlt = { effectAllowed: 'all', dropEffect: 'none', types: ['text/uri-list'], getData: () => '' };
+            const evAlt = new DragEvent('dragover', {
               bubbles: true,
               cancelable: true,
               clientX: 660,
               clientY: 360,
               altKey: true,
-              dataTransfer: dt,
             });
-            window.dispatchEvent(ev);
-            return { prevented: ev.defaultPrevented, dropEffect: dt.dropEffect };
+            Object.defineProperty(evAlt, 'dataTransfer', { value: dtAlt });
+            window.dispatchEvent(evAlt);
+            return {
+              prevented: evNormal.defaultPrevented && evAlt.defaultPrevented,
+              altDropEffect: dtAlt.dropEffect,
+              normalDropEffect: dtNormal.dropEffect,
+            };
           })()`,
         );
         // Simulate cross-process race: source pane dragend arrives immediately before overlay drop,
@@ -1482,7 +1503,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         linkDragAltDomDropAndRace = Boolean(
           altOverlayAwake &&
             domDragOverRes.prevented &&
-            domDragOverRes.dropEffect === 'copy' &&
+            domDragOverRes.altDropEffect === 'copy' &&
+            domDragOverRes.normalDropEffect === 'link' &&
             altDomFloatCreated &&
             altDomViewsMounted &&
             afterAltDom.panes.length === beforeAltDom.panes.length &&
@@ -1696,17 +1718,20 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const paneFallbackRes = await evaluate<{ prevented: boolean; dropEffect: string }>(
             paneWc,
             `(() => {
-              const dt = new DataTransfer();
-              dt.effectAllowed = 'all';
-              dt.setData('text/uri-list', 'https://example.com/pane-fallback-float');
+              const dt = {
+                effectAllowed: 'all',
+                dropEffect: 'none',
+                types: ['text/uri-list'],
+                getData: (type) => (type === 'text/uri-list' ? 'https://example.com/pane-fallback-float' : ''),
+              };
               const over = new DragEvent('dragover', {
                 bubbles: true,
                 cancelable: true,
                 clientX: 140,
                 clientY: 140,
                 altKey: true,
-                dataTransfer: dt,
               });
+              Object.defineProperty(over, 'dataTransfer', { value: dt });
               window.dispatchEvent(over);
               const drop = new DragEvent('drop', {
                 bubbles: true,
@@ -1714,8 +1739,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 clientX: 140,
                 clientY: 140,
                 altKey: true,
-                dataTransfer: dt,
               });
+              Object.defineProperty(drop, 'dataTransfer', { value: dt });
               window.dispatchEvent(drop);
               return { prevented: over.defaultPrevented && drop.defaultPrevented, dropEffect: dt.dropEffect };
             })()`,
