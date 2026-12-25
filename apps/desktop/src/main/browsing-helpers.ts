@@ -123,7 +123,7 @@ export function classifyWindowOpenAction(
   options: { defaultMode?: LinkOpenDefaultMode } = {},
 ): WindowOpenDecision {
   const targetUrl = typeof details.url === 'string' ? details.url.trim() : '';
-  if (!targetUrl || (!isWebUrl(targetUrl) && !targetUrl.startsWith('about:'))) {
+  if (!targetUrl || !isWebUrl(targetUrl)) {
     return { kind: 'block' };
   }
 
@@ -138,7 +138,7 @@ export function classifyWindowOpenAction(
     (parsedFeatures.isPopupFlag && (details.disposition === 'new-window' || isLikelyAuthPopupUrl(targetUrl))) ||
     (details.disposition === 'new-window' && isLikelyAuthPopupUrl(targetUrl));
 
-  if (looksLikeModalPopup && !targetUrl.startsWith('about:')) {
+  if (looksLikeModalPopup) {
     return {
       kind: 'allow-popup',
       width: Math.max(360, Math.min(900, Math.round(parsedFeatures.width ?? 520))),

@@ -153,6 +153,10 @@ test('classifyWindowOpenAction routes target=_blank to split, Cmd-click to tab, 
     helpers.classifyWindowOpenAction({ url: 'file:///etc/passwd', disposition: 'foreground-tab' }),
     { kind: 'block' },
   );
+  assert.deepEqual(
+    helpers.classifyWindowOpenAction({ url: 'about:blank', disposition: 'foreground-tab' }),
+    { kind: 'block' },
+  );
 });
 
 test('buildPaneContextMenuTemplate includes link, image, navigation, and inspect actions', () => {
