@@ -55,7 +55,12 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
       </div>
 
       <div className="top-tab-bar__actions">
-        <ExtensionsControl extensions={state.extensions} bridge={bridge} placement="top" />
+        <ExtensionsControl
+          extensions={state.extensions}
+          bridge={bridge}
+          placement="top"
+          managerOpen={Boolean(state.extensionsManager?.open)}
+        />
         <DownloadsControl downloads={state.downloads} bridge={bridge} placement="top" />
         <button
           type="button"

@@ -625,7 +625,12 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
       </div>
 
       <div className="side-extensions-bar">
-        <ExtensionsControl extensions={state.extensions} bridge={bridge} placement="side" />
+        <ExtensionsControl
+          extensions={state.extensions}
+          bridge={bridge}
+          placement="side"
+          managerOpen={Boolean(state.extensionsManager?.open)}
+        />
       </div>
 
       <div className="side-footer">

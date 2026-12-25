@@ -7,6 +7,7 @@ import { App } from './App';
 import { FloatingPaneHeaderApp } from './FloatingPaneHeader';
 import { FloatingPaneChromeApp } from './FloatingPaneChrome';
 import { FindInPageHostApp } from './FindInPageBar';
+import { ExtensionsManagerHostApp } from './ExtensionsControl';
 
 const container = document.getElementById('root');
 if (!container) {
@@ -15,16 +16,19 @@ if (!container) {
 
 // The same bundle serves the auto-hide titlebar view (`index.html#pane-header`),
 // each floating pane's chrome/rim view (`index.html#floating-pane=<id>`),
-// and the standalone Find in Page host (`index.html#find-bar`).
+// the standalone Find in Page host (`index.html#find-bar`),
+// and the top-layer Extensions Manager host (`index.html#extensions-manager`).
 const hash = window.location.hash;
 const Root =
   hash === '#pane-header'
     ? FloatingPaneHeaderApp
     : hash === '#find-bar'
       ? FindInPageHostApp
-      : hash.startsWith('#floating-pane=')
-        ? FloatingPaneChromeApp
-        : App;
+      : hash === '#extensions-manager'
+        ? ExtensionsManagerHostApp
+        : hash.startsWith('#floating-pane=')
+          ? FloatingPaneChromeApp
+          : App;
 
 createRoot(container).render(
   <StrictMode>

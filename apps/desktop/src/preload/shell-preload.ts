@@ -88,6 +88,8 @@ const CH = {
   removeExtension: 'tilde:remove-extension',
   openExtensionPopup: 'tilde:open-extension-popup',
   closeExtensionPopup: 'tilde:close-extension-popup',
+  toggleExtensionsManager: 'tilde:toggle-extensions-manager',
+  closeExtensionsManager: 'tilde:close-extensions-manager',
   openDevTools: 'tilde:open-devtools',
   toggleDevTools: 'tilde:toggle-devtools',
   closeDevTools: 'tilde:close-devtools',
@@ -409,6 +411,14 @@ const bridge: TildeShellBridge = {
 
   closeExtensionPopup(): Promise<void> {
     return invokeVoid(CH.closeExtensionPopup);
+  },
+
+  toggleExtensionsManager(anchorRect?: Rect, placement?: 'top' | 'side'): Promise<void> {
+    return invokeVoid(CH.toggleExtensionsManager, anchorRect, placement);
+  },
+
+  closeExtensionsManager(): Promise<void> {
+    return invokeVoid(CH.closeExtensionsManager);
   },
 
   openDevTools(paneId: string, mode?: DevToolsMode): Promise<void> {

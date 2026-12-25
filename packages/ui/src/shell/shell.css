@@ -1216,7 +1216,10 @@ body.is-dragging-pane * {
 :root[data-surface='pane-header'] #root,
 :root[data-surface='find-bar'],
 :root[data-surface='find-bar'] body,
-:root[data-surface='find-bar'] #root {
+:root[data-surface='find-bar'] #root,
+:root[data-surface='extensions-manager'],
+:root[data-surface='extensions-manager'] body,
+:root[data-surface='extensions-manager'] #root {
   background: transparent;
 }
 
@@ -2684,6 +2687,12 @@ body.is-resizing-floating * {
 }
 
 /* Extensions toolbar & manager popover ------------------------------------ */
+
+.ext-manager-backdrop {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+}
 
 .extensions-toolbar {
   display: inline-flex;

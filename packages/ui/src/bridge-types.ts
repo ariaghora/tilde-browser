@@ -205,6 +205,12 @@ export interface ExtensionItemSnapshot {
 
 export type ExtensionSnapshot = ExtensionItemSnapshot;
 
+export interface ExtensionsManagerSnapshot {
+  open: boolean;
+  anchorRect?: Rect;
+  placement: 'top' | 'side';
+}
+
 export interface ExtensionLoadResult {
   canceled?: boolean;
   extension?: ExtensionItemSnapshot;
@@ -259,6 +265,8 @@ export interface WorkspaceSnapshot {
   canReopenClosed?: boolean;
   /** Installed browser extensions rendered in the toolbar and Extensions manager. */
   extensions?: ExtensionItemSnapshot[];
+  /** Top-layer Extensions Manager popover state (mounted above native pane views). */
+  extensionsManager?: ExtensionsManagerSnapshot | null;
 }
 
 export interface FloatingHeaderSnapshot {
@@ -443,6 +451,8 @@ export interface TildeShellBridge {
   removeExtension?(extensionId: string): Promise<boolean | void>;
   openExtensionPopup?(extensionId: string, anchorRect?: Rect): Promise<void>;
   closeExtensionPopup?(): Promise<void>;
+  toggleExtensionsManager?(anchorRect?: Rect, placement?: 'top' | 'side'): Promise<void>;
+  closeExtensionsManager?(): Promise<void>;
   /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;

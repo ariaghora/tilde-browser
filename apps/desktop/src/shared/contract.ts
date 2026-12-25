@@ -233,6 +233,12 @@ export interface ExtensionSnapshot {
 /** Alias kept in sync with `packages/ui/src/bridge-types.ts`. */
 export type ExtensionItemSnapshot = ExtensionSnapshot;
 
+export interface ExtensionsManagerSnapshot {
+  open: boolean;
+  anchorRect?: Rect;
+  placement: 'top' | 'side';
+}
+
 export interface ExtensionLoadResult {
   canceled?: boolean;
   extension?: ExtensionSnapshot;
@@ -282,6 +288,8 @@ export interface WorkspaceSnapshot {
   canReopenClosed?: boolean;
   /** Registered Chrome extensions (enabled and disabled) in Tilde's registry. */
   extensions?: ExtensionSnapshot[];
+  /** Top-layer Extensions Manager popover state (mounted above native pane views). */
+  extensionsManager?: ExtensionsManagerSnapshot | null;
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -468,6 +476,8 @@ export interface TildeShellBridge {
   removeExtension?(extensionId: string): Promise<boolean>;
   openExtensionPopup?(extensionId: string, anchorRect?: Rect): Promise<void>;
   closeExtensionPopup?(): Promise<void>;
+  toggleExtensionsManager?(anchorRect?: Rect, placement?: 'top' | 'side'): Promise<void>;
+  closeExtensionsManager?(): Promise<void>;
   /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
@@ -567,6 +577,8 @@ export const IPC_CHANNELS = {
     removeExtension: 'tilde:remove-extension',
     openExtensionPopup: 'tilde:open-extension-popup',
     closeExtensionPopup: 'tilde:close-extension-popup',
+    toggleExtensionsManager: 'tilde:toggle-extensions-manager',
+    closeExtensionsManager: 'tilde:close-extensions-manager',
     openDevTools: 'tilde:open-devtools',
     toggleDevTools: 'tilde:toggle-devtools',
     closeDevTools: 'tilde:close-devtools',
