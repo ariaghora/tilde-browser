@@ -1,11 +1,14 @@
 /**
  * Window backdrop material.
  *
- * macOS: the window is transparent and macOS draws the material behind it.
- * The default is Electron's own vibrancy (`under-window`, always active).
- * When the optional `electron-liquid-glass` package is installed and the
- * system is macOS 26 or later, its native NSGlassEffectView is used instead.
- * The package is looked up at run time, so the build does not depend on it.
+ * macOS: macOS draws the material behind the window content. The default is
+ * Electron's own vibrancy (`under-window`, always active), which does not need
+ * a transparent window; a transparent window is recomposited through an alpha
+ * mask on every frame of a live resize, so it is avoided here. When the
+ * optional `electron-liquid-glass` package is installed and the system is
+ * macOS 26 or later, its native NSGlassEffectView is used instead, on a
+ * transparent window as that package requires. The package is looked up at
+ * run time, so the build does not depend on it.
  *
  * Other platforms: an opaque dark window.
  *
@@ -76,7 +79,6 @@ export function planWindowGlass(log: (message: string) => void): WindowGlassPlan
 
   const glassWindow: BaseWindowOptions = {
     titleBarStyle: 'hidden',
-    transparent: true,
     backgroundColor: CLEAR_BACKGROUND,
     roundedCorners: true,
     hasShadow: true,
@@ -87,7 +89,11 @@ export function planWindowGlass(log: (message: string) => void): WindowGlassPlan
     if (liquidGlass) {
       log('window backdrop: native Liquid Glass (electron-liquid-glass)');
       // The native glass view replaces vibrancy; the two must not be combined.
-      return { backend: 'liquid-glass', windowOptions: glassWindow, liquidGlass };
+      return {
+        backend: 'liquid-glass',
+        windowOptions: { ...glassWindow, transparent: true },
+        liquidGlass,
+      };
     }
     if (preference === 'liquid') {
       log('TILDE_WINDOW_GLASS=liquid, but electron-liquid-glass is not installed; using vibrancy');

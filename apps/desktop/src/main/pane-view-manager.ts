@@ -7,12 +7,17 @@
  * from the view hierarchy so they consume no compositing or pointer events.
  *
  * Islands are 12 pt rounded (design token `radius.island`). Each pane view
- * covers `contentRect`, the island area below the 28 pt pane header, inset by
- * 1 px on the left, right and bottom. The chrome view draws the island's 1 px
- * rim in that margin, so the page never covers it. `setBorderRadius(11)` is
- * the radius concentric with the island's 12 pt corners at that inset; the
- * top corners sit under the straight bottom edge of the header and reveal the
- * island fill painted by the chrome view behind the view.
+ * covers the pane's `contentRect`, kept 1 px inside the island so the chrome
+ * view's 1 px rim is never covered. `setBorderRadius(11)` is the radius
+ * concentric with the island's 12 pt corners at that inset.
+ *
+ * With auto-hide titlebars `contentRect` is the whole pane, so all four
+ * rounded corners line up with the island. With pinned titlebars the view
+ * starts below the header. Electron rounds all four corners of a view with one
+ * radius, and on macOS a parent view does not clip a child WebContentsView, so
+ * the top corners cannot be made square natively. Instead the page background
+ * colour is sampled and the chrome view paints it behind the view, which makes
+ * those corners read as square.
  */
 
 import { WebContentsView } from 'electron';
@@ -28,6 +33,8 @@ export interface PaneViewCallbacks {
   onRequestNewTab(url: string): void;
   onFocus(paneId: string): void;
   onWebContentsCreated?(paneId: string, webContents: WebContents): void;
+  /** The sampled background colour of a pane's page changed. */
+  onPageBackground?(paneId: string): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -58,7 +65,25 @@ interface PaneViewRecord {
   requestedUrl: string | null;
   appliedBounds: Rect | null;
   mounted: boolean;
+  pageBackground: string | null;
 }
+
+/** Reads the colour a page paints behind its content. Runs in the page. */
+const PAGE_BACKGROUND_SCRIPT = `(() => {
+  const clear = (c) => !c || c === 'transparent' || /,\\s*0\\)$/.test(c) || /\\/\\s*0\\)$/.test(c);
+  const read = (el) => (el ? getComputedStyle(el).backgroundColor : '');
+  const body = read(document.body);
+  if (!clear(body)) return body;
+  const root = read(document.documentElement);
+  if (!clear(root)) return root;
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches &&
+    /dark/.test(getComputedStyle(document.documentElement).colorScheme || '');
+  return dark ? '#121212' : '#ffffff';
+})()`;
+
+/** Only plain CSS colour values are passed on to the shell stylesheet. */
+const CSS_COLOR_PATTERN =
+  /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\([\w\s.,%/+-]+\))$/i;
 
 interface GuardedView {
   setBorderRadius?: (radius: number) => void;
@@ -72,18 +97,24 @@ export const PANE_VIEW_RIM_INSET = 1;
 /** Corner radius of a pane view, concentric with the island corners. */
 export const PANE_VIEW_RADIUS = Math.max(0, LAYOUT.islandRadius - PANE_VIEW_RIM_INSET);
 
-/** Integral bounds of the pane view for a pane's content rect. */
-export function paneViewBoundsFor(rect: Rect): Rect {
+/**
+ * Integral bounds of a pane's page view: the pane's content rect, kept
+ * `PANE_VIEW_RIM_INSET` inside the island on every side that touches the rim.
+ */
+export function paneViewBoundsFor(pane: { rect: Rect; contentRect: Rect }): Rect {
   // Integral bounds: avoid subpixel seams between adjacent pane views.
-  const left = Math.round(rect.x);
-  const top = Math.round(rect.y);
-  const right = Math.round(rect.x + rect.width);
-  const bottom = Math.round(rect.y + rect.height);
+  const left = Math.round(pane.rect.x) + PANE_VIEW_RIM_INSET;
+  const right = Math.round(pane.rect.x + pane.rect.width) - PANE_VIEW_RIM_INSET;
+  const top = Math.max(
+    Math.round(pane.rect.y) + PANE_VIEW_RIM_INSET,
+    Math.round(pane.contentRect.y),
+  );
+  const bottom = Math.round(pane.rect.y + pane.rect.height) - PANE_VIEW_RIM_INSET;
   return {
-    x: left + PANE_VIEW_RIM_INSET,
+    x: left,
     y: top,
-    width: Math.max(0, right - left - PANE_VIEW_RIM_INSET * 2),
-    height: Math.max(0, bottom - top - PANE_VIEW_RIM_INSET),
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
   };
 }
 
@@ -185,9 +216,11 @@ export class PaneViewManager {
   }
 
   /**
-   * Reconcile mounted WebContentsViews with the active tab snapshot.
+   * Reconcile mounted WebContentsViews with the active tab snapshot. Returns
+   * true when a view was newly attached, which puts it above every view
+   * attached before it.
    */
-  sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): void {
+  sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): boolean {
     for (const [paneId, record] of [...this.records.entries()]) {
       if (!options.openPaneIds.has(paneId)) {
         this.disposeRecord(record);
@@ -195,8 +228,9 @@ export class PaneViewManager {
       }
     }
 
-    if (!snapshot) return;
+    if (!snapshot) return false;
 
+    let attached = false;
     const activeIds = new Set<string>();
     for (const pane of snapshot.panes) {
       activeIds.add(pane.id);
@@ -207,8 +241,8 @@ export class PaneViewManager {
       if (options.suppress) {
         this.unmount(record);
       } else {
-        this.applyBounds(record, pane.contentRect);
-        this.mount(record);
+        this.applyBounds(record, pane);
+        if (this.mount(record)) attached = true;
       }
     }
 
@@ -217,6 +251,12 @@ export class PaneViewManager {
         this.unmount(record);
       }
     }
+    return attached;
+  }
+
+  /** Background colour last sampled from a pane's page, or null. */
+  getPageBackground(paneId: string): string | null {
+    return this.records.get(paneId)?.pageBackground ?? null;
   }
 
   disposeAll(): void {
@@ -284,9 +324,11 @@ export class PaneViewManager {
       requestedUrl: null,
       appliedBounds: null,
       mounted: false,
+      pageBackground: null,
     };
     this.records.set(paneId, record);
     this.attachWebContentsEvents(record);
+    this.watchPageBackground(record);
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
     // Load immediately if the controller URL is already known.
@@ -429,8 +471,8 @@ export class PaneViewManager {
     }
   }
 
-  private applyBounds(record: PaneViewRecord, rect: Rect): void {
-    const { x, y, width, height } = paneViewBoundsFor(rect);
+  private applyBounds(record: PaneViewRecord, pane: { rect: Rect; contentRect: Rect }): void {
+    const { x, y, width, height } = paneViewBoundsFor(pane);
     const previous = record.appliedBounds;
     if (previous && previous.x === x && previous.y === y && previous.width === width && previous.height === height) {
       return;
@@ -443,17 +485,43 @@ export class PaneViewManager {
     }
   }
 
-  private mount(record: PaneViewRecord): void {
+  private watchPageBackground(record: PaneViewRecord): void {
+    const wc = record.view.webContents;
+    const sample = (): void => this.samplePageBackground(record);
+    wc.on('dom-ready', sample);
+    wc.on('did-finish-load', sample);
+    wc.on('did-navigate-in-page', sample);
+  }
+
+  private samplePageBackground(record: PaneViewRecord): void {
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return;
+    wc.executeJavaScript(PAGE_BACKGROUND_SCRIPT, false)
+      .then((value: unknown) => {
+        const text = typeof value === 'string' ? value.trim() : '';
+        const color = CSS_COLOR_PATTERN.test(text) ? text : null;
+        if (color === record.pageBackground) return;
+        record.pageBackground = color;
+        if (this.records.get(record.paneId) === record) {
+          this.callbacks.onPageBackground?.(record.paneId);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  /** Returns true when the view was newly attached. */
+  private mount(record: PaneViewRecord): boolean {
     if (record.mounted) {
-      this.setVisible(record.view, true);
-      return;
+      return false;
     }
     try {
       this.contentView.addChildView(record.view);
       record.mounted = true;
       this.setVisible(record.view, true);
+      return true;
     } catch (error) {
       this.log(`mount failed for pane ${record.paneId}: ${String(error)}`);
+      return false;
     }
   }
 

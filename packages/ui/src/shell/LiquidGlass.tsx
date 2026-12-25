@@ -174,11 +174,6 @@ function supportsLensBackdrop(): boolean {
 
 let lensCounter = 0;
 
-/**
- * Measures the element given to the returned ref callback and returns a lens
- * fitted to its size and corner radius, or null where the engine cannot filter
- * the backdrop through SVG.
- */
 export function useLiquidGlassLens(): [(node: HTMLElement | null) => void, LiquidGlassLens | null] {
   const [filterId] = useState(() => {
     lensCounter += 1;
@@ -216,9 +211,27 @@ export function useLiquidGlassLens(): [(node: HTMLElement | null) => void, Liqui
     if (typeof ResizeObserver === 'undefined') {
       return undefined;
     }
-    const observer = new ResizeObserver(measure);
+    // A displacement map is drawn pixel by pixel and encoded as a PNG. While
+    // the window is being resized a tab changes size on every frame, so the
+    // map is rebuilt only once the size has stopped changing.
+    const settleMs = 140;
+    let settleTimer: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        measure();
+      }, settleMs);
+    });
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+    };
   }, [node]);
 
   const lens = useMemo<LiquidGlassLens | null>(() => {

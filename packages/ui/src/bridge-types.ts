@@ -43,6 +43,8 @@ export interface PaneSnapshot {
   headerRect: Rect;
   contentRect: Rect;
   reservesTrafficLights: boolean;
+  /** Background colour of the loaded page, sent while titlebars are pinned. */
+  pageBackground?: string;
 }
 
 export interface GutterSnapshot {
@@ -85,6 +87,18 @@ export interface WorkspaceSnapshot {
    * URL field on the active pane once.
    */
   urlFocusRequestId?: string | number;
+  /** True when pane titlebars hide and float over the page, which fills the pane. */
+  paneHeaderAutoHide: boolean;
+  /** Electron only: the floating titlebar view currently above the page views. */
+  floatingHeader?: FloatingHeaderSnapshot | null;
+}
+
+export interface FloatingHeaderSnapshot {
+  paneId: string;
+  /** Bounds of the titlebar view in window coordinates. */
+  rect: Rect;
+  /** False while the titlebar fades out before its view is detached. */
+  visible: boolean;
 }
 
 export interface DockTargetOption {
@@ -138,6 +152,10 @@ export interface TildeShellBridge {
   startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void>;
   updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+  togglePaneHeaderAutoHide(): Promise<void>;
+  setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
+  /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
+  holdPaneHeader(hold: boolean): Promise<void>;
 }
 
 export interface TildeOverlayBridge {

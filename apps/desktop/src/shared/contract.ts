@@ -56,6 +56,12 @@ export interface PaneSnapshot {
   contentRect: Rect;
   /** True when the pane header sits under the macOS traffic lights (top-left pane with the tab bar hidden). */
   reservesTrafficLights: boolean;
+  /**
+   * Background colour of the loaded page, sent while titlebars are pinned. The
+   * shell paints it behind the page view, whose rounded top corners would
+   * otherwise show the island fill under the straight edge of the titlebar.
+   */
+  pageBackground?: string;
 }
 
 export interface GutterSnapshot {
@@ -95,6 +101,21 @@ export interface WorkspaceSnapshot {
   activePaneId: string;
   /** Monotonic request id that asks the UI to focus the inline URL bar for the active pane. */
   urlFocusRequestId?: string | number;
+  /**
+   * True when pane titlebars hide and float over the page, which then fills
+   * the whole pane. Set by the window layer; absent means pinned.
+   */
+  paneHeaderAutoHide?: boolean;
+  /** The floating titlebar currently mounted above the page views, if any. */
+  floatingHeader?: FloatingHeaderSnapshot | null;
+}
+
+/** Where the floating pane titlebar view sits, in window content coordinates. */
+export interface FloatingHeaderSnapshot {
+  paneId: string;
+  rect: Rect;
+  /** False while the titlebar fades out before its view is detached. */
+  visible: boolean;
 }
 
 export interface DockTargetOption {
@@ -151,6 +172,10 @@ export interface TildeShellBridge {
   startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void>;
   updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+  togglePaneHeaderAutoHide(): Promise<void>;
+  setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
+  /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
+  holdPaneHeader(hold: boolean): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -181,6 +206,9 @@ export const IPC_CHANNELS = {
     startPaneDrag: 'tilde:start-pane-drag',
     updatePaneDrag: 'tilde:update-pane-drag',
     endPaneDrag: 'tilde:end-pane-drag',
+    togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
+    setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
+    holdPaneHeader: 'tilde:hold-pane-header',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',

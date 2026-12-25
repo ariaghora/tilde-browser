@@ -9,6 +9,8 @@ export interface PaneIslandProps {
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
   mockMode: boolean;
+  /** Titlebars hide and float over the page, which fills the pane. */
+  autoHide: boolean;
 }
 
 export function PaneIsland({
@@ -18,12 +20,39 @@ export function PaneIsland({
   onStartUrlEdit,
   onStopUrlEdit,
   mockMode,
+  autoHide,
 }: PaneIslandProps) {
   const headerHeight = pane.headerRect.height || 28;
+  const header = (
+    <PaneHeader
+      pane={pane}
+      bridge={bridge}
+      editingUrl={editingUrl}
+      onStartUrlEdit={onStartUrlEdit}
+      onStopUrlEdit={onStopUrlEdit}
+      headerHeight={headerHeight}
+      autoHide={autoHide}
+    />
+  );
+
+  // Auto-hide in Electron: the page view covers the whole island, and the
+  // titlebar is a separate view above it (FloatingPaneHeader). In the browser
+  // preview there is no page view, so the titlebar floats here with CSS.
+  let titlebar = header;
+  if (autoHide) {
+    titlebar = mockMode ? (
+      <>
+        <div className="pane-float-hotzone" aria-hidden="true" />
+        <div className={`pane-float${editingUrl ? ' is-held' : ''}`}>{header}</div>
+      </>
+    ) : (
+      <></>
+    );
+  }
 
   return (
     <section
-      className={`pane-island${pane.isActive ? ' is-active' : ''}`}
+      className={`pane-island${pane.isActive ? ' is-active' : ''}${autoHide ? ' is-autohide' : ''}`}
       style={{
         left: pane.rect.x,
         top: pane.rect.y,
@@ -37,15 +66,13 @@ export function PaneIsland({
         }
       }}
     >
-      <PaneHeader
-        pane={pane}
-        bridge={bridge}
-        editingUrl={editingUrl}
-        onStartUrlEdit={onStartUrlEdit}
-        onStopUrlEdit={onStopUrlEdit}
-        headerHeight={headerHeight}
-      />
-      <div className="pane-content">{mockMode ? <MockPage pane={pane} /> : null}</div>
+      {titlebar}
+      <div
+        className="pane-content"
+        style={!mockMode && pane.pageBackground ? { background: pane.pageBackground } : undefined}
+      >
+        {mockMode ? <MockPage pane={pane} /> : null}
+      </div>
     </section>
   );
 }

@@ -1,0 +1,124 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { PaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
+import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { PaneHeader } from './PaneHeader';
+
+/**
+ * Document of the floating pane titlebar view (`index.html#pane-header`).
+ *
+ * With auto-hide titlebars the page view covers its whole pane, so the main
+ * process attaches this small view above it, sized to the titlebar of the one
+ * pane named in `floatingHeader`. The document fills its view with that pane's
+ * header.
+ */
+export function FloatingPaneHeaderApp() {
+  const bridge = getShellBridge();
+  const [state, setState] = useState<WorkspaceSnapshot | null>(null);
+  const [editing, setEditing] = useState(false);
+  const lastPaneRef = useRef<PaneSnapshot | null>(null);
+  const originRef = useRef({ x: 0, y: 0 });
+  const seenFocusRequest = useRef<string | number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    tagDocumentRuntime();
+    document.documentElement.dataset.surface = 'pane-header';
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    bridge
+      .getState()
+      .then((next) => {
+        if (alive) {
+          setState(next);
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read workspace state', error);
+      });
+    const unsubscribe = bridge.onStateChange((next) => {
+      if (alive) {
+        setState(next);
+      }
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [bridge]);
+
+  // Pointer positions in this document are relative to the titlebar view; the
+  // drag protocol speaks window coordinates.
+  const dragBridge = useMemo<TildeShellBridge>(
+    () => ({
+      ...bridge,
+      startPaneDrag: (paneId, x, y) =>
+        bridge.startPaneDrag(paneId, x + originRef.current.x, y + originRef.current.y),
+      updatePaneDrag: (x, y, shiftPressed) =>
+        bridge.updatePaneDrag(x + originRef.current.x, y + originRef.current.y, shiftPressed),
+    }),
+    [bridge],
+  );
+
+  const floating = state?.floatingHeader ?? null;
+  const livePane = floating
+    ? (state?.panes.find((candidate) => candidate.id === floating.paneId) ?? null)
+    : null;
+  if (livePane) {
+    lastPaneRef.current = livePane;
+  }
+  if (floating) {
+    originRef.current = { x: floating.rect.x, y: floating.rect.y };
+  }
+  // Keep the last pane while the titlebar fades out.
+  const pane = livePane ?? lastPaneRef.current;
+  const visible = Boolean(floating?.visible && livePane);
+  const floatingPaneId = floating?.paneId ?? null;
+  const urlFocusRequestId = state?.urlFocusRequestId;
+
+  useEffect(() => {
+    if (!visible) {
+      setEditing(false);
+    }
+  }, [visible]);
+
+  // ⌘L: the main process reveals the titlebar and bumps the request id.
+  useEffect(() => {
+    if (urlFocusRequestId === undefined || urlFocusRequestId === seenFocusRequest.current) {
+      return;
+    }
+    seenFocusRequest.current = urlFocusRequestId;
+    if (floatingPaneId) {
+      setEditing(true);
+    }
+  }, [urlFocusRequestId, floatingPaneId]);
+
+  // The titlebar must not hide under the user while the URL is being typed.
+  useEffect(() => {
+    invoke(bridge.holdPaneHeader(editing));
+  }, [bridge, editing]);
+
+  return (
+    <div
+      className={`floating-header${visible ? ' is-visible' : ''}${pane?.isActive ? ' is-active' : ''}`}
+      onPointerDown={() => {
+        if (pane && !pane.isActive) {
+          invoke(bridge.focusPane(pane.id));
+        }
+      }}
+    >
+      {pane ? (
+        <PaneHeader
+          key={pane.id}
+          pane={pane}
+          bridge={dragBridge}
+          editingUrl={editing && visible}
+          onStartUrlEdit={() => setEditing(true)}
+          onStopUrlEdit={() => setEditing(false)}
+          headerHeight={floating?.rect.height ?? pane.headerRect.height}
+          autoHide
+        />
+      ) : null}
+    </div>
+  );
+}

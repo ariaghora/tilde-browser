@@ -64,6 +64,7 @@ interface MockStore {
   tabs: MockTabState[];
   urlFocusRequestId: number | undefined;
   urlFocusCounter: number;
+  paneHeaderAutoHide: boolean;
 }
 
 interface Geometry {
@@ -246,6 +247,7 @@ function createInitialStore(): MockStore {
     activePaneId: 'pane-docs',
     tabs,
     urlFocusRequestId: undefined,
+    paneHeaderAutoHide: true,
     urlFocusCounter: 0,
   };
 }
@@ -541,6 +543,7 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     gutters: layout.gutters,
     activePaneId: store.activePaneId,
     urlFocusRequestId: store.urlFocusRequestId,
+    paneHeaderAutoHide: store.paneHeaderAutoHide,
   };
 }
 
@@ -1290,6 +1293,20 @@ export function createMockShellBridge(): TildeShellBridge {
       const nextRatio = clamp(found.node.ratio + deltaPx / available, 0.12, 0.88);
       tab.root = updateSplitRatio(tab.root, splitPath, nextRatio);
       emit();
+    },
+
+    async togglePaneHeaderAutoHide() {
+      store.paneHeaderAutoHide = !store.paneHeaderAutoHide;
+      emit();
+    },
+
+    async setPaneHeaderAutoHide(enabled) {
+      store.paneHeaderAutoHide = enabled;
+      emit();
+    },
+
+    async holdPaneHeader() {
+      // The browser preview reveals the titlebar with CSS; nothing to hold.
     },
 
     async startPaneDrag(paneId, pointerX, pointerY) {

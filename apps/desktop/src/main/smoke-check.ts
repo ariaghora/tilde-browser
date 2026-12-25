@@ -211,6 +211,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     viewCount: 0,
   };
   let paneViewInsetApplied = false;
+  let paneHeaderAutoHideDefault = false;
+  let paneHeaderPinnedGeometry = false;
+  let paneHeaderToggleRestores = false;
   let glassBackend = 'unknown';
   let emeResult: EmeResult = { supported: false, reason: 'not run' };
   let appliedUserAgent = '';
@@ -251,6 +254,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       overlayPreloadPath: options.overlayPreloadPath,
       userAgent: drm.userAgent,
       show: false,
+      animateLayout: false,
       log,
     });
     setActiveMainWindow(mainWindow);
@@ -297,12 +301,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
     paneCapabilities = mainWindow.paneViews.getCapabilities();
     const insetPaneViews = mainWindow.paneViews;
-    const insetSnapshot = mainWindow.controller.getSnapshot();
+    const insetSnapshot = mainWindow.getPresentedSnapshot();
     paneViewInsetApplied =
       insetSnapshot.panes.length > 0 &&
       insetSnapshot.panes.every((pane) => {
         const applied = insetPaneViews.getAppliedBounds(pane.id);
-        const expected = paneViewBoundsFor(pane.contentRect);
+        const expected = paneViewBoundsFor(pane);
         return (
           applied !== null &&
           applied.x === expected.x &&
@@ -313,7 +317,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       });
     notes.push(
       paneCapabilities.borderRadiusSupported && paneCapabilities.borderRadiusApplied
-        ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied. Content rect begins below the 28 pt header: bottom corners clip to the 12 pt island frame, top corners reveal the island fill painted by the chrome view behind the pane view.`
+        ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied. Auto-hide titlebars: the page view fills the island interior and all four corners follow the 12 pt island frame. Pinned titlebars: the view begins below the 28 pt header and the chrome view paints the page colour behind its top corners.`
         : 'WebContentsView.setBorderRadius support could not be confirmed on this Electron build.',
     );
 
@@ -370,6 +374,36 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         Array.isArray(initialSnapshot.gutters) &&
         Array.isArray(initialSnapshot.tabs),
     );
+
+    // Pane titlebar modes: auto-hide (default) fills the island interior,
+    // pinned starts the page view below the header.
+    const paneViewsMatch = (
+      snapshot: WorkspaceSnapshot,
+      topInset: (pane: WorkspaceSnapshot['panes'][number]) => number,
+    ): boolean =>
+      snapshot.panes.length > 0 &&
+      snapshot.panes.every((pane) => {
+        const applied = mainWindow?.paneViews.getAppliedBounds(pane.id) ?? null;
+        const top = topInset(pane);
+        return (
+          applied !== null &&
+          applied.x === pane.rect.x + 1 &&
+          applied.y === pane.rect.y + top &&
+          applied.width === pane.rect.width - 2 &&
+          applied.height === pane.rect.height - top - 1
+        );
+      });
+    paneHeaderAutoHideDefault =
+      initialSnapshot.paneHeaderAutoHide === true && paneViewsMatch(initialSnapshot, () => 1);
+    await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+    const pinnedSnapshot = await getShellState();
+    paneHeaderPinnedGeometry =
+      pinnedSnapshot.paneHeaderAutoHide === false &&
+      paneViewsMatch(pinnedSnapshot, (pane) => pane.headerRect.height);
+    await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+    const restoredSnapshot = await getShellState();
+    paneHeaderToggleRestores =
+      restoredSnapshot.paneHeaderAutoHide === true && paneViewsMatch(restoredSnapshot, () => 1);
 
     await evaluate<void>(chromeWc, 'window.tilde.toggleTabBar()');
     const hiddenState = await getShellState();
@@ -632,6 +666,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     borderRadiusApplied: paneCapabilities.borderRadiusApplied,
     borderRadiusRadius11: paneCapabilities.borderRadiusRadius === 11,
     paneViewInsetApplied,
+    paneHeaderAutoHideDefault,
+    paneHeaderPinnedGeometry,
+    paneHeaderToggleRestores,
     overlayCreated,
     overlayIgnoreMouseEventsAvailable,
     componentsReady: drm.componentsReady && drm.widevine.ready,

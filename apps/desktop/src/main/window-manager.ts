@@ -4,7 +4,14 @@
  * Layer stack inside one BaseWindow:
  *   1. Full-bounds chrome WebContentsView (renderer UI; window.tilde bridge)
  *   2. Active tab pane WebContentsViews, mounted above chrome at contentRect
- *   3. Transparent, click-through drag overlay child BrowserWindow
+ *   3. Floating pane titlebar WebContentsView, attached above the pane views
+ *      only while an auto-hidden titlebar is revealed
+ *   4. Transparent, click-through drag overlay child BrowserWindow
+ *
+ * This class also owns what the renderers are shown: the controller's layout
+ * is the target, and pane rects are eased toward it when the layout changes
+ * in one step (split, close, drop, tab bar toggle). The same eased rects go to
+ * the renderers and to the native views, so the two never drift apart.
  *
  * The main window keeps its own native traffic lights (`titleBarStyle: hidden`)
  * and repositions them with `setWindowButtonPosition` as the tab bar moves
@@ -19,12 +26,15 @@ import {
   type DockDirection,
   type DockTargetOption,
   type DragOverlaySnapshot,
+  type PaneSnapshot,
   type Point,
+  type Rect,
   type TabBarMode,
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engine-adapter';
 import { OverlayWindowController } from './overlay-window';
+import { FloatingHeaderController } from './floating-header';
 import { PaneViewManager } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
@@ -41,6 +51,8 @@ export interface MainWindowOptions {
   userAgent: string;
   /** Set to false for smoke checks / headless runs. Default true. */
   show?: boolean;
+  /** Ease pane rects toward a changed layout. Default true; smoke checks turn it off. */
+  animateLayout?: boolean;
   log?: (message: string) => void;
 }
 
@@ -155,6 +167,7 @@ export class MainWindow {
     this.controller = options.controller;
     this.log = options.log ?? ((message) => console.log(`[tilde:window] ${message}`));
     this.shouldShow = options.show !== false;
+    this.animateLayout = options.animateLayout !== false;
 
     const glass = planWindowGlass(this.log);
     this.window = new BaseWindow({
@@ -200,6 +213,10 @@ export class MainWindow {
       width: Math.max(0, initialBounds.width),
       height: Math.max(0, initialBounds.height),
     });
+    this.chromeSize = {
+      width: Math.max(0, initialBounds.width),
+      height: Math.max(0, initialBounds.height),
+    };
     this.window.contentView.addChildView(this.chromeView);
 
     // 2. Pane views, mounted above the chrome view on top of the active tab.
@@ -219,12 +236,33 @@ export class MainWindow {
         onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
           this.attachEscapeHandler(webContents);
         },
+        onPageBackground: () => {
+          // Only pinned titlebars paint the page colour behind the page view.
+          if (!this.isPaneHeaderAutoHide()) this.refresh(false);
+        },
       },
       log: options.log ? options.log : undefined,
     });
 
     // 3. Transparent, click-through drag overlay child window.
     this.overlay = new OverlayWindowController(this.window, options.overlayPreloadPath, options.log);
+
+    // 4. Floating pane titlebar, attached above the pane views only while revealed.
+    this.header = new FloatingHeaderController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: this.log,
+      onChange: () => this.refresh(false),
+      onHidden: (hadFocus: boolean) => {
+        if (!hadFocus || this.disposed) return;
+        const activePaneId = this.controller.getSnapshot().activePaneId;
+        if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+      },
+    });
+    this.header.setEnabled(this.paneHeaderAutoHide);
+    const headerWebContents = this.header.getWebContents();
+    if (headerWebContents) this.attachEscapeHandler(headerWebContents);
 
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
     this.attachEscapeHandler(this.chromeView.webContents);
@@ -249,14 +287,20 @@ export class MainWindow {
     });
 
     this.chromeView.webContents.on('did-finish-load', () => {
-      this.sendState(this.controller.getSnapshot());
+      this.sendState(this.getPresentedSnapshot());
       this.revealWindow();
     });
 
     this.window.on('resize', () => this.handleWindowMetrics());
     this.window.on('move', () => this.overlay.syncBounds());
-    this.window.on('focus', () => this.controller.setWindowFocused(true));
-    this.window.on('blur', () => this.controller.setWindowFocused(false));
+    this.window.on('focus', () => {
+      this.controller.setWindowFocused(true);
+      this.header.setWindowActive(true);
+    });
+    this.window.on('blur', () => {
+      this.controller.setWindowFocused(false);
+      this.header.setWindowActive(false);
+    });
     this.window.on('enter-full-screen', () => this.handleWindowMetrics());
     this.window.on('leave-full-screen', () => this.handleWindowMetrics());
     this.window.on('closed', () => {
@@ -302,8 +346,15 @@ export class MainWindow {
   /** ⌘L: asks the renderer to focus the inline URL bar on the active pane. */
   focusActiveUrlBar(): void {
     const snapshot = this.controller.getSnapshot();
-    if (snapshot.activePaneId) {
-      this.controller.requestUrlBarFocus(snapshot.activePaneId);
+    if (!snapshot.activePaneId) return;
+    // Reveal first, so the snapshot that carries the request already has the titlebar.
+    const floating =
+      this.isPaneHeaderAutoHide() && this.header.reveal(snapshot.activePaneId, 900);
+    this.controller.requestUrlBarFocus(snapshot.activePaneId);
+    if (floating) {
+      this.refresh(true);
+      this.header.focus();
+      return;
     }
     try {
       this.chromeView.webContents.focus();
@@ -377,6 +428,7 @@ export class MainWindow {
     try {
       this.window.show();
       this.window.focus();
+      this.header.setWindowActive(this.window.isFocused());
     } catch (error) {
       this.log(`show failed: ${String(error)}`);
     }
@@ -387,31 +439,38 @@ export class MainWindow {
     const bounds = this.window.getContentBounds();
     const width = Math.max(0, bounds.width);
     const height = Math.max(0, bounds.height);
-    try {
-      this.chromeView.setBounds({ x: 0, y: 0, width, height });
-    } catch (error) {
-      this.log(`chrome view setBounds failed: ${String(error)}`);
+    const previous = this.chromeSize;
+    if (!previous || previous.width !== width || previous.height !== height) {
+      try {
+        this.chromeView.setBounds({ x: 0, y: 0, width, height });
+        this.chromeSize = { width, height };
+      } catch (error) {
+        this.log(`chrome view setBounds failed: ${String(error)}`);
+      }
     }
-    this.controller.setWindowSize({ width, height });
-    this.syncPanes();
+    // The controller emits the new layout, which is presented once, unanimated.
+    this.runInstantLayout(() => this.controller.setWindowSize({ width, height }));
     this.overlay.syncBounds();
   }
 
   private handleStateChange(snapshot: WorkspaceSnapshot): void {
     if (this.disposed) return;
-    this.sendState(snapshot);
     this.syncTrafficLightPosition(snapshot.tabBarMode);
     const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
     const title = activeTab?.title ? `${activeTab.title} — Tilde` : 'Tilde';
-    try {
-      this.window.setTitle(title);
-    } catch {
-      // ignore
+    if (title !== this.appliedTitle) {
+      try {
+        this.window.setTitle(title);
+        this.appliedTitle = title;
+      } catch {
+        // ignore
+      }
     }
-    this.syncPanes();
+    this.refresh(true);
   }
 
   private sendState(snapshot: WorkspaceSnapshot): void {
+    this.header.send(snapshot);
     const wc = this.chromeView.webContents;
     if (wc.isDestroyed()) return;
     try {
@@ -421,10 +480,244 @@ export class MainWindow {
     }
   }
 
-  private syncPanes(): void {
+  // ------------------------------------------- titlebar mode and presentation
+
+  /** Floating pane titlebar shown above the page views while auto-hide is on. */
+  readonly header: FloatingHeaderController;
+
+  private static readonly LAYOUT_ANIMATION_MS = 220;
+  private static readonly LAYOUT_FRAME_MS = 16;
+
+  private readonly animateLayout: boolean;
+  private paneHeaderAutoHide = true;
+  private chromeSize: { width: number; height: number } | null = null;
+  private appliedTitle: string | null = null;
+  private trafficLightMode: TabBarMode | null = null;
+  /** The snapshot last sent to the renderers and applied to the native views. */
+  private presented: WorkspaceSnapshot | null = null;
+  private presentedRects = new Map<string, Rect>();
+  private layoutSignature: string | null = null;
+  private layoutAnimation: {
+    from: Map<string, Rect>;
+    startedAt: number;
+    timer: NodeJS.Timeout;
+  } | null = null;
+  private instantDepth = 0;
+  private instantUntil = 0;
+
+  /** True when pane titlebars hide and float over the page, which fills the pane. */
+  isPaneHeaderAutoHide(): boolean {
+    return this.paneHeaderAutoHide && this.header.available;
+  }
+
+  setPaneHeaderAutoHide(enabled: boolean): void {
+    if (enabled === this.paneHeaderAutoHide) return;
+    const hadFocus = this.header.isFocused();
+    this.paneHeaderAutoHide = enabled;
+    this.header.setEnabled(this.isPaneHeaderAutoHide());
+    this.refresh(false);
+    if (hadFocus && !this.header.isFocused()) {
+      const activePaneId = this.controller.getSnapshot().activePaneId;
+      if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+    }
+  }
+
+  /** ⇧⌘H: switches pane titlebars between auto-hide and pinned. */
+  togglePaneHeaderAutoHide(): void {
+    this.setPaneHeaderAutoHide(!this.paneHeaderAutoHide);
+  }
+
+  /** Keeps the floating titlebar open, for example while its URL field is edited. */
+  holdPaneHeader(hold: boolean): void {
+    this.header.setHold(hold);
+  }
+
+  isPaneHeaderSender(sender: WebContents): boolean {
+    return this.header.isSender(sender);
+  }
+
+  isPaneHeaderFocused(): boolean {
+    return this.header.isFocused();
+  }
+
+  /** The snapshot the renderers and the native views currently show. */
+  getPresentedSnapshot(): WorkspaceSnapshot {
+    if (!this.presented) this.refresh(false);
+    return this.presented ?? this.controller.getSnapshot();
+  }
+
+  /**
+   * Runs a layout change that must track the pointer 1:1 (window resize,
+   * gutter drag, sidebar resize): the result is presented at once, not eased.
+   */
+  runInstantLayout(action: () => void): void {
+    this.instantDepth += 1;
+    this.instantUntil = Date.now() + 50;
+    try {
+      action();
+    } finally {
+      this.instantDepth -= 1;
+    }
+  }
+
+  /**
+   * Presents the controller's current state. When the pane layout changed in
+   * one step and `animate` is set, pane rects ease from where they are shown
+   * now to the new layout.
+   */
+  private refresh(animate: boolean): void {
     if (this.disposed) return;
-    const snapshot = this.controller.getSnapshot();
-    this.paneViews.sync(snapshot, {
+    const target = this.controller.getSnapshot();
+    const signature = JSON.stringify(target.panes.map((pane) => [pane.id, pane.rect]));
+    if (signature !== this.layoutSignature) {
+      const first = this.layoutSignature === null;
+      this.layoutSignature = signature;
+      this.stopLayoutAnimation();
+      const instant = this.instantDepth > 0 || Date.now() < this.instantUntil;
+      if (animate && this.animateLayout && !instant && !first) {
+        this.startLayoutAnimation(target);
+      }
+    }
+    this.present(target);
+  }
+
+  private startLayoutAnimation(target: WorkspaceSnapshot): void {
+    const previous = this.presentedRects;
+    const from = new Map<string, Rect>();
+    let moves = false;
+    for (const pane of target.panes) {
+      const start = previous.get(pane.id) ?? this.entryRectFor(pane.rect, target.panes, previous);
+      from.set(pane.id, start);
+      if (
+        start.x !== pane.rect.x ||
+        start.y !== pane.rect.y ||
+        start.width !== pane.rect.width ||
+        start.height !== pane.rect.height
+      ) {
+        moves = true;
+      }
+    }
+    if (!moves) return;
+    const timer = setInterval(() => this.stepLayoutAnimation(), MainWindow.LAYOUT_FRAME_MS);
+    this.layoutAnimation = { from, startedAt: Date.now(), timer };
+  }
+
+  /**
+   * Where a pane that did not exist before starts its animation: collapsed on
+   * the outer edge of the pane it was split from, so it grows into its slot
+   * while that pane shrinks. Without such a pane it appears in place.
+   */
+  private entryRectFor(rect: Rect, panes: PaneSnapshot[], previous: Map<string, Rect>): Rect {
+    const centerX = rect.x + rect.width / 2;
+    const centerY = rect.y + rect.height / 2;
+    for (const pane of panes) {
+      const old = previous.get(pane.id);
+      if (!old) continue;
+      if (
+        centerX < old.x ||
+        centerX >= old.x + old.width ||
+        centerY < old.y ||
+        centerY >= old.y + old.height
+      ) {
+        continue;
+      }
+      if (rect.width < old.width) {
+        const fromRight = centerX > old.x + old.width / 2;
+        return { x: fromRight ? old.x + old.width : old.x, y: rect.y, width: 0, height: rect.height };
+      }
+      if (rect.height < old.height) {
+        const fromBottom = centerY > old.y + old.height / 2;
+        return { x: rect.x, y: fromBottom ? old.y + old.height : old.y, width: rect.width, height: 0 };
+      }
+    }
+    return rect;
+  }
+
+  private stepLayoutAnimation(): void {
+    const animation = this.layoutAnimation;
+    if (!animation || this.disposed) {
+      this.stopLayoutAnimation();
+      return;
+    }
+    if (Date.now() - animation.startedAt >= MainWindow.LAYOUT_ANIMATION_MS) {
+      this.stopLayoutAnimation();
+    }
+    this.present(this.controller.getSnapshot());
+  }
+
+  private stopLayoutAnimation(): void {
+    const animation = this.layoutAnimation;
+    if (!animation) return;
+    clearInterval(animation.timer);
+    this.layoutAnimation = null;
+  }
+
+  private static mixRect(from: Rect, to: Rect, progress: number): Rect {
+    // Edges are eased and rounded one by one, so neighbouring panes keep their gap.
+    const mix = (a: number, b: number): number => Math.round(a + (b - a) * progress);
+    const x = mix(from.x, to.x);
+    const y = mix(from.y, to.y);
+    const right = mix(from.x + from.width, to.x + to.width);
+    const bottom = mix(from.y + from.height, to.y + to.height);
+    return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
+  }
+
+  /**
+   * Builds the snapshot to show for the controller state `target` and applies
+   * it to the native views and the renderers in the same step.
+   */
+  private present(target: WorkspaceSnapshot): void {
+    const animation = this.layoutAnimation;
+    let progress = 1;
+    if (animation) {
+      const elapsed = (Date.now() - animation.startedAt) / MainWindow.LAYOUT_ANIMATION_MS;
+      const t = Math.min(1, Math.max(0, elapsed));
+      progress = 1 - Math.pow(1 - t, 3);
+    }
+    const autoHide = this.isPaneHeaderAutoHide();
+    const rects = new Map<string, Rect>();
+    const panes = target.panes.map((pane): PaneSnapshot => {
+      const start = animation ? animation.from.get(pane.id) : undefined;
+      const rect = start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
+      rects.set(pane.id, rect);
+      const headerHeight = Math.min(pane.headerRect.height, rect.height);
+      const next: PaneSnapshot = {
+        ...pane,
+        rect,
+        headerRect: { x: rect.x, y: rect.y, width: rect.width, height: headerHeight },
+        contentRect: autoHide
+          ? { ...rect }
+          : {
+              x: rect.x,
+              y: rect.y + headerHeight,
+              width: rect.width,
+              height: Math.max(0, rect.height - headerHeight),
+            },
+      };
+      if (!autoHide) {
+        const pageBackground = this.paneViews.getPageBackground(pane.id);
+        if (pageBackground) next.pageBackground = pageBackground;
+      }
+      return next;
+    });
+    this.presentedRects = rects;
+
+    const floatingHeader = this.header.layout(panes, this.paneViewsSuppressed);
+    const snapshot: WorkspaceSnapshot = {
+      ...target,
+      panes,
+      paneHeaderAutoHide: autoHide,
+      floatingHeader,
+    };
+    // A newly attached page view lands above the titlebar view; put it back on top.
+    if (this.syncPanes(snapshot)) this.header.raise();
+    this.presented = snapshot;
+    this.sendState(snapshot);
+  }
+
+  /** Applies a presented snapshot to the page views; true when one was newly attached. */
+  private syncPanes(snapshot: WorkspaceSnapshot): boolean {
+    return this.paneViews.sync(snapshot, {
       suppress: this.paneViewsSuppressed,
       openPaneIds: new Set(this.controller.getAllPaneIds()),
     });
@@ -437,12 +730,15 @@ export class MainWindow {
       this.paneViewsSuppressed = active;
       // While dragging, pane views are unmounted so pointer events (and the
       // renderer's pointer capture on the drag grip) stay on the chrome view.
-      this.syncPanes();
+      this.refresh(true);
     }
     this.overlay.update(active && state ? state : null);
   }
 
   private syncTrafficLightPosition(mode: TabBarMode): void {
+    // Only the tab bar mode moves the traffic lights; do not touch the native
+    // window buttons on every state change of a resize.
+    if (mode === this.trafficLightMode) return;
     const win = this.window as unknown as {
       setWindowButtonPosition?: (position: { x: number; y: number } | null) => void;
     };
@@ -463,6 +759,7 @@ export class MainWindow {
     try {
       win.setWindowButtonPosition(position);
       this.trafficLightPosition = position;
+      this.trafficLightMode = mode;
     } catch (error) {
       if (!this.trafficLightWarned) {
         this.trafficLightWarned = true;
@@ -488,6 +785,7 @@ export class MainWindow {
       clearTimeout(this.showFallbackTimer);
       this.showFallbackTimer = null;
     }
+    this.stopLayoutAnimation();
     try {
       this.unsubscribeState();
     } catch {
@@ -499,6 +797,7 @@ export class MainWindow {
       // ignore
     }
     this.overlay.destroy();
+    this.header.dispose();
     this.paneViews.disposeAll();
     const wc = this.chromeView.webContents;
     if (!wc.isDestroyed()) {
@@ -532,7 +831,7 @@ function shellHandler<Args extends unknown[], Result>(
   return (event, ...args) => {
     const win = activeMainWindow;
     if (!win) throw new Error('Tilde main window is not open');
-    if (event.sender !== win.chromeView.webContents) {
+    if (event.sender !== win.chromeView.webContents && !win.isPaneHeaderSender(event.sender)) {
       throw new Error('Rejected shell IPC from untrusted sender');
     }
     return handler(win, ...args);
@@ -547,7 +846,7 @@ export function registerShellIpcHandlers(): void {
 
   ipcMain.handle(
     S.getState,
-    shellHandler((win) => win.controller.getSnapshot()),
+    shellHandler((win) => win.getPresentedSnapshot()),
   );
 
   ipcMain.handle(
@@ -597,7 +896,9 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.resizeSidebar,
     shellHandler((win, width: unknown) => {
-      win.controller.resizeSidebar(asFiniteNumber(width, LAYOUT.sidebarWidth));
+      win.runInstantLayout(() => {
+        win.controller.resizeSidebar(asFiniteNumber(width, LAYOUT.sidebarWidth));
+      });
     }),
   );
 
@@ -606,7 +907,8 @@ export function registerShellIpcHandlers(): void {
     shellHandler((win, paneId: unknown) => {
       const id = asString(paneId);
       win.controller.focusPane(id);
-      win.paneViews.focusPaneView(id);
+      // A click in the floating titlebar must keep keyboard focus there.
+      if (!win.isPaneHeaderFocused()) win.paneViews.focusPaneView(id);
     }),
   );
 
@@ -660,7 +962,9 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.resizeGutter,
     shellHandler((win, splitPath: unknown, deltaPx: unknown) => {
-      win.controller.resizeGutter(asString(splitPath), asFiniteNumber(deltaPx, 0));
+      win.runInstantLayout(() => {
+        win.controller.resizeGutter(asString(splitPath), asFiniteNumber(deltaPx, 0));
+      });
     }),
   );
 
@@ -690,6 +994,27 @@ export function registerShellIpcHandlers(): void {
     S.endPaneDrag,
     shellHandler((win, commit?: unknown) => {
       win.controller.endPaneDrag(commit === true);
+    }),
+  );
+
+  ipcMain.handle(
+    S.togglePaneHeaderAutoHide,
+    shellHandler((win) => {
+      win.togglePaneHeaderAutoHide();
+    }),
+  );
+
+  ipcMain.handle(
+    S.setPaneHeaderAutoHide,
+    shellHandler((win, enabled: unknown) => {
+      win.setPaneHeaderAutoHide(enabled === true);
+    }),
+  );
+
+  ipcMain.handle(
+    S.holdPaneHeader,
+    shellHandler((win, hold: unknown) => {
+      win.holdPaneHeader(hold === true);
     }),
   );
 
@@ -798,6 +1123,11 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
           label: 'Flip Tab Bar Top/Side',
           accelerator: 'CommandOrControl+Alt+/',
           click: withWindow((win) => win.toggleTabBarOrientation()),
+        },
+        {
+          label: 'Auto-hide Pane Titlebars',
+          accelerator: 'CommandOrControl+Shift+H',
+          click: withWindow((win) => win.togglePaneHeaderAutoHide()),
         },
         { type: 'separator' },
         { role: 'togglefullscreen' },

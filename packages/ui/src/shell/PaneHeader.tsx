@@ -12,6 +12,8 @@ import {
   ChevronRightIcon,
   Columns2Icon,
   LockIcon,
+  PinIcon,
+  PinOffIcon,
   ReloadIcon,
   Rows2Icon,
   XIcon,
@@ -24,6 +26,8 @@ export interface PaneHeaderProps {
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
   headerHeight: number;
+  /** Current titlebar mode, shown and switched by the pin button. */
+  autoHide: boolean;
 }
 
 interface DragSession {
@@ -42,6 +46,7 @@ export function PaneHeader({
   onStartUrlEdit,
   onStopUrlEdit,
   headerHeight,
+  autoHide,
 }: PaneHeaderProps) {
   const headerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -324,6 +329,16 @@ export function PaneHeader({
 
       {!editingUrl ? (
         <div className="pane-actions" data-no-drag>
+          <button
+            type="button"
+            className={`pane-action${autoHide ? '' : ' is-on'}`}
+            title={autoHide ? 'Pin pane titlebars (⇧⌘H)' : 'Auto-hide pane titlebars (⇧⌘H)'}
+            aria-label={autoHide ? 'Pin pane titlebars' : 'Auto-hide pane titlebars'}
+            aria-pressed={!autoHide}
+            onClick={() => invoke(bridge.togglePaneHeaderAutoHide())}
+          >
+            {autoHide ? <PinIcon /> : <PinOffIcon />}
+          </button>
           <button
             type="button"
             className="pane-action"

@@ -35,6 +35,9 @@ const CH = {
   startPaneDrag: 'tilde:start-pane-drag',
   updatePaneDrag: 'tilde:update-pane-drag',
   endPaneDrag: 'tilde:end-pane-drag',
+  togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
+  setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
+  holdPaneHeader: 'tilde:hold-pane-header',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -130,6 +133,18 @@ const bridge: TildeShellBridge = {
 
   endPaneDrag(commit: boolean): Promise<void> {
     return invokeVoid(CH.endPaneDrag, commit === true);
+  },
+
+  togglePaneHeaderAutoHide(): Promise<void> {
+    return invokeVoid(CH.togglePaneHeaderAutoHide);
+  },
+
+  setPaneHeaderAutoHide(enabled: boolean): Promise<void> {
+    return invokeVoid(CH.setPaneHeaderAutoHide, enabled === true);
+  },
+
+  holdPaneHeader(hold: boolean): Promise<void> {
+    return invokeVoid(CH.holdPaneHeader, hold === true);
   },
 };
 

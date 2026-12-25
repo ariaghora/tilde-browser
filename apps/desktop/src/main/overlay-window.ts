@@ -246,7 +246,6 @@ export class OverlayWindowController {
     return this.readyPromise ?? Promise.resolve();
   }
 
-  /** Push the latest drag state; shows the window on active drags, hides otherwise. */
   update(state: DragOverlaySnapshot | null): void {
     if (this.destroyed) return;
     if (!state || !state.active) {
@@ -255,8 +254,8 @@ export class OverlayWindowController {
     }
     const win = this.ensureWindow();
     this.pendingState = state;
-    this.syncBoundsTo(win);
     if (!win.isVisible()) {
+      this.syncBoundsTo(win);
       try {
         win.showInactive();
       } catch (error) {
@@ -279,9 +278,13 @@ export class OverlayWindowController {
     this.sendToOverlay(null);
   }
 
-  /** Keep the overlay 1:1 with the parent window content bounds. */
+  /** Keep the overlay 1:1 with the parent window content bounds while it is shown. */
   syncBounds(): void {
-    if (this.overlayWindow) this.syncBoundsTo(this.overlayWindow);
+    const win = this.overlayWindow;
+    // A hidden overlay is synced right before it is shown, not on every
+    // frame of a window resize or move.
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
+    this.syncBoundsTo(win);
   }
 
   destroy(): void {
