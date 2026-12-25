@@ -9,6 +9,7 @@ import {
   PlusIcon,
 } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
+import { ExtensionsControl } from './ExtensionsControl';
 import { TabItem } from './TabItem';
 
 export interface TopTabBarProps {
@@ -54,6 +55,7 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
       </div>
 
       <div className="top-tab-bar__actions">
+        <ExtensionsControl extensions={state.extensions} bridge={bridge} placement="top" />
         <DownloadsControl downloads={state.downloads} bridge={bridge} placement="top" />
         <button
           type="button"

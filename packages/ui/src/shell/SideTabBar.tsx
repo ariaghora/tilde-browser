@@ -26,6 +26,7 @@ import {
   Trash2Icon,
 } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
+import { ExtensionsControl } from './ExtensionsControl';
 import { TabItem } from './TabItem';
 
 export interface SideTabBarProps {
@@ -621,6 +622,10 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
             Drop to ungroup
           </div>
         ) : null}
+      </div>
+
+      <div className="side-extensions-bar">
+        <ExtensionsControl extensions={state.extensions} bridge={bridge} placement="side" />
       </div>
 
       <div className="side-footer">
