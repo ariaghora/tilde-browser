@@ -105,9 +105,9 @@ export function App() {
     ? floatingPanes.find((pane) => pane.id === findState.paneId) ?? null
     : null;
   const findTargetPane = findTargetTiled ?? findTargetFloating;
-  const showShellFindBar = Boolean(
-    findState && findTargetPane && (mockMode || !state.paneHeaderAutoHide),
-  );
+  // In Electron (`!mockMode`), the main process hosts `index.html#find-bar` in a
+  // dedicated top-layer WebContentsView above all pane views so it is never occluded.
+  const showShellFindBar = Boolean(findState && findTargetPane && mockMode);
 
   return (
     <div

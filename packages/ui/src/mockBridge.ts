@@ -2550,6 +2550,11 @@ export function createMockCommandBridge(): TildeCommandBridge {
             await shell.reloadPane(activeId);
           }
           break;
+        case 'toggle-bookmark':
+          if (activeId) {
+            await shell.toggleBookmark?.(activeId);
+          }
+          break;
         case 'close-pane':
           if (activeId) {
             await shell.closePane(activeId);
@@ -2577,6 +2582,15 @@ export function createMockCommandBridge(): TildeCommandBridge {
     },
     async execute(request) {
       await executeRequest(request);
+    },
+    async queryUrlSuggestions(query, paneId) {
+      return (await shell.queryUrlSuggestions?.(query, paneId)) ?? [];
+    },
+    async toggleBookmark(paneId) {
+      const target = paneId ?? store.activePaneId;
+      if (target) {
+        await shell.toggleBookmark?.(target);
+      }
     },
   };
 }

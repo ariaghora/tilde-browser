@@ -12,6 +12,7 @@ import type {
   Rect,
   TabBarMode,
   TildeShellBridge,
+  UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
 
@@ -47,6 +48,29 @@ const CH = {
   setFloatingPaneAlwaysOnTop: 'tilde:set-floating-pane-always-on-top',
   openCommandBar: 'tilde:open-command-bar',
   closeCommandBar: 'tilde:close-command-bar',
+  reopenLastClosed: 'tilde:reopen-last-closed',
+  openFindInPage: 'tilde:open-find-in-page',
+  findInPage: 'tilde:find-in-page',
+  stopFindInPage: 'tilde:stop-find-in-page',
+  queryUrlSuggestions: 'tilde:query-url-suggestions',
+  toggleBookmark: 'tilde:toggle-bookmark',
+  setPaneZoom: 'tilde:set-pane-zoom',
+  resetPaneZoom: 'tilde:reset-pane-zoom',
+  togglePaneMute: 'tilde:toggle-pane-mute',
+  toggleTabMute: 'tilde:toggle-tab-mute',
+  pauseDownload: 'tilde:pause-download',
+  resumeDownload: 'tilde:resume-download',
+  cancelDownload: 'tilde:cancel-download',
+  openDownload: 'tilde:open-download',
+  revealDownload: 'tilde:reveal-download',
+  clearCompletedDownloads: 'tilde:clear-completed-downloads',
+  removeDownload: 'tilde:remove-download',
+  createTabGroup: 'tilde:create-tab-group',
+  renameTabGroup: 'tilde:rename-tab-group',
+  toggleTabGroupCollapsed: 'tilde:toggle-tab-group-collapsed',
+  deleteTabGroup: 'tilde:delete-tab-group',
+  moveTabToGroup: 'tilde:move-tab-to-group',
+  reorderTabGroups: 'tilde:reorder-tab-groups',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -195,6 +219,102 @@ const bridge: TildeShellBridge = {
 
   closeCommandBar(): Promise<void> {
     return invokeVoid(CH.closeCommandBar);
+  },
+
+  reopenLastClosed(): Promise<void> {
+    return invokeVoid(CH.reopenLastClosed);
+  },
+
+  openFindInPage(paneId?: string): Promise<void> {
+    return invokeVoid(CH.openFindInPage, paneId);
+  },
+
+  findInPage(
+    paneId: string,
+    query: string,
+    options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean },
+  ): Promise<void> {
+    return invokeVoid(CH.findInPage, paneId, query, options);
+  },
+
+  stopFindInPage(paneId: string, clearSelection?: boolean): Promise<void> {
+    return invokeVoid(CH.stopFindInPage, paneId, clearSelection !== false);
+  },
+
+  queryUrlSuggestions(query: string, paneId?: string): Promise<UrlSuggestion[]> {
+    return ipcRenderer.invoke(CH.queryUrlSuggestions, query, paneId) as Promise<UrlSuggestion[]>;
+  },
+
+  toggleBookmark(paneId: string): Promise<void> {
+    return invokeVoid(CH.toggleBookmark, paneId);
+  },
+
+  setPaneZoom(paneId: string, zoomLevel: number): Promise<void> {
+    return invokeVoid(CH.setPaneZoom, paneId, zoomLevel);
+  },
+
+  resetPaneZoom(paneId: string): Promise<void> {
+    return invokeVoid(CH.resetPaneZoom, paneId);
+  },
+
+  togglePaneMute(paneId: string): Promise<void> {
+    return invokeVoid(CH.togglePaneMute, paneId);
+  },
+
+  toggleTabMute(tabId: string): Promise<void> {
+    return invokeVoid(CH.toggleTabMute, tabId);
+  },
+
+  pauseDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.pauseDownload, downloadId);
+  },
+
+  resumeDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.resumeDownload, downloadId);
+  },
+
+  cancelDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.cancelDownload, downloadId);
+  },
+
+  openDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.openDownload, downloadId);
+  },
+
+  revealDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.revealDownload, downloadId);
+  },
+
+  clearCompletedDownloads(): Promise<void> {
+    return invokeVoid(CH.clearCompletedDownloads);
+  },
+
+  removeDownload(downloadId: string): Promise<void> {
+    return invokeVoid(CH.removeDownload, downloadId);
+  },
+
+  createTabGroup(name: string): Promise<void> {
+    return invokeVoid(CH.createTabGroup, name);
+  },
+
+  renameTabGroup(oldName: string, newName: string): Promise<void> {
+    return invokeVoid(CH.renameTabGroup, oldName, newName);
+  },
+
+  toggleTabGroupCollapsed(groupName: string, collapsed?: boolean): Promise<void> {
+    return invokeVoid(CH.toggleTabGroupCollapsed, groupName, collapsed);
+  },
+
+  deleteTabGroup(groupName: string): Promise<void> {
+    return invokeVoid(CH.deleteTabGroup, groupName);
+  },
+
+  moveTabToGroup(tabId: string, groupName: string, beforeTabId?: string): Promise<void> {
+    return invokeVoid(CH.moveTabToGroup, tabId, groupName, beforeTabId);
+  },
+
+  reorderTabGroups(orderedIds: string[]): Promise<void> {
+    return invokeVoid(CH.reorderTabGroups, orderedIds);
   },
 };
 

@@ -9,6 +9,7 @@ import type {
   CommandExecutionRequest,
   CommandOpenTarget,
   TildeCommandBridge,
+  UrlSuggestion,
 } from '../bridge-types';
 import { getCommandBridge } from '../bridge';
 import { Favicon } from '../shared/Favicon';
@@ -31,6 +32,7 @@ import {
   ReloadIcon,
   Rows2Icon,
   SearchIcon,
+  StarIcon,
   XIcon,
 } from '../shared/icons';
 import {
@@ -79,6 +81,8 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
   const [query, setQuery] = useState('');
   const [commandsOnly, setCommandsOnly] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [remoteSuggestions, setRemoteSuggestions] = useState<UrlSuggestion[] | null>(null);
+  const suggestionSeqRef = useRef(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -181,13 +185,38 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
     ? query.trimStart().replace(/^>\s*/, '').trim()
     : query.trim();
 
+  useEffect(() => {
+    if (!isOpen || effectiveCommandsOnly || !bridge.queryUrlSuggestions) {
+      setRemoteSuggestions(null);
+      return;
+    }
+    const seq = ++suggestionSeqRef.current;
+    bridge
+      .queryUrlSuggestions(normalizedQuery, snapshot?.workspace.activePaneId)
+      .then((items) => {
+        if (suggestionSeqRef.current === seq && Array.isArray(items)) {
+          setRemoteSuggestions(items);
+        }
+      })
+      .catch(() => {
+        if (suggestionSeqRef.current === seq) {
+          setRemoteSuggestions(null);
+        }
+      });
+  }, [bridge, effectiveCommandsOnly, isOpen, normalizedQuery, snapshot?.workspace.activePaneId]);
+
   const groups = useMemo<CommandGroup[]>(() => {
     if (!snapshot) {
       return [];
     }
-    const { workspace, history = [] } = snapshot;
+    const { workspace, history = [], bookmarks: snapBookmarks } = snapshot;
+    const bookmarks = snapBookmarks ?? workspace.bookmarks ?? [];
     const floatingPanes = workspace.floatingPanes ?? [];
     const activeIsFloating = floatingPanes.some((pane) => pane.id === workspace.activePaneId);
+    const activePane =
+      workspace.panes.find((pane) => pane.id === workspace.activePaneId) ??
+      floatingPanes.find((pane) => pane.id === workspace.activePaneId) ??
+      null;
 
     // 1. Open Panes & Tabs
     const openItems: CommandResultItem[] = [];
@@ -344,6 +373,20 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         icon: <ReloadIcon size={16} />,
       },
       {
+        actionId: 'toggle-bookmark',
+        title: activePane?.isBookmarked ? 'Remove bookmark for active pane' : 'Bookmark active pane',
+        keywords: 'bookmark star save favorite page',
+        shortcut: '⌘B',
+        icon: <StarIcon size={16} filled={Boolean(activePane?.isBookmarked)} />,
+      },
+      {
+        actionId: 'reopen-closed',
+        title: 'Reopen last closed tab or pane',
+        keywords: 'reopen restore undo closed tab pane history',
+        shortcut: '⇧⌘T',
+        icon: <HistoryIcon size={16} />,
+      },
+      {
         actionId: 'close-pane',
         title: 'Close active pane',
         keywords: 'remove dismiss close',
@@ -404,34 +447,95 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         });
       }
 
-      const historyMatches: CommandResultItem[] = [];
-      for (const entry of history) {
-        const host = compactDomain(entry.url);
-        const titleMatch = fuzzyMatch(normalizedQuery, entry.title);
-        const urlMatch = !titleMatch ? fuzzyMatch(normalizedQuery, entry.url) : null;
-        if (normalizedQuery && !titleMatch && !urlMatch) {
-          continue;
+      const seenNavUrls = new Set<string>();
+      if (remoteSuggestions && remoteSuggestions.length > 0) {
+        for (const item of remoteSuggestions) {
+          if (item.kind !== 'bookmark' && item.kind !== 'history') {
+            continue;
+          }
+          const urlKey = item.url.toLowerCase();
+          if (seenNavUrls.has(urlKey)) {
+            continue;
+          }
+          seenNavUrls.add(urlKey);
+          const titleMatch = fuzzyMatch(normalizedQuery, item.title);
+          navItems.push({
+            id: `remote-${item.id}`,
+            group: 'navigate',
+            title: item.title,
+            subtitle: compactDomain(item.url),
+            meta: item.badge ?? (item.kind === 'bookmark' ? 'Bookmark' : 'History'),
+            icon:
+              item.kind === 'bookmark' ? (
+                <StarIcon size={15} filled />
+              ) : (
+                <HistoryIcon size={16} />
+              ),
+            matchIndices: titleMatch?.indices ?? [],
+            score: item.score ?? 0,
+            supportsOpenTargets: true,
+            request: { kind: 'navigate', input: item.url },
+          });
+          if (seenNavUrls.size >= 6) {
+            break;
+          }
         }
-        if (!normalizedQuery && historyMatches.length >= 2) {
-          break;
+      } else {
+        const bookmarkAndHistory: CommandResultItem[] = [];
+        for (const bm of bookmarks) {
+          const host = compactDomain(bm.url);
+          const titleMatch = fuzzyMatch(normalizedQuery, bm.title);
+          const urlMatch = !titleMatch ? fuzzyMatch(normalizedQuery, bm.url) : null;
+          if (normalizedQuery && !titleMatch && !urlMatch) {
+            continue;
+          }
+          const urlKey = bm.url.toLowerCase();
+          if (seenNavUrls.has(urlKey)) continue;
+          seenNavUrls.add(urlKey);
+          bookmarkAndHistory.push({
+            id: `bookmark-${bm.id}`,
+            group: 'navigate',
+            title: bm.title,
+            subtitle: host,
+            meta: bm.folder ? bm.folder : 'Bookmark',
+            icon: <StarIcon size={15} filled />,
+            matchIndices: titleMatch?.indices ?? [],
+            score: (titleMatch?.score ?? (urlMatch ? urlMatch.score * 0.85 : 0)) + 20,
+            supportsOpenTargets: true,
+            request: { kind: 'navigate', input: bm.url },
+          });
         }
-        historyMatches.push({
-          id: `history-${entry.url}`,
-          group: 'navigate',
-          title: entry.title,
-          subtitle: host,
-          meta: 'History',
-          icon: <HistoryIcon size={16} />,
-          matchIndices: titleMatch?.indices ?? [],
-          score: titleMatch?.score ?? (urlMatch ? urlMatch.score * 0.85 : 0),
-          supportsOpenTargets: true,
-          request: { kind: 'navigate', input: entry.url },
-        });
+        for (const entry of history) {
+          const urlKey = entry.url.toLowerCase();
+          if (seenNavUrls.has(urlKey)) continue;
+          const host = compactDomain(entry.url);
+          const titleMatch = fuzzyMatch(normalizedQuery, entry.title);
+          const urlMatch = !titleMatch ? fuzzyMatch(normalizedQuery, entry.url) : null;
+          if (normalizedQuery && !titleMatch && !urlMatch) {
+            continue;
+          }
+          if (!normalizedQuery && bookmarkAndHistory.length >= 4) {
+            break;
+          }
+          seenNavUrls.add(urlKey);
+          bookmarkAndHistory.push({
+            id: `history-${entry.url}`,
+            group: 'navigate',
+            title: entry.title,
+            subtitle: host,
+            meta: 'History',
+            icon: <HistoryIcon size={16} />,
+            matchIndices: titleMatch?.indices ?? [],
+            score: titleMatch?.score ?? (urlMatch ? urlMatch.score * 0.85 : 0),
+            supportsOpenTargets: true,
+            request: { kind: 'navigate', input: entry.url },
+          });
+        }
+        if (normalizedQuery) {
+          bookmarkAndHistory.sort((a, b) => b.score - a.score);
+        }
+        navItems.push(...bookmarkAndHistory.slice(0, 6));
       }
-      if (normalizedQuery) {
-        historyMatches.sort((a, b) => b.score - a.score);
-      }
-      navItems.push(...historyMatches.slice(0, 4));
     }
 
     const built: CommandGroup[] = [];
@@ -465,7 +569,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
     }
 
     return built;
-  }, [snapshot, effectiveCommandsOnly, normalizedQuery]);
+  }, [snapshot, effectiveCommandsOnly, normalizedQuery, remoteSuggestions]);
 
   const flatItems = useMemo(
     () => groups.flatMap((group) => group.items),

@@ -63,6 +63,10 @@ export interface PaneSnapshot {
    * otherwise show the island fill under the straight edge of the titlebar.
    */
   pageBackground?: string;
+  /** True when the pane's current URL is saved in bookmarks. */
+  isBookmarked?: boolean;
+  /** Page zoom factor (1.0 = 100%). Absent or 1 means default zoom. */
+  zoomLevel?: number;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -97,6 +101,66 @@ export interface TabSummary {
   paneCount: number;
   isActive: boolean;
   isAudible: boolean;
+  /** True when the tab's audio output is muted. */
+  isMuted?: boolean;
+}
+
+export interface TabGroupSummary {
+  id: string;
+  name: string;
+  collapsed?: boolean;
+  color?: string;
+  tabCount?: number;
+}
+
+export interface FindInPageSnapshot {
+  paneId: string;
+  open: boolean;
+  query: string;
+  activeMatchOrdinal: number;
+  totalMatches: number;
+  matchCase?: boolean;
+  /** Monotonic token bumped on ⌘F to refocus and select the find input. */
+  focusRequestId?: string | number;
+}
+
+export interface BookmarkEntry {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  folder?: string;
+  createdAt?: number;
+}
+
+export type UrlSuggestionKind = 'pane' | 'tab' | 'bookmark' | 'history' | 'url' | 'search';
+
+export interface UrlSuggestion {
+  id: string;
+  kind: UrlSuggestionKind;
+  title: string;
+  url: string;
+  faviconUrl?: string;
+  badge?: string;
+  paneId?: string;
+  tabId?: string;
+  score?: number;
+}
+
+export type DownloadState = 'in_progress' | 'paused' | 'completed' | 'cancelled' | 'interrupted';
+
+export interface DownloadItemSnapshot {
+  id: string;
+  filename: string;
+  url: string;
+  savePath?: string;
+  receivedBytes: number;
+  totalBytes: number;
+  state: DownloadState;
+  startedAt: number;
+  completedAt?: number;
+  speedBytesPerSec?: number;
+  canResume?: boolean;
 }
 
 export interface WorkspaceSnapshot {
@@ -128,6 +192,18 @@ export interface WorkspaceSnapshot {
   dragActive?: boolean;
   /** True while the command bar overlay is open. */
   commandBarOpen?: boolean;
+  /** Per-pane Find in Page state for the active find session, if open. */
+  findInPage?: FindInPageSnapshot | null;
+  /** Active and recent downloads shown by the tab-bar Downloads status pill. */
+  downloads?: DownloadItemSnapshot[];
+  /** Saved bookmarks used for star state and inline URL autocomplete. */
+  bookmarks?: BookmarkEntry[];
+  /** Recent navigation history used for inline URL autocomplete. */
+  history?: CommandHistoryEntry[];
+  /** Explicit sidebar tab group metadata (order, collapse state, empty groups). */
+  tabGroups?: TabGroupSummary[];
+  /** True when at least one closed tab or pane can be reopened with ⇧⌘T. */
+  canReopenClosed?: boolean;
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -183,6 +259,7 @@ export interface CommandBarSnapshot {
   commandsOnly?: boolean;
   workspace: WorkspaceSnapshot;
   history?: CommandHistoryEntry[];
+  bookmarks?: BookmarkEntry[];
 }
 
 export type CommandOpenTarget = 'current' | 'split' | 'floating';
@@ -237,6 +314,39 @@ export interface TildeShellBridge {
   setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void>;
   openCommandBar(initialQuery?: string): Promise<void>;
   closeCommandBar(): Promise<void>;
+  /** Reopens the most recently closed tab or pane (⇧⌘T). */
+  reopenLastClosed?(): Promise<void>;
+  /** Per-pane Find in Page (⌘F). */
+  openFindInPage?(paneId?: string): Promise<void>;
+  findInPage?(
+    paneId: string,
+    query: string,
+    options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean },
+  ): Promise<void>;
+  stopFindInPage?(paneId: string, clearSelection?: boolean): Promise<void>;
+  /** Inline ⌘L URL autocomplete, bookmarks, and zoom controls. */
+  queryUrlSuggestions?(query: string, paneId?: string): Promise<UrlSuggestion[]>;
+  toggleBookmark?(paneId: string): Promise<void>;
+  setPaneZoom?(paneId: string, zoomLevel: number): Promise<void>;
+  resetPaneZoom?(paneId: string): Promise<void>;
+  /** Audio mute controls for panes and tabs. */
+  togglePaneMute?(paneId: string): Promise<void>;
+  toggleTabMute?(tabId: string): Promise<void>;
+  /** Downloads status pill and popover actions. */
+  pauseDownload?(downloadId: string): Promise<void>;
+  resumeDownload?(downloadId: string): Promise<void>;
+  cancelDownload?(downloadId: string): Promise<void>;
+  openDownload?(downloadId: string): Promise<void>;
+  revealDownload?(downloadId: string): Promise<void>;
+  clearCompletedDownloads?(): Promise<void>;
+  removeDownload?(downloadId: string): Promise<void>;
+  /** Sidebar tab group management actions. */
+  createTabGroup?(name: string): Promise<void>;
+  renameTabGroup?(oldName: string, newName: string): Promise<void>;
+  toggleTabGroupCollapsed?(groupName: string, collapsed?: boolean): Promise<void>;
+  deleteTabGroup?(groupName: string): Promise<void>;
+  moveTabToGroup?(tabId: string, groupName: string, beforeTabId?: string): Promise<void>;
+  reorderTabGroups?(orderedIds: string[]): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -258,6 +368,8 @@ export interface TildeCommandBridge {
   onStateChange(listener: (state: CommandBarSnapshot) => void): () => void;
   close(): Promise<void>;
   execute(request: CommandExecutionRequest): Promise<void>;
+  queryUrlSuggestions?(query: string, paneId?: string): Promise<UrlSuggestion[]>;
+  toggleBookmark?(paneId?: string): Promise<void>;
 }
 
 export const IPC_CHANNELS = {
@@ -293,6 +405,29 @@ export const IPC_CHANNELS = {
     setFloatingPaneAlwaysOnTop: 'tilde:set-floating-pane-always-on-top',
     openCommandBar: 'tilde:open-command-bar',
     closeCommandBar: 'tilde:close-command-bar',
+    reopenLastClosed: 'tilde:reopen-last-closed',
+    openFindInPage: 'tilde:open-find-in-page',
+    findInPage: 'tilde:find-in-page',
+    stopFindInPage: 'tilde:stop-find-in-page',
+    queryUrlSuggestions: 'tilde:query-url-suggestions',
+    toggleBookmark: 'tilde:toggle-bookmark',
+    setPaneZoom: 'tilde:set-pane-zoom',
+    resetPaneZoom: 'tilde:reset-pane-zoom',
+    togglePaneMute: 'tilde:toggle-pane-mute',
+    toggleTabMute: 'tilde:toggle-tab-mute',
+    pauseDownload: 'tilde:pause-download',
+    resumeDownload: 'tilde:resume-download',
+    cancelDownload: 'tilde:cancel-download',
+    openDownload: 'tilde:open-download',
+    revealDownload: 'tilde:reveal-download',
+    clearCompletedDownloads: 'tilde:clear-completed-downloads',
+    removeDownload: 'tilde:remove-download',
+    createTabGroup: 'tilde:create-tab-group',
+    renameTabGroup: 'tilde:rename-tab-group',
+    toggleTabGroupCollapsed: 'tilde:toggle-tab-group-collapsed',
+    deleteTabGroup: 'tilde:delete-tab-group',
+    moveTabToGroup: 'tilde:move-tab-to-group',
+    reorderTabGroups: 'tilde:reorder-tab-groups',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
@@ -305,5 +440,7 @@ export const IPC_CHANNELS = {
     stateChanged: 'tilde:command-state-changed',
     close: 'tilde:command-close',
     execute: 'tilde:command-execute',
+    queryUrlSuggestions: 'tilde:command-query-url-suggestions',
+    toggleBookmark: 'tilde:command-toggle-bookmark',
   },
 } as const;

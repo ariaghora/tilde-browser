@@ -91,6 +91,7 @@ export interface TabGroupSummary {
   name: string;
   collapsed?: boolean;
   color?: string;
+  tabCount?: number;
 }
 
 export interface FindInPageSnapshot {
@@ -185,6 +186,8 @@ export interface WorkspaceSnapshot {
   history?: CommandHistoryEntry[];
   /** Explicit sidebar tab group metadata (order, collapse state, empty groups). */
   tabGroups?: TabGroupSummary[];
+  /** True when at least one closed tab or pane can be reopened with ⇧⌘T. */
+  canReopenClosed?: boolean;
 }
 
 export interface FloatingHeaderSnapshot {
@@ -241,6 +244,7 @@ export interface CommandBarSnapshot {
   commandsOnly?: boolean;
   workspace: WorkspaceSnapshot;
   history?: CommandHistoryEntry[];
+  bookmarks?: BookmarkEntry[];
 }
 
 export type CommandOpenTarget = 'current' | 'split' | 'floating';
@@ -292,6 +296,8 @@ export interface TildeShellBridge {
   setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void>;
   openCommandBar(initialQuery?: string): Promise<void>;
   closeCommandBar(): Promise<void>;
+  /** Reopens the most recently closed tab or pane (⇧⌘T). */
+  reopenLastClosed?(): Promise<void>;
   /** Per-pane Find in Page (⌘F). */
   openFindInPage?(paneId?: string): Promise<void>;
   findInPage?(
@@ -322,6 +328,7 @@ export interface TildeShellBridge {
   toggleTabGroupCollapsed?(groupName: string, collapsed?: boolean): Promise<void>;
   deleteTabGroup?(groupName: string): Promise<void>;
   moveTabToGroup?(tabId: string, groupName: string, beforeTabId?: string): Promise<void>;
+  reorderTabGroups?(orderedIds: string[]): Promise<void>;
 }
 
 export interface TildeOverlayBridge {
@@ -341,6 +348,8 @@ export interface TildeCommandBridge {
   onStateChange(listener: (state: CommandBarSnapshot) => void): () => void;
   close(): Promise<void>;
   execute(request: CommandExecutionRequest): Promise<void>;
+  queryUrlSuggestions?(query: string, paneId?: string): Promise<UrlSuggestion[]>;
+  toggleBookmark?(paneId?: string): Promise<void>;
 }
 
 declare global {

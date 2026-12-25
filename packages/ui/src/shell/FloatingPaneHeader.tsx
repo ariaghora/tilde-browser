@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
-import { FindInPageBar } from './FindInPageBar';
 import { PaneHeader } from './PaneHeader';
 
 /**
@@ -82,10 +81,6 @@ export function FloatingPaneHeaderApp() {
   const visible = Boolean(floating?.visible && livePane && !dragging);
   const floatingPaneId = floating?.paneId ?? null;
   const urlFocusRequestId = state?.urlFocusRequestId;
-  const findState = state?.findInPage ?? null;
-  const showFindBar = Boolean(
-    findState?.open && pane && findState.paneId === pane.id && !dragging,
-  );
 
   useEffect(() => {
     if (!visible) {
@@ -104,10 +99,10 @@ export function FloatingPaneHeaderApp() {
     }
   }, [urlFocusRequestId, floatingPaneId]);
 
-  // Keep the floating titlebar mounted while editing the URL or searching in page.
+  // Keep the floating titlebar mounted while editing the URL.
   useEffect(() => {
-    invoke(bridge.holdPaneHeader(editing || showFindBar));
-  }, [bridge, editing, showFindBar]);
+    invoke(bridge.holdPaneHeader(editing));
+  }, [bridge, editing]);
 
   return (
     <div className="floating-header-stack">
@@ -134,11 +129,6 @@ export function FloatingPaneHeaderApp() {
           />
         ) : null}
       </div>
-      {showFindBar && findState ? (
-        <div className="floating-header-find">
-          <FindInPageBar find={findState} bridge={dragBridge} />
-        </div>
-      ) : null}
     </div>
   );
 }
