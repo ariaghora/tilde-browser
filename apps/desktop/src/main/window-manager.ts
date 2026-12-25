@@ -13,20 +13,25 @@
 
 import { app, BaseWindow, ipcMain, Menu, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions, WebContents } from 'electron';
-import { existsSync } from 'node:fs';
-import * as path from 'node:path';
+import { getTrafficLightPosition, TRAFFIC_LIGHT_DIAMETER } from '@tilde/tiling-core';
 import {
   IPC_CHANNELS,
+  type DockDirection,
   type DockTargetOption,
   type DragOverlaySnapshot,
   type Point,
-  type SplitDirection,
   type TabBarMode,
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engine-adapter';
 import { OverlayWindowController } from './overlay-window';
 import { PaneViewManager } from './pane-view-manager';
+import { resolveUiEntryPath } from './paths';
+import {
+  attachRendererDiagnostics,
+  createRendererDiagnostics,
+  type RendererDiagnostics,
+} from './renderer-diagnostics';
 
 export interface MainWindowOptions {
   controller: WorkspaceController;
@@ -100,6 +105,24 @@ function sanitizePoint(value: unknown): Point {
   return { x: asFiniteNumber(record.x, 0), y: asFiniteNumber(record.y, 0) };
 }
 
+function sanitizeCreateTabOptions(value: unknown): { url?: string; group?: string } | undefined {
+  if (typeof value === 'string') return value ? { url: value } : undefined;
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as { url?: unknown; group?: unknown };
+  const options: { url?: string; group?: string } = {};
+  const url = asOptionalString(record.url);
+  const group = asOptionalString(record.group);
+  if (url !== undefined) options.url = url;
+  if (group !== undefined) options.group = group;
+  return options;
+}
+
+function sanitizeDockDirection(value: unknown): DockDirection {
+  return value === 'left' || value === 'right' || value === 'top' || value === 'bottom'
+    ? value
+    : 'right';
+}
+
 export class MainWindow {
   readonly controller: WorkspaceController;
   readonly window: BaseWindow;
@@ -108,6 +131,10 @@ export class MainWindow {
   readonly overlay: OverlayWindowController;
   /** Resolves when the chrome UI document (or fallback page) finished loading. */
   readonly chromeReady: Promise<void>;
+  /** Diagnostics collected from the chrome renderer (console errors, crashes, load failures). */
+  readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
+  /** Last traffic-light top-left position applied through setWindowButtonPosition. */
+  trafficLightPosition: { x: number; y: number } | null = null;
 
   onClosed?: () => void;
 
@@ -179,7 +206,7 @@ export class MainWindow {
           this.controller.updatePaneMetadata(paneId, patch);
         },
         onRequestNewTab: (url: string) => {
-          this.controller.createTab(url);
+          this.controller.createTab({ url });
         },
         onFocus: (paneId: string) => {
           this.controller.focusPane(paneId);
@@ -194,6 +221,7 @@ export class MainWindow {
     // 3. Transparent, click-through drag overlay child window.
     this.overlay = new OverlayWindowController(this.window, options.overlayPreloadPath, options.log);
 
+    attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
     this.attachEscapeHandler(this.chromeView.webContents);
 
     this.chromeReady = new Promise<void>((resolve) => {
@@ -247,7 +275,7 @@ export class MainWindow {
   // ----------------------------------------------------------- public actions
 
   createTab(url?: string): void {
-    this.controller.createTab(url);
+    this.controller.createTab(url !== undefined ? { url } : undefined);
   }
 
   selectTab(tabId: string): void {
@@ -294,7 +322,7 @@ export class MainWindow {
     if (snapshot.activePaneId) this.paneViews.goForward(snapshot.activePaneId);
   }
 
-  splitActivePane(direction: SplitDirection): void {
+  splitActivePane(direction: DockDirection): void {
     const snapshot = this.controller.getSnapshot();
     if (!snapshot.activePaneId) return;
     const newPaneId = this.controller.splitPane(snapshot.activePaneId, direction);
@@ -323,8 +351,8 @@ export class MainWindow {
       void wc.loadURL(devUrl).catch((error: unknown) => this.log(`TILDE_UI_URL load failed: ${String(error)}`));
       return;
     }
-    const uiDist = path.resolve(app.getAppPath(), '../../packages/ui/dist/index.html');
-    if (existsSync(uiDist)) {
+    const uiDist = resolveUiEntryPath('index.html');
+    if (uiDist) {
       this.log(`loading built shell UI: ${uiDist}`);
       void wc.loadFile(uiDist).catch((error: unknown) => this.log(`shell UI loadFile failed: ${String(error)}`));
       return;
@@ -420,11 +448,16 @@ export class MainWindow {
       }
       return;
     }
-    // Coordinates are DIP from the window top-left. Hidden/side put the lights
-    // inside the top-left pane header / sidebar; top puts them in the top bar.
-    const position = mode === 'top' ? { x: 16, y: 18 } : { x: 16, y: 14 };
+    // getTrafficLightPosition returns the close-button centre; Electron expects
+    // the top-left origin of the traffic light controls.
+    const center = getTrafficLightPosition(mode);
+    const position = {
+      x: Math.round(center.x - TRAFFIC_LIGHT_DIAMETER / 2),
+      y: Math.round(center.y - TRAFFIC_LIGHT_DIAMETER / 2),
+    };
     try {
       win.setWindowButtonPosition(position);
+      this.trafficLightPosition = position;
     } catch (error) {
       if (!this.trafficLightWarned) {
         this.trafficLightWarned = true;
@@ -514,9 +547,8 @@ export function registerShellIpcHandlers(): void {
 
   ipcMain.handle(
     S.createTab,
-    shellHandler((win, url?: unknown) => {
-      win.controller.createTab(asOptionalString(url));
-      return win.controller.getSnapshot();
+    shellHandler((win, options?: unknown) => {
+      win.controller.createTab(sanitizeCreateTabOptions(options));
     }),
   );
 
@@ -524,15 +556,13 @@ export function registerShellIpcHandlers(): void {
     S.selectTab,
     shellHandler((win, tabId: unknown) => {
       win.controller.selectTab(asString(tabId));
-      return win.controller.getSnapshot();
     }),
   );
 
   ipcMain.handle(
     S.closeTab,
-    shellHandler((win, tabId?: unknown) => {
+    shellHandler((win, tabId: unknown) => {
       win.controller.closeTab(asOptionalString(tabId));
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -540,7 +570,6 @@ export function registerShellIpcHandlers(): void {
     S.toggleTabBar,
     shellHandler((win) => {
       win.controller.toggleTabBar();
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -548,7 +577,6 @@ export function registerShellIpcHandlers(): void {
     S.toggleTabBarOrientation,
     shellHandler((win) => {
       win.controller.toggleTabBarOrientation();
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -558,7 +586,6 @@ export function registerShellIpcHandlers(): void {
       if (mode === 'hidden' || mode === 'top' || mode === 'side') {
         win.controller.setTabBarMode(mode);
       }
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -566,7 +593,6 @@ export function registerShellIpcHandlers(): void {
     S.resizeSidebar,
     shellHandler((win, width: unknown) => {
       win.controller.resizeSidebar(asFiniteNumber(width, LAYOUT.sidebarWidth));
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -576,7 +602,6 @@ export function registerShellIpcHandlers(): void {
       const id = asString(paneId);
       win.controller.focusPane(id);
       win.paneViews.focusPaneView(id);
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -584,7 +609,6 @@ export function registerShellIpcHandlers(): void {
     S.navigatePane,
     shellHandler((win, paneId: unknown, input: unknown) => {
       win.controller.navigatePane(asString(paneId), asString(input));
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -592,7 +616,6 @@ export function registerShellIpcHandlers(): void {
     S.reloadPane,
     shellHandler((win, paneId: unknown) => {
       win.paneViews.reload(asString(paneId));
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -600,7 +623,6 @@ export function registerShellIpcHandlers(): void {
     S.goBack,
     shellHandler((win, paneId: unknown) => {
       win.paneViews.goBack(asString(paneId));
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -608,17 +630,18 @@ export function registerShellIpcHandlers(): void {
     S.goForward,
     shellHandler((win, paneId: unknown) => {
       win.paneViews.goForward(asString(paneId));
-      return win.controller.getSnapshot();
     }),
   );
 
   ipcMain.handle(
     S.splitPane,
     shellHandler((win, paneId: unknown, direction: unknown, url?: unknown) => {
-      const dir: SplitDirection = direction === 'vertical' ? 'vertical' : 'horizontal';
-      const newPaneId = win.controller.splitPane(asString(paneId), dir, asOptionalString(url));
+      const newPaneId = win.controller.splitPane(
+        asString(paneId),
+        sanitizeDockDirection(direction),
+        asOptionalString(url),
+      );
       if (newPaneId) win.paneViews.focusPaneView(newPaneId);
-      return win.controller.getSnapshot();
     }),
   );
 
@@ -626,36 +649,42 @@ export function registerShellIpcHandlers(): void {
     S.closePane,
     shellHandler((win, paneId: unknown) => {
       win.controller.closePane(asString(paneId));
-      return win.controller.getSnapshot();
     }),
   );
 
   ipcMain.handle(
     S.resizeGutter,
-    shellHandler((win, splitPath: unknown, ratio: unknown) => {
-      win.controller.resizeGutter(asString(splitPath), asFiniteNumber(ratio, 0.5));
-      return win.controller.getSnapshot();
+    shellHandler((win, splitPath: unknown, deltaPx: unknown) => {
+      win.controller.resizeGutter(asString(splitPath), asFiniteNumber(deltaPx, 0));
     }),
   );
 
   ipcMain.handle(
     S.startPaneDrag,
-    shellHandler((win, paneId: unknown, pointer: unknown) => {
-      win.controller.beginPaneDrag(asString(paneId), sanitizePoint(pointer));
+    shellHandler((win, paneId: unknown, pointerX: unknown, pointerY: unknown) => {
+      win.controller.beginPaneDrag(
+        asString(paneId),
+        asFiniteNumber(pointerX, 0),
+        asFiniteNumber(pointerY, 0),
+      );
     }),
   );
 
   ipcMain.handle(
     S.updatePaneDrag,
-    shellHandler((win, pointer: unknown, shiftPressed?: unknown) => {
-      win.controller.updatePaneDrag(sanitizePoint(pointer), shiftPressed === true);
+    shellHandler((win, pointerX: unknown, pointerY: unknown, shiftPressed?: unknown) => {
+      win.controller.updatePaneDrag(
+        asFiniteNumber(pointerX, 0),
+        asFiniteNumber(pointerY, 0),
+        shiftPressed === true,
+      );
     }),
   );
 
   ipcMain.handle(
     S.endPaneDrag,
-    shellHandler((win, cancelled?: unknown) => {
-      win.controller.endPaneDrag(cancelled === true);
+    shellHandler((win, commit?: unknown) => {
+      win.controller.endPaneDrag(commit === true);
     }),
   );
 
@@ -747,12 +776,12 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
         {
           label: 'Split Right',
           accelerator: 'CommandOrControl+D',
-          click: withWindow((win) => win.splitActivePane('horizontal')),
+          click: withWindow((win) => win.splitActivePane('right')),
         },
         {
           label: 'Split Down',
           accelerator: 'CommandOrControl+Shift+D',
-          click: withWindow((win) => win.splitActivePane('vertical')),
+          click: withWindow((win) => win.splitActivePane('bottom')),
         },
         { type: 'separator' },
         {

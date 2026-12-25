@@ -13,6 +13,7 @@
 
 import {
   DockTargetOption,
+  DockDirection,
   DragActiveDrop,
   DragOverlaySnapshot,
   DropZoneKind,
@@ -25,23 +26,38 @@ import {
   TabSummary,
   WorkspaceSnapshot,
 } from '../shared/contract';
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  DOCK_TARGET_SIZE,
+  GUTTER_HIT_SIZE,
+  GUTTER_SIZE,
+  HEADER_HEIGHT,
+  MIN_PANE_HEIGHT,
+  MIN_PANE_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  TAB_BAR_HEIGHT,
+  TILDE_TOKENS,
+  WINDOW_INSET,
+} from '@tilde/tiling-core';
 import { hostnameOf, normalizeAddressInput } from './url';
+import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 
 /** Visual metrics from design/browser-visuals.design.json. */
 export const LAYOUT = {
-  windowInset: 8,
-  gutter: 8,
-  headerHeight: 28,
-  tabBarHeight: 36,
-  sidebarWidth: 216,
-  minSidebarWidth: 160,
-  maxSidebarWidth: 360,
-  islandRadius: 12,
-  windowRadius: 16,
-  minPaneWidth: 180,
-  minPaneHeight: 120,
-  edgeDropThickness: 56,
-  gutterHitPadding: 4,
+  windowInset: WINDOW_INSET,
+  gutter: GUTTER_SIZE,
+  headerHeight: HEADER_HEIGHT,
+  tabBarHeight: TAB_BAR_HEIGHT,
+  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+  minSidebarWidth: SIDEBAR_MIN_WIDTH,
+  maxSidebarWidth: SIDEBAR_MAX_WIDTH,
+  islandRadius: TILDE_TOKENS.radius.island,
+  windowRadius: TILDE_TOKENS.radius.window,
+  minPaneWidth: MIN_PANE_WIDTH,
+  minPaneHeight: MIN_PANE_HEIGHT,
+  edgeDropThickness: DOCK_TARGET_SIZE,
+  gutterHitPadding: GUTTER_HIT_SIZE - GUTTER_SIZE,
 } as const;
 
 const DEFAULT_HOME_URL = 'https://example.com';
@@ -80,7 +96,7 @@ export interface WorkspaceController {
   setWindowSize(size: { width: number; height: number }): void;
   setWindowFocused(focused: boolean): void;
 
-  createTab(url?: string): string;
+  createTab(options?: { url?: string; group?: string }): string;
   selectTab(tabId: string): void;
   closeTab(tabId?: string): void;
   toggleTabBar(): void;
@@ -90,16 +106,16 @@ export interface WorkspaceController {
 
   focusPane(paneId: string): void;
   navigatePane(paneId: string, input: string): void;
-  splitPane(paneId: string, direction: SplitDirection, url?: string): string | null;
+  splitPane(paneId: string, direction: DockDirection, url?: string): string | null;
   closePane(paneId: string): void;
-  resizeGutter(splitPath: string, ratio: number): void;
+  resizeGutter(splitPath: string, deltaPx: number): void;
   requestUrlBarFocus(paneId: string): void;
 
   updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void;
 
-  beginPaneDrag(paneId: string, pointer: Point): DragOverlaySnapshot | null;
-  updatePaneDrag(pointer: Point, shiftPressed: boolean): DragOverlaySnapshot | null;
-  endPaneDrag(cancelled?: boolean): boolean;
+  beginPaneDrag(paneId: string, pointerX: number, pointerY: number): DragOverlaySnapshot | null;
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): DragOverlaySnapshot | null;
+  endPaneDrag(commit: boolean): boolean;
   cancelPaneDrag(): void;
   getDragState(): DragOverlaySnapshot | null;
 }
@@ -623,8 +639,8 @@ class FallbackWorkspaceController implements WorkspaceController {
 
   // --------------------------------------------------------------------- tabs
 
-  createTab(url?: string): string {
-    const tab = this.createTabInternal(url ?? this.initialUrl);
+  createTab(options: { url?: string; group?: string } = {}): string {
+    const tab = this.createTabInternal(options.url ?? this.initialUrl);
     this.emit();
     return tab.id;
   }
@@ -716,7 +732,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.emit();
   }
 
-  splitPane(paneId: string, direction: SplitDirection, url?: string): string | null {
+  splitPane(paneId: string, direction: DockDirection, url?: string): string | null {
     const tab = this.findTabOfPane(paneId);
     if (!tab) return null;
     const source = this.panes.get(paneId);
@@ -730,7 +746,10 @@ class FallbackWorkspaceController implements WorkspaceController {
       inheritsUrl ? source.faviconUrl : undefined,
     );
 
-    const result = splitLeafWithNewPane(tab.layout, paneId, direction, newPane.id, false, () => this.nextSplitId());
+    const splitDirection: SplitDirection =
+      direction === 'top' || direction === 'bottom' ? 'vertical' : 'horizontal';
+    const newFirst = direction === 'left' || direction === 'top';
+    const result = splitLeafWithNewPane(tab.layout, paneId, splitDirection, newPane.id, newFirst, () => this.nextSplitId());
     if (!result.found) {
       this.panes.delete(newPane.id);
       return null;
@@ -758,10 +777,10 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.emit();
   }
 
-  resizeGutter(splitPath: string, ratio: number): void {
+  resizeGutter(splitPath: string, deltaPx: number): void {
     const tab = this.activeTab();
     if (!tab) return;
-    const clamped = clamp(ratio, RATIO_MIN, RATIO_MAX);
+    const clamped = clamp(deltaPx, RATIO_MIN, RATIO_MAX);
     const result = updateSplitRatio(tab.layout, splitPath, clamped);
     if (!result.found) return;
     tab.layout = result.node;
@@ -803,7 +822,8 @@ class FallbackWorkspaceController implements WorkspaceController {
     return this.dragSnapshot;
   }
 
-  beginPaneDrag(paneId: string, pointer: Point): DragOverlaySnapshot | null {
+  beginPaneDrag(paneId: string, pointerX: number, pointerY: number): DragOverlaySnapshot | null {
+    const pointer: Point = { x: pointerX, y: pointerY };
     const tab = this.findTabOfPane(paneId);
     if (!tab) return null;
     if (tab.id !== this.activeTabId) {
@@ -904,8 +924,9 @@ class FallbackWorkspaceController implements WorkspaceController {
     return this.dragSnapshot;
   }
 
-  updatePaneDrag(pointer: Point, shiftPressed: boolean): DragOverlaySnapshot | null {
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): DragOverlaySnapshot | null {
     if (!this.dragSession) return null;
+    const pointer: Point = { x: pointerX, y: pointerY };
     this.dragSnapshot = this.computeDragSnapshot(this.dragSession, pointer, shiftPressed);
     this.emitDrag();
     return this.dragSnapshot;
@@ -1051,7 +1072,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.emitDrag();
   }
 
-  endPaneDrag(cancelled = false): boolean {
+  endPaneDrag(commit = false): boolean {
     if (!this.dragSession) {
       if (this.dragSnapshot) {
         this.dragSnapshot = null;
@@ -1065,7 +1086,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.dragSnapshot = null;
 
     let changed = false;
-    if (!cancelled && drop) {
+    if (commit && drop) {
       changed = this.applyDrop(session, drop);
     }
     if (changed) {
@@ -1210,5 +1231,5 @@ class FallbackWorkspaceController implements WorkspaceController {
 }
 
 export function createFallbackWorkspaceController(options: WorkspaceControllerOptions = {}): WorkspaceController {
-  return new FallbackWorkspaceController(options);
+  return createTilingCoreWorkspaceController(options);
 }

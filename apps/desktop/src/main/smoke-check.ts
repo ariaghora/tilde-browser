@@ -187,8 +187,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
     // Exercise the drag overlay path (suppresses pane views, shows child window).
     const paneId = controller.getSnapshot().activePaneId;
-    controller.beginPaneDrag(paneId, { x: 420, y: 320 });
-    controller.updatePaneDrag({ x: 520, y: 380 }, false);
+    controller.beginPaneDrag(paneId, 420, 320);
+    controller.updatePaneDrag(520, 380, false);
     mainWindow.overlay.ensureWindow();
     await withTimeout(mainWindow.overlay.waitForReady(), 8000, undefined);
     await delay(200);
