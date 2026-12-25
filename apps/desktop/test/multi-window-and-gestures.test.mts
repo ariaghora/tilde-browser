@@ -240,11 +240,12 @@ test('Cross-window tab and pane transfers preserve split layouts without ID coll
   assert.ok(tabPayload);
   assert.equal(Object.keys(tabPayload.panes).length, initialPaneCount + 1);
 
-  // Import into a target window that already uses `tab-1` and `pane-1`.
+  // Import into a target window and verify zero ID collisions with existing tabs or panes.
   const target = createTilingCoreWorkspaceController({ initialUrl: 'https://target.example/' });
+  const targetBeforeTabIds = new Set(target.getSnapshot().tabs.map((t) => t.id));
   const importedTabId = target.importTabTransfer!(tabPayload);
   assert.ok(importedTabId);
-  assert.notEqual(importedTabId, 'tab-1');
+  assert.equal(targetBeforeTabIds.has(importedTabId), false);
   const targetSnap = target.getSnapshot();
   assert.equal(targetSnap.activeTabId, importedTabId);
   assert.equal(targetSnap.panes.length, initialPaneCount + 1);
