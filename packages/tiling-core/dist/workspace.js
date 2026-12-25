@@ -30,6 +30,8 @@ exports.moveFloatingPane = moveFloatingPane;
 exports.resizeFloatingPane = resizeFloatingPane;
 exports.setFloatingPaneAlwaysOnTop = setFloatingPaneAlwaysOnTop;
 exports.applyWorkspaceDrop = applyWorkspaceDrop;
+exports.createFloatingPaneWithUrl = createFloatingPaneWithUrl;
+exports.applyWorkspaceLinkDrop = applyWorkspaceLinkDrop;
 exports.setCommandBarOpen = setCommandBarOpen;
 exports.focusPaneInDirection = focusPaneInDirection;
 exports.updatePaneMeta = updatePaneMeta;
@@ -38,6 +40,7 @@ exports.requestUrlFocus = requestUrlFocus;
 exports.clearUrlFocusRequest = clearUrlFocusRequest;
 exports.computeWorkspaceSnapshot = computeWorkspaceSnapshot;
 exports.computeDragOverlaySnapshot = computeDragOverlaySnapshot;
+exports.computeLinkDragOverlaySnapshot = computeLinkDragOverlaySnapshot;
 const layout_ts_1 = require("./layout.js");
 const docking_ts_1 = require("./docking.js");
 exports.DEFAULT_TAB_GROUPS = ['WORK', 'READING', 'MEDIA'];
@@ -1404,6 +1407,144 @@ function applyWorkspaceDrop(state, draggedPaneId, activeDrop, windowSize = layou
         : current);
     return { ...state, tabs, activePaneId: draggedPaneId };
 }
+/**
+ * Creates a new floating pane loaded directly with `url` without modifying the
+ * active tab's tiled split tree.
+ */
+function createFloatingPaneWithUrl(state, url, options = {}) {
+    const activeTab = findTab(state, state.activeTabId);
+    if (!activeTab)
+        return state;
+    const windowSize = options.windowSize ?? layout_ts_1.DEFAULT_WINDOW_SIZE;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
+    const title = options.title?.trim() || (0, docking_ts_1.linkTitleFallback)(url);
+    const newPane = makePane(newPaneId, url, title);
+    const baseRect = options.rect ??
+        (0, layout_ts_1.defaultFloatingPaneRect)(windowLayout.workspaceRect, state.floatingPanes.length);
+    const rect = (0, layout_ts_1.clampFloatingRect)(baseRect, windowLayout.workspaceRect);
+    const nextFloating = {
+        paneId: newPaneId,
+        tabId: activeTab.id,
+        rect,
+        zIndex: state.floatingPanes.length + 1,
+        alwaysOnTop: false,
+    };
+    const floatingPanes = normalizeFloatingZOrder([...state.floatingPanes, nextFloating], newPaneId);
+    return {
+        ...state,
+        panes: { ...state.panes, [newPaneId]: newPane },
+        floatingPanes,
+        activePaneId: newPaneId,
+        nextPaneSeq,
+    };
+}
+/**
+ * Applies a resolved link drop to the workspace state.
+ * Strictly validates `url` as `http:` or `https:` and returns `state` unchanged
+ * for unsafe or malformed URLs.
+ */
+function applyWorkspaceLinkDrop(state, url, activeDrop, options = {}) {
+    if (!activeDrop)
+        return state;
+    const sanitizedUrl = (0, docking_ts_1.sanitizeHttpUrl)(url);
+    if (!sanitizedUrl)
+        return state;
+    const title = (0, docking_ts_1.linkTitleFallback)(sanitizedUrl, options.title);
+    const windowSize = options.windowSize ?? layout_ts_1.DEFAULT_WINDOW_SIZE;
+    if (activeDrop.kind === 'tab-bar') {
+        return createTab(state, { url: sanitizedUrl, title });
+    }
+    if (activeDrop.kind === 'float-detach') {
+        return createFloatingPaneWithUrl(state, sanitizedUrl, {
+            title,
+            rect: activeDrop.previewRect,
+            windowSize,
+        });
+    }
+    const activeTab = findTab(state, state.activeTabId);
+    if (!activeTab)
+        return state;
+    if (activeDrop.kind === 'pane-navigate') {
+        const targetPaneId = activeDrop.targetPaneId;
+        if (!targetPaneId || !state.panes[targetPaneId])
+            return state;
+        let next = updatePaneMeta(state, targetPaneId, { url: sanitizedUrl, title });
+        next = focusPane(next, targetPaneId);
+        return next;
+    }
+    if (activeDrop.kind === 'pane-left' ||
+        activeDrop.kind === 'pane-right' ||
+        activeDrop.kind === 'pane-top' ||
+        activeDrop.kind === 'pane-bottom') {
+        const targetPaneId = activeDrop.targetPaneId;
+        if (!targetPaneId || !activeTab.root || !(0, layout_ts_1.containsPane)(activeTab.root, targetPaneId)) {
+            return state;
+        }
+        const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
+        const newPane = makePane(newPaneId, sanitizedUrl, title);
+        const direction = activeDrop.kind === 'pane-left' || activeDrop.kind === 'pane-right'
+            ? 'horizontal'
+            : 'vertical';
+        const newFirst = activeDrop.kind === 'pane-left' || activeDrop.kind === 'pane-top';
+        const targetLeaf = makeSplitLeaf(targetPaneId);
+        const newLeaf = makeSplitLeaf(newPaneId);
+        const replacement = {
+            type: 'split',
+            direction,
+            ratio: 0.5,
+            first: newFirst ? newLeaf : targetLeaf,
+            second: newFirst ? targetLeaf : newLeaf,
+        };
+        const nextRoot = (0, layout_ts_1.replaceLeaf)(activeTab.root, targetPaneId, replacement);
+        const tabs = state.tabs.map((current) => current.id === activeTab.id
+            ? { ...current, root: nextRoot, activePaneId: newPaneId }
+            : current);
+        return {
+            ...state,
+            tabs,
+            panes: { ...state.panes, [newPaneId]: newPane },
+            activePaneId: newPaneId,
+            nextPaneSeq,
+        };
+    }
+    if (activeDrop.kind === 'edge-left' ||
+        activeDrop.kind === 'edge-right' ||
+        activeDrop.kind === 'edge-top' ||
+        activeDrop.kind === 'edge-bottom') {
+        const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
+        const newPane = makePane(newPaneId, sanitizedUrl, title);
+        const newLeaf = makeSplitLeaf(newPaneId);
+        let nextRoot;
+        if (!activeTab.root) {
+            nextRoot = newLeaf;
+        }
+        else {
+            const direction = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-right'
+                ? 'horizontal'
+                : 'vertical';
+            const newFirst = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-top';
+            nextRoot = {
+                type: 'split',
+                direction,
+                ratio: 0.5,
+                first: newFirst ? newLeaf : activeTab.root,
+                second: newFirst ? activeTab.root : newLeaf,
+            };
+        }
+        const tabs = state.tabs.map((current) => current.id === activeTab.id
+            ? { ...current, root: nextRoot, activePaneId: newPaneId }
+            : current);
+        return {
+            ...state,
+            tabs,
+            panes: { ...state.panes, [newPaneId]: newPane },
+            activePaneId: newPaneId,
+            nextPaneSeq,
+        };
+    }
+    return state;
+}
 function setCommandBarOpen(state, open) {
     if (Boolean(state.commandBarOpen) === open && state.commandBarOpen !== undefined) {
         return state;
@@ -1758,6 +1899,77 @@ function computeDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
     };
     return overlay;
 }
+/**
+ * Builds the drag & docking overlay snapshot for an active link drag (in-app
+ * or external). Returns null if a non-empty URL fails strict `http:`/`https:`
+ * validation or if an empty URL is passed for a non-external drag.
+ */
+function computeLinkDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
+    if (!drag)
+        return null;
+    const rawUrl = typeof drag.url === 'string' ? drag.url.trim() : '';
+    let sanitizedUrl = '';
+    if (rawUrl) {
+        const validated = (0, docking_ts_1.sanitizeHttpUrl)(rawUrl);
+        if (!validated)
+            return null;
+        sanitizedUrl = validated;
+    }
+    else if (drag.isExternal !== true) {
+        return null;
+    }
+    const activeTab = findTab(state, state.activeTabId);
+    if (!activeTab)
+        return null;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const tabLayout = (0, layout_ts_1.layoutSplitTree)(activeTab.root, windowLayout.workspaceRect, {
+        reservesTrafficLights: state.tabBarMode === 'hidden',
+    });
+    const tabBarRect = state.tabBarMode === 'top'
+        ? windowLayout.topBarRect
+        : state.tabBarMode === 'side'
+            ? windowLayout.sidebarRect
+            : null;
+    const sourcePaneId = drag.sourcePaneId ?? null;
+    const sourceGeometry = sourcePaneId
+        ? tabLayout.panes.find((pane) => pane.paneId === sourcePaneId) ?? null
+        : null;
+    const sourceFloating = sourcePaneId ? findFloatingPane(state, sourcePaneId) : null;
+    const sourceRect = sourceGeometry
+        ? sourceGeometry.rect
+        : sourceFloating
+            ? (0, layout_ts_1.clampFloatingRect)(sourceFloating.rect, windowLayout.workspaceRect)
+            : { x: 0, y: 0, width: 0, height: 0 };
+    const altPressed = drag.altPressed === true;
+    const resolution = (0, docking_ts_1.resolveLinkDocking)({
+        workspaceRect: windowLayout.workspaceRect,
+        tabBarRect,
+        panes: tabLayout.panes,
+        root: activeTab.root,
+        pointer: drag.pointer,
+        sourcePaneId,
+        altPressed,
+    });
+    const draggedTitle = sanitizedUrl
+        ? (0, docking_ts_1.linkTitleFallback)(sanitizedUrl, drag.title)
+        : drag.title?.trim() || 'External link';
+    return {
+        active: true,
+        dragKind: 'link',
+        draggedPaneId: sourcePaneId ?? '',
+        draggedTitle,
+        draggedUrl: sanitizedUrl,
+        sourcePaneId,
+        sourceRect,
+        sourceReflowLabel: '',
+        pointer: { x: drag.pointer.x, y: drag.pointer.y },
+        hoveredPaneId: resolution.hoveredPaneId,
+        targets: resolution.targets,
+        activeDrop: resolution.activeDrop,
+        shiftPressed: false,
+        ...(altPressed ? { altPressed: true } : {}),
+    };
+}
 /** Aggregate object for consumers that prefer a single engine namespace. */
 exports.WorkspaceEngine = {
     createInitial: createInitialWorkspace,
@@ -1788,6 +2000,8 @@ exports.WorkspaceEngine = {
     resizeFloatingPane,
     setFloatingPaneAlwaysOnTop,
     applyWorkspaceDrop,
+    createFloatingPaneWithUrl,
+    applyWorkspaceLinkDrop,
     updatePaneMeta,
     resizeGutter,
     requestUrlFocus,
@@ -1795,4 +2009,5 @@ exports.WorkspaceEngine = {
     setCommandBarOpen,
     computeWorkspaceSnapshot,
     computeDragOverlaySnapshot,
+    computeLinkDragOverlaySnapshot,
 };

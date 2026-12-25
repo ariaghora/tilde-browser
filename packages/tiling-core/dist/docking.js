@@ -1,10 +1,17 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.EDGE_PROXIMITY = exports.EDGE_TARGET_INSET = exports.DOCK_CLUSTER_SIZE = exports.DOCK_TARGET_GAP = exports.DOCK_TARGET_SIZE = void 0;
+exports.LINK_DRAG_EDGE_MARGIN = exports.EDGE_PROXIMITY = exports.EDGE_TARGET_INSET = exports.DOCK_CLUSTER_SIZE = exports.DOCK_TARGET_GAP = exports.DOCK_TARGET_SIZE = void 0;
 exports.pointInRect = pointInRect;
 exports.computePaneTargetRects = computePaneTargetRects;
+exports.computeLinkPaneTargetRects = computeLinkPaneTargetRects;
 exports.computeEdgeTargetRects = computeEdgeTargetRects;
+exports.sanitizeHttpUrl = sanitizeHttpUrl;
+exports.parseUriList = parseUriList;
+exports.parseDroppedLinkUrl = parseDroppedLinkUrl;
+exports.linkTitleFallback = linkTitleFallback;
+exports.shouldActivateLinkDragOverlay = shouldActivateLinkDragOverlay;
 exports.computeFloatDetachPreviewRect = computeFloatDetachPreviewRect;
+exports.resolveLinkDocking = resolveLinkDocking;
 exports.resolveDocking = resolveDocking;
 exports.applyDrop = applyDrop;
 const layout_ts_1 = require("./layout.js");
@@ -14,12 +21,21 @@ exports.DOCK_CLUSTER_SIZE = exports.DOCK_TARGET_SIZE * 3 + exports.DOCK_TARGET_G
 exports.EDGE_TARGET_INSET = 8;
 /** Distance from a workspace edge at which an edge dock activates. */
 exports.EDGE_PROXIMITY = 40;
+/** Outer edge margin inside a source pane at which an in-app link drag wakes the overlay. */
+exports.LINK_DRAG_EDGE_MARGIN = 40;
 const PANE_TARGET_KINDS = [
     'pane-left',
     'pane-right',
     'pane-top',
     'pane-bottom',
     'pane-swap',
+];
+const LINK_PANE_TARGET_KINDS = [
+    'pane-left',
+    'pane-right',
+    'pane-top',
+    'pane-bottom',
+    'pane-navigate',
 ];
 const EDGE_TARGET_KINDS = [
     'edge-left',
@@ -33,11 +49,13 @@ const DROP_KIND_LABELS = {
     'pane-top': 'Split top',
     'pane-bottom': 'Split bottom',
     'pane-swap': 'Swap pane',
+    'pane-navigate': 'Open here',
     'edge-left': 'Dock to left edge',
     'edge-right': 'Dock to right edge',
     'edge-top': 'Dock to top edge',
     'edge-bottom': 'Dock to bottom edge',
     'float-detach': 'Float pane',
+    'tab-bar': 'New tab',
 };
 /** Half-open point-in-rect test (left/top inclusive, right/bottom exclusive). */
 function pointInRect(rect, point) {
@@ -61,6 +79,21 @@ function computePaneTargetRects(paneRect) {
         'pane-swap': { x: clusterX + step, y: clusterY + step, width: size, height: size },
     };
 }
+/** 112 × 112 cross cluster for link drops (center target navigates hovered pane). */
+function computeLinkPaneTargetRects(paneRect) {
+    const rect = (0, layout_ts_1.normalizeRect)(paneRect);
+    const clusterX = Math.round(rect.x + rect.width / 2 - exports.DOCK_CLUSTER_SIZE / 2);
+    const clusterY = Math.round(rect.y + rect.height / 2 - exports.DOCK_CLUSTER_SIZE / 2);
+    const step = exports.DOCK_TARGET_SIZE + exports.DOCK_TARGET_GAP;
+    const size = exports.DOCK_TARGET_SIZE;
+    return {
+        'pane-left': { x: clusterX, y: clusterY + step, width: size, height: size },
+        'pane-right': { x: clusterX + step * 2, y: clusterY + step, width: size, height: size },
+        'pane-top': { x: clusterX + step, y: clusterY, width: size, height: size },
+        'pane-bottom': { x: clusterX + step, y: clusterY + step * 2, width: size, height: size },
+        'pane-navigate': { x: clusterX + step, y: clusterY + step, width: size, height: size },
+    };
+}
 /** Four 32 × 32 icons sitting 8 pt inside each workspace edge, centred along it. */
 function computeEdgeTargetRects(workspaceRect) {
     const rect = (0, layout_ts_1.normalizeRect)(workspaceRect);
@@ -78,8 +111,145 @@ function computeEdgeTargetRects(workspaceRect) {
         'edge-bottom': { x: midX, y: bottomY, width: size, height: size },
     };
 }
+function getUrlConstructor() {
+    const ctor = globalThis.URL;
+    return typeof ctor === 'function' ? ctor : null;
+}
+/**
+ * Strict URL sanitizer for link drags and drops.
+ * Only accepts canonical `http:` or `https:` URLs with a non-empty hostname and
+ * no ASCII control characters. Explicitly rejects `javascript:`, `file:`,
+ * `data:`, `blob:`, `vbscript:`, `about:`, `mailto:`, and malformed input.
+ */
+function sanitizeHttpUrl(raw) {
+    if (typeof raw !== 'string')
+        return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 8192)
+        return null;
+    if (/[\u0000-\u001f\u007f]/.test(trimmed))
+        return null;
+    const UrlClass = getUrlConstructor();
+    if (!UrlClass)
+        return null;
+    let parsed;
+    try {
+        parsed = new UrlClass(trimmed);
+    }
+    catch {
+        return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+    }
+    if (!parsed.hostname)
+        return null;
+    return parsed.toString();
+}
+/**
+ * Parses an RFC 2483 `text/uri-list` payload, skipping blank lines and `#`
+ * comment lines, and returns the first valid `http:` or `https:` URL.
+ */
+function parseUriList(uriList) {
+    if (typeof uriList !== 'string' || !uriList)
+        return null;
+    const lines = uriList.split(/\r?\n/);
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#'))
+            continue;
+        const sanitized = sanitizeHttpUrl(line);
+        if (sanitized)
+            return sanitized;
+    }
+    return null;
+}
+/**
+ * Extracts a strict `http:` / `https:` URL from a drag-and-drop payload:
+ * prefers `url`, then `text/uri-list`, and falls back to `text/plain` only
+ * when the plain text parses as a valid `http:` or `https:` URL.
+ */
+function parseDroppedLinkUrl(payload) {
+    if (payload.url) {
+        const direct = sanitizeHttpUrl(payload.url);
+        if (direct)
+            return direct;
+    }
+    if (payload.uriList) {
+        const fromList = parseUriList(payload.uriList);
+        if (fromList)
+            return fromList;
+    }
+    if (payload.plainText) {
+        const fromPlain = sanitizeHttpUrl(payload.plainText);
+        if (fromPlain)
+            return fromPlain;
+    }
+    return null;
+}
+/** Derives a clean display label for a dragged link from its title or hostname. */
+function linkTitleFallback(url, rawTitle) {
+    const trimmed = typeof rawTitle === 'string' ? rawTitle.replace(/\s+/g, ' ').trim() : '';
+    if (trimmed)
+        return trimmed;
+    const sanitized = sanitizeHttpUrl(url);
+    if (!sanitized)
+        return 'Link';
+    const UrlClass = getUrlConstructor();
+    if (!UrlClass)
+        return sanitized;
+    try {
+        const parsed = new UrlClass(sanitized);
+        const host = parsed.hostname.replace(/^www\./i, '');
+        return host || sanitized;
+    }
+    catch {
+        return sanitized;
+    }
+}
+/**
+ * Determines whether a link drag should wake Tilde's docking overlay.
+ * Stays quiet inside the source pane's interior so text selection and in-page
+ * drag-and-drop (Notion, Linear, Trello, Gmail) remain untouched.
+ */
+function shouldActivateLinkDragOverlay(input) {
+    if (input.altPressed === true)
+        return true;
+    const { pointer, sourcePaneRect, tabBarRect } = input;
+    if (tabBarRect && tabBarRect.width > 0 && tabBarRect.height > 0) {
+        if (pointInRect((0, layout_ts_1.normalizeRect)(tabBarRect), pointer))
+            return true;
+    }
+    if (!sourcePaneRect || sourcePaneRect.width <= 0 || sourcePaneRect.height <= 0) {
+        return true;
+    }
+    const rect = (0, layout_ts_1.normalizeRect)(sourcePaneRect);
+    // Crossed out of the source pane (into a gutter, another pane, or shell chrome).
+    if (!pointInRect(rect, pointer))
+        return true;
+    const requestedMargin = typeof input.edgeMargin === 'number' && Number.isFinite(input.edgeMargin) && input.edgeMargin >= 0
+        ? input.edgeMargin
+        : exports.LINK_DRAG_EDGE_MARGIN;
+    const maxSafeMargin = Math.floor(Math.min(rect.width, rect.height) / 3);
+    const margin = Math.min(requestedMargin, Math.max(0, maxSafeMargin));
+    const dLeft = pointer.x - rect.x;
+    const dRight = rect.x + rect.width - pointer.x;
+    const dTop = pointer.y - rect.y;
+    const dBottom = rect.y + rect.height - pointer.y;
+    return dLeft <= margin || dRight <= margin || dTop <= margin || dBottom <= margin;
+}
 function isPaneKind(kind) {
-    return kind.startsWith('pane-');
+    return (kind === 'pane-left' ||
+        kind === 'pane-right' ||
+        kind === 'pane-top' ||
+        kind === 'pane-bottom' ||
+        kind === 'pane-swap');
+}
+function isPaneSplitKind(kind) {
+    return (kind === 'pane-left' ||
+        kind === 'pane-right' ||
+        kind === 'pane-top' ||
+        kind === 'pane-bottom');
 }
 function isEdgeKind(kind) {
     return kind.startsWith('edge-');
@@ -142,8 +312,12 @@ function quadrantZone(paneRect, point) {
 }
 function formatDropLabel(kind, previewRect) {
     const base = DROP_KIND_LABELS[kind];
-    if (kind === 'pane-swap' || kind === 'float-detach')
+    if (kind === 'pane-swap' ||
+        kind === 'pane-navigate' ||
+        kind === 'float-detach' ||
+        kind === 'tab-bar') {
         return base;
+    }
     return `${base} · ${previewRect.width} × ${previewRect.height}`;
 }
 /**
@@ -163,7 +337,7 @@ function computeFloatDetachPreviewRect(workspaceRect, pointer, sourceRect) {
     return (0, layout_ts_1.clampFloatingRect)({ x, y, width, height }, viewport);
 }
 function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, postRemovalTargetRect) {
-    if (kind === 'pane-swap') {
+    if (kind === 'pane-swap' || kind === 'pane-navigate') {
         if (!targetPaneId || !currentTargetRect)
             return null;
         return {
@@ -173,7 +347,7 @@ function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, p
             label: formatDropLabel(kind, currentTargetRect),
         };
     }
-    const paneKind = isPaneKind(kind);
+    const paneKind = isPaneSplitKind(kind);
     if (paneKind && !targetPaneId)
         return null;
     const baseRect = paneKind ? (postRemovalTargetRect ?? currentTargetRect) : workspaceRect;
@@ -204,10 +378,145 @@ function targetKey(kind, targetPaneId) {
     return `${kind}|${targetPaneId ?? ''}`;
 }
 /**
+ * Resolves link-drop docking targets and the active drop for a dragged URL.
+ * Supports splitting any hovered pane (including the source pane itself),
+ * navigating a hovered pane via its center `'pane-navigate'` target, full-span
+ * workspace outer edge splits, `'tab-bar'` new-tab drops, and `⌥` floating
+ * pane creation anywhere.
+ */
+function resolveLinkDocking(input) {
+    const { root, pointer } = input;
+    const altPressed = input.altPressed === true;
+    const workspaceRect = (0, layout_ts_1.normalizeRect)(input.workspaceRect);
+    const tabBarRect = input.tabBarRect && input.tabBarRect.width > 0 && input.tabBarRect.height > 0
+        ? (0, layout_ts_1.normalizeRect)(input.tabBarRect)
+        : null;
+    if (altPressed) {
+        const previewRect = computeFloatDetachPreviewRect(workspaceRect, pointer);
+        return {
+            hoveredPaneId: null,
+            targets: [],
+            activeDrop: {
+                kind: 'float-detach',
+                previewRect,
+                label: DROP_KIND_LABELS['float-detach'],
+            },
+            sourceReflowLabel: '',
+        };
+    }
+    const edgeRects = computeEdgeTargetRects(workspaceRect);
+    const edgeTargets = EDGE_TARGET_KINDS.map((kind) => ({
+        kind,
+        rect: edgeRects[kind],
+        active: false,
+    }));
+    if (tabBarRect && pointInRect(tabBarRect, pointer)) {
+        return {
+            hoveredPaneId: null,
+            targets: edgeTargets,
+            activeDrop: {
+                kind: 'tab-bar',
+                previewRect: tabBarRect,
+                label: DROP_KIND_LABELS['tab-bar'],
+            },
+            sourceReflowLabel: '',
+        };
+    }
+    if (!root || input.panes.length === 0) {
+        let activeKind = null;
+        const edgeHit = edgeTargets.find((target) => pointInRect(target.rect, pointer));
+        if (edgeHit) {
+            activeKind = edgeHit.kind;
+        }
+        else if (pointInRect(workspaceRect, pointer)) {
+            activeKind = edgeProximity(workspaceRect, pointer) ?? 'edge-left';
+        }
+        const activeDrop = activeKind
+            ? {
+                kind: activeKind,
+                previewRect: workspaceRect,
+                label: formatDropLabel(activeKind, workspaceRect),
+            }
+            : null;
+        const activeKey = activeDrop ? targetKey(activeDrop.kind, activeDrop.targetPaneId) : null;
+        return {
+            hoveredPaneId: null,
+            targets: edgeTargets.map((target) => ({
+                ...target,
+                active: activeKey !== null && targetKey(target.kind, target.targetPaneId) === activeKey,
+            })),
+            activeDrop,
+            sourceReflowLabel: '',
+        };
+    }
+    // Include the source pane itself so users can split a link directly beside it.
+    const hovered = input.panes.find((pane) => pointInRect(pane.rect, pointer)) ?? null;
+    const hoveredPaneId = hovered ? hovered.paneId : null;
+    const paneTargets = [];
+    if (hovered) {
+        const rects = computeLinkPaneTargetRects(hovered.rect);
+        for (const kind of LINK_PANE_TARGET_KINDS) {
+            paneTargets.push({
+                kind,
+                targetPaneId: hovered.paneId,
+                rect: rects[kind],
+                active: false,
+            });
+        }
+    }
+    let activeKind = null;
+    let activeTargetPaneId;
+    const paneHit = hovered
+        ? paneTargets.find((target) => pointInRect(target.rect, pointer))
+        : undefined;
+    if (paneHit && hovered) {
+        activeKind = paneHit.kind;
+        activeTargetPaneId = hovered.paneId;
+    }
+    else {
+        const edgeHit = edgeTargets.find((target) => pointInRect(target.rect, pointer));
+        if (edgeHit) {
+            activeKind = edgeHit.kind;
+        }
+        else {
+            const proximity = edgeProximity(workspaceRect, pointer);
+            if (proximity) {
+                activeKind = proximity;
+            }
+            else if (hovered) {
+                activeKind = quadrantZone(hovered.rect, pointer);
+                activeTargetPaneId = hovered.paneId;
+            }
+        }
+    }
+    let activeDrop = null;
+    if (activeKind) {
+        const hoveredRect = hovered ? hovered.rect : null;
+        activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hoveredRect, hoveredRect);
+    }
+    const activeKey = activeDrop ? targetKey(activeDrop.kind, activeDrop.targetPaneId) : null;
+    const targets = [...paneTargets, ...edgeTargets].map((target) => ({
+        ...target,
+        active: activeKey !== null && targetKey(target.kind, target.targetPaneId) === activeKey,
+    }));
+    return { hoveredPaneId, targets, activeDrop, sourceReflowLabel: '' };
+}
+/**
  * Resolves the hovered pane, the visible dock targets and the active drop for
  * a drag pointer in the active tab.
  */
 function resolveDocking(input) {
+    if (input.mode === 'link') {
+        return resolveLinkDocking({
+            workspaceRect: input.workspaceRect,
+            tabBarRect: input.tabBarRect,
+            panes: input.panes,
+            root: input.root,
+            pointer: input.pointer,
+            sourcePaneId: input.draggedPaneId || null,
+            altPressed: input.altPressed,
+        });
+    }
     const { root, draggedPaneId, pointer, paneTitles } = input;
     const shiftPressed = input.shiftPressed === true;
     const altPressed = input.altPressed === true;

@@ -11,7 +11,8 @@ export type VisibleTabBarMode = Exclude<TabBarMode, 'hidden'>;
 /** `horizontal` arranges children left | right; `vertical` arranges top / bottom. */
 export type SplitDirection = 'horizontal' | 'vertical';
 export type DockDirection = 'left' | 'right' | 'top' | 'bottom';
-export type DropZoneKind = 'pane-left' | 'pane-right' | 'pane-top' | 'pane-bottom' | 'pane-swap' | 'edge-left' | 'edge-right' | 'edge-top' | 'edge-bottom' | 'float-detach';
+export type DropZoneKind = 'pane-left' | 'pane-right' | 'pane-top' | 'pane-bottom' | 'pane-swap' | 'pane-navigate' | 'edge-left' | 'edge-right' | 'edge-top' | 'edge-bottom' | 'float-detach' | 'tab-bar';
+export type DragKind = 'pane' | 'link';
 export interface Point {
     x: number;
     y: number;
@@ -250,9 +251,15 @@ export interface ActiveDrop {
 }
 export interface DragOverlaySnapshot {
     active: boolean;
+    /** Distinguishes pane-header drags from link/URL drags. Absent or `'pane'` means pane drag. */
+    dragKind?: DragKind;
     draggedPaneId: string;
     draggedTitle: string;
     draggedFaviconUrl?: string;
+    /** Normalized `http:` or `https:` URL when `dragKind === 'link'` (empty during protected external dragover). */
+    draggedUrl?: string;
+    /** Source pane id for in-app link drags, or `null` for external drags from another app. */
+    sourcePaneId?: string | null;
     sourceRect: Rect;
     sourceReflowLabel: string;
     pointer: Point;
@@ -260,6 +267,6 @@ export interface DragOverlaySnapshot {
     targets: DockTargetOption[];
     activeDrop: ActiveDrop | null;
     shiftPressed: boolean;
-    /** True while Option (⌥) is held to detach the dragged pane into a floating island. */
+    /** True while Option (⌥) is held to detach the dragged pane or open a link as a floating island. */
     altPressed?: boolean;
 }

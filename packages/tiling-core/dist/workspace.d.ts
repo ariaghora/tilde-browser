@@ -24,6 +24,22 @@ export interface DragInput {
     /** True while Option (⌥) is held to detach a dragged pane into a floating island. */
     altPressed?: boolean;
 }
+export interface LinkDragInput {
+    /** Dragged URL (may be empty during protected-mode external `dragover`). */
+    url: string;
+    title?: string;
+    /** Source pane id for in-app drags, or `null` for external drags. */
+    sourcePaneId?: string | null;
+    /** True when the drag originated outside Tilde (allows empty URL during dragover). */
+    isExternal?: boolean;
+    pointer: Point;
+    /** True while Option (⌥) is held to open the dropped URL in a floating pane. */
+    altPressed?: boolean;
+}
+export interface ApplyLinkDropOptions {
+    title?: string;
+    windowSize?: Size;
+}
 /**
  * Normalizes floating pane z-indices into strictly increasing positive integers
  * while preserving the two-layer stacking invariant: all regular floating panes
@@ -113,6 +129,21 @@ export declare function setFloatingPaneAlwaysOnTop(state: WorkspaceState, paneId
  * or floating pane dock-back) to the workspace state.
  */
 export declare function applyWorkspaceDrop(state: WorkspaceState, draggedPaneId: string, activeDrop: ActiveDrop | null, windowSize?: Size): WorkspaceState;
+/**
+ * Creates a new floating pane loaded directly with `url` without modifying the
+ * active tab's tiled split tree.
+ */
+export declare function createFloatingPaneWithUrl(state: WorkspaceState, url: string, options?: {
+    title?: string;
+    rect?: Rect;
+    windowSize?: Size;
+}): WorkspaceState;
+/**
+ * Applies a resolved link drop to the workspace state.
+ * Strictly validates `url` as `http:` or `https:` and returns `state` unchanged
+ * for unsafe or malformed URLs.
+ */
+export declare function applyWorkspaceLinkDrop(state: WorkspaceState, url: string, activeDrop: ActiveDrop | null, options?: ApplyLinkDropOptions): WorkspaceState;
 export declare function setCommandBarOpen(state: WorkspaceState, open: boolean): WorkspaceState;
 /** Moves focus to the geometrically nearest pane in a direction. */
 export declare function focusPaneInDirection(state: WorkspaceState, direction: DockDirection, windowSize?: Size): WorkspaceState;
@@ -132,6 +163,12 @@ export declare function computeWorkspaceSnapshot(state: WorkspaceState, windowSi
  * tab's layout.
  */
 export declare function computeDragOverlaySnapshot(state: WorkspaceState, windowSize: Size, _windowFocused: boolean, drag: DragInput | null): DragOverlaySnapshot | null;
+/**
+ * Builds the drag & docking overlay snapshot for an active link drag (in-app
+ * or external). Returns null if a non-empty URL fails strict `http:`/`https:`
+ * validation or if an empty URL is passed for a non-external drag.
+ */
+export declare function computeLinkDragOverlaySnapshot(state: WorkspaceState, windowSize: Size, _windowFocused: boolean, drag: LinkDragInput | null): DragOverlaySnapshot | null;
 /** Aggregate object for consumers that prefer a single engine namespace. */
 export declare const WorkspaceEngine: {
     readonly createInitial: typeof createInitialWorkspace;
@@ -162,6 +199,8 @@ export declare const WorkspaceEngine: {
     readonly resizeFloatingPane: typeof resizeFloatingPane;
     readonly setFloatingPaneAlwaysOnTop: typeof setFloatingPaneAlwaysOnTop;
     readonly applyWorkspaceDrop: typeof applyWorkspaceDrop;
+    readonly createFloatingPaneWithUrl: typeof createFloatingPaneWithUrl;
+    readonly applyWorkspaceLinkDrop: typeof applyWorkspaceLinkDrop;
     readonly updatePaneMeta: typeof updatePaneMeta;
     readonly resizeGutter: typeof resizeGutter;
     readonly requestUrlFocus: typeof requestUrlFocus;
@@ -169,4 +208,5 @@ export declare const WorkspaceEngine: {
     readonly setCommandBarOpen: typeof setCommandBarOpen;
     readonly computeWorkspaceSnapshot: typeof computeWorkspaceSnapshot;
     readonly computeDragOverlaySnapshot: typeof computeDragOverlaySnapshot;
+    readonly computeLinkDragOverlaySnapshot: typeof computeLinkDragOverlaySnapshot;
 };
