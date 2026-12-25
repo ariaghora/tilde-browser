@@ -2239,27 +2239,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       {
         const expectedIdentity = buildBrowserIdentityProfile();
         const identityUrl = `${baseUrl}/identity-check`;
-        await evaluate<void>(
-          chromeWc,
-          `window.tilde.createTab(${JSON.stringify({ url: identityUrl, group: 'WORK' })})`,
-        );
-        const identityTabSnap = await getShellState();
-        const identityTabId = identityTabSnap.activeTabId;
-        const identityPane = identityTabSnap.panes[0];
+        const identityPane = afterReopenTab.panes[0];
         const identityWc = identityPane
-          ? await waitForPaneWebContents(mainWindow, identityPane.id, 4000)
+          ? await navigateAndWait(identityPane.id, identityUrl, 'Identity Check')
           : null;
 
         if (identityWc) {
-          await waitFor(
-            () =>
-              !identityWc.isLoading() &&
-              identityWc.getURL() === identityUrl &&
-              identityWc.getTitle() === 'Identity Check',
-            8000,
+          await waitForAsync(
+            async () =>
+              evaluate<boolean>(
+                identityWc,
+                "Boolean(window.__IDENTITY_DOC_HEADERS && document.getElementById('identity-subframe')?.contentWindow?.__IDENTITY_INLINE_BRANDS)",
+              ),
+            4000,
             50,
           );
-          await delay(100);
 
           const probeExpr = `(async () => {
             const fetchResp = await fetch('/identity-fetch').then((r) => r.json());
@@ -2430,8 +2424,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             popupConsistent: browserIdentityPopupConsistent,
           };
         }
-
-        await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(identityTabId)})`);
       }
 
       // 9. Workspace save + fresh controller/window reload restores full state

@@ -396,9 +396,9 @@ test('buildNavigatorUserAgentDataPatchScript aligns brands and high-entropy valu
   vm.runInContext(script, context);
 
   assert.equal(uad instanceof FakeNavigatorUAData, true);
-  assert.deepEqual(uad.brands, profile.brands);
-  assert.deepEqual(uad.toJSON(), {
-    brands: profile.brands,
+  assert.deepEqual(JSON.parse(JSON.stringify(uad.brands)), JSON.parse(JSON.stringify(profile.brands)));
+  assert.deepEqual(JSON.parse(JSON.stringify(uad.toJSON())), {
+    brands: JSON.parse(JSON.stringify(profile.brands)),
     mobile: false,
     platform: 'macOS',
   });
@@ -414,8 +414,14 @@ test('buildNavigatorUserAgentDataPatchScript aligns brands and high-entropy valu
     platformVersion: string;
     uaFullVersion: string;
   };
-  assert.deepEqual(highEntropy.brands, profile.brands);
-  assert.deepEqual(highEntropy.fullVersionList, profile.fullVersionList);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(highEntropy.brands)),
+    JSON.parse(JSON.stringify(profile.brands)),
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(highEntropy.fullVersionList)),
+    JSON.parse(JSON.stringify(profile.fullVersionList)),
+  );
   assert.equal(highEntropy.platformVersion, '15.3.1');
   assert.equal(highEntropy.uaFullVersion, '156.0.8078.109');
 
