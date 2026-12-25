@@ -35,6 +35,7 @@ import {
   type CommandBarSnapshot,
   type CommandExecutionRequest,
   type CommandHistoryEntry,
+  type DevToolsMode,
   type DockDirection,
   type DockTargetOption,
   type DownloadItemSnapshot,
@@ -60,9 +61,18 @@ import { FloatingPaneChromeManager } from './floating-pane-chrome';
 import { CommandBarController } from './command-bar-window';
 import { FindBarController } from './find-bar-window';
 import { DownloadManager } from './download-manager';
-import { SHELL_SESSION_PARTITION, type ExtensionManager } from './extensions';
+import {
+  ExtensionPopupHost,
+  SHELL_SESSION_PARTITION,
+  type ActiveTabTarget,
+  type ExtensionManager,
+} from './extensions';
 import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl } from './url';
-import { PaneViewManager } from './pane-view-manager';
+import {
+  isDevToolsPaneUrl,
+  makeDevToolsPaneUrl,
+  PaneViewManager,
+} from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
 import type { BrowsingStore, OpenSuggestionTarget } from './storage';
@@ -176,6 +186,10 @@ function sanitizeDockDirection(value: unknown): DockDirection {
     : 'right';
 }
 
+function sanitizeDevToolsMode(value: unknown): DevToolsMode {
+  return value === 'detached' ? 'detached' : 'companion-split';
+}
+
 export class MainWindow {
   private static readonly MAX_COMMAND_HISTORY = 50;
 
@@ -188,6 +202,7 @@ export class MainWindow {
   readonly findBar: FindBarController;
   readonly downloads: DownloadManager;
   readonly overlay: OverlayWindowController;
+  readonly extensionPopup: ExtensionPopupHost;
   /** Resolves when the chrome UI document (or fallback page) finished loading. */
   readonly chromeReady: Promise<void>;
   /** Diagnostics collected from the chrome renderer (console errors, crashes, load failures). */
@@ -218,6 +233,7 @@ export class MainWindow {
   private findFocusCounter = 0;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
+  private lastFocusedBrowsingPaneId: string | null = null;
   private armedLinkDrag: {
     sourcePaneId: string;
     url: string;
@@ -349,6 +365,22 @@ export class MainWindow {
         onZoomChange: () => {
           this.refresh(false);
         },
+        onInspectElement: (paneId, x, y) => {
+          this.openDevTools(paneId, 'companion-split', { x, y });
+        },
+        onDevToolsStateChange: () => {
+          this.refresh(false);
+        },
+        onRequestClosePane: (companionPaneId) => {
+          if (this.disposed) return;
+          const openIds = this.controller.getAllPaneIds();
+          if (!openIds.includes(companionPaneId)) return;
+          const inspectedId = this.paneViews.getInspectedPaneIdForCompanion(companionPaneId);
+          this.controller.closePane(companionPaneId);
+          if (inspectedId && this.controller.getAllPaneIds().includes(inspectedId)) {
+            this.paneViews.focusPaneView(inspectedId);
+          }
+        },
       },
       log: options.log ? options.log : undefined,
     });
@@ -428,10 +460,32 @@ export class MainWindow {
     });
     this.downloadSnapshots = this.downloads.getSnapshots();
 
+    // 9. Extension browser-action popover host (anchored floating window in browsing session).
+    this.extensionPopup = new ExtensionPopupHost({
+      hostWindow: this.window,
+      getExtension: (extensionId) => this.extensionManager?.getExtension(extensionId) ?? null,
+      getActiveTabTarget: () => this.resolveActiveBrowsingTarget(),
+      onOpenUrl: (url) => {
+        const snap = this.controller.getSnapshot();
+        const target = this.resolveActiveBrowsingPaneId(snap);
+        if (target && snap.panes.some((pane) => pane.id === target)) {
+          const newPaneId = this.controller.splitPane(target, 'right', url);
+          if (newPaneId) {
+            this.paneViews.focusPaneView(newPaneId);
+            return;
+          }
+        }
+        this.controller.createTab({ url });
+      },
+      show: this.shouldShow,
+      log: options.log,
+    });
+
     if (this.extensionManager) {
       this.extensionSnapshots = this.extensionManager.listExtensions();
       this.unsubscribeExtensions = this.extensionManager.subscribe((extensions) => {
         this.extensionSnapshots = extensions;
+        this.extensionPopup.handleExtensionsChanged(extensions);
         this.refresh(false);
       });
     }
@@ -512,6 +566,10 @@ export class MainWindow {
 
   selectTab(tabId: string): void {
     this.controller.selectTab(tabId);
+    const nextActive = this.controller.getSnapshot().activePaneId;
+    if (nextActive && this.window.isFocused()) {
+      this.paneViews.focusPaneView(nextActive);
+    }
   }
 
   closeTab(tabId?: string): void {
@@ -1380,6 +1438,12 @@ export class MainWindow {
         case 'reload-pane':
           this.reloadActivePane();
           break;
+        case 'devtools-companion-split':
+          this.toggleDevToolsActivePane('companion-split');
+          return;
+        case 'devtools-detached':
+          this.openDevTools(activeId, 'detached');
+          return;
         case 'toggle-bookmark':
           this.toggleBookmark();
           break;
@@ -1728,6 +1792,197 @@ export class MainWindow {
     return this.extensionManager.removeExtension(extensionId);
   }
 
+  openExtensionPopup(extensionId: string, anchorRect?: Rect): Promise<boolean> {
+    return this.extensionPopup.open(extensionId, anchorRect);
+  }
+
+  closeExtensionPopup(restoreFocus = false): void {
+    this.extensionPopup.close({ restoreFocus });
+  }
+
+  openExtensionOptions(extensionId: string): void {
+    if (this.disposed || !extensionId) return;
+    const ext = this.extensionManager?.getExtension(extensionId);
+    if (!ext || !ext.enabled || !ext.optionsUrl) return;
+    const snap = this.controller.getSnapshot();
+    const target = this.resolveActiveBrowsingPaneId(snap);
+    if (target && snap.panes.some((pane) => pane.id === target)) {
+      const newPaneId = this.controller.splitPane(target, 'right', ext.optionsUrl);
+      if (newPaneId) {
+        this.controller.updatePaneMetadata(newPaneId, {
+          title: `${ext.name} — Options`,
+        });
+        this.paneViews.focusPaneView(newPaneId);
+        return;
+      }
+    }
+    const tabId = this.controller.createTab({ url: ext.optionsUrl });
+    const nextSnap = this.controller.getSnapshot();
+    if (tabId && nextSnap.activePaneId) {
+      this.controller.updatePaneMetadata(nextSnap.activePaneId, {
+        title: `${ext.name} — Options`,
+      });
+      this.paneViews.focusPaneView(nextSnap.activePaneId);
+    }
+  }
+
+  openDevTools(
+    paneId?: string,
+    mode: DevToolsMode = 'companion-split',
+    inspectPoint?: { x: number; y: number },
+  ): boolean {
+    if (this.disposed) return false;
+    const snapshot = this.controller.getSnapshot();
+    const requestedId = paneId || snapshot.activePaneId;
+    if (!requestedId) return false;
+    const targetPaneId =
+      this.paneViews.getInspectedPaneIdForCompanion(requestedId) ?? requestedId;
+
+    const tiledPane = snapshot.panes.find((pane) => pane.id === targetPaneId) ?? null;
+    const floatingPane =
+      (snapshot.floatingPanes ?? []).find((pane) => pane.id === targetPaneId) ?? null;
+    const targetPane = tiledPane ?? floatingPane;
+    if (!targetPane) return false;
+
+    const effectiveMode: DevToolsMode =
+      mode === 'companion-split' && tiledPane ? 'companion-split' : 'detached';
+
+    const existing = this.paneViews.getDevToolsState(targetPaneId);
+    if (existing.open) {
+      if (existing.mode === effectiveMode) {
+        if (effectiveMode === 'companion-split' && existing.companionPaneId) {
+          this.controller.focusPane(existing.companionPaneId);
+          this.paneViews.focusPaneView(existing.companionPaneId);
+          if (inspectPoint) {
+            this.paneViews.inspectElementAt(targetPaneId, inspectPoint.x, inspectPoint.y);
+          }
+          return true;
+        }
+        return this.paneViews.openDetachedDevTools(targetPaneId, inspectPoint);
+      }
+      this.closeDevTools(targetPaneId);
+    }
+
+    if (!this.paneViews.getWebContents(targetPaneId)) {
+      this.refresh(false);
+    }
+    if (!this.paneViews.getWebContents(targetPaneId)) return false;
+
+    if (effectiveMode === 'companion-split') {
+      const companionUrl = makeDevToolsPaneUrl(targetPaneId);
+      const companionPaneId = this.controller.splitPane(targetPaneId, 'right', companionUrl);
+      if (!companionPaneId) {
+        const detachedOk = this.paneViews.openDetachedDevTools(targetPaneId, inspectPoint);
+        this.refresh(false);
+        return detachedOk;
+      }
+      const displayTitle = targetPane.title?.trim() || hostnameOf(targetPane.url) || 'Pane';
+      this.controller.updatePaneMetadata(companionPaneId, {
+        title: `DevTools — ${displayTitle}`,
+        isLoading: false,
+      });
+      this.refresh(false);
+      const attached = this.paneViews.attachCompanionDevTools(
+        targetPaneId,
+        companionPaneId,
+        inspectPoint,
+      );
+      if (!attached) {
+        this.controller.closePane(companionPaneId);
+        return false;
+      }
+      this.paneViews.focusPaneView(companionPaneId);
+      this.refresh(false);
+      return true;
+    }
+
+    const opened = this.paneViews.openDetachedDevTools(targetPaneId, inspectPoint);
+    this.refresh(false);
+    return opened;
+  }
+
+  toggleDevTools(paneId?: string, mode: DevToolsMode = 'companion-split'): boolean {
+    if (this.disposed) return false;
+    const snapshot = this.controller.getSnapshot();
+    const requestedId = paneId || snapshot.activePaneId;
+    if (!requestedId) return false;
+    const targetPaneId =
+      this.paneViews.getInspectedPaneIdForCompanion(requestedId) ?? requestedId;
+    const existing = this.paneViews.getDevToolsState(targetPaneId);
+    if (existing.open && existing.mode === mode) {
+      this.closeDevTools(targetPaneId);
+      return false;
+    }
+    return this.openDevTools(targetPaneId, mode);
+  }
+
+  toggleDevToolsActivePane(mode: DevToolsMode = 'companion-split'): boolean {
+    const activeId = this.controller.getSnapshot().activePaneId;
+    if (!activeId) return false;
+    return this.toggleDevTools(activeId, mode);
+  }
+
+  closeDevTools(paneId?: string): boolean {
+    if (this.disposed) return false;
+    const snapshot = this.controller.getSnapshot();
+    const requestedId = paneId || snapshot.activePaneId;
+    if (!requestedId) return false;
+    const result = this.paneViews.closeDevTools(requestedId);
+    if (result.companionPaneId && this.controller.getAllPaneIds().includes(result.companionPaneId)) {
+      this.controller.closePane(result.companionPaneId);
+    }
+    this.refresh(false);
+    if (result.targetPaneId && this.controller.getAllPaneIds().includes(result.targetPaneId)) {
+      this.paneViews.focusPaneView(result.targetPaneId);
+    }
+    return result.closed;
+  }
+
+  private resolveActiveBrowsingPaneId(snapshot: WorkspaceSnapshot): string | null {
+    const allActive = [...snapshot.panes, ...(snapshot.floatingPanes ?? [])];
+    const isBrowsingPane = (id: string): boolean =>
+      !this.paneViews.isDevToolsCompanionPane(id) &&
+      !isDevToolsPaneUrl(allActive.find((pane) => pane.id === id)?.url);
+
+    if (snapshot.activePaneId) {
+      if (isBrowsingPane(snapshot.activePaneId)) {
+        return snapshot.activePaneId;
+      }
+      const inspected = this.paneViews.getInspectedPaneIdForCompanion(snapshot.activePaneId);
+      if (inspected && allActive.some((pane) => pane.id === inspected)) {
+        return inspected;
+      }
+    }
+    if (
+      this.lastFocusedBrowsingPaneId &&
+      allActive.some((pane) => pane.id === this.lastFocusedBrowsingPaneId) &&
+      isBrowsingPane(this.lastFocusedBrowsingPaneId)
+    ) {
+      return this.lastFocusedBrowsingPaneId;
+    }
+    const firstWeb = allActive.find((pane) => isBrowsingPane(pane.id));
+    return firstWeb?.id ?? null;
+  }
+
+  private resolveActiveBrowsingTarget(): ActiveTabTarget | null {
+    const snapshot = this.controller.getSnapshot();
+    const paneId = this.resolveActiveBrowsingPaneId(snapshot);
+    if (!paneId) return null;
+    const wc = this.paneViews.getWebContents(paneId);
+    if (!wc) return null;
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === paneId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === paneId);
+    if (!pane) return null;
+    return {
+      paneId,
+      tabId: snapshot.activeTabId,
+      webContents: wc,
+      url: pane.url,
+      title: pane.title,
+    };
+  }
+
   /** The snapshot the renderers and the native views currently show. */
   getPresentedSnapshot(): WorkspaceSnapshot {
     if (!this.presented) this.refresh(false);
@@ -1886,6 +2141,9 @@ export class MainWindow {
       const start = animation ? animation.from.get(pane.id) : undefined;
       const rect = start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
       rects.set(pane.id, rect);
+      const devTools = this.paneViews.getDevToolsState(pane.id);
+      const isDevToolsPane =
+        this.paneViews.isDevToolsCompanionPane(pane.id) || isDevToolsPaneUrl(pane.url);
       const headerHeight = Math.min(pane.headerRect.height, rect.height);
       const next: PaneSnapshot = {
         ...pane,
@@ -1901,6 +2159,9 @@ export class MainWindow {
             },
         isBookmarked: this.isUrlBookmarked(pane.url),
         zoomLevel: this.paneViews.getZoomFactor(pane.id),
+        devToolsOpen: devTools.open,
+        devToolsMode: devTools.mode,
+        ...(isDevToolsPane ? { isDevToolsPane: true } : {}),
       };
       if (!autoHide) {
         const pageBackground = this.paneViews.getPageBackground(pane.id);
@@ -1916,6 +2177,7 @@ export class MainWindow {
         const rect =
           start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
         rects.set(pane.id, rect);
+        const devTools = this.paneViews.getDevToolsState(pane.id);
         const headerHeight = Math.min(pane.headerRect.height, rect.height);
         const next: FloatingPaneSnapshot = {
           ...pane,
@@ -1929,6 +2191,8 @@ export class MainWindow {
           },
           isBookmarked: this.isUrlBookmarked(pane.url),
           zoomLevel: this.paneViews.getZoomFactor(pane.id),
+          devToolsOpen: devTools.open,
+          devToolsMode: devTools.mode,
         };
         const pageBackground = this.paneViews.getPageBackground(pane.id);
         if (pageBackground) next.pageBackground = pageBackground;
@@ -1974,6 +2238,11 @@ export class MainWindow {
     this.syncPanes(snapshot);
     this.findBar.sync(snapshot);
     this.reconcileViewStack(snapshot);
+    const activeBrowsingId = this.resolveActiveBrowsingPaneId(snapshot);
+    if (activeBrowsingId) {
+      this.lastFocusedBrowsingPaneId = activeBrowsingId;
+    }
+    this.extensionPopup.syncActiveTabTarget(this.resolveActiveBrowsingTarget());
     this.presented = snapshot;
     this.sendState(snapshot);
   }
@@ -2175,6 +2444,29 @@ export class MainWindow {
         return;
       }
 
+      // ⌥⌘I: toggle companion-split DevTools for the active pane; ⇧⌥⌘I toggles detached DevTools.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        input.alt &&
+        (input.code === 'KeyI' || input.key.toLowerCase() === 'i')
+      ) {
+        event.preventDefault();
+        this.toggleDevToolsActivePane(input.shift ? 'detached' : 'companion-split');
+        return;
+      }
+
+      // Esc dismisses an open extension action popup.
+      if (
+        input.type === 'keyDown' &&
+        (input.key === 'Escape' || input.key === 'Esc') &&
+        this.extensionPopup.isOpen()
+      ) {
+        event.preventDefault();
+        this.closeExtensionPopup(true);
+        return;
+      }
+
       // ⇧⌘T: reopen last closed tab or pane.
       if (
         input.type === 'keyDown' &&
@@ -2335,6 +2627,7 @@ export class MainWindow {
     } catch {
       // ignore
     }
+    this.extensionPopup.dispose();
     this.commandBar.dispose();
     this.findBar.dispose();
     this.downloads.dispose();
@@ -2430,7 +2723,7 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.selectTab,
     shellHandler((win, tabId: unknown) => {
-      win.controller.selectTab(asString(tabId));
+      win.selectTab(asString(tabId));
     }),
   );
 
@@ -2940,10 +3233,53 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    S.openExtensionOptions,
+    shellHandler((win, extensionId: unknown) => {
+      win.openExtensionOptions(asString(extensionId));
+    }),
+  );
+
+  ipcMain.handle(
     S.removeExtension,
     shellHandler((win, extensionId: unknown) =>
       win.removeExtension(asString(extensionId)),
     ),
+  );
+
+  ipcMain.handle(
+    S.openExtensionPopup,
+    shellHandler(async (win, extensionId: unknown, anchorRect?: unknown) => {
+      await win.openExtensionPopup(asString(extensionId), sanitizeOptionalRect(anchorRect));
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeExtensionPopup,
+    shellHandler((win) => {
+      win.closeExtensionPopup(false);
+    }),
+  );
+
+  // Pane-aware DevTools IPC handlers.
+  ipcMain.handle(
+    S.openDevTools,
+    shellHandler((win, paneId?: unknown, mode?: unknown) => {
+      win.openDevTools(asOptionalString(paneId), sanitizeDevToolsMode(mode));
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleDevTools,
+    shellHandler((win, paneId?: unknown, mode?: unknown) => {
+      win.toggleDevTools(asOptionalString(paneId), sanitizeDevToolsMode(mode));
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeDevTools,
+    shellHandler((win, paneId?: unknown) => {
+      win.closeDevTools(asOptionalString(paneId));
+    }),
   );
 
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
@@ -3289,7 +3625,16 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
         },
         { type: 'separator' },
         { role: 'togglefullscreen' },
-        { role: 'toggleDevTools' },
+        {
+          label: 'Toggle Pane DevTools (Companion Split)',
+          accelerator: isMac ? 'Alt+Command+I' : 'Control+Shift+I',
+          click: withWindow((win) => win.toggleDevToolsActivePane('companion-split')),
+        },
+        {
+          label: 'Toggle Pane DevTools (Detached)',
+          accelerator: isMac ? 'Shift+Alt+Command+I' : 'Control+Alt+I',
+          click: withWindow((win) => win.toggleDevToolsActivePane('detached')),
+        },
       ],
     },
     {
