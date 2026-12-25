@@ -17,7 +17,9 @@ export function resolveDockIconPath(): string | null {
   return resolveAppAsset('../../assets/icons/icon-512.png', 'assets/icons/icon-512.png');
 }
 
-/** Vite-built renderer entries live at <repo>/packages/ui/dist/{index,overlay}.html. */
-export function resolveUiEntryPath(fileName: 'index.html' | 'overlay.html'): string | null {
+/** Vite-built renderer entries live at <repo>/packages/ui/dist/{index,overlay,command}.html. */
+export function resolveUiEntryPath(
+  fileName: 'index.html' | 'overlay.html' | 'command.html',
+): string | null {
   return resolveAppAsset(`../../packages/ui/dist/${fileName}`, `packages/ui/dist/${fileName}`);
 }

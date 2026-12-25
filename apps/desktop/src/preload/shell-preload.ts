@@ -9,6 +9,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   DockDirection,
+  Rect,
   TabBarMode,
   TildeShellBridge,
   WorkspaceSnapshot,
@@ -38,6 +39,14 @@ const CH = {
   togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
   setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
   holdPaneHeader: 'tilde:hold-pane-header',
+  floatPane: 'tilde:float-pane',
+  dockFloatingPane: 'tilde:dock-floating-pane',
+  moveFloatingPane: 'tilde:move-floating-pane',
+  resizeFloatingPane: 'tilde:resize-floating-pane',
+  focusFloatingPane: 'tilde:focus-floating-pane',
+  setFloatingPaneAlwaysOnTop: 'tilde:set-floating-pane-always-on-top',
+  openCommandBar: 'tilde:open-command-bar',
+  closeCommandBar: 'tilde:close-command-bar',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -127,8 +136,13 @@ const bridge: TildeShellBridge = {
     return invokeVoid(CH.startPaneDrag, paneId, pointerX, pointerY);
   },
 
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void> {
-    return invokeVoid(CH.updatePaneDrag, pointerX, pointerY, shiftPressed === true);
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void> {
+    return invokeVoid(CH.updatePaneDrag, pointerX, pointerY, shiftPressed === true, altPressed === true);
   },
 
   endPaneDrag(commit: boolean): Promise<void> {
@@ -145,6 +159,42 @@ const bridge: TildeShellBridge = {
 
   holdPaneHeader(hold: boolean): Promise<void> {
     return invokeVoid(CH.holdPaneHeader, hold === true);
+  },
+
+  floatPane(paneId: string, rect?: Rect): Promise<void> {
+    return invokeVoid(CH.floatPane, paneId, rect);
+  },
+
+  dockFloatingPane(
+    paneId: string,
+    targetPaneId?: string,
+    direction?: DockDirection,
+  ): Promise<void> {
+    return invokeVoid(CH.dockFloatingPane, paneId, targetPaneId, direction);
+  },
+
+  moveFloatingPane(paneId: string, x: number, y: number): Promise<void> {
+    return invokeVoid(CH.moveFloatingPane, paneId, x, y);
+  },
+
+  resizeFloatingPane(paneId: string, rect: Rect): Promise<void> {
+    return invokeVoid(CH.resizeFloatingPane, paneId, rect);
+  },
+
+  focusFloatingPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.focusFloatingPane, paneId);
+  },
+
+  setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void> {
+    return invokeVoid(CH.setFloatingPaneAlwaysOnTop, paneId, alwaysOnTop === true);
+  },
+
+  openCommandBar(initialQuery?: string): Promise<void> {
+    return invokeVoid(CH.openCommandBar, initialQuery);
+  },
+
+  closeCommandBar(): Promise<void> {
+    return invokeVoid(CH.closeCommandBar);
   },
 };
 

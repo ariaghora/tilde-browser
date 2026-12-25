@@ -113,8 +113,22 @@ export interface WorkspaceController {
 
   updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void;
 
+  floatPane(paneId: string, rect?: Rect): void;
+  dockFloatingPane(paneId: string, targetPaneId?: string, direction?: DockDirection): void;
+  moveFloatingPane(paneId: string, x: number, y: number): void;
+  resizeFloatingPane(paneId: string, rect: Rect): void;
+  focusFloatingPane(paneId: string): void;
+  setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): void;
+  createFloatingPane(url?: string, rect?: Rect): string | null;
+  setCommandBarOpen(open: boolean): void;
+
   beginPaneDrag(paneId: string, pointerX: number, pointerY: number): DragOverlaySnapshot | null;
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): DragOverlaySnapshot | null;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): DragOverlaySnapshot | null;
   endPaneDrag(commit: boolean): boolean;
   cancelPaneDrag(): void;
   getDragState(): DragOverlaySnapshot | null;
@@ -592,12 +606,37 @@ class FallbackWorkspaceController implements WorkspaceController {
       activeTabId: this.activeTabId,
       tabs,
       panes,
+      floatingPanes: [],
       gutters,
       activePaneId,
     };
     if (this.urlFocusRequestId) snapshot.urlFocusRequestId = this.urlFocusRequestId;
     return snapshot;
   }
+  floatPane(_paneId: string, _rect?: Rect): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  dockFloatingPane(_paneId: string, _targetPaneId?: string, _direction?: DockDirection): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  moveFloatingPane(_paneId: string, _x: number, _y: number): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  resizeFloatingPane(_paneId: string, _rect: Rect): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  focusFloatingPane(paneId: string): void {
+      this.focusPane(paneId);
+    }
+  setFloatingPaneAlwaysOnTop(_paneId: string, _alwaysOnTop: boolean): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  createFloatingPane(_url?: string, _rect?: Rect): string | null {
+      return null;
+    }
+  setCommandBarOpen(_open: boolean): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
 
   private contentAreaFor(workspaceRect: Rect, sidebarWidth: number): Rect {
     if (this.tabBarMode === 'top') {

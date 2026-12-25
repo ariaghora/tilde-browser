@@ -4,7 +4,7 @@
 
 const SEARCH_URL_BASE = 'https://www.google.com/search?q=';
 
-function searchUrl(query: string): string {
+export function searchUrl(query: string): string {
   return `${SEARCH_URL_BASE}${encodeURIComponent(query)}`;
 }
 

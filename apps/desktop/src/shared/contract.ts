@@ -26,7 +26,8 @@ export type DropZoneKind =
   | 'edge-left'
   | 'edge-right'
   | 'edge-top'
-  | 'edge-bottom';
+  | 'edge-bottom'
+  | 'float-detach';
 
 export interface Point {
   x: number;
@@ -64,6 +65,19 @@ export interface PaneSnapshot {
   pageBackground?: string;
 }
 
+export interface FloatingPaneSnapshot extends PaneSnapshot {
+  /** Marks this pane as floating above the tiled workspace. */
+  isFloating: true;
+  /** Stacking order among floating panes (higher renders on top). */
+  zIndex: number;
+  /** True when the floating pane stays pinned above regular floating panes and across tabs. */
+  alwaysOnTop: boolean;
+  /** Mirrors `isActive`: true when this floating pane is currently focused. */
+  focused?: boolean;
+  /** True when this floating pane can be closed. */
+  canClose?: boolean;
+}
+
 export interface GutterSnapshot {
   /** Stable identifier of the split node owning this gutter (unique within the active tab layout). */
   splitPath: string;
@@ -97,6 +111,8 @@ export interface WorkspaceSnapshot {
   tabs: TabSummary[];
   /** Panes of the active tab, in layout order. */
   panes: PaneSnapshot[];
+  /** Floating pane islands visible in the active workspace, sorted by ascending `zIndex`. */
+  floatingPanes: FloatingPaneSnapshot[];
   gutters: GutterSnapshot[];
   activePaneId: string;
   /** Monotonic request id that asks the UI to focus the inline URL bar for the active pane. */
@@ -110,6 +126,8 @@ export interface WorkspaceSnapshot {
   floatingHeader?: FloatingHeaderSnapshot | null;
   /** True while a pane drag session is active in the window. */
   dragActive?: boolean;
+  /** True while the command bar overlay is open. */
+  commandBarOpen?: boolean;
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -149,11 +167,37 @@ export interface DragOverlaySnapshot {
   targets: DockTargetOption[];
   activeDrop: DragActiveDrop | null;
   shiftPressed: boolean;
+  /** True while Option (⌥) is held to detach the dragged pane into a floating island. */
+  altPressed?: boolean;
+}
+
+export interface CommandHistoryEntry {
+  url: string;
+  title: string;
+  faviconUrl?: string;
+}
+
+export interface CommandBarSnapshot {
+  open: boolean;
+  initialQuery?: string;
+  commandsOnly?: boolean;
+  workspace: WorkspaceSnapshot;
+  history?: CommandHistoryEntry[];
+}
+
+export type CommandOpenTarget = 'current' | 'split' | 'floating';
+
+export interface CommandExecutionRequest {
+  kind: 'pane' | 'tab' | 'action' | 'navigate' | 'search';
+  paneId?: string;
+  tabId?: string;
+  actionId?: string;
+  input?: string;
+  target?: CommandOpenTarget;
 }
 
 /**
  * Bridge exposed as `window.tilde` in the chrome (shell) renderer.
- * Every mutating call resolves with the fresh `WorkspaceSnapshot`.
  */
 export interface TildeShellBridge {
   getState(): Promise<WorkspaceSnapshot>;
@@ -174,20 +218,46 @@ export interface TildeShellBridge {
   closePane(paneId: string): Promise<void>;
   resizeGutter(splitPath: string, deltaPx: number): Promise<void>;
   startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void>;
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
   togglePaneHeaderAutoHide(): Promise<void>;
   setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
   /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
   holdPaneHeader(hold: boolean): Promise<void>;
+  floatPane(paneId: string, rect?: Rect): Promise<void>;
+  dockFloatingPane(paneId: string, targetPaneId?: string, direction?: DockDirection): Promise<void>;
+  moveFloatingPane(paneId: string, x: number, y: number): Promise<void>;
+  resizeFloatingPane(paneId: string, rect: Rect): Promise<void>;
+  focusFloatingPane(paneId: string): Promise<void>;
+  setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void>;
+  openCommandBar(initialQuery?: string): Promise<void>;
+  closeCommandBar(): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
 export interface TildeOverlayBridge {
   getDragState(): Promise<DragOverlaySnapshot | null>;
   onDragStateChange(listener: (state: DragOverlaySnapshot | null) => void): () => void;
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+}
+
+/** Bridge exposed as `window.tildeCommand` in the transparent command bar overlay. */
+export interface TildeCommandBridge {
+  getState(): Promise<CommandBarSnapshot>;
+  onStateChange(listener: (state: CommandBarSnapshot) => void): () => void;
+  close(): Promise<void>;
+  execute(request: CommandExecutionRequest): Promise<void>;
 }
 
 export const IPC_CHANNELS = {
@@ -215,11 +285,25 @@ export const IPC_CHANNELS = {
     togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
     setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
     holdPaneHeader: 'tilde:hold-pane-header',
+    floatPane: 'tilde:float-pane',
+    dockFloatingPane: 'tilde:dock-floating-pane',
+    moveFloatingPane: 'tilde:move-floating-pane',
+    resizeFloatingPane: 'tilde:resize-floating-pane',
+    focusFloatingPane: 'tilde:focus-floating-pane',
+    setFloatingPaneAlwaysOnTop: 'tilde:set-floating-pane-always-on-top',
+    openCommandBar: 'tilde:open-command-bar',
+    closeCommandBar: 'tilde:close-command-bar',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
     dragStateChanged: 'tilde:overlay-state',
     updatePaneDrag: 'tilde:overlay-update-pane-drag',
     endPaneDrag: 'tilde:overlay-end-pane-drag',
+  },
+  command: {
+    getState: 'tilde:command-get-state',
+    stateChanged: 'tilde:command-state-changed',
+    close: 'tilde:command-close',
+    execute: 'tilde:command-execute',
   },
 } as const;

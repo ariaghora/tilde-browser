@@ -56,6 +56,10 @@ export interface FloatingPaneSnapshot extends PaneSnapshot {
   zIndex: number;
   /** True when the floating pane stays pinned above other panes/windows. */
   alwaysOnTop: boolean;
+  /** Mirrors `isActive`: true when this floating pane is currently focused. */
+  focused?: boolean;
+  /** True when this floating pane can be closed. */
+  canClose?: boolean;
 }
 
 export interface GutterSnapshot {
@@ -211,6 +215,7 @@ export interface TildeShellBridge {
   dockFloatingPane(paneId: string, targetPaneId?: string, direction?: DockDirection): Promise<void>;
   moveFloatingPane(paneId: string, x: number, y: number): Promise<void>;
   resizeFloatingPane(paneId: string, rect: Rect): Promise<void>;
+  focusFloatingPane(paneId: string): Promise<void>;
   setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void>;
   openCommandBar(initialQuery?: string): Promise<void>;
   closeCommandBar(): Promise<void>;

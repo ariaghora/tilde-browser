@@ -26,8 +26,19 @@ const bridge: TildeOverlayBridge = {
     };
   },
 
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void> {
-    return ipcRenderer.invoke(CH_UPDATE_PANE_DRAG, pointerX, pointerY, shiftPressed) as Promise<void>;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void> {
+    return ipcRenderer.invoke(
+      CH_UPDATE_PANE_DRAG,
+      pointerX,
+      pointerY,
+      shiftPressed === true,
+      altPressed === true,
+    ) as Promise<void>;
   },
 
   endPaneDrag(commit: boolean): Promise<void> {

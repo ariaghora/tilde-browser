@@ -15,6 +15,7 @@ import type {
   DockDirection,
   DragOverlaySnapshot,
   Point,
+  Rect,
   SplitDirection,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -30,6 +31,7 @@ interface DragSessionState {
   pointerX: number;
   pointerY: number;
   shiftPressed: boolean;
+  altPressed: boolean;
 }
 
 function toContractSnapshot(snapshot: CoreWorkspaceSnapshot): WorkspaceSnapshot {
@@ -263,6 +265,58 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.apply(WorkspaceEngine.updatePaneMeta(this.state, paneId, corePatch));
   }
 
+  // ----------------------------------------------------------- floating panes
+
+  floatPane(paneId: string, rect?: Rect): void {
+    this.apply(WorkspaceEngine.floatPane(this.state, paneId, rect, this.windowSize));
+  }
+
+  dockFloatingPane(paneId: string, targetPaneId?: string, direction?: DockDirection): void {
+    this.apply(WorkspaceEngine.dockFloatingPane(this.state, paneId, targetPaneId, direction));
+  }
+
+  moveFloatingPane(paneId: string, x: number, y: number): void {
+    this.apply(WorkspaceEngine.moveFloatingPane(this.state, paneId, x, y, this.windowSize));
+  }
+
+  resizeFloatingPane(paneId: string, rect: Rect): void {
+    this.apply(WorkspaceEngine.resizeFloatingPane(this.state, paneId, rect, this.windowSize));
+  }
+
+  focusFloatingPane(paneId: string): void {
+    this.apply(WorkspaceEngine.focusFloatingPane(this.state, paneId));
+  }
+
+  setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): void {
+    this.apply(WorkspaceEngine.setFloatingPaneAlwaysOnTop(this.state, paneId, alwaysOnTop));
+  }
+
+  createFloatingPane(url?: string, rect?: Rect): string | null {
+    const normalizedUrl = url?.trim() ? normalizeAddressInput(url) : 'about:blank';
+    const anchorPaneId =
+      this.state.activePaneId ||
+      Object.keys(this.state.panes)[0] ||
+      '';
+    if (!anchorPaneId) return null;
+
+    const beforePanes = new Set(Object.keys(this.state.panes));
+    let next = WorkspaceEngine.splitPane(this.state, anchorPaneId, 'horizontal', normalizedUrl);
+    if (next === this.state) return null;
+    const newPaneId = Object.keys(next.panes).find((id) => !beforePanes.has(id)) ?? null;
+    if (!newPaneId) return null;
+
+    next = WorkspaceEngine.updatePaneMeta(next, newPaneId, {
+      title: paneTitleForUrl(normalizedUrl),
+    });
+    next = WorkspaceEngine.floatPane(next, newPaneId, rect, this.windowSize);
+    this.apply(next);
+    return newPaneId;
+  }
+
+  setCommandBarOpen(open: boolean): void {
+    this.apply(WorkspaceEngine.setCommandBarOpen(this.state, open));
+  }
+
   // -------------------------------------------------------------- drag & drop
 
   getDragState(): DragOverlaySnapshot | null {
@@ -277,6 +331,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
         draggedPaneId: session.draggedPaneId,
         pointer: { x: session.pointerX, y: session.pointerY },
         shiftPressed: session.shiftPressed,
+        altPressed: session.altPressed,
       }),
     );
   }
@@ -299,6 +354,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       pointerX: point.x,
       pointerY: point.y,
       shiftPressed: false,
+      altPressed: false,
     };
     this.dragSnapshot = this.buildDragSnapshot();
     this.emitDrag();
@@ -309,6 +365,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     pointerX: number | Point,
     pointerY?: number | boolean,
     shiftPressed?: boolean,
+    altPressed?: boolean,
   ): DragOverlaySnapshot | null {
     if (!this.dragSession) return null;
     const point: Point =
@@ -321,9 +378,14 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
         : typeof pointerY === 'boolean'
           ? pointerY
           : false;
+    const alt =
+      typeof pointerX === 'number'
+        ? altPressed === true
+        : shiftPressed === true;
     this.dragSession.pointerX = point.x;
     this.dragSession.pointerY = point.y;
     this.dragSession.shiftPressed = shift;
+    this.dragSession.altPressed = alt;
     this.dragSnapshot = this.buildDragSnapshot();
     this.emitDrag();
     return this.dragSnapshot;
@@ -349,14 +411,14 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   }
 
   private commitDrop(draggedPaneId: string, drop: CoreActiveDrop): boolean {
-    const activeTab = this.state.tabs.find((tab) => tab.id === this.state.activeTabId);
-    if (!activeTab) return false;
-    const root = applyDrop(activeTab.root, draggedPaneId, drop);
-    if (root === activeTab.root) return false;
-    const tabs = this.state.tabs.map((tab) =>
-      tab.id === activeTab.id ? { ...tab, root, activePaneId: draggedPaneId } : tab,
+    const next = WorkspaceEngine.applyWorkspaceDrop(
+      this.state,
+      draggedPaneId,
+      drop,
+      this.windowSize,
     );
-    this.state = { ...this.state, tabs, activePaneId: draggedPaneId };
+    if (next === this.state) return false;
+    this.state = next;
     return true;
   }
 }

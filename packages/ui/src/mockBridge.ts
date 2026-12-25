@@ -636,6 +636,8 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
         isFloating: true,
         zIndex: entry.zIndex,
         alwaysOnTop: entry.alwaysOnTop,
+        focused: entry.pane.id === store.activePaneId,
+        canClose: true,
       };
     });
 
@@ -1733,6 +1735,18 @@ export function createMockShellBridge(): TildeShellBridge {
       store.zCounter += 1;
       floating.zIndex = store.zCounter;
       store.activePaneId = paneId;
+      emit();
+    },
+
+    async focusFloatingPane(paneId) {
+      const floating = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+      if (!floating) {
+        return;
+      }
+      store.zCounter += 1;
+      floating.zIndex = store.zCounter;
+      store.activePaneId = paneId;
+      store.activeTabId = floating.alwaysOnTop ? store.activeTabId : floating.tabId;
       emit();
     },
 
