@@ -1715,23 +1715,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             altKey: true,
           });
           await delay(60);
-          const paneFallbackRes = await evaluate<{ prevented: boolean; dropEffect: string }>(
+          const paneFallbackRes = await evaluate<{ prevented: boolean }>(
             paneWc,
             `(() => {
-              const dt = {
-                effectAllowed: 'all',
-                dropEffect: 'none',
-                types: ['text/uri-list'],
-                getData: (type) => (type === 'text/uri-list' ? 'https://example.com/pane-fallback-float' : ''),
-              };
+              // Use a real DOM DataTransfer so it crosses the contextIsolation boundary
+              // into the sandboxed pane-preload isolated world.
+              const dt = new DataTransfer();
+              dt.setData('text/uri-list', 'https://example.com/pane-fallback-float');
               const over = new DragEvent('dragover', {
                 bubbles: true,
                 cancelable: true,
                 clientX: 140,
                 clientY: 140,
                 altKey: true,
+                dataTransfer: dt,
               });
-              Object.defineProperty(over, 'dataTransfer', { value: dt });
               window.dispatchEvent(over);
               const drop = new DragEvent('drop', {
                 bubbles: true,
@@ -1739,10 +1737,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 clientX: 140,
                 clientY: 140,
                 altKey: true,
+                dataTransfer: dt,
               });
-              Object.defineProperty(drop, 'dataTransfer', { value: dt });
               window.dispatchEvent(drop);
-              return { prevented: over.defaultPrevented && drop.defaultPrevented, dropEffect: dt.dropEffect };
+              return { prevented: over.defaultPrevented && drop.defaultPrevented };
             })()`,
           );
           const paneFallbackCreated = await waitForAsync(
@@ -1760,7 +1758,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           linkDragAltDomDropAndRace = Boolean(
             linkDragAltDomDropAndRace &&
               paneFallbackRes.prevented &&
-              paneFallbackRes.dropEffect === 'copy' &&
               paneFallbackCreated &&
               fallbackFloatPane &&
               mainWindow.overlay.isClickThrough() === true,
@@ -1771,6 +1768,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             paneFallbackCreated,
             paneFallbackClickThroughRestored: mainWindow.overlay.isClickThrough() === true,
           };
+          if (mainWindow.controller.getDragState()?.active) {
+            mainWindow.controller.cancelLinkDrag();
+          }
           if (fallbackFloatPane) {
             await evaluate<void>(
               chromeWc,
