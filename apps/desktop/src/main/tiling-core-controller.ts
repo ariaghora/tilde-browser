@@ -678,11 +678,20 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     if (!this.dragSession && !this.dragSnapshot) return false;
     const session = this.dragSession;
     if (session && session.kind === 'link' && payload) {
-      if (typeof payload.pointerX === 'number' && Number.isFinite(payload.pointerX)) {
-        session.pointerX = payload.pointerX;
-      }
-      if (typeof payload.pointerY === 'number' && Number.isFinite(payload.pointerY)) {
-        session.pointerY = payload.pointerY;
+      const hasPointerX = typeof payload.pointerX === 'number' && Number.isFinite(payload.pointerX);
+      const hasPointerY = typeof payload.pointerY === 'number' && Number.isFinite(payload.pointerY);
+      if (hasPointerX && hasPointerY) {
+        const syntheticOrigin =
+          payload.pointerX === 0 &&
+          payload.pointerY === 0 &&
+          (session.pointerX > 10 || session.pointerY > 10);
+        if (!syntheticOrigin) {
+          session.pointerX = payload.pointerX!;
+          session.pointerY = payload.pointerY!;
+        }
+      } else {
+        if (hasPointerX) session.pointerX = payload.pointerX!;
+        if (hasPointerY) session.pointerY = payload.pointerY!;
       }
       if (typeof payload.altPressed === 'boolean') {
         session.altPressed = payload.altPressed;
@@ -695,11 +704,10 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
     let changed = false;
     if (commit && session && session.kind === 'link' && drop) {
-      const hasDropPayloadUrl = Boolean(
-        (payload?.url && payload.url.trim()) ||
-          (payload?.uriList && payload.uriList.trim()) ||
-          (payload?.plainText && payload.plainText.trim()),
-      );
+      const trimmedUrl = payload?.url?.trim() ?? '';
+      const trimmedUriList = payload?.uriList?.trim() ?? '';
+      const trimmedPlainText = payload?.plainText?.trim() ?? '';
+      const hasDropPayloadUrl = Boolean(trimmedUrl || trimmedUriList || trimmedPlainText);
       const payloadUrl = hasDropPayloadUrl
         ? parseDroppedLinkUrl({
             url: payload?.url,
@@ -707,7 +715,14 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
             plainText: payload?.plainText,
           })
         : null;
-      const finalUrl = hasDropPayloadUrl ? payloadUrl : sanitizeHttpUrl(session.url);
+      // Reject explicit invalid URL/uri-list or scheme-prefixed unsafe text (e.g.
+      // `javascript:`, `file:`, `data:`), while allowing in-app link drags whose
+      // `text/plain` carries plain anchor label text to fall back to `session.url`.
+      const hasExplicitRejectedUrl =
+        Boolean(trimmedUrl || trimmedUriList) ||
+        /^[a-z][a-z0-9+.-]*:/i.test(trimmedPlainText);
+      const finalUrl =
+        payloadUrl ?? (hasExplicitRejectedUrl ? null : sanitizeHttpUrl(session.url));
       if (finalUrl) {
         const next = WorkspaceEngine.applyWorkspaceLinkDrop(
           this.state,

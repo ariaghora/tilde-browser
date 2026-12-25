@@ -219,6 +219,10 @@ export class MainWindow {
     initialScreenCursor: Point | null;
   } | null = null;
   private linkDragPollTimer: NodeJS.Timeout | null = null;
+  private pendingLinkDragEndTimer: NodeJS.Timeout | null = null;
+  private lastOverlayLinkDragAt = 0;
+  private altKeyHeldFromKeyboard: boolean | null = null;
+  private linkDragCanceledByEscape = false;
 
   constructor(options: MainWindowOptions) {
     this.controller = options.controller;
@@ -850,6 +854,7 @@ export class MainWindow {
 
   cancelActiveDrag(): void {
     this.clearArmedLinkDrag();
+    this.clearPendingLinkDragEnd();
     this.controller.cancelPaneDrag();
   }
 
@@ -889,6 +894,43 @@ export class MainWindow {
       clearInterval(this.linkDragPollTimer);
       this.linkDragPollTimer = null;
     }
+  }
+
+  private clearPendingLinkDragEnd(): void {
+    if (this.pendingLinkDragEndTimer) {
+      clearTimeout(this.pendingLinkDragEndTimer);
+      this.pendingLinkDragEndTimer = null;
+    }
+  }
+
+  private isCursorInsideWindow(): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      const bounds = this.window.getContentBounds();
+      return (
+        cursor.x >= bounds.x &&
+        cursor.x <= bounds.x + bounds.width &&
+        cursor.y >= bounds.y &&
+        cursor.y <= bounds.y + bounds.height
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  recordOverlayLinkDragUpdate(pointerX: number, pointerY: number, altPressed: boolean): void {
+    this.lastOverlayLinkDragAt = Date.now();
+    this.controller.updateLinkDrag(pointerX, pointerY, altPressed);
+  }
+
+  handleEndLinkDrag(commit: boolean, payload?: LinkDropPayload): void {
+    this.clearArmedLinkDrag();
+    this.clearPendingLinkDragEnd();
+    if (!commit) {
+      this.linkDragCanceledByEscape = true;
+    }
+    this.controller.endLinkDrag(commit, payload);
   }
 
   private startLinkDragPolling(): void {
@@ -966,6 +1008,10 @@ export class MainWindow {
       asFiniteNumber(payload.clientY, 0),
     );
     const altPressed = payload.altKey === true;
+    this.linkDragCanceledByEscape = false;
+    this.altKeyHeldFromKeyboard = altPressed ? true : null;
+    this.lastOverlayLinkDragAt = 0;
+    this.clearPendingLinkDragEnd();
     let initialScreenCursor: Point | null = null;
     try {
       initialScreenCursor = screen.getCursorScreenPoint();
@@ -988,17 +1034,31 @@ export class MainWindow {
 
   handlePaneLinkDragMove(
     paneId: string,
-    payload: { clientX?: unknown; clientY?: unknown; altKey?: unknown },
+    payload: { clientX?: unknown; clientY?: unknown; altKey?: unknown; source?: unknown },
   ): void {
     if (this.disposed) return;
+    const source = asOptionalString(payload.source);
     const pointer = this.paneClientToWindowPoint(
       paneId,
       asFiniteNumber(payload.clientX, 0),
       asFiniteNumber(payload.clientY, 0),
     );
-    const altPressed = payload.altKey === true;
+    // On macOS Chromium, `drag` events on the source element may lag or report
+    // stale `altKey: false` while `before-input-event` knows Option is held.
+    const altPressed =
+      payload.altKey === true
+        ? true
+        : source === 'drag' && this.altKeyHeldFromKeyboard === true
+          ? true
+          : false;
     const activeDrag = this.controller.getDragState();
     if (activeDrag?.active && activeDrag.dragKind === 'link') {
+      // When the overlay window is actively receiving native `dragover` frames,
+      // ignore redundant source-pane `drag` frames so coordinates and modifier
+      // state never fight across processes.
+      if (source === 'drag' && Date.now() - this.lastOverlayLinkDragAt < 120) {
+        return;
+      }
       this.controller.updateLinkDrag(pointer.x, pointer.y, altPressed);
       return;
     }
@@ -1008,13 +1068,93 @@ export class MainWindow {
     this.maybeActivateArmedLinkDrag(pointer, altPressed);
   }
 
-  handlePaneLinkDragEnd(paneId: string): void {
+  handlePaneLinkDragDrop(
+    paneId: string,
+    payload: {
+      uriList?: unknown;
+      plainText?: unknown;
+      clientX?: unknown;
+      clientY?: unknown;
+      altKey?: unknown;
+    },
+  ): void {
+    if (this.disposed) return;
+    this.clearArmedLinkDrag();
+    this.clearPendingLinkDragEnd();
+    const activeDrag = this.controller.getDragState();
+    if (!activeDrag?.active || activeDrag.dragKind !== 'link') return;
+    const rawX = asFiniteNumber(payload.clientX, 0);
+    const rawY = asFiniteNumber(payload.clientY, 0);
+    const pointer =
+      rawX === 0 && rawY === 0
+        ? activeDrag.pointer
+        : this.paneClientToWindowPoint(paneId, rawX, rawY);
+    const altPressed =
+      payload.altKey === true ||
+      Boolean(activeDrag.altPressed) ||
+      this.altKeyHeldFromKeyboard === true;
+    this.controller.endLinkDrag(true, {
+      uriList: asOptionalString(payload.uriList),
+      plainText: asOptionalString(payload.plainText),
+      pointerX: pointer.x,
+      pointerY: pointer.y,
+      altPressed,
+    });
+  }
+
+  handlePaneLinkDragEnd(
+    paneId: string,
+    payload: { dropEffect?: unknown; canceled?: unknown; altKey?: unknown } = {},
+  ): void {
     if (this.armedLinkDrag && this.armedLinkDrag.sourcePaneId === paneId) {
       this.clearArmedLinkDrag();
     }
+    if (payload.canceled === true) {
+      this.linkDragCanceledByEscape = true;
+      this.clearPendingLinkDragEnd();
+      const activeDrag = this.controller.getDragState();
+      if (activeDrag?.active && activeDrag.dragKind === 'link' && activeDrag.sourcePaneId === paneId) {
+        this.controller.cancelLinkDrag();
+      }
+      return;
+    }
     const activeDrag = this.controller.getDragState();
     if (activeDrag?.active && activeDrag.dragKind === 'link' && activeDrag.sourcePaneId === paneId) {
-      this.controller.cancelLinkDrag();
+      const dropEffect = asOptionalString(payload.dropEffect) ?? 'none';
+      // Defer cleanup briefly so an in-flight `drop` IPC from the separate
+      // overlay/pane/shell renderer process always commits before `dragend`
+      // cleans up. Also handles mid-drag macOS `⌥`-to-float releases where the
+      // preview rect was already shown but AppKit did not dispatch `drop` to
+      // the newly shown child overlay window.
+      this.clearPendingLinkDragEnd();
+      this.pendingLinkDragEndTimer = setTimeout(() => {
+        this.pendingLinkDragEndTimer = null;
+        if (this.disposed) return;
+        const current = this.controller.getDragState();
+        if (!current?.active || current.dragKind !== 'link' || current.sourcePaneId !== paneId) {
+          return;
+        }
+        const shouldCommitFallback =
+          !this.linkDragCanceledByEscape &&
+          current.activeDrop !== null &&
+          (current.activeDrop.kind === 'float-detach' || dropEffect !== 'none') &&
+          this.isCursorInsideWindow();
+        if (shouldCommitFallback) {
+          this.controller.endLinkDrag(true, {
+            pointerX: current.pointer.x,
+            pointerY: current.pointer.y,
+            altPressed:
+              Boolean(current.altPressed) ||
+              payload.altKey === true ||
+              this.altKeyHeldFromKeyboard === true,
+          });
+        } else {
+          this.controller.cancelLinkDrag();
+        }
+      }, 75);
+      if (typeof this.pendingLinkDragEndTimer.unref === 'function') {
+        this.pendingLinkDragEndTimer.unref();
+      }
     }
   }
 
@@ -1849,10 +1989,15 @@ export class MainWindow {
   private handleDragChange(state: DragOverlaySnapshot | null): void {
     if (this.disposed) return;
     const active = state !== null && state.active;
+    const isLinkDragActive = Boolean(active && state?.dragKind === 'link');
+    this.paneViews.broadcastLinkDragOverlayActive(isLinkDragActive);
     if (active && this.commandBar.isOpen()) {
       this.commandBar.close({ immediate: true, restoreFocus: false });
     }
     if (!active) {
+      this.clearPendingLinkDragEnd();
+      this.lastOverlayLinkDragAt = 0;
+      this.altKeyHeldFromKeyboard = null;
       this.overlay.update(null);
     }
     if (active !== this.dragActive) {
@@ -2033,11 +2178,13 @@ export class MainWindow {
       if (this.armedLinkDrag) {
         if (input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc')) {
           event.preventDefault();
+          this.linkDragCanceledByEscape = true;
           this.clearArmedLinkDrag();
           return;
         }
         if (input.key === 'Alt') {
           const nextAlt = input.type === 'keyDown' ? true : Boolean(input.alt);
+          this.altKeyHeldFromKeyboard = nextAlt;
           this.armedLinkDrag.altPressed = nextAlt;
           if (nextAlt) {
             this.maybeActivateArmedLinkDrag(this.armedLinkDrag.lastPointer, true);
@@ -2051,6 +2198,8 @@ export class MainWindow {
 
       if (input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc')) {
         event.preventDefault();
+        this.linkDragCanceledByEscape = true;
+        this.clearPendingLinkDragEnd();
         this.controller.cancelPaneDrag();
         return;
       }
@@ -2058,6 +2207,7 @@ export class MainWindow {
       if (drag.dragKind === 'link') {
         if (input.key === 'Alt') {
           const nextAlt = input.type === 'keyDown' ? true : Boolean(input.alt);
+          this.altKeyHeldFromKeyboard = nextAlt;
           if (nextAlt !== Boolean(drag.altPressed)) {
             this.controller.updateLinkDrag(drag.pointer.x, drag.pointer.y, nextAlt);
           }
@@ -2096,6 +2246,7 @@ export class MainWindow {
     if (this.disposed) return;
     this.disposed = true;
     this.clearArmedLinkDrag();
+    this.clearPendingLinkDragEnd();
     if (this.showFallbackTimer) {
       clearTimeout(this.showFallbackTimer);
       this.showFallbackTimer = null;
@@ -2370,6 +2521,34 @@ export function registerShellIpcHandlers(): void {
         altPressed: record.altPressed === true,
         isExternal: record.isExternal !== false,
       });
+    }),
+  );
+
+  ipcMain.handle(
+    S.endLinkDrag,
+    shellHandler((win, commit?: unknown, rawPayload?: unknown) => {
+      const drag = win.controller.getDragState();
+      if (!drag?.active || drag.dragKind !== 'link') return;
+      let payload: LinkDropPayload | undefined;
+      if (rawPayload && typeof rawPayload === 'object') {
+        const record = rawPayload as Record<string, unknown>;
+        payload = {
+          url: asOptionalString(record.url),
+          uriList: asOptionalString(record.uriList),
+          plainText: asOptionalString(record.plainText),
+          title: asOptionalString(record.title),
+          pointerX:
+            typeof record.pointerX === 'number' && Number.isFinite(record.pointerX)
+              ? record.pointerX
+              : undefined,
+          pointerY:
+            typeof record.pointerY === 'number' && Number.isFinite(record.pointerY)
+              ? record.pointerY
+              : undefined,
+          altPressed: typeof record.altPressed === 'boolean' ? record.altPressed : undefined,
+        };
+      }
+      win.handleEndLinkDrag(commit === true, payload);
     }),
   );
 
@@ -2701,7 +2880,7 @@ export function registerShellIpcHandlers(): void {
       }
       const drag = win.controller.getDragState();
       if (!drag?.active || drag.dragKind !== 'link') return;
-      win.controller.updateLinkDrag(
+      win.recordOverlayLinkDragUpdate(
         asFiniteNumber(pointerX, 0),
         asFiniteNumber(pointerY, 0),
         altPressed === true,
@@ -2739,7 +2918,7 @@ export function registerShellIpcHandlers(): void {
           altPressed: typeof record.altPressed === 'boolean' ? record.altPressed : undefined,
         };
       }
-      win.controller.endLinkDrag(commit === true, payload);
+      win.handleEndLinkDrag(commit === true, payload);
     },
   );
 
@@ -2768,8 +2947,11 @@ export function registerShellIpcHandlers(): void {
   paneListener(P.linkDragMove, (win, paneId, payload) => {
     win.handlePaneLinkDragMove(paneId, payload);
   });
-  paneListener(P.linkDragEnd, (win, paneId) => {
-    win.handlePaneLinkDragEnd(paneId);
+  paneListener(P.linkDragEnd, (win, paneId, payload) => {
+    win.handlePaneLinkDragEnd(paneId, payload);
+  });
+  paneListener(P.linkDragDrop, (win, paneId, payload) => {
+    win.handlePaneLinkDragDrop(paneId, payload);
   });
   paneListener(P.externalDragEnter, (win, paneId, payload) => {
     win.handlePaneExternalDragEnter(paneId, payload);

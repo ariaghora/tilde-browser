@@ -26,7 +26,7 @@ import type {
   ContextMenuParams,
   WebContents,
 } from 'electron';
-import type { DockDirection, Rect, WorkspaceSnapshot } from '../shared/contract';
+import { IPC_CHANNELS, type DockDirection, type Rect, type WorkspaceSnapshot } from '../shared/contract';
 import {
   buildPaneContextMenuTemplate,
   clampZoomFactor,
@@ -252,6 +252,20 @@ export class PaneViewManager {
       if (record.view.webContents === wc) return paneId;
     }
     return null;
+  }
+
+  /** Notifies mounted pane preloads whether Tilde's link-drag overlay is currently awake. */
+  broadcastLinkDragOverlayActive(active: boolean): void {
+    for (const record of this.records.values()) {
+      if (!record.mounted) continue;
+      const wc = record.view.webContents;
+      if (wc.isDestroyed()) continue;
+      try {
+        wc.send(IPC_CHANNELS.pane.linkDragOverlayActive, active);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   focusPaneView(paneId: string): void {

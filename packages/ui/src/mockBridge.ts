@@ -2172,6 +2172,12 @@ export function createMockShellBridge(): TildeShellBridge {
       publishDrag(runtime.dragState);
     },
 
+    async endLinkDrag(_commit, _payload) {
+      runtime.dragPaneId = null;
+      runtime.dragState = null;
+      publishDrag(null);
+    },
+
     async openFindInPage(paneId) {
       const targetId = paneId ?? store.activePaneId;
       if (!targetId) {

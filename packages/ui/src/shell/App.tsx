@@ -90,11 +90,32 @@ export function App() {
       if (types.includes('text/tilde-tab-id')) return false;
       return types.includes('text/uri-list') || types.includes('URL') || types.includes('text/x-moz-url');
     };
+    const resolveDropEffect = (dt: DataTransfer | null, altKey: boolean): 'copy' | 'link' | 'move' => {
+      const allowed = dt?.effectAllowed ?? 'all';
+      const allowsCopy =
+        !allowed ||
+        allowed === 'all' ||
+        allowed === 'uninitialized' ||
+        allowed === 'copy' ||
+        allowed === 'copyLink' ||
+        allowed === 'copyMove';
+      const allowsLink =
+        !allowed ||
+        allowed === 'all' ||
+        allowed === 'uninitialized' ||
+        allowed === 'link' ||
+        allowed === 'copyLink' ||
+        allowed === 'linkMove';
+      if (altKey && allowsCopy) return 'copy';
+      if (allowsLink) return 'link';
+      if (allowsCopy) return 'copy';
+      return 'move';
+    };
     const handleShellDrag = (event: DragEvent): void => {
       if (!isExternalUrlDrag(event.dataTransfer)) return;
       event.preventDefault();
       if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = 'link';
+        event.dataTransfer.dropEffect = resolveDropEffect(event.dataTransfer, event.altKey);
       }
       invoke(
         bridge.startLinkDrag?.({
@@ -105,11 +126,28 @@ export function App() {
         }),
       );
     };
+    const handleShellDrop = (event: DragEvent): void => {
+      if (!isExternalUrlDrag(event.dataTransfer)) return;
+      event.preventDefault();
+      const uriList = event.dataTransfer?.getData('text/uri-list') || '';
+      const plainText = event.dataTransfer?.getData('text/plain') || '';
+      invoke(
+        bridge.endLinkDrag?.(true, {
+          uriList,
+          plainText,
+          pointerX: event.clientX,
+          pointerY: event.clientY,
+          altPressed: event.altKey,
+        }),
+      );
+    };
     window.addEventListener('dragenter', handleShellDrag, false);
     window.addEventListener('dragover', handleShellDrag, false);
+    window.addEventListener('drop', handleShellDrop, false);
     return () => {
       window.removeEventListener('dragenter', handleShellDrag, false);
       window.removeEventListener('dragover', handleShellDrag, false);
+      window.removeEventListener('drop', handleShellDrop, false);
     };
   }, [bridge]);
 

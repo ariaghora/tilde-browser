@@ -19,6 +19,37 @@ function rectStyle(rect: Rect): CSSProperties {
   };
 }
 
+/**
+ * Chooses a macOS-compatible `dropEffect`. Holding Option (⌥) during a native
+ * macOS drag requests `NSDragOperationCopy`; setting `dropEffect = 'link'` when
+ * `altKey` is held conflicts with the copy mask and causes AppKit to reject the
+ * drop without firing `drop`.
+ */
+function resolveLinkDropEffect(
+  dt: DataTransfer | null,
+  altKey: boolean,
+): 'copy' | 'link' | 'move' {
+  const allowed = dt?.effectAllowed ?? 'all';
+  const allowsCopy =
+    !allowed ||
+    allowed === 'all' ||
+    allowed === 'uninitialized' ||
+    allowed === 'copy' ||
+    allowed === 'copyLink' ||
+    allowed === 'copyMove';
+  const allowsLink =
+    !allowed ||
+    allowed === 'all' ||
+    allowed === 'uninitialized' ||
+    allowed === 'link' ||
+    allowed === 'copyLink' ||
+    allowed === 'linkMove';
+  if (altKey && allowsCopy) return 'copy';
+  if (allowsLink) return 'link';
+  if (allowsCopy) return 'copy';
+  return 'move';
+}
+
 function actionBadgeForDrop(drop: DragOverlaySnapshot['activeDrop']): string {
   if (!drop) return '';
   switch (drop.kind) {
@@ -96,8 +127,16 @@ export function DragOverlay() {
       return;
     }
     const bridge = getOverlayBridge();
+    let dragLeaveTimer: number | null = null;
+    const clearDragLeaveTimer = (): void => {
+      if (dragLeaveTimer !== null) {
+        window.clearTimeout(dragLeaveTimer);
+        dragLeaveTimer = null;
+      }
+    };
 
     const finishOnce = (commit: boolean): void => {
+      clearDragLeaveTimer();
       const current = stateRef.current;
       if (!current || !current.active || finishedRef.current) {
         return;
@@ -135,9 +174,10 @@ export function DragOverlay() {
       if (!current || !current.active || current.dragKind !== 'link' || finishedRef.current) {
         return;
       }
+      clearDragLeaveTimer();
       event.preventDefault();
       if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = 'link';
+        event.dataTransfer.dropEffect = resolveLinkDropEffect(event.dataTransfer, event.altKey);
       }
       invoke(bridge.updateLinkDrag?.(event.clientX, event.clientY, event.altKey));
     };
@@ -147,9 +187,10 @@ export function DragOverlay() {
       if (!current || !current.active || current.dragKind !== 'link' || finishedRef.current) {
         return;
       }
+      clearDragLeaveTimer();
       event.preventDefault();
       if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = 'link';
+        event.dataTransfer.dropEffect = resolveLinkDropEffect(event.dataTransfer, event.altKey);
       }
       invoke(bridge.updateLinkDrag?.(event.clientX, event.clientY, event.altKey));
     };
@@ -159,14 +200,21 @@ export function DragOverlay() {
       if (!current || !current.active || current.dragKind !== 'link' || finishedRef.current) {
         return;
       }
-      const leftViewport =
-        event.relatedTarget === null ||
+      const outsideViewport =
         event.clientX <= 0 ||
         event.clientY <= 0 ||
         event.clientX >= window.innerWidth ||
         event.clientY >= window.innerHeight;
-      if (leftViewport) {
+      if (outsideViewport) {
         finishOnce(false);
+      } else if (event.relatedTarget === null) {
+        // Defer cancellation briefly so transient `dragleave` events fired inside
+        // the viewport during DOM updates or right before `drop` cannot kill the drag.
+        clearDragLeaveTimer();
+        dragLeaveTimer = window.setTimeout(() => {
+          dragLeaveTimer = null;
+          finishOnce(false);
+        }, 80);
       }
     };
 
@@ -175,6 +223,7 @@ export function DragOverlay() {
       if (!current || !current.active || current.dragKind !== 'link' || finishedRef.current) {
         return;
       }
+      clearDragLeaveTimer();
       event.preventDefault();
       finishedRef.current = true;
       const uriList = event.dataTransfer?.getData('text/uri-list') || '';
@@ -186,7 +235,7 @@ export function DragOverlay() {
             plainText,
             pointerX: event.clientX,
             pointerY: event.clientY,
-            altPressed: event.altKey,
+            altPressed: event.altKey || Boolean(current.altPressed),
           }),
         );
       } else {
@@ -257,6 +306,7 @@ export function DragOverlay() {
     window.addEventListener('keyup', handleKeyUp, true);
     window.addEventListener('contextmenu', handleContextMenu);
     return () => {
+      clearDragLeaveTimer();
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancel);

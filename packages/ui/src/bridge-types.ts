@@ -316,6 +316,7 @@ export interface TildeShellBridge {
   ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
   startLinkDrag?(payload: LinkDragStartPayload): Promise<void>;
+  endLinkDrag?(commit: boolean, payload?: LinkDropPayload): Promise<void>;
   togglePaneHeaderAutoHide(): Promise<void>;
   setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
   /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */

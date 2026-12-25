@@ -334,6 +334,7 @@ export interface TildeShellBridge {
   ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
   startLinkDrag(payload: LinkDragStartPayload): Promise<void>;
+  endLinkDrag?(commit: boolean, payload?: LinkDropPayload): Promise<void>;
   togglePaneHeaderAutoHide(): Promise<void>;
   setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
   /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
@@ -429,6 +430,7 @@ export const IPC_CHANNELS = {
     updatePaneDrag: 'tilde:update-pane-drag',
     endPaneDrag: 'tilde:end-pane-drag',
     startLinkDrag: 'tilde:start-link-drag',
+    endLinkDrag: 'tilde:end-link-drag',
     togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
     setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
     holdPaneHeader: 'tilde:hold-pane-header',
@@ -484,6 +486,8 @@ export const IPC_CHANNELS = {
     linkDragStart: 'tilde:pane-link-drag-start',
     linkDragMove: 'tilde:pane-link-drag-move',
     linkDragEnd: 'tilde:pane-link-drag-end',
+    linkDragDrop: 'tilde:pane-link-drag-drop',
+    linkDragOverlayActive: 'tilde:pane-link-drag-overlay-active',
     externalDragEnter: 'tilde:pane-external-drag-enter',
     linkClick: 'tilde:pane-link-click',
   },

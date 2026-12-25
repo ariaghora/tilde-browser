@@ -75,6 +75,24 @@ export const OVERLAY_HTML = `<!doctype html>
   var modifierHints = document.getElementById('modifier-hints');
   var currentState = null;
   var finished = false;
+  var dragLeaveTimer = null;
+
+  function clearDragLeaveTimer() {
+    if (dragLeaveTimer !== null) {
+      clearTimeout(dragLeaveTimer);
+      dragLeaveTimer = null;
+    }
+  }
+
+  function resolveLinkDropEffect(dt, altKey) {
+    var allowed = dt && dt.effectAllowed ? dt.effectAllowed : 'all';
+    var allowsCopy = !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'copy' || allowed === 'copyLink' || allowed === 'copyMove';
+    var allowsLink = !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'link' || allowed === 'copyLink' || allowed === 'linkMove';
+    if (altKey && allowsCopy) return 'copy';
+    if (allowsLink) return 'link';
+    if (allowsCopy) return 'copy';
+    return 'move';
+  }
 
   function rectStyle(el, r) {
     el.style.left = r.x + 'px';
@@ -112,6 +130,7 @@ export const OVERLAY_HTML = `<!doctype html>
     currentState = state;
     clearHints();
     if (!isActive) {
+      clearDragLeaveTimer();
       root.className = '';
       source.style.display = 'none';
       ghost.style.display = 'none';
@@ -205,25 +224,38 @@ export const OVERLAY_HTML = `<!doctype html>
   });
   window.addEventListener('dragenter', function (e) {
     if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    clearDragLeaveTimer();
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'link';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = resolveLinkDropEffect(e.dataTransfer, e.altKey);
     window.tildeOverlay.updateLinkDrag(e.clientX, e.clientY, e.altKey).catch(function () {});
   });
   window.addEventListener('dragover', function (e) {
     if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    clearDragLeaveTimer();
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'link';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = resolveLinkDropEffect(e.dataTransfer, e.altKey);
     window.tildeOverlay.updateLinkDrag(e.clientX, e.clientY, e.altKey).catch(function () {});
   });
   window.addEventListener('dragleave', function (e) {
     if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
-    if (e.relatedTarget === null || e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+    var outsideViewport = e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight;
+    if (outsideViewport) {
+      clearDragLeaveTimer();
       finished = true;
       window.tildeOverlay.endLinkDrag(false).catch(function () {});
+    } else if (e.relatedTarget === null) {
+      clearDragLeaveTimer();
+      dragLeaveTimer = setTimeout(function () {
+        dragLeaveTimer = null;
+        if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+        finished = true;
+        window.tildeOverlay.endLinkDrag(false).catch(function () {});
+      }, 80);
     }
   });
   window.addEventListener('drop', function (e) {
     if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    clearDragLeaveTimer();
     e.preventDefault();
     finished = true;
     var uriList = e.dataTransfer ? e.dataTransfer.getData('text/uri-list') : '';
@@ -233,7 +265,7 @@ export const OVERLAY_HTML = `<!doctype html>
       plainText: plainText,
       pointerX: e.clientX,
       pointerY: e.clientY,
-      altPressed: e.altKey
+      altPressed: e.altKey || Boolean(currentState.altPressed)
     }).catch(function () {});
   });
   window.addEventListener('keydown', function (e) {

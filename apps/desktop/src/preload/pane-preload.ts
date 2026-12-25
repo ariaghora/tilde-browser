@@ -23,6 +23,8 @@ import { ipcRenderer } from 'electron';
 const CH_LINK_DRAG_START = 'tilde:pane-link-drag-start';
 const CH_LINK_DRAG_MOVE = 'tilde:pane-link-drag-move';
 const CH_LINK_DRAG_END = 'tilde:pane-link-drag-end';
+const CH_LINK_DRAG_DROP = 'tilde:pane-link-drag-drop';
+const CH_LINK_DRAG_OVERLAY_ACTIVE = 'tilde:pane-link-drag-overlay-active';
 const CH_EXTERNAL_DRAG_ENTER = 'tilde:pane-external-drag-enter';
 const CH_LINK_CLICK = 'tilde:pane-link-click';
 
@@ -91,6 +93,36 @@ function hasUriTransferType(dt: DataTransfer | null): boolean {
   return false;
 }
 
+/**
+ * Chooses a macOS-compatible `dropEffect`. Holding Option (⌥) forces macOS's
+ * `NSDragOperationCopy` mask, so requesting `'link'` while `altKey` is held
+ * would intersect to `NSDragOperationNone` and cause AppKit to cancel the drop.
+ */
+function resolveLinkDropEffect(
+  dt: DataTransfer | null,
+  altKey: boolean,
+): 'copy' | 'link' | 'move' {
+  const allowed = dt?.effectAllowed ?? 'all';
+  const allowsCopy =
+    !allowed ||
+    allowed === 'all' ||
+    allowed === 'uninitialized' ||
+    allowed === 'copy' ||
+    allowed === 'copyLink' ||
+    allowed === 'copyMove';
+  const allowsLink =
+    !allowed ||
+    allowed === 'all' ||
+    allowed === 'uninitialized' ||
+    allowed === 'link' ||
+    allowed === 'copyLink' ||
+    allowed === 'linkMove';
+  if (altKey && allowsCopy) return 'copy';
+  if (allowsLink) return 'link';
+  if (allowsCopy) return 'copy';
+  return 'move';
+}
+
 function isInEdgeMargin(clientX: number, clientY: number): boolean {
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -105,8 +137,18 @@ function isInEdgeMargin(clientX: number, clientY: number): boolean {
 }
 
 let activeLocalLinkDrag = false;
+let overlayActive = false;
+let canceledByEscape = false;
 let lastMoveSentAt = 0;
 let lastExternalSentAt = 0;
+
+// Main notifies mounted panes when Tilde's docking overlay is awake so that if
+// macOS AppKit keeps routing a mid-drag NSDraggingSession to a pane view instead
+// of the newly shown overlay window, the pane can still accept and commit the drop.
+// At rest (overlayActive === false), in-page drag-and-drop is completely untouched.
+ipcRenderer.on(CH_LINK_DRAG_OVERLAY_ACTIVE, (_event, active: unknown) => {
+  overlayActive = active === true;
+});
 
 // 1. ⌥-click (new vertical split) and ⌥⇧-click (new floating peek pane) on links.
 // Preserves normal click, ⌘-click, middle-click, right-click, and target="_blank".
@@ -147,6 +189,7 @@ window.addEventListener(
     if (!url) return;
 
     activeLocalLinkDrag = true;
+    canceledByEscape = false;
     lastMoveSentAt = 0;
     ipcRenderer.send(CH_LINK_DRAG_START, {
       url,
@@ -178,20 +221,90 @@ window.addEventListener(
       screenX: event.screenX,
       screenY: event.screenY,
       altKey: event.altKey,
+      source: 'drag',
     });
   },
   true,
 );
 
 window.addEventListener(
-  'dragend',
-  () => {
+  'keydown',
+  (event: KeyboardEvent) => {
     if (!activeLocalLinkDrag) return;
-    activeLocalLinkDrag = false;
-    ipcRenderer.send(CH_LINK_DRAG_END);
+    if (event.key === 'Escape') {
+      canceledByEscape = true;
+      ipcRenderer.send(CH_LINK_DRAG_END, { canceled: true });
+    }
   },
   true,
 );
+
+window.addEventListener(
+  'dragend',
+  (event: DragEvent) => {
+    if (!activeLocalLinkDrag) return;
+    const wasCanceled = canceledByEscape;
+    activeLocalLinkDrag = false;
+    canceledByEscape = false;
+    ipcRenderer.send(CH_LINK_DRAG_END, {
+      dropEffect: event.dataTransfer?.dropEffect ?? 'none',
+      clientX: event.clientX,
+      clientY: event.clientY,
+      screenX: event.screenX,
+      screenY: event.screenY,
+      altKey: event.altKey,
+      canceled: wasCanceled,
+    });
+  },
+  true,
+);
+
+// Capture-phase fallback drop target ONLY while Tilde's link-drag overlay is awake.
+// When the overlay is inactive, this handler returns immediately so web apps'
+// in-page drag-and-drop remains completely untouched.
+const handleActiveOverlayPaneDrag = (event: DragEvent): void => {
+  if (!overlayActive) return;
+  if (!activeLocalLinkDrag && !hasUriTransferType(event.dataTransfer)) return;
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = resolveLinkDropEffect(event.dataTransfer, event.altKey);
+  }
+  const now = performance.now();
+  if (now - lastMoveSentAt < MOVE_THROTTLE_MS) return;
+  lastMoveSentAt = now;
+  ipcRenderer.send(CH_LINK_DRAG_MOVE, {
+    clientX: event.clientX,
+    clientY: event.clientY,
+    screenX: event.screenX,
+    screenY: event.screenY,
+    altKey: event.altKey,
+    source: 'dragover',
+  });
+};
+
+const handleActiveOverlayPaneDrop = (event: DragEvent): void => {
+  if (!overlayActive) return;
+  if (!activeLocalLinkDrag && !hasUriTransferType(event.dataTransfer)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  activeLocalLinkDrag = false;
+  canceledByEscape = false;
+  const uriList = event.dataTransfer?.getData('text/uri-list') || '';
+  const plainText = event.dataTransfer?.getData('text/plain') || '';
+  ipcRenderer.send(CH_LINK_DRAG_DROP, {
+    uriList,
+    plainText,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    screenX: event.screenX,
+    screenY: event.screenY,
+    altKey: event.altKey,
+  });
+};
+
+window.addEventListener('dragenter', handleActiveOverlayPaneDrag, true);
+window.addEventListener('dragover', handleActiveOverlayPaneDrag, true);
+window.addEventListener('drop', handleActiveOverlayPaneDrop, true);
 
 // 3. External URL drags entering the pane's outer edge margin (or with ⌥ held).
 const handleExternalDrag = (event: DragEvent): void => {
@@ -201,7 +314,7 @@ const handleExternalDrag = (event: DragEvent): void => {
 
   event.preventDefault();
   if (event.dataTransfer) {
-    event.dataTransfer.dropEffect = 'link';
+    event.dataTransfer.dropEffect = resolveLinkDropEffect(event.dataTransfer, event.altKey);
   }
   const now = performance.now();
   if (now - lastExternalSentAt < EXTERNAL_THROTTLE_MS) return;
