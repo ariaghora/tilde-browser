@@ -1,0 +1,456 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+import type * as WindowRegistryMod from '../src/main/window-registry';
+import type * as SwipeGestureMod from '../src/main/swipe-gesture';
+import type * as WorkspaceStoreMod from '../src/main/storage/workspace-store';
+import type * as TilingControllerMod from '../src/main/tiling-core-controller';
+
+const require = createRequire(import.meta.url);
+const registryMod = require('../dist/main/window-registry.js') as typeof WindowRegistryMod;
+const swipeMod = require('../dist/main/swipe-gesture.js') as typeof SwipeGestureMod;
+const storeMod = require('../dist/main/storage/workspace-store.js') as typeof WorkspaceStoreMod;
+const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingControllerMod;
+
+const {
+  WindowRegistry,
+  computeCascadedWindowBounds,
+  computeDetachedWindowBounds,
+  shouldDetachAtScreenPoint,
+  WINDOW_DETACH_MARGIN_PX,
+} = registryMod;
+
+const {
+  SwipeGestureRecognizer,
+  SWIPE_DEADZONE_PX,
+  SWIPE_COMMIT_THRESHOLD_PX,
+  SWIPE_COOLDOWN_MS,
+  swipeIndicatorBoundsFor,
+  planMacSpacesBehavior,
+  applyMacSpacesBehavior,
+} = swipeMod;
+
+const { WorkspaceStore } = storeMod;
+const {
+  createTilingCoreWorkspaceController,
+  createWorkspaceStateFromTabTransfer,
+  createWorkspaceStateFromPaneTransfer,
+} = controllerMod;
+
+interface FakeSender {
+  id: string;
+}
+
+interface FakeWindow extends WindowRegistryMod.RegistrableWindow<FakeSender> {
+  destroyed: boolean;
+  visible: boolean;
+  bounds: { x: number; y: number; width: number; height: number };
+  shellSenders: Set<FakeSender>;
+  overlaySender: FakeSender;
+  commandSender: FakeSender;
+  swipeSender: FakeSender;
+  paneSenders: Map<FakeSender, string>;
+}
+
+function makeFakeWindow(
+  windowId: number,
+  bounds: { x: number; y: number; width: number; height: number },
+): FakeWindow {
+  const chrome: FakeSender = { id: `win-${windowId}:chrome` };
+  const overlay: FakeSender = { id: `win-${windowId}:overlay` };
+  const command: FakeSender = { id: `win-${windowId}:command` };
+  const swipe: FakeSender = { id: `win-${windowId}:swipe` };
+  const pane1: FakeSender = { id: `win-${windowId}:pane-1` };
+  const shellSenders = new Set<FakeSender>([chrome, swipe]);
+  const paneSenders = new Map<FakeSender, string>([[pane1, 'pane-1']]);
+
+  return {
+    windowId,
+    destroyed: false,
+    visible: true,
+    bounds,
+    shellSenders,
+    overlaySender: overlay,
+    commandSender: command,
+    swipeSender: swipe,
+    paneSenders,
+    isDestroyed() {
+      return this.destroyed;
+    },
+    isVisible() {
+      return this.visible;
+    },
+    getWindowBounds() {
+      return { ...this.bounds };
+    },
+    getContentBounds() {
+      return { ...this.bounds };
+    },
+    isShellSender(sender: FakeSender) {
+      return this.shellSenders.has(sender);
+    },
+    isOverlaySender(sender: FakeSender) {
+      return sender === this.overlaySender;
+    },
+    isCommandBarSender(sender: FakeSender) {
+      return sender === this.commandSender;
+    },
+    isSwipeIndicatorSender(sender: FakeSender) {
+      return sender === this.swipeSender;
+    },
+    getPaneIdForSender(sender: FakeSender) {
+      return this.paneSenders.get(sender) ?? null;
+    },
+  };
+}
+
+test('WindowRegistry routes IPC senders to their exact owning window and rejects untrusted senders', () => {
+  const registry = new WindowRegistry<FakeWindow, FakeSender>();
+  const win1 = makeFakeWindow(1, { x: 0, y: 0, width: 1200, height: 800 });
+  const win2 = makeFakeWindow(2, { x: 400, y: 100, width: 1200, height: 800 });
+  const untrusted: FakeSender = { id: 'evil-web-sender' };
+
+  registry.register(win1);
+  registry.register(win2);
+
+  assert.equal(registry.size, 2);
+  assert.equal(registry.getFocusedWindow(), win2);
+
+  const [win1Chrome] = [...win1.shellSenders];
+  const [win2Chrome] = [...win2.shellSenders];
+  const [win1Pane] = [...win1.paneSenders.keys()];
+  const [win2Pane] = [...win2.paneSenders.keys()];
+
+  assert.equal(registry.resolveShellWindow(win1Chrome!), win1);
+  assert.equal(registry.resolveShellWindow(win2Chrome!), win2);
+  assert.equal(registry.resolveShellWindow(win1Pane!), null);
+  assert.equal(registry.resolveShellWindow(untrusted), null);
+
+  assert.equal(registry.resolveOverlayWindow(win1.overlaySender), win1);
+  assert.equal(registry.resolveOverlayWindow(win2.overlaySender), win2);
+  assert.equal(registry.resolveOverlayWindow(win1Chrome!), null);
+
+  assert.equal(registry.resolveCommandBarWindow(win1.commandSender), win1);
+  assert.equal(registry.resolveCommandBarWindow(win2.commandSender), win2);
+
+  assert.deepEqual(registry.resolvePaneForSender(win1Pane!), { window: win1, paneId: 'pane-1' });
+  assert.deepEqual(registry.resolvePaneForSender(win2Pane!), { window: win2, paneId: 'pane-1' });
+  assert.equal(registry.resolvePaneForSender(untrusted), null);
+
+  // Focus promotion updates topmost hit-test order on overlapping region.
+  assert.equal(registry.findWindowAtScreenPoint({ x: 500, y: 200 }), win2);
+  registry.setFocused(win1);
+  assert.equal(registry.getFocusedWindow(), win1);
+  assert.equal(registry.findWindowAtScreenPoint({ x: 500, y: 200 }), win1);
+  assert.equal(registry.findWindowAtScreenPoint({ x: 500, y: 200 }, win1.windowId), win2);
+
+  registry.unregister(win1);
+  assert.equal(registry.size, 1);
+  assert.equal(registry.getFocusedWindow(), win2);
+});
+
+test('Multi-window bounds cascade, detach threshold, and detached bounds clamping work cleanly', () => {
+  const workArea = { x: 0, y: 25, width: 1920, height: 1055 };
+  const cascaded = computeCascadedWindowBounds(
+    { x: 100, y: 80, width: 1200, height: 800 },
+    workArea,
+  );
+  assert.deepEqual(cascaded, { x: 128, y: 108, width: 1200, height: 800 });
+
+  const sourceBounds = { x: 100, y: 100, width: 1000, height: 700 };
+  assert.equal(shouldDetachAtScreenPoint({ x: 500, y: 400 }, sourceBounds), false);
+  assert.equal(
+    shouldDetachAtScreenPoint({ x: 100 - WINDOW_DETACH_MARGIN_PX, y: 400 }, sourceBounds),
+    false,
+  );
+  assert.equal(
+    shouldDetachAtScreenPoint({ x: 100 - WINDOW_DETACH_MARGIN_PX - 1, y: 400 }, sourceBounds),
+    true,
+  );
+
+  const detached = computeDetachedWindowBounds(
+    { x: 1850, y: 950 },
+    { width: 1200, height: 800 },
+    workArea,
+  );
+  assert.ok(detached.x + detached.width <= workArea.x + workArea.width);
+  assert.ok(detached.y + detached.height <= workArea.y + workArea.height);
+});
+
+test('WorkspaceStore persists and restores multi-window arrays while remaining v1 backwards-compatible', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-multiwin-store-'));
+  try {
+    const store = new WorkspaceStore({ dataDir: dir, autoBindBeforeQuit: false });
+
+    const c1 = createTilingCoreWorkspaceController({ initialUrl: 'https://example.com/win1' });
+    c1.setTabBarMode('top');
+    const c2 = createTilingCoreWorkspaceController({ initialUrl: 'https://example.com/win2' });
+    c2.setTabBarMode('side');
+    c2.createTab({ url: 'https://example.com/win2-tab2' });
+
+    const saved = store.saveWindowsNow([
+      {
+        state: c1.getWorkspaceState!(),
+        extras: { windowBounds: { x: 50, y: 60, width: 1200, height: 800 }, paneHeaderAutoHide: true },
+      },
+      {
+        state: c2.getWorkspaceState!(),
+        extras: { windowBounds: { x: 200, y: 120, width: 1400, height: 900 }, paneHeaderAutoHide: false },
+      },
+    ]);
+    assert.equal(saved, true);
+
+    const restored = store.loadWindows();
+    assert.equal(restored.length, 2);
+    assert.equal(restored[0]!.state.tabBarMode, 'top');
+    assert.deepEqual(restored[0]!.windowBounds, { x: 50, y: 60, width: 1200, height: 800 });
+    assert.equal(restored[0]!.paneHeaderAutoHide, true);
+
+    assert.equal(restored[1]!.state.tabBarMode, 'side');
+    assert.equal(restored[1]!.state.tabs.length, 2);
+    assert.deepEqual(restored[1]!.windowBounds, { x: 200, y: 120, width: 1400, height: 900 });
+    assert.equal(restored[1]!.paneHeaderAutoHide, false);
+
+    // Single-window `load()` returns the primary window cleanly.
+    const primary = store.load();
+    assert.ok(primary);
+    assert.equal(primary.state.tabBarMode, 'top');
+
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Cross-window tab and pane transfers preserve split layouts without ID collisions', () => {
+  const source = createTilingCoreWorkspaceController({ initialUrl: 'https://alpha.example/' });
+  const tab1Id = source.getSnapshot().activeTabId;
+  const pane1Id = source.getSnapshot().activePaneId;
+  const splitPaneId = source.splitPane(pane1Id, 'right', 'https://beta.example/');
+  assert.ok(splitPaneId);
+  source.createTab({ url: 'https://gamma.example/' });
+
+  const tabPayload = source.exportTabTransfer!(tab1Id);
+  assert.ok(tabPayload);
+  assert.equal(Object.keys(tabPayload.panes).length, 2);
+
+  // Import into a target window that already uses `tab-1` and `pane-1`.
+  const target = createTilingCoreWorkspaceController({ initialUrl: 'https://target.example/' });
+  const importedTabId = target.importTabTransfer!(tabPayload);
+  assert.ok(importedTabId);
+  assert.notEqual(importedTabId, 'tab-1');
+  const targetSnap = target.getSnapshot();
+  assert.equal(targetSnap.activeTabId, importedTabId);
+  assert.equal(targetSnap.panes.length, 2);
+  const targetUrls = new Set(targetSnap.panes.map((p) => p.url));
+  assert.equal(targetUrls.has('https://alpha.example/'), true);
+  assert.equal(targetUrls.has('https://beta.example/'), true);
+
+  // Removing transferred tab leaves source with remaining tab (`emptyWindow === false`).
+  const removed = source.removeTabForTransfer!(tab1Id);
+  assert.deepEqual(removed, { removed: true, emptyWindow: false });
+  assert.equal(source.getSnapshot().tabs.length, 1);
+
+  // Detaching into a standalone WorkspaceState produces a clean self-contained window.
+  const detachedState = createWorkspaceStateFromTabTransfer(tabPayload, { tabBarMode: 'top' });
+  assert.equal(detachedState.tabs.length, 1);
+  assert.equal(Object.keys(detachedState.panes).length, 2);
+  assert.equal(detachedState.tabBarMode, 'top');
+
+  // Pane transfer into target window via external drop preview + commit.
+  const panePayload = source.exportPaneTransfer!(source.getSnapshot().activePaneId);
+  assert.ok(panePayload);
+  const detachedPaneState = createWorkspaceStateFromPaneTransfer(panePayload);
+  assert.equal(Object.keys(detachedPaneState.panes).length, 1);
+  const droppedPaneId = target.commitExternalPaneDrop!(panePayload, 900, 450, false);
+  assert.ok(droppedPaneId);
+  assert.ok(target.getAllPaneIds().includes(droppedPaneId));
+});
+
+test('macOS Spaces planner keeps overlays/popovers on active Space and handles full-screen cleanly', () => {
+  const windowedOverlay = planMacSpacesBehavior(false, 'overlay');
+  assert.equal(windowedOverlay.visibleOnAllWorkspaces, false);
+  assert.equal(windowedOverlay.alwaysOnTop, false);
+
+  const fsOverlay = planMacSpacesBehavior(true, 'overlay');
+  assert.equal(fsOverlay.visibleOnAllWorkspaces, true);
+  assert.equal(fsOverlay.visibleOnFullScreen, true);
+  assert.equal(fsOverlay.skipTransformProcessType, true);
+  assert.equal(fsOverlay.alwaysOnTop, true);
+  assert.equal(fsOverlay.alwaysOnTopLevel, 'floating');
+
+  const fsPopup = planMacSpacesBehavior(true, 'popup');
+  assert.equal(fsPopup.alwaysOnTopLevel, 'pop-up-menu');
+
+  const calls: string[] = [];
+  const mockWin = {
+    isDestroyed: () => false,
+    setVisibleOnAllWorkspaces(visible: boolean, opts?: { visibleOnFullScreen?: boolean }) {
+      calls.push(`spaces:${visible}:${Boolean(opts?.visibleOnFullScreen)}`);
+    },
+    setAlwaysOnTop(flag: boolean, level?: string) {
+      calls.push(`top:${flag}:${level}`);
+    },
+  };
+  applyMacSpacesBehavior(mockWin, true, 'popup', 'darwin');
+  applyMacSpacesBehavior(mockWin, false, 'popup', 'darwin');
+  assert.deepEqual(calls, [
+    'spaces:true:true',
+    'top:true:pop-up-menu',
+    'spaces:false:false',
+    'top:false:normal',
+  ]);
+  // No-op on non-macOS platforms.
+  assert.equal(applyMacSpacesBehavior(mockWin, true, 'overlay', 'linux'), null);
+});
+
+test('SwipeGestureRecognizer tracks horizontal overscroll, respects scroll containers, commits on release, and suppresses inertia', () => {
+  const rec = new SwipeGestureRecognizer();
+  let t = 1000;
+
+  // 1. Ignored when canGoBack is false.
+  assert.deepEqual(
+    rec.onWheel({
+      deltaX: -40,
+      deltaY: 0,
+      canGoBack: false,
+      canGoForward: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+      now: t,
+    }),
+    { action: 'none' },
+  );
+
+  // 2. Ignored when page element can still scroll horizontally left.
+  assert.deepEqual(
+    rec.onWheel({
+      deltaX: -40,
+      deltaY: 0,
+      canGoBack: true,
+      canGoForward: false,
+      canScrollLeft: true,
+      canScrollRight: false,
+      now: t,
+    }),
+    { action: 'none' },
+  );
+
+  // 3. Ignored for pinch-zoom (ctrlKey) or vertical scroll.
+  assert.deepEqual(
+    rec.onWheel({
+      deltaX: -50,
+      deltaY: 0,
+      canGoBack: true,
+      canGoForward: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+      ctrlKey: true,
+      now: t,
+    }),
+    { action: 'none' },
+  );
+  assert.deepEqual(
+    rec.onWheel({
+      deltaX: -10,
+      deltaY: 30,
+      canGoBack: true,
+      canGoForward: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+      now: t,
+    }),
+    { action: 'none' },
+  );
+
+  // 4. Two-finger right swipe (deltaX < 0) ramps progress past deadzone -> ready -> commit on touch end.
+  rec.onScrollTouchBegin();
+  const underDeadzone = rec.onWheel({
+    deltaX: -(SWIPE_DEADZONE_PX - 4),
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    now: (t += 16),
+  });
+  assert.equal(underDeadzone.action, 'none');
+
+  const mid = rec.onWheel({
+    deltaX: -40,
+    deltaY: 2,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    now: (t += 16),
+  });
+  assert.equal(mid.action, 'update');
+  if (mid.action === 'update') {
+    assert.equal(mid.direction, 'back');
+    assert.equal(mid.ready, false);
+    assert.ok(mid.progress > 0 && mid.progress < 1);
+  }
+
+  const pastThreshold = rec.onWheel({
+    deltaX: -SWIPE_COMMIT_THRESHOLD_PX,
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    now: (t += 16),
+  });
+  assert.equal(pastThreshold.action, 'update');
+  if (pastThreshold.action === 'update') {
+    assert.equal(pastThreshold.ready, true);
+    assert.ok(pastThreshold.progress >= 1);
+  }
+
+  const committed = rec.onScrollTouchEnd((t += 16));
+  assert.deepEqual(committed, { action: 'commit', direction: 'back' });
+
+  // 5. Post-lift inertia tail is suppressed both by suppressUntilNextTouch and cooldown.
+  const inertia = rec.onWheel({
+    deltaX: -80,
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    now: (t += 16),
+  });
+  assert.deepEqual(inertia, { action: 'none' });
+
+  // 6. Forward swipe (deltaX > 0) after cooldown cancels cleanly if released before threshold.
+  t += SWIPE_COOLDOWN_MS + 20;
+  rec.onScrollTouchBegin();
+  const fwdMid = rec.onWheel({
+    deltaX: 45,
+    deltaY: 0,
+    canGoBack: false,
+    canGoForward: true,
+    canScrollLeft: false,
+    canScrollRight: false,
+    now: t,
+  });
+  assert.equal(fwdMid.action, 'update');
+  if (fwdMid.action === 'update') {
+    assert.equal(fwdMid.direction, 'forward');
+    assert.equal(fwdMid.ready, false);
+  }
+  const cancelled = rec.onScrollTouchEnd((t += 16));
+  assert.deepEqual(cancelled, { action: 'cancel', direction: 'forward' });
+
+  // 7. Edge-chevron overlay bounds pin cleanly to left ('back') or right ('forward') edge.
+  const paneRect = { x: 100, y: 50, width: 600, height: 400 };
+  const backBounds = swipeIndicatorBoundsFor(paneRect, 'back');
+  assert.equal(backBounds.x, 100);
+  assert.equal(backBounds.y, 50 + (400 - backBounds.height) / 2);
+  const fwdBounds = swipeIndicatorBoundsFor(paneRect, 'forward');
+  assert.equal(fwdBounds.x + fwdBounds.width, 700);
+  assert.equal(fwdBounds.y, backBounds.y);
+});
