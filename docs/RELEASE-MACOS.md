@@ -1,11 +1,13 @@
 # Tilde macOS Packaging, Signing & Release Pipeline
 
+<!-- dowel:claim key=doc-overview kind=derived_fact supports=entity-c96738c227bf55c1,entity-b14c7ceb4f895e57 -->
 Tilde ships as a signed, notarized macOS `.app` bundle and compressed `.dmg` built on **castLabs Electron (ECS)** (`v45.5.0+wvcus`) with Widevine DRM support.
 
 ## Quick 1-Command Reference
 
 ### 1. Local / CI Unsigned Build (No Apple or EVS Credentials)
 
+<!-- dowel:claim key=doc-unsigned-build kind=derived_fact supports=entity-7804142eb604e3e7,entity-c96738c227bf55c1,entity-59869e07506869c4,entity-b14c7ceb4f895e57 -->
 Builds `@tilde/tiling-core`, `@tilde/ui`, and `@tilde/desktop`, assembles `apps/desktop/release/Tilde.app` and `apps/desktop/release/Tilde-<version>-arm64.dmg`, and verifies live Widevine CDM + EME readiness:
 
 ```bash
@@ -20,6 +22,7 @@ bash apps/desktop/scripts/release-mac.sh --unsigned --no-sandbox
 
 ### 2. Dry-Run Release Plan (Inspect Full Sequence Without Credentials)
 
+<!-- dowel:claim key=doc-dry-run kind=derived_fact supports=entity-59869e07506869c4,entity-39ef13a2b6b9f777,entity-af690f37c034b73a -->
 Validates entitlements plists and prints every ordered packaging, EVS VMP, Apple `codesign`, DMG, `notarytool`, `stapler`, and `verify-drm` command without modifying files or contacting external servers:
 
 ```bash
@@ -89,6 +92,7 @@ Optional packaging overrides:
 
 `apps/desktop/scripts/release-mac.sh` enforces the exact ordering required by castLabs ECS and Apple Gatekeeper:
 
+<!-- dowel:claim key=doc-pipeline-signing-order kind=rationale supports=entity-59869e07506869c4,entity-c051325c3b2badb7,entity-b14c7ceb4f895e57,entity-64a004a98a9f4682,entity-09d23e5911f59e74,entity-51d8fb783919d47a -->
 1. **Assemble `Tilde.app` (`apps/desktop/scripts/package-mac.sh --no-dmg --no-adhoc`)**:
    - Builds `@tilde/tiling-core`, `@tilde/ui`, and `@tilde/desktop`.
    - Copies castLabs ECS `Electron.app` (or merges `arm64` + `x64` Mach-O binaries via `lipo -create` and bundles both V8 context snapshots for `--arch universal`).
@@ -111,6 +115,7 @@ Optional packaging overrides:
 
 Both `apps/desktop/build/entitlements.mac.plist` and `apps/desktop/build/entitlements.mac.inherit.plist` grant the minimum Hardened Runtime entitlements required for Chromium + castLabs Widevine CDM:
 
+<!-- dowel:claim key=doc-entitlements-library-validation kind=rationale supports=entity-39ef13a2b6b9f777,entity-af690f37c034b73a -->
 - `com.apple.security.cs.allow-jit`: V8 JavaScript JIT compilation.
 - `com.apple.security.cs.allow-unsigned-executable-memory`: V8 / WebAssembly / Widevine CDM runtime code generation.
 - `com.apple.security.cs.disable-library-validation`: Required so castLabs ECS can `dlopen` the Google-signed Widevine CDM (`libwidevinecdm.dylib`) downloaded at runtime by `components`.
