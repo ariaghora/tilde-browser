@@ -8,10 +8,19 @@
 
 import { app, nativeImage, nativeTheme } from 'electron';
 import * as path from 'node:path';
+import type { WorkspaceState } from '@tilde/tiling-core';
 import { getDrmStatus, initDrm } from './drm';
 import type { WorkspaceController } from './engine-adapter';
 import { resolveDockIconPath } from './paths';
 import { runSmokeCheck } from './smoke-check';
+import {
+  createBrowsingStore,
+  createWorkspaceStore,
+  type BrowsingStore,
+  type PersistedWorkspaceExtras,
+  type RestoredWorkspaceResult,
+  type WorkspaceStore,
+} from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import {
   buildApplicationMenu,
@@ -26,6 +35,11 @@ app.setName('Tilde');
 
 let controller: WorkspaceController | null = null;
 let mainWindow: MainWindow | null = null;
+let workspaceStore: WorkspaceStore | null = null;
+let browsingStore: BrowsingStore | null = null;
+let restoredWorkspace: RestoredWorkspaceResult | null = null;
+let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
+let quitFlushed = false;
 
 function shellPreloadPath(): string {
   return path.join(__dirname, '../preload/shell-preload.js');
@@ -57,16 +71,81 @@ function applyDockIcon(): void {
   }
 }
 
+function ensureStores(): { workspace: WorkspaceStore; browsing: BrowsingStore } {
+  if (!workspaceStore) {
+    workspaceStore = createWorkspaceStore({
+      log: (message) => console.log(message),
+    });
+    restoredWorkspace = workspaceStore.load();
+    if (restoredWorkspace) {
+      latestWorkspaceExtras = {
+        ...(typeof restoredWorkspace.paneHeaderAutoHide === 'boolean'
+          ? { paneHeaderAutoHide: restoredWorkspace.paneHeaderAutoHide }
+          : {}),
+        ...(restoredWorkspace.windowBounds
+          ? { windowBounds: restoredWorkspace.windowBounds }
+          : {}),
+      };
+    }
+  }
+  if (!browsingStore) {
+    browsingStore = createBrowsingStore({
+      log: (message) => console.log(message),
+    });
+  }
+  return { workspace: workspaceStore, browsing: browsingStore };
+}
+
+function scheduleWorkspaceSave(state?: WorkspaceState): void {
+  if (!workspaceStore) return;
+  const current = state ?? controller?.getWorkspaceState?.();
+  if (!current) return;
+  workspaceStore.save(current, latestWorkspaceExtras);
+}
+
+function flushPersistenceOnQuit(): void {
+  if (quitFlushed) return;
+  quitFlushed = true;
+  try {
+    const state = controller?.getWorkspaceState?.();
+    if (workspaceStore && state) {
+      if (mainWindow && !mainWindow.window.isDestroyed()) {
+        latestWorkspaceExtras = {
+          ...latestWorkspaceExtras,
+          paneHeaderAutoHide: mainWindow.isPaneHeaderAutoHide(),
+          windowBounds: mainWindow.getWindowBounds(),
+        };
+      }
+      workspaceStore.saveNow(state, latestWorkspaceExtras);
+    } else {
+      workspaceStore?.flush();
+    }
+  } catch (error) {
+    console.error('[tilde] failed flushing workspace store on quit:', error);
+  }
+  try {
+    browsingStore?.flush();
+  } catch (error) {
+    console.error('[tilde] failed flushing browsing store on quit:', error);
+  }
+}
+
 function ensureController(): WorkspaceController {
   if (!controller) {
+    ensureStores();
     controller = createTilingCoreWorkspaceController({
-      initialUrl: process.env.TILDE_HOME_URL || undefined,
+      initialState: restoredWorkspace?.state,
+      initialUrl: restoredWorkspace ? undefined : process.env.TILDE_HOME_URL || undefined,
+      onStatePersist: (state) => {
+        scheduleWorkspaceSave(state);
+      },
     });
   }
   return controller;
 }
 
 function createMainWindow(): MainWindow {
+  const { browsing } = ensureStores();
   const win = new MainWindow({
     controller: ensureController(),
     preloadPath: shellPreloadPath(),
@@ -74,6 +153,16 @@ function createMainWindow(): MainWindow {
     commandPreloadPath: commandPreloadPath(),
     panePreloadPath: panePreloadPath(),
     userAgent: getDrmStatus().userAgent,
+    browsingStore: browsing,
+    initialWindowBounds: latestWorkspaceExtras.windowBounds,
+    onWindowBoundsChange: (bounds) => {
+      latestWorkspaceExtras = { ...latestWorkspaceExtras, windowBounds: bounds };
+      scheduleWorkspaceSave();
+    },
+    onPaneHeaderAutoHideChange: (enabled) => {
+      latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
+      scheduleWorkspaceSave();
+    },
     show: true,
   });
   mainWindow = win;
@@ -125,6 +214,14 @@ async function bootstrap(): Promise<void> {
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('before-quit', () => {
+    flushPersistenceOnQuit();
+  });
+
+  app.on('will-quit', () => {
+    flushPersistenceOnQuit();
   });
 }
 

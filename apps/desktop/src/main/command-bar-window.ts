@@ -18,6 +18,7 @@ import { WebContentsView } from 'electron';
 import type { BaseWindow, WebContents } from 'electron';
 import {
   IPC_CHANNELS,
+  type BookmarkEntry,
   type CommandBarSnapshot,
   type CommandHistoryEntry,
   type Rect,
@@ -222,25 +223,31 @@ export class CommandBarController {
     return this.readyPromise;
   }
 
-  getState(fallbackWorkspace: WorkspaceSnapshot, history: CommandHistoryEntry[]): CommandBarSnapshot {
+  getState(
+    fallbackWorkspace: WorkspaceSnapshot,
+    history: CommandHistoryEntry[],
+    bookmarks?: BookmarkEntry[],
+  ): CommandBarSnapshot {
     if (this.currentState) {
       return {
         ...this.currentState,
         workspace: fallbackWorkspace,
         history,
+        ...(bookmarks ? { bookmarks } : {}),
       };
     }
     return {
       open: false,
       workspace: fallbackWorkspace,
       history,
+      ...(bookmarks ? { bookmarks } : {}),
     };
   }
 
   open(
     workspace: WorkspaceSnapshot,
     history: CommandHistoryEntry[],
-    options: { initialQuery?: string; commandsOnly?: boolean } = {},
+    options: { initialQuery?: string; commandsOnly?: boolean; bookmarks?: BookmarkEntry[] } = {},
   ): void {
     if (this.disposed) return;
     this.clearDetachTimer();
@@ -252,6 +259,7 @@ export class CommandBarController {
       open: true,
       workspace,
       history,
+      ...(options.bookmarks ? { bookmarks: options.bookmarks } : {}),
       ...(options.initialQuery !== undefined ? { initialQuery: options.initialQuery } : {}),
       ...(options.commandsOnly === true ? { commandsOnly: true } : {}),
     };
@@ -310,13 +318,18 @@ export class CommandBarController {
     if (typeof this.detachTimer.unref === 'function') this.detachTimer.unref();
   }
 
-  syncWorkspace(workspace: WorkspaceSnapshot, history: CommandHistoryEntry[]): void {
+  syncWorkspace(
+    workspace: WorkspaceSnapshot,
+    history: CommandHistoryEntry[],
+    bookmarks?: BookmarkEntry[],
+  ): void {
     if (this.disposed) return;
     const next: CommandBarSnapshot = {
       ...(this.currentState ?? { open: this.openState }),
       open: this.openState,
       workspace,
       history,
+      ...(bookmarks ? { bookmarks } : {}),
     };
     this.currentState = next;
     if (this.openState || this.mounted) {

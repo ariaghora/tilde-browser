@@ -31,12 +31,15 @@ import {
 } from '@tilde/tiling-core';
 import {
   IPC_CHANNELS,
+  type BookmarkEntry,
   type CommandBarSnapshot,
   type CommandExecutionRequest,
   type CommandHistoryEntry,
   type DockDirection,
   type DockTargetOption,
+  type DownloadItemSnapshot,
   type DragOverlaySnapshot,
+  type FindInPageSnapshot,
   type FloatingPaneSnapshot,
   type LinkDragStartPayload,
   type LinkDropPayload,
@@ -44,6 +47,7 @@ import {
   type Point,
   type Rect,
   type TabBarMode,
+  type UrlSuggestion,
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engine-adapter';
@@ -52,10 +56,13 @@ import { FloatingHeaderController } from './floating-header';
 import * as path from 'node:path';
 import { FloatingPaneChromeManager } from './floating-pane-chrome';
 import { CommandBarController } from './command-bar-window';
-import { isWebUrl, normalizeAddressInput, searchUrl } from './url';
+import { FindBarController } from './find-bar-window';
+import { DownloadManager } from './download-manager';
+import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl } from './url';
 import { PaneViewManager } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
+import type { BrowsingStore, OpenSuggestionTarget } from './storage';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -73,6 +80,14 @@ export interface MainWindowOptions {
   show?: boolean;
   /** Ease pane rects toward a changed layout. Default true; smoke checks turn it off. */
   animateLayout?: boolean;
+  /** Optional persistent browsing store (history, bookmarks, frecency suggestions). */
+  browsingStore?: BrowsingStore;
+  /** Optional persisted outer window bounds to restore on launch. */
+  initialWindowBounds?: Rect;
+  /** Called whenever window bounds change (drives debounced workspace persistence). */
+  onWindowBoundsChange?: (bounds: Rect) => void;
+  /** Called whenever pane header auto-hide toggles. */
+  onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
   log?: (message: string) => void;
 }
 
@@ -165,6 +180,8 @@ export class MainWindow {
   readonly paneViews: PaneViewManager;
   readonly floatingChrome: FloatingPaneChromeManager;
   readonly commandBar: CommandBarController;
+  readonly findBar: FindBarController;
+  readonly downloads: DownloadManager;
   readonly overlay: OverlayWindowController;
   /** Resolves when the chrome UI document (or fallback page) finished loading. */
   readonly chromeReady: Promise<void>;
@@ -187,6 +204,12 @@ export class MainWindow {
   private showFallbackTimer: NodeJS.Timeout | null = null;
   private trafficLightWarned = false;
   private history: CommandHistoryEntry[] = [];
+  private readonly browsingStore?: BrowsingStore;
+  private readonly onWindowBoundsChange?: (bounds: Rect) => void;
+  private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
+  private findState: FindInPageSnapshot | null = null;
+  private findFocusCounter = 0;
+  private downloadSnapshots: DownloadItemSnapshot[] = [];
   private armedLinkDrag: {
     sourcePaneId: string;
     url: string;
@@ -202,11 +225,23 @@ export class MainWindow {
     this.log = options.log ?? ((message) => console.log(`[tilde:window] ${message}`));
     this.shouldShow = options.show !== false;
     this.animateLayout = options.animateLayout !== false;
+    this.browsingStore = options.browsingStore;
+    this.onWindowBoundsChange = options.onWindowBoundsChange;
+    this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
+    this.paneHeaderAutoHide = this.controller.isPaneHeaderAutoHide();
 
     const glass = planWindowGlass(this.log);
+    const initialRect = options.initialWindowBounds;
+    const restoredWidth =
+      initialRect && initialRect.width >= 800 ? Math.round(initialRect.width) : 1440;
+    const restoredHeight =
+      initialRect && initialRect.height >= 540 ? Math.round(initialRect.height) : 900;
     this.window = new BaseWindow({
-      width: 1440,
-      height: 900,
+      ...(initialRect
+        ? { x: Math.round(initialRect.x), y: Math.round(initialRect.y) }
+        : {}),
+      width: restoredWidth,
+      height: restoredHeight,
       minWidth: 800,
       minHeight: 540,
       title: 'Tilde',
@@ -258,6 +293,7 @@ export class MainWindow {
       options.panePreloadPath ?? path.join(path.dirname(options.preloadPath), 'pane-preload.js');
     this.paneViews = new PaneViewManager({
       contentView: this.window.contentView,
+      window: this.window,
       userAgent: options.userAgent,
       panePreloadPath,
       callbacks: {
@@ -268,6 +304,19 @@ export class MainWindow {
         onRequestNewTab: (url: string) => {
           this.controller.createTab({ url });
         },
+        onRequestSplit: (paneId: string, direction: DockDirection, url: string) => {
+          const snap = this.controller.getSnapshot();
+          const isFloating = (snap.floatingPanes ?? []).some((p) => p.id === paneId);
+          const splitTarget = isFloating ? snap.panes[0]?.id : paneId;
+          if (splitTarget) {
+            const newPaneId = this.controller.splitPane(splitTarget, direction, url);
+            if (newPaneId) {
+              this.paneViews.focusPaneView(newPaneId);
+              return;
+            }
+          }
+          this.controller.createTab({ url });
+        },
         onFocus: (paneId: string) => {
           this.controller.focusPane(paneId);
         },
@@ -275,6 +324,15 @@ export class MainWindow {
           this.attachGlobalKeyboardHandler(webContents);
         },
         onPageBackground: () => {
+          this.refresh(false);
+        },
+        onNavigationEvent: (event) => {
+          this.handlePaneNavigationEvent(event);
+        },
+        onFoundInPage: (paneId, result) => {
+          this.handleFoundInPage(paneId, result);
+        },
+        onZoomChange: () => {
           this.refresh(false);
         },
       },
@@ -337,6 +395,25 @@ export class MainWindow {
       },
     });
 
+    // 7. Dedicated top-layer Find in Page (`⌘F`) host, stacked above all pane views.
+    this.findBar = new FindBarController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
+    });
+
+    // 8. Session download manager streaming live progress snapshots to the shell UI.
+    this.downloads = new DownloadManager({
+      onChange: (downloads) => {
+        this.downloadSnapshots = downloads;
+        this.refresh(false);
+      },
+      log: options.log,
+    });
+    this.downloadSnapshots = this.downloads.getSnapshots();
+
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
     this.attachGlobalKeyboardHandler(this.chromeView.webContents);
 
@@ -365,7 +442,10 @@ export class MainWindow {
     });
 
     this.window.on('resize', () => this.handleWindowMetrics());
-    this.window.on('move', () => this.overlay.syncBounds());
+    this.window.on('move', () => {
+      this.overlay.syncBounds();
+      this.notifyWindowBounds();
+    });
     this.window.on('focus', () => {
       this.controller.setWindowFocused(true);
       this.header.setWindowActive(true);
@@ -421,6 +501,16 @@ export class MainWindow {
     const snapshot = this.controller.getSnapshot();
     if (snapshot.activePaneId) {
       this.controller.closePane(snapshot.activePaneId);
+    }
+  }
+
+  /** ⇧⌘T: reopens the most recently closed tab or pane and focuses it. */
+  reopenLastClosed(): void {
+    const reopened = this.controller.reopenLastClosed();
+    if (!reopened) return;
+    const nextActive = this.controller.getSnapshot().activePaneId;
+    if (nextActive) {
+      this.paneViews.focusPaneView(nextActive);
     }
   }
 
@@ -495,6 +585,267 @@ export class MainWindow {
       this.controller.floatPane(activeId);
     }
     this.paneViews.focusPaneView(activeId);
+  }
+
+  // --------------------------------------------------- find, zoom, mute, etc.
+
+  openFindInPage(paneId?: string): void {
+    if (this.disposed) return;
+    const snapshot = this.controller.getSnapshot();
+    const targetPaneId = paneId || snapshot.activePaneId;
+    if (!targetPaneId) return;
+    const isSamePane = this.findState?.open && this.findState.paneId === targetPaneId;
+    if (this.findState?.open && this.findState.paneId !== targetPaneId) {
+      this.paneViews.stopFindInPage(this.findState.paneId, true);
+    }
+    this.findFocusCounter += 1;
+    this.findState = {
+      paneId: targetPaneId,
+      open: true,
+      query: isSamePane ? this.findState!.query : '',
+      activeMatchOrdinal: isSamePane ? this.findState!.activeMatchOrdinal : 0,
+      totalMatches: isSamePane ? this.findState!.totalMatches : 0,
+      matchCase: isSamePane ? this.findState!.matchCase : false,
+      focusRequestId: this.findFocusCounter,
+    };
+    this.refresh(false);
+    this.findBar.focus();
+  }
+
+  findInPage(
+    paneId: string,
+    query: string,
+    options: { forward?: boolean; findNext?: boolean; matchCase?: boolean } = {},
+  ): void {
+    if (this.disposed || !paneId) return;
+    const matchCase = options.matchCase ?? this.findState?.matchCase ?? false;
+    this.findState = {
+      paneId,
+      open: true,
+      query,
+      activeMatchOrdinal: query ? (this.findState?.paneId === paneId ? this.findState.activeMatchOrdinal : 0) : 0,
+      totalMatches: query ? (this.findState?.paneId === paneId ? this.findState.totalMatches : 0) : 0,
+      matchCase,
+      focusRequestId: this.findState?.focusRequestId,
+    };
+    if (!query) {
+      this.paneViews.stopFindInPage(paneId, true);
+      this.refresh(false);
+      return;
+    }
+    this.paneViews.findInPage(paneId, query, {
+      forward: options.forward !== false,
+      findNext: options.findNext === true,
+      matchCase,
+    });
+    this.refresh(false);
+  }
+
+  stepFindInPage(forward: boolean): void {
+    if (!this.findState?.open || !this.findState.query) return;
+    this.findInPage(this.findState.paneId, this.findState.query, {
+      forward,
+      findNext: true,
+      matchCase: this.findState.matchCase,
+    });
+  }
+
+  stopFindInPage(paneId?: string, clearSelection = true): void {
+    const targetPaneId = paneId || this.findState?.paneId;
+    if (targetPaneId) {
+      this.paneViews.stopFindInPage(targetPaneId, clearSelection);
+    }
+    if (!this.findState) return;
+    const wasFocused = this.findBar.isFocused();
+    this.findState = null;
+    this.refresh(false);
+    if (wasFocused && targetPaneId) {
+      this.paneViews.focusPaneView(targetPaneId);
+    }
+  }
+
+  isFindBarOpen(): boolean {
+    return Boolean(this.findState?.open);
+  }
+
+  isFindBarSender(sender: WebContents): boolean {
+    return this.findBar.isSender(sender);
+  }
+
+  isFindBarFocused(): boolean {
+    return this.findBar.isFocused();
+  }
+
+  setPaneZoom(paneId: string, zoomFactor: number): void {
+    if (!paneId) return;
+    this.paneViews.setZoomFactor(paneId, zoomFactor);
+  }
+
+  resetPaneZoom(paneId: string): void {
+    if (!paneId) return;
+    this.paneViews.resetZoom(paneId);
+  }
+
+  zoomInActivePane(): void {
+    const activeId = this.controller.getSnapshot().activePaneId;
+    if (activeId) this.paneViews.zoomIn(activeId);
+  }
+
+  zoomOutActivePane(): void {
+    const activeId = this.controller.getSnapshot().activePaneId;
+    if (activeId) this.paneViews.zoomOut(activeId);
+  }
+
+  resetZoomActivePane(): void {
+    const activeId = this.controller.getSnapshot().activePaneId;
+    if (activeId) this.paneViews.resetZoom(activeId);
+  }
+
+  togglePaneMute(paneId: string): void {
+    if (!paneId) return;
+    this.paneViews.toggleAudioMuted(paneId);
+  }
+
+  toggleActivePaneMute(): void {
+    const activeId = this.controller.getSnapshot().activePaneId;
+    if (activeId) this.togglePaneMute(activeId);
+  }
+
+  toggleTabMute(tabId: string): void {
+    if (!tabId) return;
+    const paneIds = this.controller.getPaneIdsForTab?.(tabId) ?? [];
+    if (paneIds.length === 0) return;
+    const snapshot = this.controller.getSnapshot();
+    const tabSummary = snapshot.tabs.find((t) => t.id === tabId);
+    const nextMuted = !(tabSummary?.isMuted === true);
+    for (const id of paneIds) {
+      this.paneViews.setAudioMuted(id, nextMuted);
+    }
+  }
+
+  toggleBookmark(paneId?: string): void {
+    if (!this.browsingStore) return;
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || snapshot.activePaneId;
+    if (!targetId) return;
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === targetId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === targetId);
+    if (!pane || !pane.url || !isWebUrl(pane.url)) return;
+    this.browsingStore.toggleBookmark({
+      url: pane.url,
+      title: pane.title || hostnameOf(pane.url) || pane.url,
+      ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+    });
+    this.refresh(false);
+  }
+
+  queryUrlSuggestions(query: string, excludePaneId?: string): UrlSuggestion[] {
+    const trimmed = query.trim();
+    const results: UrlSuggestion[] = [];
+    const seenUrls = new Set<string>();
+
+    if (trimmed && looksLikeNavigableInput(trimmed)) {
+      const normalized = normalizeAddressInput(trimmed);
+      seenUrls.add(normalized.toLowerCase());
+      results.push({
+        id: `url:${normalized}`,
+        kind: 'url',
+        title: normalized,
+        url: normalized,
+        badge: 'Go',
+        score: 10_000,
+      });
+    }
+
+    if (this.browsingStore) {
+      const rawOpen = this.controller.getAllOpenTargets?.() ?? [];
+      const openTargets: OpenSuggestionTarget[] = rawOpen
+        .filter((target) => !excludePaneId || target.paneId !== excludePaneId)
+        .map((target) => ({
+          kind: target.kind,
+          paneId: target.paneId,
+          tabId: target.tabId,
+          url: target.url,
+          title: target.title,
+          faviconUrl: target.faviconUrl,
+          group: target.group,
+          isFloating: target.isFloating,
+          isActive: target.isActive,
+        }));
+
+      const ranked = this.browsingStore.querySuggestions(trimmed, openTargets, 8);
+      for (const item of ranked) {
+        const urlKey = item.url.toLowerCase();
+        if (seenUrls.has(urlKey)) continue;
+        seenUrls.add(urlKey);
+        if (item.kind === 'open-pane') {
+          results.push({
+            id: item.id,
+            kind: 'pane',
+            title: item.title,
+            url: item.url,
+            faviconUrl: item.faviconUrl,
+            badge: item.isFloating ? 'Floating' : 'Open pane',
+            paneId: item.paneId,
+            score: item.score,
+          });
+        } else if (item.kind === 'open-tab') {
+          results.push({
+            id: item.id,
+            kind: 'tab',
+            title: item.title,
+            url: item.url,
+            faviconUrl: item.faviconUrl,
+            badge: 'Switch tab',
+            tabId: item.tabId,
+            score: item.score,
+          });
+        } else if (item.kind === 'bookmark') {
+          results.push({
+            id: item.id,
+            kind: 'bookmark',
+            title: item.title,
+            url: item.url,
+            faviconUrl: item.faviconUrl,
+            badge: item.folder ? item.folder : 'Bookmark',
+            score: item.score,
+          });
+        } else {
+          results.push({
+            id: item.id,
+            kind: 'history',
+            title: item.title,
+            url: item.url,
+            faviconUrl: item.faviconUrl,
+            badge: 'History',
+            score: item.score,
+          });
+        }
+      }
+    }
+
+    const capped = results.slice(0, 7);
+    if (trimmed) {
+      capped.push({
+        id: `search:${trimmed}`,
+        kind: 'search',
+        title: `Search the web for “${trimmed}”`,
+        url: searchUrl(trimmed),
+        badge: 'Search',
+        score: -10,
+      });
+    }
+    return capped;
+  }
+
+  getWindowBounds(): Rect {
+    try {
+      const b = this.window.getBounds();
+      return { x: b.x, y: b.y, width: b.width, height: b.height };
+    } catch {
+      return { x: 0, y: 0, width: 1440, height: 900 };
+    }
   }
 
   cancelActiveDrag(): void {
@@ -742,7 +1093,11 @@ export class MainWindow {
       this.controller.cancelPaneDrag();
     }
     const workspace = this.getPresentedSnapshot();
-    this.commandBar.open(workspace, this.history, { initialQuery, commandsOnly });
+    this.commandBar.open(workspace, this.getRecentHistory(), {
+      initialQuery,
+      commandsOnly,
+      bookmarks: this.getBookmarks(),
+    });
     this.reconcileViewStack(this.getPresentedSnapshot());
   }
 
@@ -760,7 +1115,11 @@ export class MainWindow {
   }
 
   getCommandBarSnapshot(): CommandBarSnapshot {
-    return this.commandBar.getState(this.getPresentedSnapshot(), this.history);
+    return this.commandBar.getState(
+      this.getPresentedSnapshot(),
+      this.getRecentHistory(),
+      this.getBookmarks(),
+    );
   }
 
   isCommandBarSender(sender: WebContents): boolean {
@@ -863,6 +1222,12 @@ export class MainWindow {
         case 'reload-pane':
           this.reloadActivePane();
           break;
+        case 'toggle-bookmark':
+          this.toggleBookmark();
+          break;
+        case 'reopen-closed':
+          this.reopenLastClosed();
+          return;
         case 'close-pane':
           this.closeActivePaneOrTab();
           break;
@@ -918,6 +1283,85 @@ export class MainWindow {
     this.history = [entry, ...this.history].slice(0, MainWindow.MAX_COMMAND_HISTORY);
   }
 
+  private handlePaneNavigationEvent(event: {
+    paneId: string;
+    type: 'navigate' | 'title' | 'favicon';
+    url: string;
+    title?: string;
+    faviconUrl?: string;
+  }): void {
+    if (!event.url || !isWebUrl(event.url)) return;
+    if (this.browsingStore) {
+      if (event.type === 'navigate') {
+        this.browsingStore.recordVisit({
+          url: event.url,
+          title: event.title,
+          faviconUrl: event.faviconUrl,
+        });
+      } else if (event.type === 'title') {
+        const updated = this.browsingStore.updateHistoryMetadata(event.url, {
+          title: event.title,
+        });
+        if (!updated) {
+          this.browsingStore.recordVisit({ url: event.url, title: event.title });
+        }
+      } else if (event.type === 'favicon') {
+        this.browsingStore.updateHistoryMetadata(event.url, {
+          faviconUrl: event.faviconUrl,
+        });
+      }
+    }
+    this.upsertHistoryEntry(event.url, event.title ?? hostnameOf(event.url) ?? event.url, event.faviconUrl);
+  }
+
+  private handleFoundInPage(
+    paneId: string,
+    result: { activeMatchOrdinal: number; matches: number },
+  ): void {
+    if (!this.findState || !this.findState.open || this.findState.paneId !== paneId) return;
+    this.findState = {
+      ...this.findState,
+      activeMatchOrdinal: result.activeMatchOrdinal,
+      totalMatches: result.matches,
+    };
+    this.refresh(false);
+  }
+
+  private getRecentHistory(): CommandHistoryEntry[] {
+    if (this.browsingStore) {
+      return this.browsingStore
+        .getHistory({ limit: MainWindow.MAX_COMMAND_HISTORY })
+        .map((entry) => ({
+          url: entry.url,
+          title: entry.title,
+          ...(entry.faviconUrl ? { faviconUrl: entry.faviconUrl } : {}),
+        }));
+    }
+    return this.history;
+  }
+
+  private getBookmarks(): BookmarkEntry[] {
+    if (!this.browsingStore) return [];
+    return this.browsingStore.listBookmarks().map((bm) => ({
+      id: bm.id,
+      url: bm.url,
+      title: bm.title,
+      ...(bm.faviconUrl ? { faviconUrl: bm.faviconUrl } : {}),
+      ...(bm.folder ? { folder: bm.folder } : {}),
+      createdAt: bm.createdAt,
+    }));
+  }
+
+  private isUrlBookmarked(url: string): boolean {
+    if (!this.browsingStore || !url || !isWebUrl(url)) return false;
+    return this.browsingStore.isBookmarked(url);
+  }
+
+  private notifyWindowBounds(): void {
+    if (!this.onWindowBoundsChange || this.disposed || this.window.isDestroyed()) return;
+    this.onWindowBoundsChange(this.getWindowBounds());
+  }
+
   private loadChromeUi(): void {
     const wc = this.chromeView.webContents;
     const devUrl = process.env.TILDE_UI_URL;
@@ -971,6 +1415,7 @@ export class MainWindow {
     this.runInstantLayout(() => this.controller.setWindowSize({ width, height }));
     this.commandBar.syncBounds();
     this.overlay.syncBounds();
+    this.notifyWindowBounds();
   }
 
   private handleStateChange(snapshot: WorkspaceSnapshot): void {
@@ -992,7 +1437,11 @@ export class MainWindow {
   private sendState(snapshot: WorkspaceSnapshot): void {
     this.header.send(snapshot);
     this.floatingChrome.send(snapshot);
-    this.commandBar.syncWorkspace(snapshot, this.history);
+    this.commandBar.syncWorkspace(
+      snapshot,
+      this.getRecentHistory(),
+      this.getBookmarks(),
+    );
     const wc = this.chromeView.webContents;
     if (wc.isDestroyed()) return;
     try {
@@ -1036,6 +1485,8 @@ export class MainWindow {
     if (enabled === this.paneHeaderAutoHide) return;
     const hadFocus = this.header.isFocused();
     this.paneHeaderAutoHide = enabled;
+    this.controller.setPaneHeaderAutoHide(enabled);
+    this.onPaneHeaderAutoHideChange?.(enabled);
     this.header.setEnabled(this.isPaneHeaderAutoHide());
     this.refresh(false);
     if (hadFocus && !this.header.isFocused()) {
@@ -1241,6 +1692,8 @@ export class MainWindow {
               width: rect.width,
               height: Math.max(0, rect.height - headerHeight),
             },
+        isBookmarked: this.isUrlBookmarked(pane.url),
+        zoomLevel: this.paneViews.getZoomFactor(pane.id),
       };
       if (!autoHide) {
         const pageBackground = this.paneViews.getPageBackground(pane.id);
@@ -1267,6 +1720,8 @@ export class MainWindow {
             width: rect.width,
             height: Math.max(0, rect.height - headerHeight),
           },
+          isBookmarked: this.isUrlBookmarked(pane.url),
+          zoomLevel: this.paneViews.getZoomFactor(pane.id),
         };
         const pageBackground = this.paneViews.getPageBackground(pane.id);
         if (pageBackground) next.pageBackground = pageBackground;
@@ -1282,6 +1737,17 @@ export class MainWindow {
       floatingOccluders,
       this.commandBar.isOpen(),
     );
+
+    // Clear an active Find session if its target pane was closed or hidden by a tab switch.
+    if (
+      this.findState?.open &&
+      !panes.some((p) => p.id === this.findState!.paneId) &&
+      !floatingPanes.some((p) => p.id === this.findState!.paneId)
+    ) {
+      this.paneViews.stopFindInPage(this.findState.paneId, true);
+      this.findState = null;
+    }
+
     const snapshot: WorkspaceSnapshot = {
       ...target,
       panes,
@@ -1290,10 +1756,15 @@ export class MainWindow {
       floatingHeader,
       dragActive: this.dragActive,
       commandBarOpen: this.commandBar.isOpen(),
+      findInPage: this.findState,
+      downloads: this.downloadSnapshots,
+      bookmarks: this.getBookmarks(),
+      history: this.getRecentHistory(),
     };
 
     this.floatingChrome.sync(floatingPanes);
     this.syncPanes(snapshot);
+    this.findBar.sync(snapshot);
     this.reconcileViewStack(snapshot);
     this.presented = snapshot;
     this.sendState(snapshot);
@@ -1337,6 +1808,11 @@ export class MainWindow {
       if (chrome) desired.push(chrome);
       const web = this.paneViews.getView(fp.id);
       if (web) desired.push(web);
+    }
+
+    if (this.findBar.isMounted()) {
+      const findView = this.findBar.getView();
+      if (findView) desired.push(findView);
     }
 
     if (this.commandBar.isMounted()) {
@@ -1460,6 +1936,77 @@ export class MainWindow {
         return;
       }
 
+      // ⌘F: open per-pane Find in Page.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        input.key.toLowerCase() === 'f'
+      ) {
+        event.preventDefault();
+        this.openFindInPage();
+        return;
+      }
+
+      // ⌘G / ⇧⌘G: next / previous Find in Page match when find bar is open.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.key.toLowerCase() === 'g' &&
+        this.findState?.open
+      ) {
+        event.preventDefault();
+        this.stepFindInPage(!input.shift);
+        return;
+      }
+
+      // ⇧⌘T: reopen last closed tab or pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        input.key.toLowerCase() === 't'
+      ) {
+        event.preventDefault();
+        this.reopenLastClosed();
+        return;
+      }
+
+      // ⌘B: toggle bookmark on active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        input.key.toLowerCase() === 'b'
+      ) {
+        event.preventDefault();
+        this.toggleBookmark();
+        return;
+      }
+
+      // ⌘= / ⌘+ / ⌘- / ⌘0: per-pane zoom.
+      if (input.type === 'keyDown' && mod && !input.alt) {
+        if (input.key === '=' || input.key === '+') {
+          event.preventDefault();
+          this.zoomInActivePane();
+          return;
+        }
+        if (input.key === '-' || input.key === '_') {
+          event.preventDefault();
+          this.zoomOutActivePane();
+          return;
+        }
+        if (input.key === '0' && !input.shift) {
+          event.preventDefault();
+          this.resetZoomActivePane();
+          return;
+        }
+      }
+
       // Esc dismisses the Command Bar if open.
       if (
         input.type === 'keyDown' &&
@@ -1468,6 +2015,17 @@ export class MainWindow {
       ) {
         event.preventDefault();
         this.closeCommandBar();
+        return;
+      }
+
+      // Esc dismisses Find in Page if open.
+      if (
+        input.type === 'keyDown' &&
+        (input.key === 'Escape' || input.key === 'Esc') &&
+        this.findState?.open
+      ) {
+        event.preventDefault();
+        this.stopFindInPage(undefined, true);
         return;
       }
 
@@ -1554,6 +2112,8 @@ export class MainWindow {
       // ignore
     }
     this.commandBar.dispose();
+    this.findBar.dispose();
+    this.downloads.dispose();
     this.overlay.destroy();
     this.header.dispose();
     this.floatingChrome.disposeAll();
@@ -1593,7 +2153,8 @@ function shellHandler<Args extends unknown[], Result>(
     if (
       event.sender !== win.chromeView.webContents &&
       !win.isPaneHeaderSender(event.sender) &&
-      !win.isFloatingChromeSender(event.sender)
+      !win.isFloatingChromeSender(event.sender) &&
+      !win.isFindBarSender(event.sender)
     ) {
       throw new Error('Rejected shell IPC from untrusted sender');
     }
@@ -1907,6 +2468,182 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  ipcMain.handle(
+    S.reopenLastClosed,
+    shellHandler((win) => {
+      win.reopenLastClosed();
+    }),
+  );
+
+  ipcMain.handle(
+    S.openFindInPage,
+    shellHandler((win, paneId?: unknown) => {
+      win.openFindInPage(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.findInPage,
+    shellHandler((win, paneId: unknown, query: unknown, options?: unknown) => {
+      const record = options && typeof options === 'object' ? (options as Record<string, unknown>) : {};
+      win.findInPage(asString(paneId), asString(query), {
+        forward: record.forward !== false,
+        findNext: record.findNext === true,
+        matchCase: record.matchCase === true,
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    S.stopFindInPage,
+    shellHandler((win, paneId?: unknown, clearSelection?: unknown) => {
+      win.stopFindInPage(asOptionalString(paneId), clearSelection !== false);
+    }),
+  );
+
+  ipcMain.handle(
+    S.queryUrlSuggestions,
+    shellHandler((win, query: unknown, paneId?: unknown) => {
+      return win.queryUrlSuggestions(asString(query), asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleBookmark,
+    shellHandler((win, paneId?: unknown) => {
+      win.toggleBookmark(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.setPaneZoom,
+    shellHandler((win, paneId: unknown, zoomLevel: unknown) => {
+      win.setPaneZoom(asString(paneId), asFiniteNumber(zoomLevel, 1.0));
+    }),
+  );
+
+  ipcMain.handle(
+    S.resetPaneZoom,
+    shellHandler((win, paneId: unknown) => {
+      win.resetPaneZoom(asString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.togglePaneMute,
+    shellHandler((win, paneId: unknown) => {
+      win.togglePaneMute(asString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleTabMute,
+    shellHandler((win, tabId: unknown) => {
+      win.toggleTabMute(asString(tabId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.pauseDownload,
+    shellHandler((win, downloadId: unknown) => {
+      win.downloads.pause(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.resumeDownload,
+    shellHandler((win, downloadId: unknown) => {
+      win.downloads.resume(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.cancelDownload,
+    shellHandler((win, downloadId: unknown) => {
+      win.downloads.cancel(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.openDownload,
+    shellHandler(async (win, downloadId: unknown) => {
+      await win.downloads.open(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.revealDownload,
+    shellHandler((win, downloadId: unknown) => {
+      win.downloads.reveal(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.clearCompletedDownloads,
+    shellHandler((win) => {
+      win.downloads.clearCompleted();
+    }),
+  );
+
+  ipcMain.handle(
+    S.removeDownload,
+    shellHandler((win, downloadId: unknown) => {
+      win.downloads.remove(asString(downloadId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.createTabGroup,
+    shellHandler((win, name: unknown) => {
+      win.controller.createTabGroup(asString(name));
+    }),
+  );
+
+  ipcMain.handle(
+    S.renameTabGroup,
+    shellHandler((win, oldName: unknown, newName: unknown) => {
+      win.controller.renameTabGroup(asString(oldName), asString(newName));
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleTabGroupCollapsed,
+    shellHandler((win, groupName: unknown, collapsed?: unknown) => {
+      win.controller.toggleTabGroupCollapsed(
+        asString(groupName),
+        typeof collapsed === 'boolean' ? collapsed : undefined,
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.deleteTabGroup,
+    shellHandler((win, groupName: unknown) => {
+      win.controller.deleteTabGroup(asString(groupName));
+    }),
+  );
+
+  ipcMain.handle(
+    S.moveTabToGroup,
+    shellHandler((win, tabId: unknown, groupName: unknown, beforeTabId?: unknown) => {
+      win.controller.moveTabToGroup(
+        asString(tabId),
+        asString(groupName),
+        asOptionalString(beforeTabId),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.reorderTabGroups,
+    shellHandler((win, orderedIds: unknown) => {
+      if (!Array.isArray(orderedIds)) return;
+      win.controller.reorderTabGroups(
+        orderedIds.filter((item): item is string => typeof item === 'string'),
+      );
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     const win = activeMainWindow;
     if (!win) return null;
@@ -2069,6 +2806,27 @@ export function registerShellIpcHandlers(): void {
     if (!request || typeof request !== 'object') return;
     win.executeCommand(request as CommandExecutionRequest);
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.command.queryUrlSuggestions,
+    (event, query: unknown, paneId?: unknown) => {
+      const win = activeMainWindow;
+      if (!win) return [];
+      if (!win.isCommandBarSender(event.sender)) {
+        throw new Error('Rejected command bar IPC from untrusted sender');
+      }
+      return win.queryUrlSuggestions(asString(query), asOptionalString(paneId));
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.command.toggleBookmark, (event, paneId?: unknown) => {
+    const win = activeMainWindow;
+    if (!win) return;
+    if (!win.isCommandBarSender(event.sender)) {
+      throw new Error('Rejected command bar IPC from untrusted sender');
+    }
+    win.toggleBookmark(asOptionalString(paneId));
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2108,6 +2866,11 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
       submenu: [
         { label: 'New Tab', accelerator: 'CommandOrControl+T', click: withWindow((win) => win.createTab()) },
         {
+          label: 'Reopen Closed Tab or Pane',
+          accelerator: 'CommandOrControl+Shift+T',
+          click: withWindow((win) => win.reopenLastClosed()),
+        },
+        {
           label: 'Command Bar',
           accelerator: 'CommandOrControl+K',
           click: withWindow((win) => win.toggleCommandBar()),
@@ -2135,6 +2898,22 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
         { role: 'pasteAndMatchStyle' },
         { role: 'delete' },
         { role: 'selectAll' },
+        { type: 'separator' },
+        {
+          label: 'Find in Page…',
+          accelerator: 'CommandOrControl+F',
+          click: withWindow((win) => win.openFindInPage()),
+        },
+        {
+          label: 'Find Next',
+          accelerator: 'CommandOrControl+G',
+          click: withWindow((win) => win.stepFindInPage(true)),
+        },
+        {
+          label: 'Find Previous',
+          accelerator: 'CommandOrControl+Shift+G',
+          click: withWindow((win) => win.stepFindInPage(false)),
+        },
       ],
     },
     {
@@ -2149,6 +2928,27 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
           label: 'Reload Pane',
           accelerator: 'CommandOrControl+R',
           click: withWindow((win) => win.reloadActivePane()),
+        },
+        { type: 'separator' },
+        {
+          label: 'Zoom In',
+          accelerator: 'CommandOrControl+=',
+          click: withWindow((win) => win.zoomInActivePane()),
+        },
+        {
+          label: 'Zoom Out',
+          accelerator: 'CommandOrControl+-',
+          click: withWindow((win) => win.zoomOutActivePane()),
+        },
+        {
+          label: 'Actual Size',
+          accelerator: 'CommandOrControl+0',
+          click: withWindow((win) => win.resetZoomActivePane()),
+        },
+        {
+          label: 'Mute / Unmute Active Pane',
+          accelerator: 'CommandOrControl+Alt+M',
+          click: withWindow((win) => win.toggleActivePaneMute()),
         },
         { type: 'separator' },
         {
@@ -2200,6 +3000,12 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
           accelerator: 'CommandOrControl+]',
           click: withWindow((win) => win.goForwardActivePane()),
         },
+        { type: 'separator' },
+        {
+          label: 'Bookmark Active Page',
+          accelerator: 'CommandOrControl+B',
+          click: withWindow((win) => win.toggleBookmark()),
+        },
       ],
     },
     {
@@ -2214,6 +3020,14 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
   ];
 
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function looksLikeNavigableInput(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return true;
+  return /^localhost(?::\d+)?(?:\/.*)?$/i.test(trimmed) ||
+    /^[^\s/]+\.[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(trimmed);
 }
 
 // Keep type-only references so isolated TS builds do not warn about unused exports.
