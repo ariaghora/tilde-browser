@@ -55,6 +55,10 @@ export interface PaneSnapshot {
   isBookmarked?: boolean;
   /** Page zoom factor (1.0 = 100%). Absent or 1 means default zoom. */
   zoomLevel?: number;
+  /** True when DevTools is currently inspecting this pane. */
+  devToolsOpen?: boolean;
+  /** Active DevTools presentation mode for this pane, when open. */
+  devToolsMode?: DevToolsMode | null;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -148,6 +152,35 @@ export interface DownloadItemSnapshot {
   canResume?: boolean;
 }
 
+export interface ExtensionActionBadge {
+  text?: string;
+  backgroundColor?: string;
+  textColor?: string;
+}
+
+export interface ExtensionItemSnapshot {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  enabled: boolean;
+  pinned: boolean;
+  /** Optional icon data URL or extension URL; falls back to monogram/puzzle glyph. */
+  iconUrl?: string;
+  /** Optional toolbar action tooltip / title (defaults to `name`). */
+  actionTitle?: string;
+  /** Optional toolbar action badge (text and colors). */
+  badge?: ExtensionActionBadge;
+  /** True when the extension exposes a browser action popup. */
+  hasPopup?: boolean;
+  /** True when the extension exposes an options page. */
+  hasOptionsPage?: boolean;
+  /** Filesystem path for unpacked extensions, when known. */
+  path?: string;
+}
+
+export type DevToolsMode = 'companion-split' | 'detached';
+
 export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
@@ -192,6 +225,8 @@ export interface WorkspaceSnapshot {
   tabGroups?: TabGroupSummary[];
   /** True when at least one closed tab or pane can be reopened with ⇧⌘T. */
   canReopenClosed?: boolean;
+  /** Installed browser extensions rendered in the toolbar and Extensions manager. */
+  extensions?: ExtensionItemSnapshot[];
 }
 
 export interface FloatingHeaderSnapshot {
@@ -362,6 +397,19 @@ export interface TildeShellBridge {
   deleteTabGroup?(groupName: string): Promise<void>;
   moveTabToGroup?(tabId: string, groupName: string, beforeTabId?: string): Promise<void>;
   reorderTabGroups?(orderedIds: string[]): Promise<void>;
+  /** Browser extensions management and toolbar action IPC methods. */
+  listExtensions?(): Promise<ExtensionItemSnapshot[]>;
+  installUnpackedExtension?(directoryPath?: string): Promise<ExtensionItemSnapshot | null>;
+  setExtensionEnabled?(extensionId: string, enabled: boolean): Promise<void>;
+  setExtensionPinned?(extensionId: string, pinned: boolean): Promise<void>;
+  reloadExtension?(extensionId: string): Promise<void>;
+  openExtensionOptions?(extensionId: string): Promise<void>;
+  removeExtension?(extensionId: string): Promise<void>;
+  openExtensionPopup?(extensionId: string, anchorRect?: Rect): Promise<void>;
+  /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
+  openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
+  toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
+  closeDevTools?(paneId: string): Promise<void>;
 }
 
 export interface TildeOverlayBridge {

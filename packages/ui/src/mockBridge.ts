@@ -3,10 +3,12 @@ import type {
   CommandBarSnapshot,
   CommandExecutionRequest,
   CommandHistoryEntry,
+  DevToolsMode,
   DockTargetOption,
   DownloadItemSnapshot,
   DragOverlaySnapshot,
   DropZoneKind,
+  ExtensionItemSnapshot,
   FindInPageSnapshot,
   FloatingPaneSnapshot,
   GutterSnapshot,
@@ -51,6 +53,9 @@ interface MockPaneState {
   zoomLevel: number;
   history: string[];
   historyIndex: number;
+  devToolsMode?: DevToolsMode | null;
+  devToolsCompanionPaneId?: string;
+  isDevToolsForPaneId?: string;
 }
 
 type MockNode =
@@ -100,6 +105,8 @@ interface MockStore {
   tabGroups: TabGroupSummary[];
   findInPage: FindInPageSnapshot | null;
   findFocusCounter: number;
+  extensions: ExtensionItemSnapshot[];
+  unpackedCounter: number;
 }
 
 interface Geometry {
@@ -125,6 +132,11 @@ function nextId(prefix: string): string {
 function nextSplitPath(): string {
   splitCounter += 1;
   return `split-${splitCounter}`;
+}
+
+function makeMockExtensionIcon(bg: string, fg: string, label: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg}"/><stop offset="100%" stop-color="${bg}" stop-opacity="0.72"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#g)"/><text x="16" y="20.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Inter,sans-serif" font-size="13" font-weight="700" fill="${fg}">${label}</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
 function makePane(
@@ -350,6 +362,59 @@ function createInitialStore(): MockStore {
     { id: 'group-media', name: 'Media', collapsed: false },
   ];
 
+  const extensions: ExtensionItemSnapshot[] = [
+    {
+      id: 'ext-ublock-lite',
+      name: 'uBlock Origin Lite',
+      version: '2025.2.1',
+      description: 'Permission-less content blocker for faster browsing.',
+      enabled: true,
+      pinned: true,
+      iconUrl: makeMockExtensionIcon('#b83b44', '#ffffff', 'uB'),
+      actionTitle: 'uBlock Origin Lite — 14 blocked on this page',
+      badge: { text: '14', backgroundColor: '#5b8def', textColor: '#ffffff' },
+      hasPopup: true,
+      hasOptionsPage: true,
+    },
+    {
+      id: 'ext-1password',
+      name: '1Password',
+      version: '8.10.56',
+      description: 'Autofill logins, passkeys, and secure notes.',
+      enabled: true,
+      pinned: true,
+      iconUrl: makeMockExtensionIcon('#2563eb', '#ffffff', '1P'),
+      actionTitle: '1Password',
+      hasPopup: true,
+      hasOptionsPage: true,
+    },
+    {
+      id: 'ext-react-devtools',
+      name: 'React Developer Tools',
+      version: '6.0.1',
+      description: 'Inspect React component hierarchies and profiler.',
+      enabled: true,
+      pinned: false,
+      iconUrl: makeMockExtensionIcon('#0ea5e9', '#08121f', 'Re'),
+      actionTitle: 'React Developer Tools',
+      badge: { text: 'DEV', backgroundColor: '#2ea043', textColor: '#ffffff' },
+      hasPopup: true,
+      hasOptionsPage: false,
+    },
+    {
+      id: 'ext-dark-reader',
+      name: 'Dark Reader',
+      version: '4.9.96',
+      description: 'Adaptive dark themes for bright websites.',
+      enabled: false,
+      pinned: false,
+      iconUrl: makeMockExtensionIcon('#475569', '#f1f5f9', 'DR'),
+      actionTitle: 'Dark Reader',
+      hasPopup: true,
+      hasOptionsPage: true,
+    },
+  ];
+
   return {
     tabBarMode: 'top',
     sidebarWidth: 216,
@@ -371,6 +436,8 @@ function createInitialStore(): MockStore {
     tabGroups,
     findInPage: null,
     findFocusCounter: 0,
+    extensions,
+    unpackedCounter: 0,
   };
 }
 
@@ -587,6 +654,8 @@ function layoutTab(
         isActive: pane.id === activePaneId,
         isBookmarked: bookmarkedUrls.has(pane.url),
         zoomLevel: pane.zoomLevel,
+        devToolsOpen: Boolean(pane.devToolsMode),
+        devToolsMode: pane.devToolsMode ?? null,
         rect: { ...rect },
         headerRect,
         contentRect: {
@@ -715,6 +784,8 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
         isActive: entry.pane.id === store.activePaneId,
         isBookmarked: bookmarkedUrls.has(entry.pane.url),
         zoomLevel: entry.pane.zoomLevel,
+        devToolsOpen: Boolean(entry.pane.devToolsMode),
+        devToolsMode: entry.pane.devToolsMode ?? null,
         rect,
         headerRect,
         contentRect: {
@@ -754,6 +825,10 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     bookmarks: store.bookmarks.map((entry) => ({ ...entry })),
     history: store.history.map((entry) => ({ ...entry })),
     tabGroups: store.tabGroups.map((group) => ({ ...group })),
+    extensions: store.extensions.map((ext) => ({
+      ...ext,
+      badge: ext.badge ? { ...ext.badge } : undefined,
+    })),
   };
 }
 
@@ -1807,6 +1882,14 @@ export function createMockShellBridge(): TildeShellBridge {
         }
         return;
       }
+      if (mod && event.altKey && !event.shiftKey && key === 'i') {
+        event.preventDefault();
+        const activeId = store.activePaneId;
+        if (activeId) {
+          void bridge.toggleDevTools?.(activeId, 'companion-split');
+        }
+        return;
+      }
     });
   }
 
@@ -1984,6 +2067,15 @@ export function createMockShellBridge(): TildeShellBridge {
       const location = findPaneLocation(store, paneId);
       if (!location) {
         return;
+      }
+      if (location.pane.isDevToolsForPaneId) {
+        const inspected = findPaneLocation(store, location.pane.isDevToolsForPaneId);
+        if (inspected) {
+          inspected.pane.devToolsMode = null;
+          if (inspected.pane.devToolsCompanionPaneId === paneId) {
+            inspected.pane.devToolsCompanionPaneId = undefined;
+          }
+        }
       }
       if (location.floating) {
         store.floatingPanes = store.floatingPanes.filter((entry) => entry.pane.id !== paneId);
@@ -2450,6 +2542,188 @@ export function createMockShellBridge(): TildeShellBridge {
       store.tabs.push(moved);
       emit();
     },
+
+    async listExtensions() {
+      return store.extensions.map((ext) => ({
+        ...ext,
+        badge: ext.badge ? { ...ext.badge } : undefined,
+      }));
+    },
+
+    async installUnpackedExtension(directoryPath) {
+      store.unpackedCounter += 1;
+      const samples = [
+        { name: 'Page Outline', label: 'PO', bg: '#7c3aed', desc: 'Inspect heading hierarchy & landmarks.' },
+        { name: 'JSON Formatter', label: '{}', bg: '#059669', desc: 'Pretty-print JSON responses inline.' },
+        { name: 'Local Inspector', label: 'LI', bg: '#d97706', desc: 'Unpacked development extension.' },
+      ];
+      const sample = samples[(store.unpackedCounter - 1) % samples.length];
+      const folderName = directoryPath?.trim().split(/[\\/]/).filter(Boolean).pop();
+      const name = folderName || sample.name;
+      const created: ExtensionItemSnapshot = {
+        id: nextId('ext-unpacked'),
+        name,
+        version: `0.${store.unpackedCounter}.0`,
+        description: directoryPath?.trim()
+          ? `Unpacked from ${directoryPath.trim()}`
+          : sample.desc,
+        enabled: true,
+        pinned: true,
+        iconUrl: makeMockExtensionIcon(sample.bg, '#ffffff', sample.label),
+        actionTitle: name,
+        hasPopup: true,
+        hasOptionsPage: true,
+        path: directoryPath?.trim() || `/Users/demo/extensions/${name.toLowerCase().replace(/\s+/g, '-')}`,
+      };
+      store.extensions.unshift(created);
+      emit();
+      return { ...created };
+    },
+
+    async setExtensionEnabled(extensionId, enabled) {
+      const ext = store.extensions.find((candidate) => candidate.id === extensionId);
+      if (!ext) {
+        return;
+      }
+      ext.enabled = enabled;
+      emit();
+    },
+
+    async setExtensionPinned(extensionId, pinned) {
+      const ext = store.extensions.find((candidate) => candidate.id === extensionId);
+      if (!ext) {
+        return;
+      }
+      ext.pinned = pinned;
+      emit();
+    },
+
+    async reloadExtension(extensionId) {
+      const ext = store.extensions.find((candidate) => candidate.id === extensionId);
+      if (!ext) {
+        return;
+      }
+      console.info('[tilde mock] reloaded extension:', ext.name);
+      emit();
+    },
+
+    async openExtensionOptions(extensionId) {
+      const ext = store.extensions.find((candidate) => candidate.id === extensionId);
+      if (!ext) {
+        return;
+      }
+      const optionsUrl = `chrome-extension://${ext.id}/options.html`;
+      console.info('[tilde mock] open extension options:', ext.name, optionsUrl);
+      const activeTab = getActiveTab(store);
+      const tiled = collectPanes(activeTab.root);
+      const targetId = tiled.some((pane) => pane.id === store.activePaneId)
+        ? store.activePaneId
+        : tiled[0]?.id;
+      if (targetId && activeTab.root) {
+        const pane = makePane(nextId('pane'), optionsUrl, `${ext.name} — Options`);
+        activeTab.root = splitPaneInTree(activeTab.root, targetId, pane, 'horizontal', false);
+        store.activePaneId = pane.id;
+        emit();
+      }
+    },
+
+    async removeExtension(extensionId) {
+      const prevLength = store.extensions.length;
+      store.extensions = store.extensions.filter((candidate) => candidate.id !== extensionId);
+      if (store.extensions.length !== prevLength) {
+        emit();
+      }
+    },
+
+    async openExtensionPopup(extensionId, anchorRect) {
+      const ext = store.extensions.find((candidate) => candidate.id === extensionId);
+      if (!ext || !ext.enabled) {
+        return;
+      }
+      console.info('[tilde mock] open extension popup:', ext.name, anchorRect ?? null);
+    },
+
+    async openDevTools(paneId, mode = 'companion-split') {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      const { tab, pane } = location;
+      // Close any existing companion pane if switching mode.
+      if (pane.devToolsCompanionPaneId) {
+        const existingLoc = findPaneLocation(store, pane.devToolsCompanionPaneId);
+        if (existingLoc && pane.devToolsMode === mode) {
+          store.activePaneId = existingLoc.pane.id;
+          emit();
+          return;
+        }
+        if (existingLoc) {
+          await bridge.closePane(pane.devToolsCompanionPaneId);
+        }
+      }
+      if (mode === 'companion-split' && !location.floating && tab.root) {
+        const devPane = makePane(
+          nextId('pane-devtools'),
+          `devtools://inspect/${pane.id}`,
+          `DevTools — ${displayTitle(pane)}`,
+        );
+        devPane.isDevToolsForPaneId = pane.id;
+        tab.root = splitPaneInTree(tab.root, pane.id, devPane, 'horizontal', false);
+        pane.devToolsMode = 'companion-split';
+        pane.devToolsCompanionPaneId = devPane.id;
+        store.activeTabId = tab.id;
+        store.activePaneId = devPane.id;
+        emit();
+        return;
+      }
+      const devPane = makePane(
+        nextId('pane-devtools'),
+        `devtools://detached/${pane.id}`,
+        `DevTools (Detached) — ${displayTitle(pane)}`,
+      );
+      devPane.isDevToolsForPaneId = pane.id;
+      const geometry = computeGeometry(store);
+      store.zCounter += 1;
+      store.floatingPanes.push({
+        pane: devPane,
+        tabId: tab.id,
+        rect: defaultFloatingRect(store, geometry),
+        zIndex: store.zCounter,
+        alwaysOnTop: true,
+      });
+      pane.devToolsMode = 'detached';
+      pane.devToolsCompanionPaneId = devPane.id;
+      store.activePaneId = devPane.id;
+      emit();
+    },
+
+    async toggleDevTools(paneId, mode = 'companion-split') {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      if (location.pane.devToolsMode === mode) {
+        await bridge.closeDevTools?.(paneId);
+        return;
+      }
+      await bridge.openDevTools?.(paneId, mode);
+    },
+
+    async closeDevTools(paneId) {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      const { pane } = location;
+      const companionId = pane.devToolsCompanionPaneId;
+      pane.devToolsMode = null;
+      pane.devToolsCompanionPaneId = undefined;
+      if (companionId && findPaneLocation(store, companionId)) {
+        await bridge.closePane(companionId);
+        return;
+      }
+      emit();
+    },
   };
 
   runtime.shellBridge = bridge;
@@ -2581,6 +2855,16 @@ export function createMockCommandBridge(): TildeCommandBridge {
         case 'toggle-bookmark':
           if (activeId) {
             await shell.toggleBookmark?.(activeId);
+          }
+          break;
+        case 'devtools-companion-split':
+          if (activeId) {
+            await shell.toggleDevTools?.(activeId, 'companion-split');
+          }
+          break;
+        case 'devtools-detached':
+          if (activeId) {
+            await shell.openDevTools?.(activeId, 'detached');
           }
           break;
         case 'close-pane':
