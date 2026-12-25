@@ -7,7 +7,7 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, WebContentsView } from 'electron';
+import { app, BaseWindow, nativeImage, WebContentsView } from 'electron';
 import type { WebContents } from 'electron';
 import { unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,10 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createFallbackWorkspaceController } from './engine-adapter';
+import { resolveDockIconPath, resolveUiEntryPath } from './paths';
+import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
+import type { DragOverlaySnapshot, WorkspaceSnapshot } from '../shared/contract';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -28,6 +31,12 @@ interface EmeResult {
   keySystem?: string;
   error?: string;
   reason?: string;
+}
+
+interface RendererDiagnosticsSnapshot {
+  consoleErrors: string[];
+  pageCrashes: string[];
+  loadFailures: string[];
 }
 
 const EME_SCRIPT = `(async function () {
@@ -64,6 +73,23 @@ async function waitFor(predicate: () => boolean, timeoutMs: number, stepMs = 100
   return false;
 }
 
+async function waitForAsync(
+  predicate: () => Promise<boolean>,
+  timeoutMs: number,
+  stepMs = 100,
+): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      if (await predicate()) return true;
+    } catch {
+      // keep polling
+    }
+    await delay(stepMs);
+  }
+  return false;
+}
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
   return new Promise<T>((resolve) => {
     const timer = setTimeout(() => resolve(fallback), timeoutMs);
@@ -78,6 +104,10 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: 
       },
     );
   });
+}
+
+async function evaluate<T>(wc: WebContents, script: string): Promise<T> {
+  return (await wc.executeJavaScript(script, true)) as T;
 }
 
 async function requestWidevine(wc: WebContents): Promise<EmeResult> {
