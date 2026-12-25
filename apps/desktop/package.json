@@ -8,6 +8,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.ts",
     "start": "electron .",
     "smoke": "electron --no-sandbox . --smoke-check",
     "evs:sign": "bash scripts/evs-sign.sh"
