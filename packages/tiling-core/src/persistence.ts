@@ -1,0 +1,595 @@
+/**
+ * Versioned workspace persistence (serialization & defensive deserialization
+ * with migration/recovery fallback).
+ */
+import type {
+  FloatingPaneState,
+  PaneState,
+  Rect,
+  SplitDirection,
+  SplitTreeNode,
+  TabBarMode,
+  TabGroup,
+  TabGroupState,
+  TabState,
+  VisibleTabBarMode,
+  WorkspaceState,
+} from './types.ts';
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  DEFAULT_WINDOW_SIZE,
+  FLOATING_MIN_HEIGHT,
+  FLOATING_MIN_WIDTH,
+  clampFloatingRect,
+  clampSidebarWidth,
+  collectLeafIds,
+  computeWindowLayout,
+  containsPane,
+  defaultFloatingPaneRect,
+} from './layout.ts';
+import {
+  createDefaultTabGroups,
+  createInitialWorkspace,
+  normalizeFloatingZOrder,
+} from './workspace.ts';
+
+export const WORKSPACE_SCHEMA_VERSION = 1 as const;
+
+export interface SerializedPane {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isMuted: boolean;
+}
+
+export interface SerializedFloatingPane {
+  paneId: string;
+  tabId: string;
+  rect: Rect;
+  zIndex: number;
+  alwaysOnTop: boolean;
+}
+
+export interface SerializedTab {
+  id: string;
+  title: string;
+  group: TabGroup;
+  faviconUrl?: string;
+  root: SplitTreeNode | null;
+  activePaneId: string;
+}
+
+export interface SerializedTabGroup {
+  id: TabGroup;
+  name: string;
+  collapsed: boolean;
+}
+
+export interface SerializedWorkspaceV1 {
+  schemaVersion: typeof WORKSPACE_SCHEMA_VERSION;
+  tabBarMode: TabBarMode;
+  lastVisibleTabBarMode: VisibleTabBarMode;
+  sidebarWidth: number;
+  paneHeaderAutoHide: boolean;
+  groups: SerializedTabGroup[];
+  tabs: SerializedTab[];
+  activeTabId: string;
+  panes: Record<string, SerializedPane>;
+  floatingPanes: SerializedFloatingPane[];
+  activePaneId: string;
+  nextTabSeq: number;
+  nextPaneSeq: number;
+  nextGroupSeq: number;
+}
+
+export type SerializedWorkspace = SerializedWorkspaceV1;
+
+const MAX_SPLIT_TREE_DEPTH = 64;
+const MIN_SPLIT_RATIO = 0.05;
+const MAX_SPLIT_RATIO = 0.95;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function positiveInt(value: unknown, fallback: number): number {
+  const num = finiteNumber(value);
+  if (num === null || num < 1) return fallback;
+  return Math.floor(num);
+}
+
+function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
+  if (!node) return null;
+  if (node.type === 'leaf') return { type: 'leaf', paneId: node.paneId };
+  return {
+    type: 'split',
+    direction: node.direction,
+    ratio: node.ratio,
+    first: cloneSplitTree(node.first)!,
+    second: cloneSplitTree(node.second)!,
+  };
+}
+
+function maxNumericSuffix(ids: Iterable<string>, prefix: string): number {
+  let max = 0;
+  for (const id of ids) {
+    if (!id.startsWith(prefix)) continue;
+    const suffix = id.slice(prefix.length);
+    if (!/^\d+$/.test(suffix)) continue;
+    const value = Number(suffix);
+    if (Number.isSafeInteger(value) && value > max) {
+      max = value;
+    }
+  }
+  return max;
+}
+
+function sanitizeSplitTree(
+  rawNode: unknown,
+  validPanes: Readonly<Record<string, PaneState>>,
+  usedPaneIds: Set<string>,
+  depth = 0,
+): SplitTreeNode | null {
+  if (depth > MAX_SPLIT_TREE_DEPTH || !isRecord(rawNode)) return null;
+
+  if (rawNode.type === 'leaf') {
+    const paneId = nonEmptyString(rawNode.paneId);
+    if (!paneId || !validPanes[paneId] || usedPaneIds.has(paneId)) {
+      return null;
+    }
+    usedPaneIds.add(paneId);
+    return { type: 'leaf', paneId };
+  }
+
+  if (rawNode.type === 'split') {
+    const direction: SplitDirection = rawNode.direction === 'vertical' ? 'vertical' : 'horizontal';
+    const rawRatio = finiteNumber(rawNode.ratio);
+    const ratio =
+      rawRatio !== null
+        ? Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, rawRatio))
+        : 0.5;
+    const first = sanitizeSplitTree(rawNode.first, validPanes, usedPaneIds, depth + 1);
+    const second = sanitizeSplitTree(rawNode.second, validPanes, usedPaneIds, depth + 1);
+    if (first && second) {
+      return { type: 'split', direction, ratio, first, second };
+    }
+    return first ?? second;
+  }
+
+  return null;
+}
+
+function sanitizeRect(rawRect: unknown, workspaceRect: Rect, cascadeIndex: number): Rect {
+  if (!isRecord(rawRect)) {
+    return defaultFloatingPaneRect(workspaceRect, cascadeIndex);
+  }
+  const x = finiteNumber(rawRect.x);
+  const y = finiteNumber(rawRect.y);
+  const width = finiteNumber(rawRect.width);
+  const height = finiteNumber(rawRect.height);
+  if (x === null || y === null || width === null || height === null) {
+    return defaultFloatingPaneRect(workspaceRect, cascadeIndex);
+  }
+  return clampFloatingRect(
+    {
+      x,
+      y,
+      width: Math.max(FLOATING_MIN_WIDTH, width),
+      height: Math.max(FLOATING_MIN_HEIGHT, height),
+    },
+    workspaceRect,
+  );
+}
+
+function hasRecognizableWorkspaceField(record: Record<string, unknown>): boolean {
+  return (
+    'tabs' in record ||
+    'panes' in record ||
+    'groups' in record ||
+    'tabBarMode' in record ||
+    'sidebarWidth' in record ||
+    'paneHeaderAutoHide' in record ||
+    'floatingPanes' in record
+  );
+}
+
+/**
+ * Serializes a `WorkspaceState` into a versioned (`schemaVersion: 1`),
+ * JSON-safe snapshot preserving layout trees, split ratios, floating panes,
+ * active IDs, chrome settings, and dynamic tab groups.
+ */
+export function serializeWorkspace(state: WorkspaceState): SerializedWorkspace {
+  const tabBarMode: TabBarMode =
+    state.tabBarMode === 'hidden' || state.tabBarMode === 'top' || state.tabBarMode === 'side'
+      ? state.tabBarMode
+      : 'top';
+  const lastVisibleTabBarMode: VisibleTabBarMode =
+    tabBarMode !== 'hidden'
+      ? tabBarMode
+      : state.lastVisibleTabBarMode === 'side'
+        ? 'side'
+        : 'top';
+
+  const groups: SerializedTabGroup[] =
+    state.groups && state.groups.length > 0
+      ? state.groups.map((group) => ({
+          id: group.id,
+          name: group.name,
+          collapsed: group.collapsed === true,
+        }))
+      : createDefaultTabGroups();
+
+  const tabs: SerializedTab[] = state.tabs.map((tab) => ({
+    id: tab.id,
+    title: tab.title,
+    group: tab.group,
+    ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
+    root: cloneSplitTree(tab.root),
+    activePaneId: tab.activePaneId,
+  }));
+
+  const livePaneIds = new Set<string>();
+  for (const tab of state.tabs) {
+    for (const paneId of collectLeafIds(tab.root)) {
+      livePaneIds.add(paneId);
+    }
+  }
+  for (const fp of state.floatingPanes) {
+    livePaneIds.add(fp.paneId);
+  }
+
+  const panes: Record<string, SerializedPane> = {};
+  for (const paneId of livePaneIds) {
+    const pane = state.panes[paneId];
+    if (!pane) continue;
+    panes[paneId] = {
+      id: pane.id,
+      url: pane.url,
+      title: pane.title,
+      ...(pane.faviconUrl !== undefined ? { faviconUrl: pane.faviconUrl } : {}),
+      isMuted: pane.isMuted === true,
+    };
+  }
+
+  const floatingPanes: SerializedFloatingPane[] = state.floatingPanes
+    .filter((fp) => Boolean(panes[fp.paneId]))
+    .map((fp) => ({
+      paneId: fp.paneId,
+      tabId: fp.tabId,
+      rect: {
+        x: Math.round(fp.rect.x),
+        y: Math.round(fp.rect.y),
+        width: Math.round(fp.rect.width),
+        height: Math.round(fp.rect.height),
+      },
+      zIndex: fp.zIndex,
+      alwaysOnTop: fp.alwaysOnTop === true,
+    }));
+
+  return {
+    schemaVersion: WORKSPACE_SCHEMA_VERSION,
+    tabBarMode,
+    lastVisibleTabBarMode,
+    sidebarWidth: clampSidebarWidth(state.sidebarWidth),
+    paneHeaderAutoHide: state.paneHeaderAutoHide !== false,
+    groups,
+    tabs,
+    activeTabId: state.activeTabId,
+    panes,
+    floatingPanes,
+    activePaneId: state.activePaneId,
+    nextTabSeq: positiveInt(state.nextTabSeq, 1),
+    nextPaneSeq: positiveInt(state.nextPaneSeq, 1),
+    nextGroupSeq: positiveInt(state.nextGroupSeq, 1),
+  };
+}
+
+/**
+ * Deserializes a workspace payload (either a JSON string or a parsed object)
+ * into a validated, invariant-preserving `WorkspaceState`.
+ *
+ * Never throws: corrupt, partial, unversioned, or unsupported-version payloads
+ * are defensively sanitized or fall back cleanly to `createInitialWorkspace()`.
+ */
+export function deserializeWorkspace(raw: unknown): WorkspaceState {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return createInitialWorkspace();
+    }
+  }
+
+  if (!isRecord(parsed)) {
+    return createInitialWorkspace();
+  }
+
+  const rawVersion = parsed.schemaVersion;
+  if (rawVersion === undefined) {
+    // Allow legacy/unversioned partial objects only when they carry recognizable fields.
+    if (!hasRecognizableWorkspaceField(parsed)) {
+      return createInitialWorkspace();
+    }
+  } else if (rawVersion !== WORKSPACE_SCHEMA_VERSION) {
+    // Unsupported future or invalid schema version -> clean fallback.
+    return createInitialWorkspace();
+  }
+
+  // 1. Chrome & layout preferences
+  const tabBarMode: TabBarMode =
+    parsed.tabBarMode === 'hidden' || parsed.tabBarMode === 'top' || parsed.tabBarMode === 'side'
+      ? parsed.tabBarMode
+      : 'top';
+  const lastVisibleTabBarMode: VisibleTabBarMode =
+    tabBarMode !== 'hidden'
+      ? tabBarMode
+      : parsed.lastVisibleTabBarMode === 'side'
+        ? 'side'
+        : 'top';
+  const rawSidebarWidth = finiteNumber(parsed.sidebarWidth);
+  const sidebarWidth =
+    rawSidebarWidth !== null ? clampSidebarWidth(rawSidebarWidth) : DEFAULT_SIDEBAR_WIDTH;
+  const paneHeaderAutoHide =
+    typeof parsed.paneHeaderAutoHide === 'boolean' ? parsed.paneHeaderAutoHide : true;
+
+  const workspaceRect = computeWindowLayout(
+    DEFAULT_WINDOW_SIZE,
+    tabBarMode,
+    sidebarWidth,
+  ).workspaceRect;
+
+  // 2. Dynamic tab groups
+  const groups: TabGroupState[] = [];
+  const seenGroupIds = new Set<TabGroup>();
+  const groupIdByLower = new Map<string, TabGroup>();
+  if (Array.isArray(parsed.groups)) {
+    for (const rawGroup of parsed.groups) {
+      if (!isRecord(rawGroup)) continue;
+      const id = nonEmptyString(rawGroup.id) ?? nonEmptyString(rawGroup.name);
+      if (!id || seenGroupIds.has(id) || groupIdByLower.has(id.toLowerCase())) continue;
+      const name = nonEmptyString(rawGroup.name) ?? id;
+      seenGroupIds.add(id);
+      groupIdByLower.set(id.toLowerCase(), id);
+      groupIdByLower.set(name.toLowerCase(), id);
+      groups.push({
+        id,
+        name,
+        collapsed: rawGroup.collapsed === true,
+      });
+    }
+  }
+  if (groups.length === 0) {
+    for (const fallbackGroup of createDefaultTabGroups()) {
+      groups.push(fallbackGroup);
+      seenGroupIds.add(fallbackGroup.id);
+      groupIdByLower.set(fallbackGroup.id.toLowerCase(), fallbackGroup.id);
+    }
+  }
+
+  // 3. Panes map (all candidate panes; pruned to live panes at the end)
+  const candidatePanes: Record<string, PaneState> = {};
+  if (isRecord(parsed.panes)) {
+    for (const [key, rawPane] of Object.entries(parsed.panes)) {
+      if (!isRecord(rawPane)) continue;
+      const id = nonEmptyString(rawPane.id) ?? nonEmptyString(key);
+      if (!id || candidatePanes[id]) continue;
+      const url = nonEmptyString(rawPane.url) ?? 'about:blank';
+      const title =
+        typeof rawPane.title === 'string' && rawPane.title.length > 0 ? rawPane.title : 'New Tab';
+      const faviconUrl = nonEmptyString(rawPane.faviconUrl) ?? undefined;
+      candidatePanes[id] = {
+        id,
+        url,
+        title,
+        ...(faviconUrl !== undefined ? { faviconUrl } : {}),
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        isAudible: false,
+        isMuted: rawPane.isMuted === true,
+      };
+    }
+  }
+
+  // 4. Tabs and their split trees
+  const usedPaneIds = new Set<string>();
+  const rawValidatedTabs: TabState[] = [];
+  const seenTabIds = new Set<string>();
+  if (Array.isArray(parsed.tabs)) {
+    for (const rawTab of parsed.tabs) {
+      if (!isRecord(rawTab)) continue;
+      const id = nonEmptyString(rawTab.id);
+      if (!id || seenTabIds.has(id)) continue;
+      const title =
+        typeof rawTab.title === 'string' && rawTab.title.trim().length > 0
+          ? rawTab.title
+          : 'New Tab';
+      const rawGroup = nonEmptyString(rawTab.group);
+      let group: TabGroup;
+      if (rawGroup) {
+        const matched = groupIdByLower.get(rawGroup.toLowerCase());
+        if (matched) {
+          group = matched;
+        } else {
+          group = rawGroup;
+          seenGroupIds.add(group);
+          groupIdByLower.set(group.toLowerCase(), group);
+          groups.push({ id: group, name: group, collapsed: false });
+        }
+      } else {
+        group = groups[0]!.id;
+      }
+      const faviconUrl = nonEmptyString(rawTab.faviconUrl) ?? undefined;
+      const root = sanitizeSplitTree(rawTab.root, candidatePanes, usedPaneIds);
+      const activePaneId = nonEmptyString(rawTab.activePaneId) ?? '';
+      seenTabIds.add(id);
+      rawValidatedTabs.push({
+        id,
+        title,
+        group,
+        ...(faviconUrl !== undefined ? { faviconUrl } : {}),
+        root,
+        activePaneId,
+      });
+    }
+  }
+
+  // 5. Floating panes
+  const rawFloating: FloatingPaneState[] = [];
+  if (Array.isArray(parsed.floatingPanes)) {
+    for (let i = 0; i < parsed.floatingPanes.length; i += 1) {
+      const entry = parsed.floatingPanes[i];
+      if (!isRecord(entry)) continue;
+      const paneId = nonEmptyString(entry.paneId);
+      if (!paneId || !candidatePanes[paneId] || usedPaneIds.has(paneId)) continue;
+      usedPaneIds.add(paneId);
+      const tabId = nonEmptyString(entry.tabId) ?? '';
+      const rect = sanitizeRect(entry.rect, workspaceRect, rawFloating.length);
+      const rawZ = finiteNumber(entry.zIndex);
+      rawFloating.push({
+        paneId,
+        tabId,
+        rect,
+        zIndex: rawZ !== null && rawZ > 0 ? rawZ : rawFloating.length + 1,
+        alwaysOnTop: entry.alwaysOnTop === true,
+      });
+    }
+  }
+
+  // Filter out empty tabs (tabs that have neither tiled leaves nor owned floating panes)
+  const tabsWithContent = rawValidatedTabs.filter(
+    (tab) =>
+      tab.root !== null || rawFloating.some((entry) => entry.tabId === tab.id),
+  );
+
+  // Build final tabs, panes, floatingPanes — synthesize a clean blank tab if none survived
+  let finalTabs: TabState[];
+  const livePanes: Record<string, PaneState> = {};
+
+  if (tabsWithContent.length === 0) {
+    const tabId = 'tab-1';
+    const paneId = 'pane-1';
+    livePanes[paneId] = {
+      id: paneId,
+      url: 'about:blank',
+      title: 'New Tab',
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      isAudible: false,
+      isMuted: false,
+    };
+    finalTabs = [
+      {
+        id: tabId,
+        title: 'New Tab',
+        group: groups[0]!.id,
+        root: { type: 'leaf', paneId },
+        activePaneId: paneId,
+      },
+    ];
+  } else {
+    finalTabs = tabsWithContent;
+    for (const tab of finalTabs) {
+      for (const paneId of collectLeafIds(tab.root)) {
+        const pane = candidatePanes[paneId];
+        if (pane) livePanes[paneId] = pane;
+      }
+    }
+  }
+
+  const validTabIds = new Set(finalTabs.map((tab) => tab.id));
+  const rawActiveTabId = nonEmptyString(parsed.activeTabId);
+  const activeTabId =
+    rawActiveTabId && validTabIds.has(rawActiveTabId) ? rawActiveTabId : finalTabs[0]!.id;
+
+  // Rehome floating panes whose owning tab was missing/pruned and keep their PaneState
+  const floatingPanes = normalizeFloatingZOrder(
+    rawFloating.map((entry) => {
+      const pane = candidatePanes[entry.paneId];
+      if (pane) livePanes[entry.paneId] = pane;
+      return validTabIds.has(entry.tabId) ? entry : { ...entry, tabId: activeTabId };
+    }),
+  );
+
+  // Repair per-tab activePaneId invariants
+  finalTabs = finalTabs.map((tab) => {
+    const validForTab =
+      Boolean(tab.activePaneId) &&
+      Boolean(livePanes[tab.activePaneId]) &&
+      (containsPane(tab.root, tab.activePaneId) ||
+        floatingPanes.some(
+          (entry) =>
+            entry.paneId === tab.activePaneId &&
+            (entry.tabId === tab.id || entry.alwaysOnTop),
+        ));
+    if (validForTab) return tab;
+    const fallbackPaneId =
+      collectLeafIds(tab.root)[0] ??
+      floatingPanes
+        .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
+        .at(-1)?.paneId ??
+      '';
+    return { ...tab, activePaneId: fallbackPaneId };
+  });
+
+  const activeTab = finalTabs.find((tab) => tab.id === activeTabId) ?? finalTabs[0]!;
+  const rawActivePaneId = nonEmptyString(parsed.activePaneId);
+  const activePaneValid =
+    rawActivePaneId !== null &&
+    Boolean(livePanes[rawActivePaneId]) &&
+    (containsPane(activeTab.root, rawActivePaneId) ||
+      floatingPanes.some(
+        (entry) =>
+          entry.paneId === rawActivePaneId &&
+          (entry.tabId === activeTab.id || entry.alwaysOnTop),
+      ));
+  const activePaneId = activePaneValid
+    ? rawActivePaneId!
+    : activeTab.activePaneId ||
+      collectLeafIds(activeTab.root)[0] ||
+      floatingPanes.at(-1)?.paneId ||
+      '';
+
+  const nextTabSeq = Math.max(
+    positiveInt(parsed.nextTabSeq, 1),
+    maxNumericSuffix(finalTabs.map((tab) => tab.id), 'tab-') + 1,
+  );
+  const nextPaneSeq = Math.max(
+    positiveInt(parsed.nextPaneSeq, 1),
+    maxNumericSuffix(Object.keys(livePanes), 'pane-') + 1,
+  );
+  const nextGroupSeq = Math.max(
+    positiveInt(parsed.nextGroupSeq, 1),
+    maxNumericSuffix(groups.map((group) => group.id), 'group-') + 1,
+  );
+
+  return {
+    tabBarMode,
+    lastVisibleTabBarMode,
+    sidebarWidth,
+    paneHeaderAutoHide,
+    groups,
+    tabs: finalTabs,
+    activeTabId: activeTab.id,
+    panes: livePanes,
+    floatingPanes,
+    activePaneId,
+    nextTabSeq,
+    nextPaneSeq,
+    nextGroupSeq,
+    closedHistory: [],
+  };
+}

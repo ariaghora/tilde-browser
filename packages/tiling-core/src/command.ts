@@ -437,7 +437,7 @@ export function rankCommandItems(
   const activeIsFloating = state.floatingPanes.some(
     (entry) => entry.paneId === state.activePaneId,
   );
-  const paneHeaderAutoHide = options.paneHeaderAutoHide === true;
+  const paneHeaderAutoHide = options.paneHeaderAutoHide ?? state.paneHeaderAutoHide !== false;
   const maxOpenItems = options.maxOpenItems ?? (normalizedQuery ? 6 : 5);
   const maxHistoryItems = options.maxHistoryItems ?? (normalizedQuery ? 4 : 2);
 

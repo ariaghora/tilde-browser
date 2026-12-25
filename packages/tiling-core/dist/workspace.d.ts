@@ -1,7 +1,15 @@
 /**
  * Pure/immutable workspace state model and snapshot builders.
  */
-import type { ActiveDrop, DockDirection, DragOverlaySnapshot, PaneMetaPatch, Point, Rect, Size, SplitDirection, TabBarMode, TabGroup, WorkspaceSnapshot, WorkspaceState } from './types.js';
+import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, Point, Rect, Size, SplitDirection, TabBarMode, TabGroup, TabGroupState, WorkspaceSnapshot, WorkspaceState } from './types.js';
+export declare const DEFAULT_TAB_GROUPS: readonly TabGroup[];
+/** Maximum number of closed tab/pane entries retained for `reopenLastClosed`. */
+export declare const MAX_CLOSED_HISTORY = 25;
+export declare function createDefaultTabGroups(): TabGroupState[];
+export interface CreateGroupOptions {
+    id?: TabGroup;
+    collapsed?: boolean;
+}
 export interface CreateTabOptions {
     url?: string;
     title?: string;
@@ -16,8 +24,37 @@ export interface DragInput {
     /** True while Option (⌥) is held to detach a dragged pane into a floating island. */
     altPressed?: boolean;
 }
+/**
+ * Normalizes floating pane z-indices into strictly increasing positive integers
+ * while preserving the two-layer stacking invariant: all regular floating panes
+ * sit strictly below all `alwaysOnTop` floating panes.
+ *
+ * If `raisePaneId` is provided, that pane is moved to the top of its layer.
+ */
+export declare function normalizeFloatingZOrder(floatingPanes: readonly FloatingPaneState[], raisePaneId?: string): FloatingPaneState[];
 /** Initial Slice 1 workspace: an active 3-pane tiled tab plus tabs in all 3 groups. */
 export declare function createInitialWorkspace(): WorkspaceState;
+/** Creates a new ordered tab group. No-ops on empty or duplicate names/IDs. */
+export declare function createGroup(state: WorkspaceState, name: string, options?: CreateGroupOptions): WorkspaceState;
+/**
+ * Renames an existing tab group. When the group's ID matches its name (the
+ * default for built-in and name-created groups), updates both `id` and `name`
+ * along with all tab and closed-history references so `tab.group` stays in sync.
+ */
+export declare function renameGroup(state: WorkspaceState, groupId: TabGroup, newName: string): WorkspaceState;
+/**
+ * Deletes a tab group and reassigns its tabs to `fallbackGroupId` (or the first
+ * remaining group). Preserves at least one group at all times.
+ */
+export declare function deleteGroup(state: WorkspaceState, groupId: TabGroup, fallbackGroupId?: TabGroup): WorkspaceState;
+/** Reorders tab groups according to `orderedIds`; omitted groups stay appended in order. */
+export declare function reorderGroups(state: WorkspaceState, orderedIds: readonly TabGroup[]): WorkspaceState;
+/** Assigns an existing tab to an existing group. */
+export declare function setTabGroup(state: WorkspaceState, tabId: string, groupId: TabGroup): WorkspaceState;
+/** Toggles (or explicitly sets) the collapsed state of a sidebar tab group. */
+export declare function toggleGroupCollapsed(state: WorkspaceState, groupId: TabGroup, collapsed?: boolean): WorkspaceState;
+export declare function setPaneHeaderAutoHide(state: WorkspaceState, enabled: boolean): WorkspaceState;
+export declare function togglePaneHeaderAutoHide(state: WorkspaceState): WorkspaceState;
 export declare function createTab(state: WorkspaceState, options?: CreateTabOptions): WorkspaceState;
 export declare function selectTab(state: WorkspaceState, tabId: string): WorkspaceState;
 export declare function closeTab(state: WorkspaceState, tabId: string): WorkspaceState;
@@ -32,6 +69,12 @@ export declare function toggleTabBarOrientation(state: WorkspaceState): Workspac
 export declare function resizeSidebar(state: WorkspaceState, width: number): WorkspaceState;
 export declare function splitPane(state: WorkspaceState, paneId: string, direction: SplitDirection, initialUrl?: string): WorkspaceState;
 export declare function closePane(state: WorkspaceState, paneId: string): WorkspaceState;
+/**
+ * `⇧⌘T`: Restores the most recently closed pane (back into its originating tab
+ * & split sibling position, or as a floating pane) or the most recently closed
+ * tab (preserving its split tree, ratios, floating panes, and URLs).
+ */
+export declare function reopenLastClosed(state: WorkspaceState, windowSize?: Size): WorkspaceState;
 /**
  * Focuses a floating pane and raises it to the top of its stacking layer
  * (regular floating panes stay below `alwaysOnTop` floating panes).
@@ -95,12 +138,21 @@ export declare const WorkspaceEngine: {
     readonly createTab: typeof createTab;
     readonly selectTab: typeof selectTab;
     readonly closeTab: typeof closeTab;
+    readonly createGroup: typeof createGroup;
+    readonly renameGroup: typeof renameGroup;
+    readonly deleteGroup: typeof deleteGroup;
+    readonly reorderGroups: typeof reorderGroups;
+    readonly setTabGroup: typeof setTabGroup;
+    readonly toggleGroupCollapsed: typeof toggleGroupCollapsed;
+    readonly setPaneHeaderAutoHide: typeof setPaneHeaderAutoHide;
+    readonly togglePaneHeaderAutoHide: typeof togglePaneHeaderAutoHide;
     readonly setTabBarMode: typeof setTabBarMode;
     readonly toggleTabBar: typeof toggleTabBar;
     readonly toggleTabBarOrientation: typeof toggleTabBarOrientation;
     readonly resizeSidebar: typeof resizeSidebar;
     readonly splitPane: typeof splitPane;
     readonly closePane: typeof closePane;
+    readonly reopenLastClosed: typeof reopenLastClosed;
     readonly focusPane: typeof focusPane;
     readonly focusFloatingPane: typeof focusFloatingPane;
     readonly focusPaneInDirection: typeof focusPaneInDirection;

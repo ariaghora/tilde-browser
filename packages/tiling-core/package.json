@@ -48,6 +48,12 @@
       "require": "./dist/command.js",
       "import": "./dist/command.js",
       "default": "./dist/command.js"
+    },
+    "./persistence": {
+      "types": "./dist/persistence.d.ts",
+      "require": "./dist/persistence.js",
+      "import": "./dist/persistence.js",
+      "default": "./dist/persistence.js"
     }
   },
   "files": ["src", "test", "dist"],

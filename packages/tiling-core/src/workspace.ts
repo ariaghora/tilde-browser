@@ -3,6 +3,11 @@
  */
 import type {
   ActiveDrop,
+  ClosedFloatingPaneRecord,
+  ClosedHistoryEntry,
+  ClosedPaneEntry,
+  ClosedPaneSnapshot,
+  ClosedTabEntry,
   DockDirection,
   DragOverlaySnapshot,
   FloatingPaneSnapshot,
@@ -18,6 +23,8 @@ import type {
   SplitTreeNode,
   TabBarMode,
   TabGroup,
+  TabGroupState,
+  TabGroupSummary,
   TabState,
   TabSummary,
   VisibleTabBarMode,
@@ -43,6 +50,20 @@ import {
   updateSplitRatioAtPath,
 } from './layout.ts';
 import { applyDrop, resolveDocking } from './docking.ts';
+
+export const DEFAULT_TAB_GROUPS: readonly TabGroup[] = ['WORK', 'READING', 'MEDIA'];
+
+/** Maximum number of closed tab/pane entries retained for `reopenLastClosed`. */
+export const MAX_CLOSED_HISTORY = 25;
+
+export function createDefaultTabGroups(): TabGroupState[] {
+  return DEFAULT_TAB_GROUPS.map((name) => ({ id: name, name, collapsed: false }));
+}
+
+export interface CreateGroupOptions {
+  id?: TabGroup;
+  collapsed?: boolean;
+}
 
 export interface CreateTabOptions {
   url?: string;
@@ -90,7 +111,7 @@ function rectsEqual(a: Rect, b: Rect): boolean {
  *
  * If `raisePaneId` is provided, that pane is moved to the top of its layer.
  */
-function normalizeFloatingZOrder(
+export function normalizeFloatingZOrder(
   floatingPanes: readonly FloatingPaneState[],
   raisePaneId?: string,
 ): FloatingPaneState[] {
@@ -143,6 +164,153 @@ function makePane(
 
 function makeSplitLeaf(paneId: string): SplitTreeNode {
   return { type: 'leaf', paneId };
+}
+
+function groupsOf(state: WorkspaceState): readonly TabGroupState[] {
+  if (state.groups && state.groups.length > 0) return state.groups;
+  const defaults = createDefaultTabGroups();
+  const seen = new Set(defaults.map((group) => group.id.toLowerCase()));
+  for (const tab of state.tabs) {
+    const raw = tab.group.trim();
+    if (raw && !seen.has(raw.toLowerCase())) {
+      seen.add(raw.toLowerCase());
+      defaults.push({ id: raw, name: raw, collapsed: false });
+    }
+  }
+  return defaults;
+}
+
+function closedHistoryOf(state: WorkspaceState): readonly ClosedHistoryEntry[] {
+  return state.closedHistory ?? [];
+}
+
+function allocatePaneId(
+  panes: Readonly<Record<string, PaneState>>,
+  startSeq: number,
+): { id: string; nextSeq: number } {
+  let seq = Math.max(1, Math.floor(startSeq));
+  while (panes[`pane-${seq}`]) {
+    seq += 1;
+  }
+  return { id: `pane-${seq}`, nextSeq: seq + 1 };
+}
+
+function allocateTabId(
+  tabs: readonly TabState[],
+  startSeq: number,
+): { id: string; nextSeq: number } {
+  const used = new Set(tabs.map((tab) => tab.id));
+  let seq = Math.max(1, Math.floor(startSeq));
+  while (used.has(`tab-${seq}`)) {
+    seq += 1;
+  }
+  return { id: `tab-${seq}`, nextSeq: seq + 1 };
+}
+
+function allocateGroupId(
+  groups: readonly TabGroupState[],
+  startSeq: number,
+): { id: TabGroup; nextSeq: number } {
+  const used = new Set(groups.map((group) => group.id));
+  let seq = Math.max(1, Math.floor(startSeq));
+  while (used.has(`group-${seq}`)) {
+    seq += 1;
+  }
+  return { id: `group-${seq}`, nextSeq: seq + 1 };
+}
+
+function pushClosedHistory(
+  history: readonly ClosedHistoryEntry[],
+  entry: ClosedHistoryEntry,
+): ClosedHistoryEntry[] {
+  return [entry, ...history].slice(0, MAX_CLOSED_HISTORY);
+}
+
+function snapshotPaneForHistory(pane: PaneState): ClosedPaneSnapshot {
+  return {
+    url: pane.url,
+    title: pane.title,
+    ...(pane.faviconUrl !== undefined ? { faviconUrl: pane.faviconUrl } : {}),
+    isMuted: pane.isMuted,
+  };
+}
+
+interface ParentSplitContext {
+  siblingPaneId?: string;
+  splitDirection: SplitDirection;
+  splitSide: 'first' | 'second';
+  splitRatio: number;
+}
+
+function findParentSplitContext(
+  node: SplitTreeNode | null,
+  paneId: string,
+): ParentSplitContext | null {
+  if (!node || node.type === 'leaf') return null;
+  if (node.first.type === 'leaf' && node.first.paneId === paneId) {
+    const siblingLeaves = collectLeafIds(node.second);
+    return {
+      ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
+      splitDirection: node.direction,
+      splitSide: 'first',
+      splitRatio: node.ratio,
+    };
+  }
+  if (node.second.type === 'leaf' && node.second.paneId === paneId) {
+    const siblingLeaves = collectLeafIds(node.first);
+    return {
+      ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
+      splitDirection: node.direction,
+      splitSide: 'second',
+      splitRatio: node.ratio,
+    };
+  }
+  return (
+    findParentSplitContext(node.first, paneId) ??
+    findParentSplitContext(node.second, paneId)
+  );
+}
+
+function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
+  if (!node) return null;
+  if (node.type === 'leaf') return { type: 'leaf', paneId: node.paneId };
+  return {
+    type: 'split',
+    direction: node.direction,
+    ratio: node.ratio,
+    first: cloneSplitTree(node.first)!,
+    second: cloneSplitTree(node.second)!,
+  };
+}
+
+function remapSplitTree(
+  node: SplitTreeNode | null,
+  idMap: ReadonlyMap<string, string>,
+): SplitTreeNode | null {
+  if (!node) return null;
+  if (node.type === 'leaf') {
+    const mapped = idMap.get(node.paneId);
+    return mapped ? { type: 'leaf', paneId: mapped } : null;
+  }
+  const first = remapSplitTree(node.first, idMap);
+  const second = remapSplitTree(node.second, idMap);
+  if (first && second) {
+    return {
+      type: 'split',
+      direction: node.direction,
+      ratio: node.ratio,
+      first,
+      second,
+    };
+  }
+  return first ?? second;
+}
+
+function resolveExistingGroup(state: WorkspaceState, preferred: TabGroup): TabGroup {
+  const groups = groupsOf(state);
+  const found = findGroupIn(groups, preferred);
+  if (found) return found.id;
+  return groups[0]?.id ?? 'WORK';
 }
 
 /** Initial Slice 1 workspace: an active 3-pane tiled tab plus tabs in all 3 groups. */
@@ -240,6 +408,8 @@ export function createInitialWorkspace(): WorkspaceState {
     tabBarMode: 'top',
     lastVisibleTabBarMode: 'top',
     sidebarWidth: 216,
+    paneHeaderAutoHide: true,
+    groups: createDefaultTabGroups(),
     tabs,
     activeTabId: 'tab-work-split-tree',
     panes: {
@@ -255,17 +425,241 @@ export function createInitialWorkspace(): WorkspaceState {
     activePaneId: 'pane-docs',
     nextTabSeq: 1,
     nextPaneSeq: 1,
+    nextGroupSeq: 1,
+    closedHistory: [],
   };
 }
 
+function findGroupIn(
+  groups: readonly TabGroupState[],
+  groupIdOrName: TabGroup,
+): TabGroupState | null {
+  const direct = groups.find((group) => group.id === groupIdOrName);
+  if (direct) return direct;
+  const normalized = groupIdOrName.trim().toLowerCase();
+  if (!normalized) return null;
+  return (
+    groups.find(
+      (group) =>
+        group.id.toLowerCase() === normalized || group.name.toLowerCase() === normalized,
+    ) ?? null
+  );
+}
+
+/** Creates a new ordered tab group. No-ops on empty or duplicate names/IDs. */
+export function createGroup(
+  state: WorkspaceState,
+  name: string,
+  options: CreateGroupOptions = {},
+): WorkspaceState {
+  const trimmedName = name.trim();
+  if (!trimmedName) return state;
+  const currentGroups = groupsOf(state);
+  const lowerName = trimmedName.toLowerCase();
+  if (
+    currentGroups.some(
+      (group) =>
+        group.name.toLowerCase() === lowerName || group.id.toLowerCase() === lowerName,
+    )
+  ) {
+    return state;
+  }
+
+  let id: TabGroup;
+  let nextGroupSeq = state.nextGroupSeq ?? 1;
+  const customId = options.id?.trim();
+  if (customId) {
+    if (currentGroups.some((group) => group.id === customId)) return state;
+    id = customId;
+    const seqMatch = /^group-(\d+)$/.exec(customId);
+    if (seqMatch) {
+      nextGroupSeq = Math.max(nextGroupSeq, Number(seqMatch[1]) + 1);
+    }
+  } else {
+    id = trimmedName;
+    if (currentGroups.some((group) => group.id === id)) {
+      const allocated = allocateGroupId(currentGroups, nextGroupSeq);
+      id = allocated.id;
+      nextGroupSeq = allocated.nextSeq;
+    }
+  }
+
+  const nextGroup: TabGroupState = {
+    id,
+    name: trimmedName,
+    collapsed: options.collapsed === true,
+  };
+  return {
+    ...state,
+    groups: [...currentGroups, nextGroup],
+    nextGroupSeq,
+  };
+}
+
+/**
+ * Renames an existing tab group. When the group's ID matches its name (the
+ * default for built-in and name-created groups), updates both `id` and `name`
+ * along with all tab and closed-history references so `tab.group` stays in sync.
+ */
+export function renameGroup(
+  state: WorkspaceState,
+  groupId: TabGroup,
+  newName: string,
+): WorkspaceState {
+  const currentGroups = groupsOf(state);
+  const target = findGroupIn(currentGroups, groupId);
+  if (!target) return state;
+  const trimmed = newName.trim();
+  if (!trimmed || trimmed === target.name) return state;
+  const lower = trimmed.toLowerCase();
+  if (
+    currentGroups.some(
+      (group) =>
+        group.id !== target.id &&
+        (group.name.toLowerCase() === lower || group.id.toLowerCase() === lower),
+    )
+  ) {
+    return state;
+  }
+  const renameId = target.id === target.name;
+  const nextId = renameId ? trimmed : target.id;
+  const groups = currentGroups.map((group) =>
+    group.id === target.id ? { ...group, id: nextId, name: trimmed } : group,
+  );
+  if (!renameId || nextId === target.id) {
+    return { ...state, groups };
+  }
+  const tabs = state.tabs.map((tab) =>
+    tab.group === target.id ? { ...tab, group: nextId } : tab,
+  );
+  const closedHistory = closedHistoryOf(state).map((entry) => {
+    if (entry.kind === 'tab' && entry.group === target.id) {
+      return { ...entry, group: nextId };
+    }
+    if (entry.kind === 'pane' && entry.tabGroup === target.id) {
+      return { ...entry, tabGroup: nextId };
+    }
+    return entry;
+  });
+  return { ...state, groups, tabs, closedHistory };
+}
+
+/**
+ * Deletes a tab group and reassigns its tabs to `fallbackGroupId` (or the first
+ * remaining group). Preserves at least one group at all times.
+ */
+export function deleteGroup(
+  state: WorkspaceState,
+  groupId: TabGroup,
+  fallbackGroupId?: TabGroup,
+): WorkspaceState {
+  const currentGroups = groupsOf(state);
+  if (currentGroups.length <= 1) return state;
+  const target = findGroupIn(currentGroups, groupId);
+  if (!target) return state;
+  const remainingGroups = currentGroups.filter((group) => group.id !== target.id);
+  const resolvedFallback = fallbackGroupId
+    ? findGroupIn(remainingGroups, fallbackGroupId)
+    : null;
+  const fallback = resolvedFallback ? resolvedFallback.id : remainingGroups[0]!.id;
+  const tabs = state.tabs.map((tab) =>
+    tab.group === target.id ? { ...tab, group: fallback } : tab,
+  );
+  return { ...state, groups: remainingGroups, tabs };
+}
+
+/** Reorders tab groups according to `orderedIds`; omitted groups stay appended in order. */
+export function reorderGroups(
+  state: WorkspaceState,
+  orderedIds: readonly TabGroup[],
+): WorkspaceState {
+  const currentGroups = groupsOf(state);
+  const seen = new Set<TabGroup>();
+  const nextGroups: TabGroupState[] = [];
+  for (const id of orderedIds) {
+    const found = findGroupIn(currentGroups, id);
+    if (!found || seen.has(found.id)) continue;
+    seen.add(found.id);
+    nextGroups.push(found);
+  }
+  for (const group of currentGroups) {
+    if (!seen.has(group.id)) nextGroups.push(group);
+  }
+  if (
+    state.groups &&
+    nextGroups.length === currentGroups.length &&
+    nextGroups.every((group, index) => group === currentGroups[index])
+  ) {
+    return state;
+  }
+  return { ...state, groups: nextGroups };
+}
+
+/** Assigns an existing tab to an existing group. */
+export function setTabGroup(
+  state: WorkspaceState,
+  tabId: string,
+  groupId: TabGroup,
+): WorkspaceState {
+  const tab = findTab(state, tabId);
+  if (!tab) return state;
+  const currentGroups = groupsOf(state);
+  const targetGroup = findGroupIn(currentGroups, groupId);
+  if (!targetGroup) return state;
+  if (tab.group === targetGroup.id) return state;
+  const tabs = state.tabs.map((current) =>
+    current.id === tabId ? { ...current, group: targetGroup.id } : current,
+  );
+  return { ...state, tabs };
+}
+
+/** Toggles (or explicitly sets) the collapsed state of a sidebar tab group. */
+export function toggleGroupCollapsed(
+  state: WorkspaceState,
+  groupId: TabGroup,
+  collapsed?: boolean,
+): WorkspaceState {
+  const currentGroups = groupsOf(state);
+  const target = findGroupIn(currentGroups, groupId);
+  if (!target) return state;
+  const nextCollapsed = collapsed !== undefined ? collapsed : !target.collapsed;
+  if (state.groups && target.collapsed === nextCollapsed) return state;
+  const groups = currentGroups.map((group) =>
+    group.id === target.id ? { ...group, collapsed: nextCollapsed } : group,
+  );
+  return { ...state, groups };
+}
+
+export function setPaneHeaderAutoHide(state: WorkspaceState, enabled: boolean): WorkspaceState {
+  const current = state.paneHeaderAutoHide !== false;
+  if (state.paneHeaderAutoHide !== undefined && current === enabled) return state;
+  return { ...state, paneHeaderAutoHide: enabled };
+}
+
+export function togglePaneHeaderAutoHide(state: WorkspaceState): WorkspaceState {
+  return { ...state, paneHeaderAutoHide: !(state.paneHeaderAutoHide !== false) };
+}
+
 export function createTab(state: WorkspaceState, options: CreateTabOptions = {}): WorkspaceState {
-  const tabSeq = state.nextTabSeq;
-  const paneSeq = state.nextPaneSeq;
-  const tabId = `tab-${tabSeq}`;
-  const paneId = `pane-${paneSeq}`;
+  const { id: tabId, nextSeq: nextTabSeq } = allocateTabId(state.tabs, state.nextTabSeq);
+  const { id: paneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
   const url = options.url ?? 'about:blank';
   const title = options.title ?? 'New Tab';
-  const group = options.group ?? findTab(state, state.activeTabId)?.group ?? 'WORK';
+  const currentGroups = groupsOf(state);
+  const requestedGroup = options.group?.trim();
+  let group: TabGroup;
+  let groups = currentGroups;
+  if (requestedGroup) {
+    const existingGroup = findGroupIn(currentGroups, requestedGroup);
+    if (existingGroup) {
+      group = existingGroup.id;
+    } else {
+      group = requestedGroup;
+      groups = [...currentGroups, { id: requestedGroup, name: requestedGroup, collapsed: false }];
+    }
+  } else {
+    group = findTab(state, state.activeTabId)?.group ?? currentGroups[0]?.id ?? 'WORK';
+  }
   const pane = makePane(paneId, url, title);
   const tab: TabState = {
     id: tabId,
@@ -278,10 +672,11 @@ export function createTab(state: WorkspaceState, options: CreateTabOptions = {})
   const activate = options.activate !== false || !hasActiveTab;
   return {
     ...state,
+    groups,
     tabs: [...state.tabs, tab],
     panes: { ...state.panes, [paneId]: pane },
-    nextTabSeq: tabSeq + 1,
-    nextPaneSeq: paneSeq + 1,
+    nextTabSeq,
+    nextPaneSeq,
     activeTabId: activate ? tabId : state.activeTabId,
     activePaneId: activate ? paneId : state.activePaneId,
   };
@@ -325,18 +720,44 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
   if (index === -1) return state;
   const closed = state.tabs[index];
   if (!closed) return state;
+
+  const closedPanes: Record<string, ClosedPaneSnapshot> = {};
+  const closedFloating: ClosedFloatingPaneRecord[] = [];
   const panes: Record<string, PaneState> = { ...state.panes };
   for (const paneId of collectLeafIds(closed.root)) {
+    const pane = state.panes[paneId];
+    if (pane) closedPanes[paneId] = snapshotPaneForHistory(pane);
     delete panes[paneId];
   }
   const survivingFloating: FloatingPaneState[] = [];
   for (const entry of state.floatingPanes) {
     if (entry.tabId === tabId && !entry.alwaysOnTop) {
+      const pane = state.panes[entry.paneId];
+      if (pane) closedPanes[entry.paneId] = snapshotPaneForHistory(pane);
+      closedFloating.push({
+        paneId: entry.paneId,
+        rect: { ...entry.rect },
+        zIndex: entry.zIndex,
+        alwaysOnTop: entry.alwaysOnTop,
+      });
       delete panes[entry.paneId];
     } else {
       survivingFloating.push(entry);
     }
   }
+  const historyEntry: ClosedTabEntry = {
+    kind: 'tab',
+    tabId: closed.id,
+    title: closed.title,
+    group: closed.group,
+    ...(closed.faviconUrl !== undefined ? { faviconUrl: closed.faviconUrl } : {}),
+    tabIndex: index,
+    root: cloneSplitTree(closed.root),
+    activePaneId: closed.activePaneId,
+    panes: closedPanes,
+    floatingPanes: closedFloating,
+  };
+  const closedHistory = pushClosedHistory(closedHistoryOf(state), historyEntry);
   const tabs = state.tabs.filter((tab) => tab.id !== tabId);
 
   if (tabs.length === 0) {
@@ -345,6 +766,7 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
       tabs: [],
       panes,
       floatingPanes: normalizeFloatingZOrder(survivingFloating),
+      closedHistory,
       activeTabId: '',
       activePaneId: '',
     };
@@ -385,7 +807,15 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
       rehomedFloating[rehomedFloating.length - 1]?.paneId ??
       '';
   }
-  return { ...state, tabs, panes, floatingPanes: rehomedFloating, activeTabId, activePaneId };
+  return {
+    ...state,
+    tabs,
+    panes,
+    floatingPanes: rehomedFloating,
+    closedHistory,
+    activeTabId,
+    activePaneId,
+  };
 }
 
 export function setTabBarMode(state: WorkspaceState, mode: TabBarMode): WorkspaceState {
@@ -444,7 +874,7 @@ export function splitPane(
     if (!floating) return state;
     const activeTab = findTab(state, state.activeTabId) ?? findTab(state, floating.tabId);
     if (!activeTab) return state;
-    const newPaneId = `pane-${state.nextPaneSeq}`;
+    const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
     const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
     const tiledLeaves = collectLeafIds(activeTab.root);
     const targetId = tiledLeaves[tiledLeaves.length - 1];
@@ -466,11 +896,11 @@ export function splitPane(
       ...state,
       tabs,
       panes: { ...state.panes, [newPaneId]: newPane },
-      nextPaneSeq: state.nextPaneSeq + 1,
+      nextPaneSeq,
       activePaneId: isActiveTab ? newPaneId : state.activePaneId,
     };
   }
-  const newPaneId = `pane-${state.nextPaneSeq}`;
+  const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
   const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
   const replacement: SplitTreeNode = {
     type: 'split',
@@ -488,13 +918,14 @@ export function splitPane(
     ...state,
     tabs,
     panes: { ...state.panes, [newPaneId]: newPane },
-    nextPaneSeq: state.nextPaneSeq + 1,
+    nextPaneSeq,
     activePaneId: isActiveTab ? newPaneId : state.activePaneId,
   };
 }
 
 export function closePane(state: WorkspaceState, paneId: string): WorkspaceState {
-  if (!state.panes[paneId]) return state;
+  const closingPane = state.panes[paneId];
+  if (!closingPane) return state;
   const floating = findFloatingPane(state, paneId);
   if (floating) {
     const remainingFloating = normalizeFloatingZOrder(
@@ -506,11 +937,81 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
     const ownerHasTiled = ownerTab ? countLeaves(ownerTab.root) > 0 : false;
     const ownerHasFloating = remainingFloating.some((entry) => entry.tabId === floating.tabId);
     if (ownerTab && !ownerHasTiled && !ownerHasFloating) {
-      return closeTab(
-        { ...state, panes, floatingPanes: remainingFloating },
-        ownerTab.id,
-      );
+      const ownerIndex = state.tabs.findIndex((tab) => tab.id === ownerTab.id);
+      const tabHistoryEntry: ClosedTabEntry = {
+        kind: 'tab',
+        tabId: ownerTab.id,
+        title: ownerTab.title,
+        group: ownerTab.group,
+        ...(ownerTab.faviconUrl !== undefined ? { faviconUrl: ownerTab.faviconUrl } : {}),
+        tabIndex: ownerIndex >= 0 ? ownerIndex : 0,
+        root: null,
+        activePaneId: paneId,
+        panes: { [paneId]: snapshotPaneForHistory(closingPane) },
+        floatingPanes: [
+          {
+            paneId,
+            rect: { ...floating.rect },
+            zIndex: floating.zIndex,
+            alwaysOnTop: floating.alwaysOnTop,
+          },
+        ],
+      };
+      const closedHistory = pushClosedHistory(closedHistoryOf(state), tabHistoryEntry);
+      const tabs = state.tabs.filter((tab) => tab.id !== ownerTab.id);
+      if (tabs.length === 0) {
+        const base: WorkspaceState = {
+          ...state,
+          tabs: [],
+          panes,
+          floatingPanes: remainingFloating,
+          closedHistory,
+          activeTabId: '',
+          activePaneId: '',
+        };
+        return createTab(base, {
+          url: 'about:blank',
+          title: 'New Tab',
+          group: ownerTab.group,
+          activate: true,
+        });
+      }
+      let { activeTabId, activePaneId } = state;
+      if (state.activeTabId === ownerTab.id) {
+        const next = tabs[Math.min(Math.max(0, ownerIndex), tabs.length - 1)];
+        if (next) {
+          activeTabId = next.id;
+          activePaneId = next.activePaneId;
+        }
+      }
+      if (!panes[activePaneId]) {
+        const nextTab = tabs.find((tab) => tab.id === activeTabId);
+        activePaneId =
+          (nextTab ? collectLeafIds(nextTab.root)[0] : undefined) ??
+          remainingFloating[remainingFloating.length - 1]?.paneId ??
+          '';
+      }
+      return {
+        ...state,
+        tabs,
+        panes,
+        floatingPanes: remainingFloating,
+        closedHistory,
+        activeTabId,
+        activePaneId,
+      };
     }
+    const paneHistoryEntry: ClosedPaneEntry = {
+      kind: 'pane',
+      paneId,
+      tabId: floating.tabId,
+      tabGroup: ownerTab?.group ?? groupsOf(state)[0]?.id ?? 'WORK',
+      pane: snapshotPaneForHistory(closingPane),
+      wasFloating: true,
+      floatingRect: { ...floating.rect },
+      alwaysOnTop: floating.alwaysOnTop,
+    };
+    const closedHistory = pushClosedHistory(closedHistoryOf(state), paneHistoryEntry);
     const activeTab = findTab(state, state.activeTabId);
     const nextActivePaneId =
       state.activePaneId !== paneId
@@ -534,16 +1035,32 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
           }
         : current,
     );
-    return { ...state, tabs, panes, floatingPanes: remainingFloating, activePaneId: nextActivePaneId };
+    return {
+      ...state,
+      tabs,
+      panes,
+      floatingPanes: remainingFloating,
+      closedHistory,
+      activePaneId: nextActivePaneId,
+    };
   }
   const tab = findTabByPane(state, paneId);
   if (!tab || !tab.root) return state;
+  const splitContext = findParentSplitContext(tab.root, paneId);
   const root = removeLeaf(tab.root, paneId);
   if (root === null) {
     const tabFloating = state.floatingPanes.filter((entry) => entry.tabId === tab.id);
     if (tabFloating.length === 0) {
       return closeTab(state, tab.id);
     }
+    const paneHistoryEntry: ClosedPaneEntry = {
+      kind: 'pane',
+      paneId,
+      tabId: tab.id,
+      tabGroup: tab.group,
+      pane: snapshotPaneForHistory(closingPane),
+      wasFloating: false,
+    };
     const panes: Record<string, PaneState> = { ...state.panes };
     delete panes[paneId];
     const nextActive = tabFloating[tabFloating.length - 1]?.paneId ?? '';
@@ -555,9 +1072,26 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
       ...state,
       tabs,
       panes,
+      closedHistory: pushClosedHistory(closedHistoryOf(state), paneHistoryEntry),
       activePaneId: isActiveTab ? nextActive : state.activePaneId,
     };
   }
+  const paneHistoryEntry: ClosedPaneEntry = {
+    kind: 'pane',
+    paneId,
+    tabId: tab.id,
+    tabGroup: tab.group,
+    pane: snapshotPaneForHistory(closingPane),
+    wasFloating: false,
+    ...(splitContext
+      ? {
+          ...(splitContext.siblingPaneId !== undefined ? { siblingPaneId: splitContext.siblingPaneId } : {}),
+          splitDirection: splitContext.splitDirection,
+          splitSide: splitContext.splitSide,
+          splitRatio: splitContext.splitRatio,
+        }
+      : {}),
+  };
   const panes: Record<string, PaneState> = { ...state.panes };
   delete panes[paneId];
   const remaining = collectLeafIds(root);
@@ -572,7 +1106,262 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
     ...state,
     tabs,
     panes,
+    closedHistory: pushClosedHistory(closedHistoryOf(state), paneHistoryEntry),
     activePaneId: isActiveTab ? replacementActive : state.activePaneId,
+  };
+}
+
+/**
+ * `⇧⌘T`: Restores the most recently closed pane (back into its originating tab
+ * & split sibling position, or as a floating pane) or the most recently closed
+ * tab (preserving its split tree, ratios, floating panes, and URLs).
+ */
+export function reopenLastClosed(
+  state: WorkspaceState,
+  windowSize: Size = DEFAULT_WINDOW_SIZE,
+): WorkspaceState {
+  const history = closedHistoryOf(state);
+  const entry = history[0];
+  if (!entry) return state;
+  const remainingHistory = history.slice(1);
+  const windowLayout = computeWindowLayout(windowSize, state.tabBarMode, state.sidebarWidth);
+  const workspaceRect = windowLayout.workspaceRect;
+
+  if (entry.kind === 'tab') {
+    const { id: newTabId, nextSeq: nextTabSeq } = allocateTabId(state.tabs, state.nextTabSeq);
+    const panes: Record<string, PaneState> = { ...state.panes };
+    let nextPaneSeq = state.nextPaneSeq;
+    const idMap = new Map<string, string>();
+
+    const neededPaneIds: string[] = [];
+    for (const leafId of collectLeafIds(entry.root)) {
+      if (!neededPaneIds.includes(leafId)) neededPaneIds.push(leafId);
+    }
+    for (const fp of entry.floatingPanes) {
+      if (!neededPaneIds.includes(fp.paneId)) neededPaneIds.push(fp.paneId);
+    }
+
+    for (const oldPaneId of neededPaneIds) {
+      const snap = entry.panes[oldPaneId];
+      if (!snap) continue;
+      const allocated = allocatePaneId(panes, nextPaneSeq);
+      nextPaneSeq = allocated.nextSeq;
+      idMap.set(oldPaneId, allocated.id);
+      panes[allocated.id] = makePane(allocated.id, snap.url, snap.title, {
+        ...(snap.faviconUrl !== undefined ? { faviconUrl: snap.faviconUrl } : {}),
+        isMuted: snap.isMuted,
+      });
+    }
+
+    let restoredRoot = remapSplitTree(entry.root, idMap);
+    const restoredFloating: FloatingPaneState[] = [];
+    for (const fp of entry.floatingPanes) {
+      const newPaneId = idMap.get(fp.paneId);
+      if (!newPaneId) continue;
+      restoredFloating.push({
+        paneId: newPaneId,
+        tabId: newTabId,
+        rect: clampFloatingRect(fp.rect, workspaceRect),
+        zIndex: fp.zIndex,
+        alwaysOnTop: fp.alwaysOnTop,
+      });
+    }
+
+    if (!restoredRoot && restoredFloating.length === 0) {
+      const allocated = allocatePaneId(panes, nextPaneSeq);
+      nextPaneSeq = allocated.nextSeq;
+      panes[allocated.id] = makePane(allocated.id, 'about:blank', entry.title || 'New Tab');
+      restoredRoot = makeSplitLeaf(allocated.id);
+    }
+
+    const mappedActive = idMap.get(entry.activePaneId);
+    const restoredActivePaneId =
+      (mappedActive && panes[mappedActive] ? mappedActive : undefined) ??
+      collectLeafIds(restoredRoot)[0] ??
+      restoredFloating[restoredFloating.length - 1]?.paneId ??
+      '';
+
+    const restoredTab: TabState = {
+      id: newTabId,
+      title: entry.title,
+      group: resolveExistingGroup(state, entry.group),
+      ...(entry.faviconUrl !== undefined ? { faviconUrl: entry.faviconUrl } : {}),
+      root: restoredRoot,
+      activePaneId: restoredActivePaneId,
+    };
+
+    const insertIndex = Math.min(Math.max(0, entry.tabIndex), state.tabs.length);
+    const tabs = [
+      ...state.tabs.slice(0, insertIndex),
+      restoredTab,
+      ...state.tabs.slice(insertIndex),
+    ];
+    const floatingPanes = normalizeFloatingZOrder(
+      [...state.floatingPanes, ...restoredFloating],
+      restoredFloating.some((fp) => fp.paneId === restoredActivePaneId)
+        ? restoredActivePaneId
+        : undefined,
+    );
+    return {
+      ...state,
+      tabs,
+      panes,
+      floatingPanes,
+      activeTabId: newTabId,
+      activePaneId: restoredActivePaneId,
+      nextTabSeq,
+      nextPaneSeq,
+      closedHistory: remainingHistory,
+    };
+  }
+
+  // entry.kind === 'pane'
+  const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
+  const restoredPane = makePane(newPaneId, entry.pane.url, entry.pane.title, {
+    ...(entry.pane.faviconUrl !== undefined ? { faviconUrl: entry.pane.faviconUrl } : {}),
+    isMuted: entry.pane.isMuted,
+  });
+  const panes: Record<string, PaneState> = { ...state.panes, [newPaneId]: restoredPane };
+
+  if (entry.wasFloating) {
+    const targetTab =
+      findTab(state, entry.tabId) ?? findTab(state, state.activeTabId) ?? state.tabs[0];
+    if (!targetTab) {
+      const { id: newTabId, nextSeq: nextTabSeq } = allocateTabId(state.tabs, state.nextTabSeq);
+      const newTab: TabState = {
+        id: newTabId,
+        title: entry.pane.title || 'New Tab',
+        group: resolveExistingGroup(state, entry.tabGroup),
+        root: null,
+        activePaneId: newPaneId,
+      };
+      const rect = entry.floatingRect
+        ? clampFloatingRect(entry.floatingRect, workspaceRect)
+        : defaultFloatingPaneRect(workspaceRect, state.floatingPanes.length);
+      const floatingPanes = normalizeFloatingZOrder(
+        [
+          ...state.floatingPanes,
+          {
+            paneId: newPaneId,
+            tabId: newTabId,
+            rect,
+            zIndex: state.floatingPanes.length + 1,
+            alwaysOnTop: entry.alwaysOnTop === true,
+          },
+        ],
+        newPaneId,
+      );
+      return {
+        ...state,
+        tabs: [...state.tabs, newTab],
+        panes,
+        floatingPanes,
+        activeTabId: newTabId,
+        activePaneId: newPaneId,
+        nextTabSeq,
+        nextPaneSeq,
+        closedHistory: remainingHistory,
+      };
+    }
+    const rect = entry.floatingRect
+      ? clampFloatingRect(entry.floatingRect, workspaceRect)
+      : defaultFloatingPaneRect(workspaceRect, state.floatingPanes.length);
+    const floatingPanes = normalizeFloatingZOrder(
+      [
+        ...state.floatingPanes,
+        {
+          paneId: newPaneId,
+          tabId: targetTab.id,
+          rect,
+          zIndex: state.floatingPanes.length + 1,
+          alwaysOnTop: entry.alwaysOnTop === true,
+        },
+      ],
+      newPaneId,
+    );
+    const tabs = state.tabs.map((current) =>
+      current.id === targetTab.id ? { ...current, activePaneId: newPaneId } : current,
+    );
+    return {
+      ...state,
+      tabs,
+      panes,
+      floatingPanes,
+      activeTabId: targetTab.id,
+      activePaneId: newPaneId,
+      nextPaneSeq,
+      closedHistory: remainingHistory,
+    };
+  }
+
+  const targetTab = findTab(state, entry.tabId);
+  if (targetTab) {
+    let nextRoot: SplitTreeNode;
+    if (!targetTab.root) {
+      nextRoot = makeSplitLeaf(newPaneId);
+    } else {
+      const leaves = collectLeafIds(targetTab.root);
+      const anchor =
+        (entry.siblingPaneId && containsPane(targetTab.root, entry.siblingPaneId)
+          ? entry.siblingPaneId
+          : undefined) ??
+        (containsPane(targetTab.root, targetTab.activePaneId)
+          ? targetTab.activePaneId
+          : undefined) ??
+        leaves[leaves.length - 1];
+      if (!anchor) {
+        nextRoot = makeSplitLeaf(newPaneId);
+      } else {
+        const direction: SplitDirection = entry.splitDirection ?? 'horizontal';
+        const ratio =
+          entry.splitRatio !== undefined && Number.isFinite(entry.splitRatio)
+            ? Math.min(0.95, Math.max(0.05, entry.splitRatio))
+            : 0.5;
+        const placeFirst = entry.splitSide === 'first';
+        nextRoot = replaceLeaf(targetTab.root, anchor, {
+          type: 'split',
+          direction,
+          ratio,
+          first: placeFirst ? makeSplitLeaf(newPaneId) : makeSplitLeaf(anchor),
+          second: placeFirst ? makeSplitLeaf(anchor) : makeSplitLeaf(newPaneId),
+        });
+      }
+    }
+    const tabs = state.tabs.map((current) =>
+      current.id === targetTab.id
+        ? { ...current, root: nextRoot, activePaneId: newPaneId }
+        : current,
+    );
+    return {
+      ...state,
+      tabs,
+      panes,
+      activeTabId: targetTab.id,
+      activePaneId: newPaneId,
+      nextPaneSeq,
+      closedHistory: remainingHistory,
+    };
+  }
+
+  // Originating tab no longer exists; restore the closed pane into a new tab.
+  const { id: newTabId, nextSeq: nextTabSeq } = allocateTabId(state.tabs, state.nextTabSeq);
+  const restoredTab: TabState = {
+    id: newTabId,
+    title: entry.pane.title || 'New Tab',
+    group: resolveExistingGroup(state, entry.tabGroup),
+    ...(entry.pane.faviconUrl !== undefined ? { faviconUrl: entry.pane.faviconUrl } : {}),
+    root: makeSplitLeaf(newPaneId),
+    activePaneId: newPaneId,
+  };
+  return {
+    ...state,
+    tabs: [...state.tabs, restoredTab],
+    panes,
+    activeTabId: newTabId,
+    activePaneId: newPaneId,
+    nextTabSeq,
+    nextPaneSeq,
+    closedHistory: remainingHistory,
   };
 }
 
@@ -1184,20 +1973,36 @@ export function computeWorkspaceSnapshot(
     };
   });
 
+  const currentGroups = groupsOf(state);
+  const tabCountByGroup = new Map<TabGroup, number>();
+  for (const tab of state.tabs) {
+    tabCountByGroup.set(tab.group, (tabCountByGroup.get(tab.group) ?? 0) + 1);
+  }
+  const groups: TabGroupSummary[] = currentGroups.map((group) => ({
+    id: group.id,
+    name: group.name,
+    collapsed: group.collapsed,
+    tabCount: tabCountByGroup.get(group.id) ?? 0,
+  }));
+
   const snapshot: WorkspaceSnapshot = {
     tabBarMode: state.tabBarMode,
     sidebarWidth: windowLayout.sidebarWidth,
+    paneHeaderAutoHide: state.paneHeaderAutoHide !== false,
     windowFocused,
     windowSize: { width: windowSize.width, height: windowSize.height },
     workspaceRect: windowLayout.workspaceRect,
     topBarRect: windowLayout.topBarRect,
     sidebarRect: windowLayout.sidebarRect,
     activeTabId: state.activeTabId,
+    groups,
+    tabGroups: groups,
     tabs,
     panes,
     floatingPanes,
     gutters: tabLayout.gutters,
     activePaneId,
+    canReopenClosed: closedHistoryOf(state).length > 0,
   };
   if (state.urlFocusRequestId !== undefined) {
     snapshot.urlFocusRequestId = state.urlFocusRequestId;
@@ -1282,12 +2087,21 @@ export const WorkspaceEngine = {
   createTab,
   selectTab,
   closeTab,
+  createGroup,
+  renameGroup,
+  deleteGroup,
+  reorderGroups,
+  setTabGroup,
+  toggleGroupCollapsed,
+  setPaneHeaderAutoHide,
+  togglePaneHeaderAutoHide,
   setTabBarMode,
   toggleTabBar,
   toggleTabBarOrientation,
   resizeSidebar,
   splitPane,
   closePane,
+  reopenLastClosed,
   focusPane,
   focusFloatingPane,
   focusPaneInDirection,

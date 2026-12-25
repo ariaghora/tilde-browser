@@ -111,7 +111,23 @@ export interface GutterSnapshot {
     hitRect: Rect;
     ratio: number;
 }
-export type TabGroup = 'WORK' | 'READING' | 'MEDIA';
+/**
+ * User-defined tab group identifier (defaults to `'WORK'`, `'READING'`, `'MEDIA'`,
+ * plus any dynamically created groups).
+ */
+export type TabGroup = string;
+/** Ordered sidebar tab group entry. */
+export interface TabGroupState {
+    id: TabGroup;
+    name: string;
+    collapsed: boolean;
+}
+export interface TabGroupSummary {
+    id: TabGroup;
+    name: string;
+    collapsed: boolean;
+    tabCount: number;
+}
 /** Window-level tab. `title` and `group` belong to the tab, not to a pane. */
 export interface TabState {
     id: string;
@@ -130,11 +146,58 @@ export interface TabSummary {
     isActive: boolean;
     isAudible: boolean;
 }
+/** Serializable pane metadata captured in the closed-history stack. */
+export interface ClosedPaneSnapshot {
+    url: string;
+    title: string;
+    faviconUrl?: string;
+    isMuted: boolean;
+}
+/** Floating pane geometry captured when its owning tab closes. */
+export interface ClosedFloatingPaneRecord {
+    paneId: string;
+    rect: Rect;
+    zIndex: number;
+    alwaysOnTop: boolean;
+}
+/** History entry for a closed tab (full split tree + floating panes + URLs). */
+export interface ClosedTabEntry {
+    kind: 'tab';
+    tabId: string;
+    title: string;
+    group: TabGroup;
+    faviconUrl?: string;
+    tabIndex: number;
+    root: SplitTreeNode | null;
+    activePaneId: string;
+    panes: Readonly<Record<string, ClosedPaneSnapshot>>;
+    floatingPanes: readonly ClosedFloatingPaneRecord[];
+}
+/** History entry for a closed pane (URL + title + originating tab/sibling context). */
+export interface ClosedPaneEntry {
+    kind: 'pane';
+    paneId: string;
+    tabId: string;
+    tabGroup: TabGroup;
+    pane: ClosedPaneSnapshot;
+    wasFloating: boolean;
+    floatingRect?: Rect;
+    alwaysOnTop?: boolean;
+    siblingPaneId?: string;
+    splitDirection?: SplitDirection;
+    splitSide?: 'first' | 'second';
+    splitRatio?: number;
+}
+export type ClosedHistoryEntry = ClosedTabEntry | ClosedPaneEntry;
 export interface WorkspaceState {
     tabBarMode: TabBarMode;
     /** Remembers top vs side so `⌘/` restores the last visible mode. */
     lastVisibleTabBarMode: VisibleTabBarMode;
     sidebarWidth: number;
+    /** True when pane titlebars auto-hide and float over pages; false when pinned (defaults to true). */
+    paneHeaderAutoHide?: boolean;
+    /** Ordered user-defined sidebar tab groups (defaults to WORK, READING, MEDIA). */
+    groups?: readonly TabGroupState[];
     tabs: readonly TabState[];
     activeTabId: string;
     panes: Readonly<Record<string, PaneState>>;
@@ -143,24 +206,32 @@ export interface WorkspaceState {
     activePaneId: string;
     nextTabSeq: number;
     nextPaneSeq: number;
+    nextGroupSeq?: number;
+    /** LIFO stack of recently closed tabs & panes (index 0 is most recent), bounded to 25. */
+    closedHistory?: readonly ClosedHistoryEntry[];
     urlFocusRequestId?: number;
     commandBarOpen?: boolean;
 }
 export interface WorkspaceSnapshot {
     tabBarMode: TabBarMode;
     sidebarWidth: number;
+    paneHeaderAutoHide: boolean;
     windowFocused: boolean;
     windowSize: Size;
     workspaceRect: Rect;
     topBarRect: Rect;
     sidebarRect: Rect;
     activeTabId: string;
+    groups: TabGroupSummary[];
+    /** Alias of `groups` for renderer bridge compatibility (`SideTabBar`). */
+    tabGroups: TabGroupSummary[];
     tabs: TabSummary[];
     panes: PaneSnapshot[];
     /** Floating pane islands visible in the active workspace, sorted by ascending `zIndex`. */
     floatingPanes: FloatingPaneSnapshot[];
     gutters: GutterSnapshot[];
     activePaneId: string;
+    canReopenClosed: boolean;
     urlFocusRequestId?: number;
     commandBarOpen?: boolean;
 }
