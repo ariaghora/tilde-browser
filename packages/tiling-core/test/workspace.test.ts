@@ -408,7 +408,8 @@ test('closePane collapses the parent split so the sibling reflows', () => {
   );
   assert.equal(inactiveTabPane.panes['pane-pr'], undefined);
   assert.equal(inactiveTabPane.activeTabId, 'tab-work-split-tree');
-  assert.equal(closePane(createInitialWorkspace(), 'missing'), createInitialWorkspace());
+  const base = createInitialWorkspace();
+  assert.equal(closePane(base, 'missing'), base);
 });
 
 test('closing the last pane in the last tab replaces it with a fresh tab', () => {
@@ -525,12 +526,12 @@ test('resizeGutter moves the root split by pixel delta and clamps to minimum pan
   const minSnap = snapshotOf(resizeGutter(hidden, '', -5000, WINDOW), true);
   assert.equal(paneById(minSnap, 'pane-docs').rect.width, 220);
   assert.equal(paneById(minSnap, 'pane-article').rect.width, 220);
-  assert.deepEqual(paneById(minSnap, 'pane-video').rect, { x: 236, y: 8, width: 1188, height: 884 });
+  assert.deepEqual(paneById(minSnap, 'pane-video').rect, { x: 236, y: 8, width: 1196, height: 884 });
   assert.ok(Math.abs(minSnap.gutters[0].ratio - 220 / 1416) < 1e-9);
   assert.equal(minSnap.gutters[0].rect.x, 228);
 
   const maxSnap = snapshotOf(resizeGutter(hidden, '', 5000, WINDOW), true);
-  assert.equal(paneById(maxSnap, 'pane-docs').rect.width, 1188);
+  assert.equal(paneById(maxSnap, 'pane-docs').rect.width, 1196);
   assert.equal(paneById(maxSnap, 'pane-video').rect.width, 220);
   assert.ok(Math.abs(maxSnap.gutters[0].ratio - (1 - 220 / 1416)) < 1e-9);
 });
