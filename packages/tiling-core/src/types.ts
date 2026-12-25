@@ -1,0 +1,195 @@
+/**
+ * Canonical shared types for the Tilde Slice 1 tiling workspace and its IPC
+ * snapshot contract.
+ *
+ * Hierarchy: Window > Tab > Pane. A tab holds a split tree whose leaves are
+ * panes; panes never contain nested tabs.
+ */
+
+export type TabBarMode = 'hidden' | 'top' | 'side';
+
+/** The two visible tab bar modes that `hidden` toggles back to. */
+export type VisibleTabBarMode = Exclude<TabBarMode, 'hidden'>;
+
+/** `horizontal` arranges children left | right; `vertical` arranges top / bottom. */
+export type SplitDirection = 'horizontal' | 'vertical';
+
+export type DockDirection = 'left' | 'right' | 'top' | 'bottom';
+
+export type DropZoneKind =
+  | 'pane-left'
+  | 'pane-right'
+  | 'pane-top'
+  | 'pane-bottom'
+  | 'pane-swap'
+  | 'edge-left'
+  | 'edge-right'
+  | 'edge-top'
+  | 'edge-bottom';
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface Size {
+  width: number;
+  height: number;
+}
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface LeafNode {
+  type: 'leaf';
+  paneId: string;
+}
+
+export interface SplitNode {
+  type: 'split';
+  direction: SplitDirection;
+  /** Fraction of the usable space (after the gutter) given to `first`. */
+  ratio: number;
+  first: SplitTreeNode;
+  second: SplitTreeNode;
+}
+
+export type SplitTreeNode = LeafNode | SplitNode;
+
+/** Mutable page metadata kept per pane in the workspace state. */
+export interface PaneState {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+}
+
+/** Patch accepted by `updatePaneMeta`. `faviconUrl: null` clears the favicon. */
+export interface PaneMetaPatch {
+  url?: string;
+  title?: string;
+  faviconUrl?: string | null;
+  isLoading?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  isAudible?: boolean;
+  isMuted?: boolean;
+}
+
+export interface PaneSnapshot {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+  isActive: boolean;
+  rect: Rect;
+  headerRect: Rect;
+  contentRect: Rect;
+  reservesTrafficLights: boolean;
+}
+
+export interface GutterSnapshot {
+  /** '' for the root split, '0'/'1' for children, '0.1' for grandchildren, etc. */
+  splitPath: string;
+  direction: SplitDirection;
+  /** 8 pt visual gutter between the two children. */
+  rect: Rect;
+  /** 14 pt hit target centred on the visual gutter. */
+  hitRect: Rect;
+  ratio: number;
+}
+
+export type TabGroup = 'WORK' | 'READING' | 'MEDIA';
+
+/** Window-level tab. `title` and `group` belong to the tab, not to a pane. */
+export interface TabState {
+  id: string;
+  title: string;
+  group: TabGroup;
+  faviconUrl?: string;
+  root: SplitTreeNode;
+  activePaneId: string;
+}
+
+export interface TabSummary {
+  id: string;
+  title: string;
+  group: TabGroup;
+  faviconUrl?: string;
+  paneCount: number;
+  isActive: boolean;
+  isAudible: boolean;
+}
+
+export interface WorkspaceState {
+  tabBarMode: TabBarMode;
+  /** Remembers top vs side so `⌘/` restores the last visible mode. */
+  lastVisibleTabBarMode: VisibleTabBarMode;
+  sidebarWidth: number;
+  tabs: readonly TabState[];
+  activeTabId: string;
+  panes: Readonly<Record<string, PaneState>>;
+  activePaneId: string;
+  nextTabSeq: number;
+  nextPaneSeq: number;
+  urlFocusRequestId?: number;
+}
+
+export interface WorkspaceSnapshot {
+  tabBarMode: TabBarMode;
+  sidebarWidth: number;
+  windowFocused: boolean;
+  windowSize: Size;
+  workspaceRect: Rect;
+  topBarRect: Rect;
+  sidebarRect: Rect;
+  activeTabId: string;
+  tabs: TabSummary[];
+  panes: PaneSnapshot[];
+  gutters: GutterSnapshot[];
+  activePaneId: string;
+  urlFocusRequestId?: number;
+}
+
+export interface DockTargetOption {
+  kind: DropZoneKind;
+  targetPaneId?: string;
+  rect: Rect;
+  active: boolean;
+}
+
+export interface ActiveDrop {
+  kind: DropZoneKind;
+  targetPaneId?: string;
+  previewRect: Rect;
+  remainderRect?: Rect;
+  label: string;
+}
+
+export interface DragOverlaySnapshot {
+  active: boolean;
+  draggedPaneId: string;
+  draggedTitle: string;
+  draggedFaviconUrl?: string;
+  sourceRect: Rect;
+  sourceReflowLabel: string;
+  pointer: Point;
+  hoveredPaneId: string | null;
+  targets: DockTargetOption[];
+  activeDrop: ActiveDrop | null;
+  shiftPressed: boolean;
+}
