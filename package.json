@@ -1,0 +1,18 @@
+{
+  "name": "tilde",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tilde — tiling browser for macOS",
+  "packageManager": "pnpm@8.13.1",
+  "scripts": {
+    "build": "pnpm --dir packages/tiling-core build && pnpm --dir packages/ui build && pnpm --dir apps/desktop build",
+    "test": "pnpm --dir packages/tiling-core test",
+    "typecheck": "pnpm --dir packages/tiling-core build && pnpm --dir packages/tiling-core typecheck && pnpm --dir packages/ui typecheck && pnpm --dir apps/desktop typecheck",
+    "smoke": "pnpm build && pnpm --dir apps/desktop smoke",
+    "start": "pnpm build && pnpm --dir apps/desktop start",
+    "icons": "/usr/bin/swift assets/icons/generate-icons.swift"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
