@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+# packages/tiling-core/dist/ is kept tracked so workspace typechecking resolves
+# @tilde/tiling-core before a full build.
+apps/desktop/dist/
+packages/ui/dist/
+out/
+release/
+*.tsbuildinfo
+
+# Logs & caches
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.vite/
+.cache/
+coverage/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Electron / macOS packaging artifacts
+*.dmg
+*.blockmap
+*.pkg
+
+# OS & editors
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+*.swp
+*.swo
+*~
