@@ -2150,6 +2150,28 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
     },
 
+    async startLinkDrag(payload) {
+      const url = payload.url?.trim() || payload.plainText?.trim() || '';
+      runtime.dragPaneId = null;
+      runtime.dragState = {
+        active: true,
+        dragKind: 'link',
+        draggedPaneId: '',
+        draggedTitle: payload.title?.trim() || (url ? deriveTitleForUrl(url) : 'External link'),
+        draggedUrl: url,
+        sourcePaneId: null,
+        sourceRect: { x: 0, y: 0, width: 0, height: 0 },
+        sourceReflowLabel: '',
+        pointer: { x: payload.pointerX, y: payload.pointerY },
+        hoveredPaneId: null,
+        targets: [],
+        activeDrop: null,
+        shiftPressed: false,
+        altPressed: payload.altPressed === true,
+      };
+      publishDrag(runtime.dragState);
+    },
+
     async openFindInPage(paneId) {
       const targetId = paneId ?? store.activePaneId;
       if (!targetId) {
@@ -2777,6 +2799,24 @@ export function createMockOverlayBridge(): TildeOverlayBridge {
       notify();
     },
     async endPaneDrag(_commit) {
+      if (!dragState) {
+        return;
+      }
+      dragState = null;
+      notify();
+    },
+    async updateLinkDrag(pointerX, pointerY, altPressed = false) {
+      if (!dragState || !dragState.active) {
+        return;
+      }
+      dragState = {
+        ...dragState,
+        pointer: { x: pointerX, y: pointerY },
+        altPressed,
+      };
+      notify();
+    },
+    async endLinkDrag(_commit, _payload) {
       if (!dragState) {
         return;
       }

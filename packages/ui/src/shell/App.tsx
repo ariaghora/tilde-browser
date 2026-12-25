@@ -81,6 +81,38 @@ export function App() {
     }
   }, [editingPaneId, state]);
 
+  // Wake Tilde's docking overlay when an external URL is dragged onto shell chrome
+  // (tab bar, pane headers, gutters, or window edge insets). Ignores internal tab drags.
+  useEffect(() => {
+    const isExternalUrlDrag = (dt: DataTransfer | null): boolean => {
+      if (!dt || !dt.types) return false;
+      const types = Array.from(dt.types);
+      if (types.includes('text/tilde-tab-id')) return false;
+      return types.includes('text/uri-list') || types.includes('URL') || types.includes('text/x-moz-url');
+    };
+    const handleShellDrag = (event: DragEvent): void => {
+      if (!isExternalUrlDrag(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'link';
+      }
+      invoke(
+        bridge.startLinkDrag?.({
+          pointerX: event.clientX,
+          pointerY: event.clientY,
+          altPressed: event.altKey,
+          isExternal: true,
+        }),
+      );
+    };
+    window.addEventListener('dragenter', handleShellDrag, false);
+    window.addEventListener('dragover', handleShellDrag, false);
+    return () => {
+      window.removeEventListener('dragenter', handleShellDrag, false);
+      window.removeEventListener('dragover', handleShellDrag, false);
+    };
+  }, [bridge]);
+
   const handleStartUrlEdit = (paneId: string): void => {
     setEditingPaneId(paneId);
     if (state && state.activePaneId !== paneId) {
