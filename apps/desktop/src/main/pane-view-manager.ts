@@ -154,6 +154,11 @@ export class PaneViewManager {
     return applied ? { ...applied } : null;
   }
 
+  /** True when the pane's WebContentsView is currently attached to contentView. */
+  isMounted(paneId: string): boolean {
+    return this.records.get(paneId)?.mounted === true;
+  }
+
   getWebContents(paneId: string): WebContents | null {
     const record = this.records.get(paneId);
     if (!record) return null;

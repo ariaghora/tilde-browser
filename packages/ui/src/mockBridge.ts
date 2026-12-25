@@ -1508,5 +1508,23 @@ export function createMockOverlayBridge(): TildeOverlayBridge {
         listeners.delete(listener);
       };
     },
+    async updatePaneDrag(pointerX, pointerY, shiftPressed) {
+      if (!dragState || !dragState.active) {
+        return;
+      }
+      dragState = {
+        ...dragState,
+        pointer: { x: pointerX, y: pointerY },
+        shiftPressed,
+      };
+      notify();
+    },
+    async endPaneDrag(_commit) {
+      if (!dragState) {
+        return;
+      }
+      dragState = null;
+      notify();
+    },
   };
 }

@@ -108,14 +108,18 @@ export interface WorkspaceSnapshot {
   paneHeaderAutoHide?: boolean;
   /** The floating titlebar currently mounted above the page views, if any. */
   floatingHeader?: FloatingHeaderSnapshot | null;
+  /** True while a pane drag session is active in the window. */
+  dragActive?: boolean;
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
 export interface FloatingHeaderSnapshot {
   paneId: string;
   rect: Rect;
-  /** False while the titlebar fades out before its view is detached. */
+  /** False while the titlebar fades out before its view is detached or is hidden during a drag. */
   visible: boolean;
+  /** True while a pane drag is active and this view stays mounted only to preserve pointer capture. */
+  dragging?: boolean;
 }
 
 export interface DockTargetOption {
@@ -182,6 +186,8 @@ export interface TildeShellBridge {
 export interface TildeOverlayBridge {
   getDragState(): Promise<DragOverlaySnapshot | null>;
   onDragStateChange(listener: (state: DragOverlaySnapshot | null) => void): () => void;
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  endPaneDrag(commit: boolean): Promise<void>;
 }
 
 export const IPC_CHANNELS = {
@@ -213,5 +219,7 @@ export const IPC_CHANNELS = {
   overlay: {
     getDragState: 'tilde:overlay-get-state',
     dragStateChanged: 'tilde:overlay-state',
+    updatePaneDrag: 'tilde:overlay-update-pane-drag',
+    endPaneDrag: 'tilde:overlay-end-pane-drag',
   },
 } as const;

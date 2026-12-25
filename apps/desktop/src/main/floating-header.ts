@@ -217,6 +217,29 @@ export class FloatingHeaderController {
   }
 
   /**
+   * Tracks whether a pane drag is active. When a drag starts while this
+   * titlebar is mounted, keep the view attached (hiding only its visual
+   * appearance) so its pointerdown / pointer capture stream stays intact, then
+   * detach cleanly once the drag ends.
+   */
+  setDragActive(active: boolean): void {
+    if (active === this.dragActive) return;
+    this.dragActive = active;
+    this.candidate = null;
+    if (active) {
+      this.clearDetachTimer();
+      return;
+    }
+    if (this.current) {
+      this.clearDetachTimer();
+      const hadFocus = this.isFocused();
+      this.current = null;
+      this.unmount();
+      this.onHidden(hadFocus);
+    }
+  }
+
+  /**
    * Reveals the titlebar of a pane without hover, for example for ⌘L. The
    * caller presents the snapshot afterwards. `graceMs` keeps it open until the
    * renderer had time to take the hold.

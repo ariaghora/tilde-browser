@@ -1,15 +1,18 @@
 /**
  * Transparent drag & docking overlay child window.
  *
- * The overlay is a frameless, transparent, non-focusable, click-through child
- * window attached to the main BaseWindow. While a drag is active, all pane
- * WebContentsViews are unmounted and this overlay renders the drop previews
- * pushed from main via `tilde:overlay-state`, without ever intercepting the
- * pointer capture that lives on the chrome WebContentsView.
+ * The overlay is a frameless, transparent, non-focusable child window attached
+ * to the main BaseWindow above all mounted pane WebContentsViews. At rest it
+ * stays hidden and click-through (`setIgnoreMouseEvents(true, { forward: false })`).
+ * While a pane drag is active, live pane WebContentsViews stay mounted and
+ * visible underneath while this overlay disables click-through
+ * (`setIgnoreMouseEvents(false)`) to act as an input shield above them,
+ * render translucent drop previews, and forward fallback pointer/keyboard
+ * events cleanly back to main.
  */
 
 import { BrowserWindow } from 'electron';
-import type { BaseWindow } from 'electron';
+import type { BaseWindow, WebContents } from 'electron';
 import { IPC_CHANNELS, type DragOverlaySnapshot } from '../shared/contract';
 import { resolveUiEntryPath } from './paths';
 import {
@@ -25,25 +28,35 @@ export const OVERLAY_HTML = `<!doctype html>
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
   * { box-sizing: border-box; }
-  #root { position: fixed; inset: 0; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; color: #ededf0; }
+  #root { position: fixed; inset: 0; pointer-events: none; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; color: #ededf0; user-select: none; }
+  #root.is-active { background: rgba(8, 9, 11, 0.24); pointer-events: auto; cursor: grabbing; }
+  #root > * { pointer-events: none; }
+  .source-slot { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.34); background: rgba(8, 9, 11, 0.38); box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.28); }
   .ghost { position: absolute; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 8px; background: rgba(28, 29, 33, 0.92); border: 1px solid rgba(122, 162, 255, 0.75); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font-size: 12px; font-weight: 500; white-space: nowrap; }
   .ghost .dot { width: 8px; height: 8px; border-radius: 50%; background: #7aa2ff; flex: none; }
   .ghost .reflow { color: #a0a2ab; font-weight: 400; margin-left: 4px; }
-  .preview { position: absolute; border-radius: 12px; border: 1px solid #7aa2ff; background: rgba(122, 162, 255, 0.15); box-shadow: 0 0 0 2px rgba(122, 162, 255, 0.25); }
-  .remainder { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.2); }
-  .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 8px; background: rgba(22, 23, 26, 0.92); border: 1px solid rgba(255, 255, 255, 0.2); font-size: 11px; color: #ededf0; white-space: nowrap; }
-  .edge-hint { position: absolute; border-radius: 8px; background: rgba(122, 162, 255, 0.10); border: 1px solid rgba(122, 162, 255, 0.30); }
+  .preview { position: absolute; border-radius: 12px; border: 1.5px solid #7aa2ff; background: rgba(122, 162, 255, 0.2); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), 0 0 24px rgba(122, 162, 255, 0.28), 0 2px 12px rgba(0, 0, 0, 0.24); }
+  .remainder { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.32); background: rgba(8, 9, 11, 0.36); box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.28); }
+  .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 8px; background: rgba(10, 16, 32, 0.9); border: 1px solid rgba(122, 162, 255, 0.55); font-size: 11px; font-weight: 600; color: #ededf0; white-space: nowrap; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45); }
+  .edge-hint { position: absolute; border-radius: 8px; background: rgba(22, 23, 27, 0.88); border: 1px solid rgba(255, 255, 255, 0.24); }
   .edge-hint.active { background: rgba(122, 162, 255, 0.28); border-color: #7aa2ff; }
+  .hints { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); display: none; align-items: center; gap: 10px; height: 34px; padding: 0 14px; border-radius: 12px; background: rgba(22, 23, 27, 0.92); border: 1px solid rgba(255, 255, 255, 0.22); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); font-size: 11px; color: #ededf0; white-space: nowrap; }
+  .hints.is-shift .key-shift { background: #7aa2ff; color: #0a1020; }
+  .key { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 4px; background: #24262c; font-family: ui-monospace, Menlo, monospace; font-size: 11px; margin-right: 4px; }
 </style>
 </head>
 <body>
 <div id="root">
   <div id="hints"></div>
+  <div id="source" class="source-slot" style="display:none"></div>
   <div id="remainder" class="remainder" style="display:none"></div>
   <div id="preview" class="preview" style="display:none"><div id="label" class="label"></div></div>
   <div id="ghost" class="ghost" style="display:none"><span class="dot"></span><span id="ghost-title"></span><span id="ghost-reflow" class="reflow"></span></div>
+  <div id="modifier-hints" class="hints"><span class="key key-shift">⇧</span>Swap · <span class="key">esc</span>Cancel</div>
 </div>
 <script>
+  var root = document.getElementById('root');
+  var source = document.getElementById('source');
   var ghost = document.getElementById('ghost');
   var ghostTitle = document.getElementById('ghost-title');
   var ghostReflow = document.getElementById('ghost-reflow');
@@ -51,6 +64,9 @@ export const OVERLAY_HTML = `<!doctype html>
   var remainder = document.getElementById('remainder');
   var label = document.getElementById('label');
   var hints = document.getElementById('hints');
+  var modifierHints = document.getElementById('modifier-hints');
+  var currentState = null;
+  var finished = false;
 
   function rectStyle(el, r) {
     el.style.left = r.x + 'px';
@@ -64,12 +80,26 @@ export const OVERLAY_HTML = `<!doctype html>
   }
 
   function render(state) {
+    var wasActive = Boolean(currentState && currentState.active);
+    var isActive = Boolean(state && state.active);
+    if (isActive && (!wasActive || (currentState && currentState.draggedPaneId !== state.draggedPaneId))) {
+      finished = false;
+    }
+    currentState = state;
     clearHints();
-    if (!state || !state.active) {
+    if (!isActive) {
+      root.className = '';
+      source.style.display = 'none';
       ghost.style.display = 'none';
       preview.style.display = 'none';
       remainder.style.display = 'none';
+      modifierHints.style.display = 'none';
       return;
+    }
+    root.className = 'is-active';
+    if (state.sourceRect) {
+      source.style.display = 'block';
+      rectStyle(source, state.sourceRect);
     }
 
     (state.targets || []).forEach(function (target) {
@@ -105,7 +135,43 @@ export const OVERLAY_HTML = `<!doctype html>
     var gy = Math.min(window.innerHeight - gh - 8, Math.max(8, state.pointer.y + 18));
     ghost.style.left = gx + 'px';
     ghost.style.top = gy + 'px';
+    modifierHints.style.display = 'flex';
+    modifierHints.className = 'hints' + (state.shiftPressed ? ' is-shift' : '');
   }
+
+  window.addEventListener('pointermove', function (e) {
+    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    window.tildeOverlay.updatePaneDrag(e.clientX, e.clientY, e.shiftKey).catch(function () {});
+  });
+  window.addEventListener('pointerup', function () {
+    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    finished = true;
+    window.tildeOverlay.endPaneDrag(true).catch(function () {});
+  });
+  window.addEventListener('pointercancel', function () {
+    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    finished = true;
+    window.tildeOverlay.endPaneDrag(false).catch(function () {});
+  });
+  window.addEventListener('keydown', function (e) {
+    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      finished = true;
+      window.tildeOverlay.endPaneDrag(false).catch(function () {});
+    } else if (e.key === 'Shift' && !currentState.shiftPressed) {
+      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, true).catch(function () {});
+    }
+  }, true);
+  window.addEventListener('keyup', function (e) {
+    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    if (e.key === 'Shift' && currentState.shiftPressed) {
+      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey).catch(function () {});
+    }
+  }, true);
+  window.addEventListener('contextmenu', function (e) {
+    if (currentState && currentState.active) e.preventDefault();
+  });
 
   render(null);
 
@@ -121,18 +187,26 @@ export class OverlayWindowController {
   private readonly mainWindow: BaseWindow;
   private readonly preloadPath: string;
   private readonly log: (message: string) => void;
+  private readonly onWebContentsCreated?: (webContents: WebContents) => void;
 
   private overlayWindow: BrowserWindow | null = null;
   readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
   private readyPromise: Promise<void> | null = null;
   private loaded = false;
   private pendingState: DragOverlaySnapshot | null = null;
+  private clickThrough = true;
   private destroyed = false;
 
-  constructor(mainWindow: BaseWindow, preloadPath: string, log?: (message: string) => void) {
+  constructor(
+    mainWindow: BaseWindow,
+    preloadPath: string,
+    log?: (message: string) => void,
+    onWebContentsCreated?: (webContents: WebContents) => void,
+  ) {
     this.mainWindow = mainWindow;
     this.preloadPath = preloadPath;
     this.log = log ?? ((message) => console.log(`[tilde:overlay] ${message}`));
+    this.onWebContentsCreated = onWebContentsCreated;
   }
 
   getWindow(): BrowserWindow | null {
@@ -145,6 +219,10 @@ export class OverlayWindowController {
 
   isLoaded(): boolean {
     return this.loaded;
+  }
+
+  isClickThrough(): boolean {
+    return this.clickThrough;
   }
 
   ensureWindow(): BrowserWindow {
@@ -178,18 +256,11 @@ export class OverlayWindowController {
       },
     });
     attachRendererDiagnostics(win.webContents, 'overlay', this.diagnostics);
+    this.onWebContentsCreated?.(win.webContents);
 
-    // Click-through on every platform: the pointer capture on the dragged
-    // pane header in the chrome WebContentsView must never break.
-    try {
-      if (process.platform === 'darwin') {
-        win.setIgnoreMouseEvents(true);
-      } else {
-        win.setIgnoreMouseEvents(true, { forward: true });
-      }
-    } catch (error) {
-      this.log(`setIgnoreMouseEvents failed: ${String(error)}`);
-    }
+    // Click-through at rest; disabled while a drag is active so the overlay
+    // shields underlying mounted pane WebContentsViews from hover/pointer hit-testing.
+    this.setClickThrough(win, true);
 
     this.syncBoundsTo(win);
 
@@ -254,6 +325,7 @@ export class OverlayWindowController {
     }
     const win = this.ensureWindow();
     this.pendingState = state;
+    this.setClickThrough(win, false);
     if (!win.isVisible()) {
       this.syncBoundsTo(win);
       try {
@@ -269,6 +341,7 @@ export class OverlayWindowController {
     const win = this.overlayWindow;
     this.pendingState = null;
     if (win && !win.isDestroyed()) {
+      this.setClickThrough(win, true);
       try {
         if (win.isVisible()) win.hide();
       } catch (error) {
@@ -290,6 +363,7 @@ export class OverlayWindowController {
   destroy(): void {
     this.destroyed = true;
     this.pendingState = null;
+    this.clickThrough = true;
     const win = this.overlayWindow;
     this.overlayWindow = null;
     this.loaded = false;
@@ -304,6 +378,20 @@ export class OverlayWindowController {
   }
 
   // ---------------------------------------------------------------- internals
+
+  private setClickThrough(win: BrowserWindow, clickThrough: boolean): void {
+    if (win.isDestroyed()) return;
+    this.clickThrough = clickThrough;
+    try {
+      if (clickThrough) {
+        win.setIgnoreMouseEvents(true, { forward: false });
+      } else {
+        win.setIgnoreMouseEvents(false);
+      }
+    } catch (error) {
+      this.log(`setIgnoreMouseEvents(${String(clickThrough)}) failed: ${String(error)}`);
+    }
+  }
 
   private syncBoundsTo(win: BrowserWindow): void {
     if (win.isDestroyed()) return;

@@ -8,6 +8,8 @@ import type { DragOverlaySnapshot, TildeOverlayBridge } from '../shared/contract
 
 const CH_GET_DRAG_STATE = 'tilde:overlay-get-state';
 const CH_DRAG_STATE_CHANGED = 'tilde:overlay-state';
+const CH_UPDATE_PANE_DRAG = 'tilde:overlay-update-pane-drag';
+const CH_END_PANE_DRAG = 'tilde:overlay-end-pane-drag';
 
 const bridge: TildeOverlayBridge = {
   getDragState(): Promise<DragOverlaySnapshot | null> {
@@ -22,6 +24,14 @@ const bridge: TildeOverlayBridge = {
     return () => {
       ipcRenderer.removeListener(CH_DRAG_STATE_CHANGED, handler);
     };
+  },
+
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void> {
+    return ipcRenderer.invoke(CH_UPDATE_PANE_DRAG, pointerX, pointerY, shiftPressed) as Promise<void>;
+  },
+
+  endPaneDrag(commit: boolean): Promise<void> {
+    return ipcRenderer.invoke(CH_END_PANE_DRAG, commit) as Promise<void>;
   },
 };
 
