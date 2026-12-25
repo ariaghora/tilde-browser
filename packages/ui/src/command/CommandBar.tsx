@@ -361,6 +361,20 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         icon: <PlusIcon size={16} />,
       },
       {
+        actionId: 'new-window',
+        title: 'New window',
+        keywords: 'create open window multi-window',
+        shortcut: '⌘N',
+        icon: <ExternalLinkIcon size={16} />,
+      },
+      {
+        actionId: 'close-window',
+        title: 'Close window',
+        keywords: 'dismiss close window',
+        shortcut: '⇧⌘W',
+        icon: <XIcon size={16} />,
+      },
+      {
         actionId: 'focus-url',
         title: 'Edit active pane URL',
         keywords: 'address location bar navigate url',

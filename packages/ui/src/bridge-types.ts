@@ -23,9 +23,24 @@ export type DropZoneKind =
   | 'edge-top'
   | 'edge-bottom'
   | 'float-detach'
-  | 'tab-bar';
+  | 'tab-bar'
+  | 'window-detach';
 
 export type DragKind = 'pane' | 'link';
+
+export type SwipeGestureDirection = 'back' | 'forward';
+
+export type SwipeGesturePhase = 'active' | 'committing' | 'cancelling';
+
+export interface SwipeGestureSnapshot {
+  paneId: string;
+  direction: SwipeGestureDirection;
+  /** Normalized swipe progress toward the commit threshold (0..1.25). */
+  progress: number;
+  /** True once progress crossed 1.0 and releasing will trigger navigation. */
+  ready: boolean;
+  phase: SwipeGesturePhase;
+}
 
 export interface Rect {
   x: number;
@@ -223,6 +238,10 @@ export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
   windowFocused: boolean;
+  /** Stable numeric Electron window identifier for multi-window drag/routing. */
+  windowId?: number;
+  /** True while the native macOS window is in full-screen mode. */
+  isFullScreen?: boolean;
   windowSize: {
     width: number;
     height: number;
@@ -457,6 +476,27 @@ export interface TildeShellBridge {
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   closeDevTools?(paneId: string): Promise<void>;
+  /** Multi-window lifecycle and cross-window tab/pane drag & detach. */
+  newWindow?(): Promise<void>;
+  closeWindow?(): Promise<void>;
+  startTabDrag?(tabId: string): Promise<void>;
+  endTabDrag?(
+    tabId: string,
+    screenX: number,
+    screenY: number,
+    droppedOutside?: boolean,
+  ): Promise<void>;
+  acceptCrossWindowTabDrop?(
+    sourceWindowId: number,
+    tabId: string,
+    groupName?: string,
+    beforeTabId?: string,
+  ): Promise<void>;
+  detachTabToNewWindow?(tabId: string, screenX?: number, screenY?: number): Promise<void>;
+  detachPaneToNewWindow?(paneId: string, screenX?: number, screenY?: number): Promise<void>;
+  /** Two-finger trackpad back/forward swipe indicator state. */
+  getSwipeGestureState?(): Promise<SwipeGestureSnapshot | null>;
+  onSwipeGestureChange?(listener: (state: SwipeGestureSnapshot | null) => void): () => void;
 }
 
 export interface TildeOverlayBridge {

@@ -293,9 +293,22 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
     event.dataTransfer.effectAllowed = 'move';
     try {
       event.dataTransfer.setData('text/tilde-tab-id', tabId);
+      if (typeof state.windowId === 'number') {
+        event.dataTransfer.setData('text/tilde-window-id', String(state.windowId));
+      }
       event.dataTransfer.setData('text/plain', tabId);
     } catch {
       // Ignore synthetic drag environments without full dataTransfer support.
+    }
+    invoke(bridge.startTabDrag?.(tabId));
+  };
+
+  const isTildeTabDrag = (event: ReactDragEvent): boolean => {
+    if (draggingTabId) return true;
+    try {
+      return Array.from(event.dataTransfer.types).includes('text/tilde-tab-id');
+    } catch {
+      return false;
     }
   };
 
@@ -314,8 +327,19 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
     }
   };
 
+  const readDraggedSourceWindowId = (event: ReactDragEvent): number | null => {
+    try {
+      const raw = event.dataTransfer.getData('text/tilde-window-id');
+      if (!raw) return null;
+      const parsed = Number.parseInt(raw, 10);
+      return Number.isFinite(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
   const handleGroupDragOver = (sectionKey: string, event: ReactDragEvent): void => {
-    if (!draggingTabId) {
+    if (!isTildeTabDrag(event)) {
       return;
     }
     event.preventDefault();
@@ -330,7 +354,7 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
     tabId: string,
     event: ReactDragEvent<HTMLDivElement>,
   ): void => {
-    if (!draggingTabId || draggingTabId === tabId) {
+    if (!isTildeTabDrag(event) || draggingTabId === tabId) {
       return;
     }
     event.preventDefault();
@@ -348,11 +372,31 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
     event.preventDefault();
     event.stopPropagation();
     const tabId = readDraggedTabId(event);
+    const sourceWindowId = readDraggedSourceWindowId(event);
     clearDragState();
-    if (!tabId || tabId === beforeTabId) {
+    if (!tabId) {
+      return;
+    }
+    if (
+      sourceWindowId !== null &&
+      typeof state.windowId === 'number' &&
+      sourceWindowId !== state.windowId
+    ) {
+      invoke(bridge.acceptCrossWindowTabDrop?.(sourceWindowId, tabId, targetGroupName, beforeTabId));
+      return;
+    }
+    if (tabId === beforeTabId) {
       return;
     }
     invoke(bridge.moveTabToGroup?.(tabId, targetGroupName, beforeTabId));
+  };
+
+  const handleTabDragEnd = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {
+    clearDragState();
+    const droppedOutside = !event.dataTransfer || event.dataTransfer.dropEffect === 'none';
+    invoke(
+      bridge.endTabDrag?.(tabId, event.screenX, event.screenY, droppedOutside),
+    );
   };
 
   const hasUngroupedSection = sections.some((section) => section.key === '__ungrouped');
@@ -601,7 +645,7 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
                         onDrop={(tabId, event) =>
                           handleDropIntoGroup(section.name, tabId, event)
                         }
-                        onDragEnd={clearDragState}
+                        onDragEnd={(event) => handleTabDragEnd(tab.id, event)}
                       />
                     ))
                   ) : (

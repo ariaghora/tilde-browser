@@ -110,6 +110,14 @@ img {
   width: 76px;
   height: 100%;
   -webkit-app-region: drag;
+  transition: flex-basis 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-root[data-fullscreen='true'] .top-tab-bar__clearance {
+  flex: 0 0 0px;
+  width: 0;
+  margin: 0;
+  pointer-events: none;
 }
 
 .workspace-switcher {
@@ -534,6 +542,13 @@ img {
   width: 68px;
   height: 100%;
   -webkit-app-region: drag;
+  transition: flex-basis 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-root[data-fullscreen='true'] .side-top__clearance {
+  flex: 0 0 0px;
+  width: 0;
+  pointer-events: none;
 }
 
 .side-top__spacer {
@@ -898,6 +913,10 @@ img {
 
 .pane-header.reserves-traffic-lights {
   padding-left: 76px;
+}
+
+.app-root[data-fullscreen='true'] .pane-header.reserves-traffic-lights {
+  padding-left: 8px;
 }
 
 .pane-header.is-dragging {
@@ -3285,6 +3304,80 @@ body.is-resizing-floating * {
   height: 1px;
   margin: 3px 4px;
   background: var(--color-rim);
+}
+
+/* ---------------------------------------------------------------------------
+ * Two-finger trackpad back/forward swipe edge-chevron overlay
+ * ------------------------------------------------------------------------- */
+
+:root[data-surface='swipe-indicator'],
+:root[data-surface='swipe-indicator'] body,
+:root[data-surface='swipe-indicator'] #root {
+  background: transparent;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.swipe-indicator-host {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.swipe-indicator-host[data-direction='back'] {
+  justify-content: flex-start;
+  padding-left: 8px;
+}
+
+.swipe-indicator-host[data-direction='forward'] {
+  justify-content: flex-end;
+  padding-right: 8px;
+}
+
+.swipe-indicator-pill {
+  width: 38px;
+  height: 54px;
+  border-radius: 19px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(18, 20, 26, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(18px) saturate(1.5);
+  color: rgba(237, 237, 240, 0.84);
+  will-change: transform, opacity;
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease,
+    box-shadow 110ms ease;
+}
+
+.swipe-indicator-pill.is-ready {
+  background: rgba(122, 162, 255, 0.28);
+  border-color: rgba(122, 162, 255, 0.72);
+  color: #ffffff;
+  box-shadow:
+    0 10px 28px rgba(122, 162, 255, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.swipe-indicator-pill.is-closing {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease;
+}
+
+.swipe-indicator-pill__chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 @media (prefers-reduced-motion: reduce) {

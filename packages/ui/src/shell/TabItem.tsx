@@ -17,7 +17,7 @@ export interface TabItemProps {
   onDragOver?: (tabId: string, event: ReactDragEvent<HTMLDivElement>) => void;
   onDragLeave?: (tabId: string, event: ReactDragEvent<HTMLDivElement>) => void;
   onDrop?: (tabId: string, event: ReactDragEvent<HTMLDivElement>) => void;
-  onDragEnd?: () => void;
+  onDragEnd?: (event: ReactDragEvent<HTMLDivElement>) => void;
 }
 
 export function TabItem({

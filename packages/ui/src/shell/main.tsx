@@ -8,6 +8,7 @@ import { FloatingPaneHeaderApp } from './FloatingPaneHeader';
 import { FloatingPaneChromeApp } from './FloatingPaneChrome';
 import { FindInPageHostApp } from './FindInPageBar';
 import { ExtensionsManagerHostApp } from './ExtensionsControl';
+import { SwipeIndicatorHostApp } from './SwipeGestureOverlay';
 
 const container = document.getElementById('root');
 if (!container) {
@@ -18,6 +19,7 @@ if (!container) {
 // each floating pane's chrome/rim view (`index.html#floating-pane=<id>`),
 // the standalone Find in Page host (`index.html#find-bar`),
 // and the top-layer Extensions Manager host (`index.html#extensions-manager`).
+// and the top-layer trackpad swipe edge-chevron host (`index.html#swipe-indicator`).
 const hash = window.location.hash;
 const Root =
   hash === '#pane-header'
@@ -26,9 +28,11 @@ const Root =
       ? FindInPageHostApp
       : hash === '#extensions-manager'
         ? ExtensionsManagerHostApp
-        : hash.startsWith('#floating-pane=')
-          ? FloatingPaneChromeApp
-          : App;
+        : hash === '#swipe-indicator'
+          ? SwipeIndicatorHostApp
+          : hash.startsWith('#floating-pane=')
+            ? FloatingPaneChromeApp
+            : App;
 
 createRoot(container).render(
   <StrictMode>

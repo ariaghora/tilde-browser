@@ -69,6 +69,8 @@ function actionBadgeForDrop(drop: DragOverlaySnapshot['activeDrop']): string {
       return 'Float pane';
     case 'tab-bar':
       return 'New tab';
+    case 'window-detach':
+      return 'New window';
     default:
       return drop.label;
   }

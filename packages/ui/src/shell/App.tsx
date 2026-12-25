@@ -181,6 +181,7 @@ export function App() {
     <div
       className="app-root"
       data-focused={state.windowFocused ? 'true' : 'false'}
+      data-fullscreen={state.isFullScreen ? 'true' : 'false'}
       data-tab-bar={state.tabBarMode}
     >
       {state.tabBarMode === 'top' ? <TopTabBar state={state} bridge={bridge} /> : null}

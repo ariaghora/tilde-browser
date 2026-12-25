@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { DragEvent as ReactDragEvent } from 'react';
 import type { TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { invoke } from '../bridge';
 import {
@@ -19,6 +21,82 @@ export interface TopTabBarProps {
 
 export function TopTabBar({ state, bridge }: TopTabBarProps) {
   const { topBarRect } = state;
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [dropBeforeTabId, setDropBeforeTabId] = useState<string | null>(null);
+
+  const clearDrag = (): void => {
+    setDraggingTabId(null);
+    setDropBeforeTabId(null);
+  };
+
+  const handleTabDragStart = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {
+    setDraggingTabId(tabId);
+    event.dataTransfer.effectAllowed = 'move';
+    try {
+      event.dataTransfer.setData('text/tilde-tab-id', tabId);
+      if (typeof state.windowId === 'number') {
+        event.dataTransfer.setData('text/tilde-window-id', String(state.windowId));
+      }
+      event.dataTransfer.setData('text/plain', tabId);
+    } catch {
+      // ignore synthetic environments
+    }
+    invoke(bridge.startTabDrag?.(tabId));
+  };
+
+  const isTildeTabDrag = (event: ReactDragEvent): boolean => {
+    if (draggingTabId) return true;
+    try {
+      return Array.from(event.dataTransfer.types).includes('text/tilde-tab-id');
+    } catch {
+      return false;
+    }
+  };
+
+  const handleTabDrop = (beforeTabId: string | undefined, event: ReactDragEvent): void => {
+    if (!isTildeTabDrag(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    let tabId = draggingTabId;
+    let sourceWindowId: number | null = null;
+    try {
+      tabId = tabId || event.dataTransfer.getData('text/tilde-tab-id') || null;
+      const rawWin = event.dataTransfer.getData('text/tilde-window-id');
+      if (rawWin) {
+        const parsed = Number.parseInt(rawWin, 10);
+        if (Number.isFinite(parsed)) sourceWindowId = parsed;
+      }
+    } catch {
+      // ignore
+    }
+    clearDrag();
+    if (!tabId) return;
+
+    if (
+      sourceWindowId !== null &&
+      typeof state.windowId === 'number' &&
+      sourceWindowId !== state.windowId
+    ) {
+      invoke(bridge.acceptCrossWindowTabDrop?.(sourceWindowId, tabId, undefined, beforeTabId));
+      return;
+    }
+    if (tabId === beforeTabId) return;
+    const tab = state.tabs.find((candidate) => candidate.id === tabId);
+    invoke(bridge.moveTabToGroup?.(tabId, tab?.group ?? '', beforeTabId));
+  };
+
+  const handleTabDragEnd = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {
+    clearDrag();
+    const droppedOutside = !event.dataTransfer || event.dataTransfer.dropEffect === 'none';
+    invoke(
+      bridge.endTabDrag?.(
+        tabId,
+        event.screenX,
+        event.screenY,
+        droppedOutside,
+      ),
+    );
+  };
 
   return (
     <header
@@ -41,15 +119,41 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
 
       <span className="top-tab-bar__divider" aria-hidden="true" />
 
-      <div className="top-tabs" role="tablist" aria-label="Window tabs">
+      <div
+        className="top-tabs"
+        role="tablist"
+        aria-label="Window tabs"
+        onDragOver={(event) => {
+          if (!isTildeTabDrag(event)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+        }}
+        onDrop={(event) => handleTabDrop(undefined, event)}
+      >
         {state.tabs.map((tab) => (
           <TabItem
             key={tab.id}
             tab={tab}
             variant="top"
+            draggable
+            isDragging={draggingTabId === tab.id}
+            isDropBefore={dropBeforeTabId === tab.id}
             onSelect={(tabId) => invoke(bridge.selectTab(tabId))}
             onClose={(tabId) => invoke(bridge.closeTab(tabId))}
             onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
+            onDragStart={handleTabDragStart}
+            onDragOver={(tabId, event) => {
+              if (!isTildeTabDrag(event) || draggingTabId === tabId) return;
+              event.preventDefault();
+              event.stopPropagation();
+              event.dataTransfer.dropEffect = 'move';
+              if (dropBeforeTabId !== tabId) setDropBeforeTabId(tabId);
+            }}
+            onDragLeave={(tabId) => {
+              if (dropBeforeTabId === tabId) setDropBeforeTabId(null);
+            }}
+            onDrop={(tabId, event) => handleTabDrop(tabId, event)}
+            onDragEnd={(event) => handleTabDragEnd(tab.id, event)}
           />
         ))}
       </div>
