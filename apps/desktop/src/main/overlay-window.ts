@@ -11,6 +11,12 @@
 import { BrowserWindow } from 'electron';
 import type { BaseWindow } from 'electron';
 import { IPC_CHANNELS, type DragOverlaySnapshot } from '../shared/contract';
+import { resolveUiEntryPath } from './paths';
+import {
+  attachRendererDiagnostics,
+  createRendererDiagnostics,
+  type RendererDiagnostics,
+} from './renderer-diagnostics';
 
 export const OVERLAY_HTML = `<!doctype html>
 <html>
@@ -117,6 +123,7 @@ export class OverlayWindowController {
   private readonly log: (message: string) => void;
 
   private overlayWindow: BrowserWindow | null = null;
+  readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
   private readyPromise: Promise<void> | null = null;
   private loaded = false;
   private pendingState: DragOverlaySnapshot | null = null;
@@ -170,6 +177,7 @@ export class OverlayWindowController {
         backgroundThrottling: false,
       },
     });
+    attachRendererDiagnostics(win.webContents, 'overlay', this.diagnostics);
 
     // Click-through on every platform: the pointer capture on the dragged
     // pane header in the chrome WebContentsView must never break.
@@ -215,8 +223,13 @@ export class OverlayWindowController {
     });
 
     this.overlayWindow = win;
-    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`;
-    const loadPromise = win.loadURL(dataUrl);
+    const builtOverlay = resolveUiEntryPath('overlay.html');
+    const loadPromise = builtOverlay
+      ? win.loadFile(builtOverlay)
+      : win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`);
+    if (builtOverlay) {
+      this.log(`loading built overlay UI: ${builtOverlay}`);
+    }
     if (loadPromise && typeof loadPromise.catch === 'function') {
       loadPromise.catch((error: unknown) => {
         this.log(`overlay load failed: ${String(error)}`);
