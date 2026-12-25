@@ -344,6 +344,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   const previousTildeDataDir = process.env.TILDE_DATA_DIR;
   const findBarDiag = createRendererDiagnostics();
   let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
+  const preventAutoQuit = (): void => undefined;
+  app.on('window-all-closed', preventAutoQuit);
 
   try {
     process.env.TILDE_DATA_DIR = tempDataDir;
@@ -2223,6 +2225,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         loadFailures: [...reloadedWindow.diagnostics.loadFailures],
       };
     }
+    app.off('window-all-closed', preventAutoQuit);
     setActiveMainWindow(null);
     try {
       if (reloadedWindow) {
