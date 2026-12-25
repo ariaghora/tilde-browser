@@ -188,6 +188,7 @@ test('WorkspaceStore persists and restores multi-window arrays while remaining v
     const c1 = createTilingCoreWorkspaceController({ initialUrl: 'https://example.com/win1' });
     c1.setTabBarMode('top');
     const c2 = createTilingCoreWorkspaceController({ initialUrl: 'https://example.com/win2' });
+    const initialC2Tabs = c2.getSnapshot().tabs.length;
     c2.setTabBarMode('side');
     c2.createTab({ url: 'https://example.com/win2-tab2' });
 
@@ -210,7 +211,7 @@ test('WorkspaceStore persists and restores multi-window arrays while remaining v
     assert.equal(restored[0]!.paneHeaderAutoHide, true);
 
     assert.equal(restored[1]!.state.tabBarMode, 'side');
-    assert.equal(restored[1]!.state.tabs.length, 2);
+    assert.equal(restored[1]!.state.tabs.length, initialC2Tabs + 1);
     assert.deepEqual(restored[1]!.windowBounds, { x: 200, y: 120, width: 1400, height: 900 });
     assert.equal(restored[1]!.paneHeaderAutoHide, false);
 
@@ -228,6 +229,8 @@ test('WorkspaceStore persists and restores multi-window arrays while remaining v
 test('Cross-window tab and pane transfers preserve split layouts without ID collisions', () => {
   const source = createTilingCoreWorkspaceController({ initialUrl: 'https://alpha.example/' });
   const tab1Id = source.getSnapshot().activeTabId;
+  const initialTabCount = source.getSnapshot().tabs.length;
+  const initialPaneCount = source.getSnapshot().panes.length;
   const pane1Id = source.getSnapshot().activePaneId;
   const splitPaneId = source.splitPane(pane1Id, 'right', 'https://beta.example/');
   assert.ok(splitPaneId);
@@ -235,7 +238,7 @@ test('Cross-window tab and pane transfers preserve split layouts without ID coll
 
   const tabPayload = source.exportTabTransfer!(tab1Id);
   assert.ok(tabPayload);
-  assert.equal(Object.keys(tabPayload.panes).length, 2);
+  assert.equal(Object.keys(tabPayload.panes).length, initialPaneCount + 1);
 
   // Import into a target window that already uses `tab-1` and `pane-1`.
   const target = createTilingCoreWorkspaceController({ initialUrl: 'https://target.example/' });
@@ -244,7 +247,7 @@ test('Cross-window tab and pane transfers preserve split layouts without ID coll
   assert.notEqual(importedTabId, 'tab-1');
   const targetSnap = target.getSnapshot();
   assert.equal(targetSnap.activeTabId, importedTabId);
-  assert.equal(targetSnap.panes.length, 2);
+  assert.equal(targetSnap.panes.length, initialPaneCount + 1);
   const targetUrls = new Set(targetSnap.panes.map((p) => p.url));
   assert.equal(targetUrls.has('https://alpha.example/'), true);
   assert.equal(targetUrls.has('https://beta.example/'), true);
@@ -252,12 +255,12 @@ test('Cross-window tab and pane transfers preserve split layouts without ID coll
   // Removing transferred tab leaves source with remaining tab (`emptyWindow === false`).
   const removed = source.removeTabForTransfer!(tab1Id);
   assert.deepEqual(removed, { removed: true, emptyWindow: false });
-  assert.equal(source.getSnapshot().tabs.length, 1);
+  assert.equal(source.getSnapshot().tabs.length, initialTabCount);
 
   // Detaching into a standalone WorkspaceState produces a clean self-contained window.
   const detachedState = createWorkspaceStateFromTabTransfer(tabPayload, { tabBarMode: 'top' });
   assert.equal(detachedState.tabs.length, 1);
-  assert.equal(Object.keys(detachedState.panes).length, 2);
+  assert.equal(Object.keys(detachedState.panes).length, initialPaneCount + 1);
   assert.equal(detachedState.tabBarMode, 'top');
 
   // Pane transfer into target window via external drop preview + commit.
