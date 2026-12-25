@@ -1,0 +1,1214 @@
+/**
+ * Workspace controller adapter.
+ *
+ * `WorkspaceController` is the thin seam between the Electron shell
+ * (window-manager / pane-view-manager) and the tiling engine. Slice 1 ships
+ * with a self-contained in-memory fallback (`createFallbackWorkspaceController`)
+ * that implements tiling, gutters, tab bar modes and drag/docking snapshots.
+ *
+ * Integration pass: replace `createFallbackWorkspaceController` with an
+ * adapter over `@tilde/tiling-core` that produces the same snapshots. Nothing
+ * else in `apps/desktop/src/main` needs to change.
+ */
+
+import {
+  DockTargetOption,
+  DragActiveDrop,
+  DragOverlaySnapshot,
+  DropZoneKind,
+  GutterSnapshot,
+  PaneSnapshot,
+  Point,
+  Rect,
+  SplitDirection,
+  TabBarMode,
+  TabSummary,
+  WorkspaceSnapshot,
+} from '../shared/contract';
+import { hostnameOf, normalizeAddressInput } from './url';
+
+/** Visual metrics from design/browser-visuals.design.json. */
+export const LAYOUT = {
+  windowInset: 8,
+  gutter: 8,
+  headerHeight: 28,
+  tabBarHeight: 36,
+  sidebarWidth: 216,
+  minSidebarWidth: 160,
+  maxSidebarWidth: 360,
+  islandRadius: 12,
+  windowRadius: 16,
+  minPaneWidth: 180,
+  minPaneHeight: 120,
+  edgeDropThickness: 56,
+  gutterHitPadding: 4,
+} as const;
+
+const DEFAULT_HOME_URL = 'https://example.com';
+const RATIO_MIN = 0.08;
+const RATIO_MAX = 0.92;
+
+export interface PaneMetadataPatch {
+  url?: string;
+  title?: string;
+  faviconUrl?: string;
+  isLoading?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  isAudible?: boolean;
+  isMuted?: boolean;
+}
+
+export interface WorkspaceControllerOptions {
+  /** URL used by a fresh tab when none is supplied. */
+  initialUrl?: string;
+}
+
+/**
+ * The controller owns tab/pane metadata, layout geometry, active focus and
+ * drag/docking state. It is purely synchronous and side-effect free with
+ * respect to Electron: subscribers (window-manager) push snapshots to views.
+ */
+export interface WorkspaceController {
+  readonly kind: string;
+
+  getSnapshot(): WorkspaceSnapshot;
+  subscribe(listener: (snapshot: WorkspaceSnapshot) => void): () => void;
+  subscribeDrag(listener: (state: DragOverlaySnapshot | null) => void): () => void;
+  getAllPaneIds(): string[];
+
+  setWindowSize(size: { width: number; height: number }): void;
+  setWindowFocused(focused: boolean): void;
+
+  createTab(url?: string): string;
+  selectTab(tabId: string): void;
+  closeTab(tabId?: string): void;
+  toggleTabBar(): void;
+  toggleTabBarOrientation(): void;
+  setTabBarMode(mode: TabBarMode): void;
+  resizeSidebar(width: number): void;
+
+  focusPane(paneId: string): void;
+  navigatePane(paneId: string, input: string): void;
+  splitPane(paneId: string, direction: SplitDirection, url?: string): string | null;
+  closePane(paneId: string): void;
+  resizeGutter(splitPath: string, ratio: number): void;
+  requestUrlBarFocus(paneId: string): void;
+
+  updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void;
+
+  beginPaneDrag(paneId: string, pointer: Point): DragOverlaySnapshot | null;
+  updatePaneDrag(pointer: Point, shiftPressed: boolean): DragOverlaySnapshot | null;
+  endPaneDrag(cancelled?: boolean): boolean;
+  cancelPaneDrag(): void;
+  getDragState(): DragOverlaySnapshot | null;
+}
+
+interface PaneState {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+}
+
+type LayoutNode =
+  | { kind: 'pane'; paneId: string }
+  | {
+      kind: 'split';
+      id: string;
+      direction: SplitDirection;
+      ratio: number;
+      first: LayoutNode;
+      second: LayoutNode;
+    };
+
+interface TabState {
+  id: string;
+  group: string;
+  layout: LayoutNode;
+  activePaneId: string;
+}
+
+interface ComputedLayout {
+  order: string[];
+  rects: Map<string, Rect>;
+  gutters: GutterSnapshot[];
+}
+
+interface PaneHitTarget {
+  paneId: string;
+  title: string;
+  rect: Rect;
+}
+
+interface DragSession {
+  paneId: string;
+  sourceTabId: string;
+  sourceRect: Rect;
+  sourceTitle: string;
+  sourceFaviconUrl?: string;
+  sourceReflowLabel: string;
+  contentArea: Rect;
+  sourceContainsOnlyPane: boolean;
+  targets: DockTargetOption[];
+  paneTargets: PaneHitTarget[];
+  edgeRects: Partial<Record<DropZoneKind, Rect>>;
+  edgeThreshold: number;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function zeroRectAt(x: number, y: number): Rect {
+  return { x, y, width: 0, height: 0 };
+}
+
+function pointInRect(p: Point, r: Rect): boolean {
+  return p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
+}
+
+function leaf(paneId: string): LayoutNode {
+  return { kind: 'pane', paneId };
+}
+
+function collectLeafIds(node: LayoutNode, out: string[] = []): string[] {
+  if (node.kind === 'pane') {
+    out.push(node.paneId);
+  } else {
+    collectLeafIds(node.first, out);
+    collectLeafIds(node.second, out);
+  }
+  return out;
+}
+
+function firstLeafId(node: LayoutNode): string {
+  let current: LayoutNode = node;
+  while (current.kind === 'split') current = current.first;
+  return current.paneId;
+}
+
+function splitLeafWithNewPane(
+  node: LayoutNode,
+  targetPaneId: string,
+  direction: SplitDirection,
+  newPaneId: string,
+  newFirst: boolean,
+  makeSplitId: () => string,
+): { node: LayoutNode; found: boolean } {
+  if (node.kind === 'pane') {
+    if (node.paneId !== targetPaneId) return { node, found: false };
+    const newLeaf = leaf(newPaneId);
+    return {
+      found: true,
+      node: {
+        kind: 'split',
+        id: makeSplitId(),
+        direction,
+        ratio: 0.5,
+        first: newFirst ? newLeaf : node,
+        second: newFirst ? node : newLeaf,
+      },
+    };
+  }
+  const inFirst = splitLeafWithNewPane(node.first, targetPaneId, direction, newPaneId, newFirst, makeSplitId);
+  if (inFirst.found) return { found: true, node: { ...node, first: inFirst.node } };
+  const inSecond = splitLeafWithNewPane(node.second, targetPaneId, direction, newPaneId, newFirst, makeSplitId);
+  if (inSecond.found) return { found: true, node: { ...node, second: inSecond.node } };
+  return { node, found: false };
+}
+
+function removeLeaf(node: LayoutNode, paneId: string): { node: LayoutNode | null; removed: boolean } {
+  if (node.kind === 'pane') {
+    if (node.paneId === paneId) return { node: null, removed: true };
+    return { node, removed: false };
+  }
+  const inFirst = removeLeaf(node.first, paneId);
+  if (inFirst.removed) {
+    if (inFirst.node === null) return { node: node.second, removed: true };
+    return { node: { ...node, first: inFirst.node }, removed: true };
+  }
+  const inSecond = removeLeaf(node.second, paneId);
+  if (inSecond.removed) {
+    if (inSecond.node === null) return { node: node.first, removed: true };
+    return { node: { ...node, second: inSecond.node }, removed: true };
+  }
+  return { node, removed: false };
+}
+
+function remapLeaf(node: LayoutNode, fromPaneId: string, toPaneId: string): LayoutNode {
+  if (node.kind === 'pane') {
+    return node.paneId === fromPaneId ? leaf(toPaneId) : node;
+  }
+  return {
+    ...node,
+    first: remapLeaf(node.first, fromPaneId, toPaneId),
+    second: remapLeaf(node.second, fromPaneId, toPaneId),
+  };
+}
+
+function swapLeaves(node: LayoutNode, a: string, b: string): LayoutNode {
+  if (node.kind === 'pane') {
+    if (node.paneId === a) return leaf(b);
+    if (node.paneId === b) return leaf(a);
+    return node;
+  }
+  return { ...node, first: swapLeaves(node.first, a, b), second: swapLeaves(node.second, a, b) };
+}
+
+function updateSplitRatio(node: LayoutNode, splitId: string, ratio: number): { node: LayoutNode; found: boolean } {
+  if (node.kind === 'pane') return { node, found: false };
+  if (node.id === splitId) {
+    return { found: true, node: { ...node, ratio } };
+  }
+  const inFirst = updateSplitRatio(node.first, splitId, ratio);
+  if (inFirst.found) return { found: true, node: { ...node, first: inFirst.node } };
+  const inSecond = updateSplitRatio(node.second, splitId, ratio);
+  if (inSecond.found) return { found: true, node: { ...node, second: inSecond.node } };
+  return { node, found: false };
+}
+
+function computeLayout(root: LayoutNode, area: Rect, gutter: number): ComputedLayout {
+  const result: ComputedLayout = { order: [], rects: new Map(), gutters: [] };
+
+  const walk = (node: LayoutNode, rect: Rect): void => {
+    if (node.kind === 'pane') {
+      result.order.push(node.paneId);
+      result.rects.set(node.paneId, rect);
+      return;
+    }
+    const ratio = clamp(node.ratio, RATIO_MIN, RATIO_MAX);
+    if (node.direction === 'horizontal') {
+      const usable = Math.max(0, rect.width - gutter);
+      const firstSize = usable * ratio;
+      const secondSize = Math.max(0, usable - firstSize);
+      const firstRect: Rect = { x: rect.x, y: rect.y, width: firstSize, height: rect.height };
+      const secondRect: Rect = { x: rect.x + firstSize + gutter, y: rect.y, width: secondSize, height: rect.height };
+      const gutterRect: Rect = { x: rect.x + firstSize, y: rect.y, width: gutter, height: rect.height };
+      const hitRect: Rect = {
+        x: gutterRect.x - LAYOUT.gutterHitPadding / 2,
+        y: gutterRect.y,
+        width: gutter + LAYOUT.gutterHitPadding,
+        height: gutterRect.height,
+      };
+      result.gutters.push({ splitPath: node.id, direction: node.direction, rect: gutterRect, hitRect, ratio: node.ratio });
+      walk(node.first, firstRect);
+      walk(node.second, secondRect);
+    } else {
+      const usable = Math.max(0, rect.height - gutter);
+      const firstSize = usable * ratio;
+      const secondSize = Math.max(0, usable - firstSize);
+      const firstRect: Rect = { x: rect.x, y: rect.y, width: rect.width, height: firstSize };
+      const secondRect: Rect = { x: rect.x, y: rect.y + firstSize + gutter, width: rect.width, height: secondSize };
+      const gutterRect: Rect = { x: rect.x, y: rect.y + firstSize, width: rect.width, height: gutter };
+      const hitRect: Rect = {
+        x: gutterRect.x,
+        y: gutterRect.y - LAYOUT.gutterHitPadding / 2,
+        width: gutterRect.width,
+        height: gutter + LAYOUT.gutterHitPadding,
+      };
+      result.gutters.push({ splitPath: node.id, direction: node.direction, rect: gutterRect, hitRect, ratio: node.ratio });
+      walk(node.first, firstRect);
+      walk(node.second, secondRect);
+    }
+  };
+
+  walk(root, area);
+  return result;
+}
+
+function defaultPaneTitle(url: string): string {
+  if (!url || url.startsWith('about:')) return 'New Tab';
+  return hostnameOf(url) || 'New Tab';
+}
+
+/** Half-split geometry helper used for drop previews. */
+function halfRects(
+  rect: Rect,
+  direction: SplitDirection,
+  gutter: number,
+  previewFirst: boolean,
+): { previewRect: Rect; remainderRect: Rect } {
+  if (direction === 'horizontal') {
+    const half = Math.max(0, (rect.width - gutter) / 2);
+    const first: Rect = { x: rect.x, y: rect.y, width: half, height: rect.height };
+    const second: Rect = {
+      x: rect.x + half + gutter,
+      y: rect.y,
+      width: Math.max(0, rect.width - half - gutter),
+      height: rect.height,
+    };
+    return previewFirst ? { previewRect: first, remainderRect: second } : { previewRect: second, remainderRect: first };
+  }
+  const half = Math.max(0, (rect.height - gutter) / 2);
+  const first: Rect = { x: rect.x, y: rect.y, width: rect.width, height: half };
+  const second: Rect = {
+    x: rect.x,
+    y: rect.y + half + gutter,
+    width: rect.width,
+    height: Math.max(0, rect.height - half - gutter),
+  };
+  return previewFirst ? { previewRect: first, remainderRect: second } : { previewRect: second, remainderRect: first };
+}
+
+function dockLabel(side: 'left' | 'right' | 'top' | 'bottom', targetTitle: string | null): string {
+  const sideLabel = side[0].toUpperCase() + side.slice(1);
+  return targetTitle ? `Dock ${sideLabel} of ${targetTitle}` : `Dock to workspace ${sideLabel.toLowerCase()}`;
+}
+
+class FallbackWorkspaceController implements WorkspaceController {
+  readonly kind = 'fallback-in-memory';
+
+  private readonly initialUrl: string;
+  private windowSize = { width: 1440, height: 900 };
+  private windowFocused = true;
+  private tabBarMode: TabBarMode = 'hidden';
+  private lastVisibleTabBarMode: 'top' | 'side' = 'top';
+  private sidebarWidth: number = LAYOUT.sidebarWidth;
+
+  private tabs: TabState[] = [];
+  private activeTabId = '';
+  private readonly panes = new Map<string, PaneState>();
+  private urlFocusRequestId: string | undefined;
+
+  private tabCounter = 0;
+  private paneCounter = 0;
+  private splitCounter = 0;
+  private urlFocusCounter = 0;
+
+  private readonly listeners = new Set<(snapshot: WorkspaceSnapshot) => void>();
+  private readonly dragListeners = new Set<(state: DragOverlaySnapshot | null) => void>();
+
+  private dragSession: DragSession | null = null;
+  private dragSnapshot: DragOverlaySnapshot | null = null;
+
+  constructor(options: WorkspaceControllerOptions = {}) {
+    this.initialUrl = options.initialUrl ?? DEFAULT_HOME_URL;
+    this.createTabInternal(this.initialUrl);
+  }
+
+  // ---------------------------------------------------------------- ids/util
+
+  private nextTabId(): string {
+    this.tabCounter += 1;
+    return `tab-${this.tabCounter}`;
+  }
+
+  private nextPaneId(): string {
+    this.paneCounter += 1;
+    return `pane-${this.paneCounter}`;
+  }
+
+  private nextSplitId(): string {
+    this.splitCounter += 1;
+    return `split-${this.splitCounter}`;
+  }
+
+  private activeTab(): TabState | undefined {
+    return this.tabs.find((tab) => tab.id === this.activeTabId) ?? this.tabs[0];
+  }
+
+  private findTabOfPane(paneId: string): TabState | undefined {
+    return this.tabs.find((tab) => collectLeafIds(tab.layout).includes(paneId));
+  }
+
+  private makePane(url: string, title?: string, faviconUrl?: string): PaneState {
+    const id = this.nextPaneId();
+    const state: PaneState = {
+      id,
+      url,
+      title: title ?? defaultPaneTitle(url),
+      faviconUrl,
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      isAudible: false,
+      isMuted: false,
+    };
+    this.panes.set(id, state);
+    return state;
+  }
+
+  private createTabInternal(url: string): TabState {
+    const payload = url.trim() ? normalizeAddressInput(url) : this.initialUrl;
+    const pane = this.makePane(payload);
+    const tab: TabState = {
+      id: this.nextTabId(),
+      group: 'default',
+      layout: leaf(pane.id),
+      activePaneId: pane.id,
+    };
+    this.tabs.push(tab);
+    this.activeTabId = tab.id;
+    return tab;
+  }
+
+  private emit(): void {
+    if (this.listeners.size === 0) return;
+    const snapshot = this.getSnapshot();
+    for (const listener of [...this.listeners]) listener(snapshot);
+  }
+
+  private emitDrag(): void {
+    if (this.dragListeners.size === 0) return;
+    const state = this.dragSnapshot;
+    for (const listener of [...this.dragListeners]) listener(state);
+  }
+
+  // ------------------------------------------------------------- subscription
+
+  subscribe(listener: (snapshot: WorkspaceSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  subscribeDrag(listener: (state: DragOverlaySnapshot | null) => void): () => void {
+    this.dragListeners.add(listener);
+    return () => {
+      this.dragListeners.delete(listener);
+    };
+  }
+
+  getAllPaneIds(): string[] {
+    return [...this.panes.keys()];
+  }
+
+  // ---------------------------------------------------------------- snapshots
+
+  getSnapshot(): WorkspaceSnapshot {
+    const windowSize = { ...this.windowSize };
+    const workspaceRect: Rect = {
+      x: LAYOUT.windowInset,
+      y: LAYOUT.windowInset,
+      width: Math.max(0, windowSize.width - LAYOUT.windowInset * 2),
+      height: Math.max(0, windowSize.height - LAYOUT.windowInset * 2),
+    };
+
+    const sidebarWidth = clamp(this.sidebarWidth, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth);
+    const topBarRect: Rect =
+      this.tabBarMode === 'top'
+        ? { x: workspaceRect.x, y: workspaceRect.y, width: workspaceRect.width, height: LAYOUT.tabBarHeight }
+        : zeroRectAt(workspaceRect.x, workspaceRect.y);
+    const sidebarRect: Rect =
+      this.tabBarMode === 'side'
+        ? { x: workspaceRect.x, y: workspaceRect.y, width: sidebarWidth, height: workspaceRect.height }
+        : zeroRectAt(workspaceRect.x, workspaceRect.y);
+
+    const contentArea = this.contentAreaFor(workspaceRect, sidebarWidth);
+
+    const activeTab = this.activeTab();
+    const tabs: TabSummary[] = this.tabs.map((tab) => {
+      const ids = collectLeafIds(tab.layout);
+      const activePane = this.panes.get(tab.activePaneId) ?? this.panes.get(ids[0] ?? '');
+      const isAudible = ids.some((id) => this.panes.get(id)?.isAudible === true);
+      const summary: TabSummary = {
+        id: tab.id,
+        title: activePane?.title ?? 'New Tab',
+        group: tab.group,
+        paneCount: ids.length,
+        isActive: tab.id === this.activeTabId,
+        isAudible,
+      };
+      if (activePane?.faviconUrl) summary.faviconUrl = activePane.faviconUrl;
+      return summary;
+    });
+
+    const panes: PaneSnapshot[] = [];
+    let gutters: GutterSnapshot[] = [];
+    let activePaneId = '';
+
+    if (activeTab) {
+      const computed = computeLayout(activeTab.layout, contentArea, LAYOUT.gutter);
+      gutters = computed.gutters;
+      const ids = computed.order.length > 0 ? computed.order : collectLeafIds(activeTab.layout);
+      const fallbackActive = ids[0] ?? activeTab.activePaneId;
+      activePaneId = ids.includes(activeTab.activePaneId) ? activeTab.activePaneId : fallbackActive;
+      activeTab.activePaneId = activePaneId;
+
+      for (const paneId of computed.order) {
+        const pane = this.panes.get(paneId);
+        if (!pane) continue;
+        const rect = computed.rects.get(paneId) ?? zeroRectAt(contentArea.x, contentArea.y);
+        const headerHeight = Math.min(LAYOUT.headerHeight, rect.height);
+        const headerRect: Rect = { x: rect.x, y: rect.y, width: rect.width, height: headerHeight };
+        const contentRect: Rect = {
+          x: rect.x,
+          y: rect.y + headerHeight,
+          width: rect.width,
+          height: Math.max(0, rect.height - headerHeight),
+        };
+        const atTopLeft = Math.abs(rect.x - workspaceRect.x) < 1 && Math.abs(rect.y - workspaceRect.y) < 1;
+        const snapshot: PaneSnapshot = {
+          id: pane.id,
+          url: pane.url,
+          title: pane.title,
+          isLoading: pane.isLoading,
+          canGoBack: pane.canGoBack,
+          canGoForward: pane.canGoForward,
+          isAudible: pane.isAudible,
+          isMuted: pane.isMuted,
+          isActive: paneId === activePaneId,
+          rect,
+          headerRect,
+          contentRect,
+          reservesTrafficLights: this.tabBarMode === 'hidden' && atTopLeft,
+        };
+        if (pane.faviconUrl) snapshot.faviconUrl = pane.faviconUrl;
+        panes.push(snapshot);
+      }
+    }
+
+    const snapshot: WorkspaceSnapshot = {
+      tabBarMode: this.tabBarMode,
+      sidebarWidth,
+      windowFocused: this.windowFocused,
+      windowSize,
+      workspaceRect,
+      topBarRect,
+      sidebarRect,
+      activeTabId: this.activeTabId,
+      tabs,
+      panes,
+      gutters,
+      activePaneId,
+    };
+    if (this.urlFocusRequestId) snapshot.urlFocusRequestId = this.urlFocusRequestId;
+    return snapshot;
+  }
+
+  private contentAreaFor(workspaceRect: Rect, sidebarWidth: number): Rect {
+    if (this.tabBarMode === 'top') {
+      const offset = LAYOUT.tabBarHeight + LAYOUT.gutter;
+      return {
+        x: workspaceRect.x,
+        y: workspaceRect.y + offset,
+        width: workspaceRect.width,
+        height: Math.max(0, workspaceRect.height - offset),
+      };
+    }
+    if (this.tabBarMode === 'side') {
+      const offset = sidebarWidth + LAYOUT.gutter;
+      return {
+        x: workspaceRect.x + offset,
+        y: workspaceRect.y,
+        width: Math.max(0, workspaceRect.width - offset),
+        height: workspaceRect.height,
+      };
+    }
+    return workspaceRect;
+  }
+
+  // ------------------------------------------------------------ window state
+
+  setWindowSize(size: { width: number; height: number }): void {
+    const width = Math.max(0, Math.round(size.width));
+    const height = Math.max(0, Math.round(size.height));
+    if (width === this.windowSize.width && height === this.windowSize.height) return;
+    this.windowSize = { width, height };
+    this.emit();
+  }
+
+  setWindowFocused(focused: boolean): void {
+    if (focused === this.windowFocused) return;
+    this.windowFocused = focused;
+    this.emit();
+  }
+
+  // --------------------------------------------------------------------- tabs
+
+  createTab(url?: string): string {
+    const tab = this.createTabInternal(url ?? this.initialUrl);
+    this.emit();
+    return tab.id;
+  }
+
+  selectTab(tabId: string): void {
+    if (tabId === this.activeTabId) return;
+    if (!this.tabs.some((tab) => tab.id === tabId)) return;
+    this.activeTabId = tabId;
+    this.emit();
+  }
+
+  closeTab(tabId?: string): void {
+    const id = tabId ?? this.activeTabId;
+    const index = this.tabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+    const [removed] = this.tabs.splice(index, 1);
+    if (removed) {
+      for (const paneId of collectLeafIds(removed.layout)) this.panes.delete(paneId);
+    }
+    if (this.tabs.length === 0) {
+      this.createTabInternal(this.initialUrl);
+    } else if (id === this.activeTabId) {
+      const next = this.tabs[Math.min(index, this.tabs.length - 1)];
+      this.activeTabId = next.id;
+    }
+    this.emit();
+  }
+
+  toggleTabBar(): void {
+    if (this.tabBarMode === 'hidden') {
+      this.setTabBarMode(this.lastVisibleTabBarMode);
+    } else {
+      this.setTabBarMode('hidden');
+    }
+  }
+
+  toggleTabBarOrientation(): void {
+    if (this.tabBarMode === 'top') {
+      this.setTabBarMode('side');
+    } else if (this.tabBarMode === 'side') {
+      this.setTabBarMode('top');
+    } else {
+      this.setTabBarMode('top');
+    }
+  }
+
+  setTabBarMode(mode: TabBarMode): void {
+    if (mode !== 'hidden') this.lastVisibleTabBarMode = mode;
+    if (this.tabBarMode === mode) return;
+    this.tabBarMode = mode;
+    this.emit();
+  }
+
+  resizeSidebar(width: number): void {
+    const next = Math.round(clamp(width, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth));
+    if (next === this.sidebarWidth) return;
+    this.sidebarWidth = next;
+    this.emit();
+  }
+
+  // -------------------------------------------------------------------- panes
+
+  private applyFocusPane(paneId: string): boolean {
+    const tab = this.findTabOfPane(paneId);
+    if (!tab) return false;
+    let changed = false;
+    if (tab.activePaneId !== paneId) {
+      tab.activePaneId = paneId;
+      changed = true;
+    }
+    if (this.activeTabId !== tab.id) {
+      this.activeTabId = tab.id;
+      changed = true;
+    }
+    return changed;
+  }
+
+  focusPane(paneId: string): void {
+    if (this.applyFocusPane(paneId)) this.emit();
+  }
+
+  navigatePane(paneId: string, input: string): void {
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
+    const normalized = normalizeAddressInput(input);
+    if (pane.url === normalized) return;
+    pane.url = normalized;
+    if (normalized === 'about:blank') pane.title = 'New Tab';
+    this.emit();
+  }
+
+  splitPane(paneId: string, direction: SplitDirection, url?: string): string | null {
+    const tab = this.findTabOfPane(paneId);
+    if (!tab) return null;
+    const source = this.panes.get(paneId);
+    if (!source) return null;
+
+    const inheritsUrl = url === undefined;
+    const nextUrl = inheritsUrl ? source.url : normalizeAddressInput(url);
+    const newPane = this.makePane(
+      nextUrl,
+      inheritsUrl ? source.title : undefined,
+      inheritsUrl ? source.faviconUrl : undefined,
+    );
+
+    const result = splitLeafWithNewPane(tab.layout, paneId, direction, newPane.id, false, () => this.nextSplitId());
+    if (!result.found) {
+      this.panes.delete(newPane.id);
+      return null;
+    }
+    tab.layout = result.node;
+    tab.activePaneId = newPane.id;
+    this.activeTabId = tab.id;
+    this.emit();
+    return newPane.id;
+  }
+
+  closePane(paneId: string): void {
+    const tab = this.findTabOfPane(paneId);
+    if (!tab) return;
+    const ids = collectLeafIds(tab.layout);
+    if (ids.length <= 1) {
+      this.closeTab(tab.id);
+      return;
+    }
+    const result = removeLeaf(tab.layout, paneId);
+    if (!result.removed || !result.node) return;
+    tab.layout = result.node;
+    this.panes.delete(paneId);
+    if (tab.activePaneId === paneId) tab.activePaneId = firstLeafId(tab.layout);
+    this.emit();
+  }
+
+  resizeGutter(splitPath: string, ratio: number): void {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const clamped = clamp(ratio, RATIO_MIN, RATIO_MAX);
+    const result = updateSplitRatio(tab.layout, splitPath, clamped);
+    if (!result.found) return;
+    tab.layout = result.node;
+    this.emit();
+  }
+
+  requestUrlBarFocus(paneId: string): void {
+    this.applyFocusPane(paneId);
+    this.urlFocusCounter += 1;
+    this.urlFocusRequestId = `url-focus-${this.urlFocusCounter}`;
+    this.emit();
+  }
+
+  updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void {
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
+    let changed = false;
+    const assign = <K extends keyof PaneState>(key: K, value: PaneState[K] | undefined): void => {
+      if (value === undefined) return;
+      if (pane[key] !== value) {
+        pane[key] = value;
+        changed = true;
+      }
+    };
+    assign('url', patch.url);
+    assign('title', patch.title);
+    assign('faviconUrl', patch.faviconUrl);
+    assign('isLoading', patch.isLoading);
+    assign('canGoBack', patch.canGoBack);
+    assign('canGoForward', patch.canGoForward);
+    assign('isAudible', patch.isAudible);
+    assign('isMuted', patch.isMuted);
+    if (changed) this.emit();
+  }
+
+  // ------------------------------------------------------------- drag & drop
+
+  getDragState(): DragOverlaySnapshot | null {
+    return this.dragSnapshot;
+  }
+
+  beginPaneDrag(paneId: string, pointer: Point): DragOverlaySnapshot | null {
+    const tab = this.findTabOfPane(paneId);
+    if (!tab) return null;
+    if (tab.id !== this.activeTabId) {
+      this.activeTabId = tab.id;
+      this.emit();
+    }
+
+    const snapshot = this.getSnapshot();
+    const paneSnapshot = snapshot.panes.find((pane) => pane.id === paneId);
+    if (!paneSnapshot) return null;
+
+    const sidebarWidth = clamp(this.sidebarWidth, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth);
+    const contentArea = this.contentAreaFor(snapshot.workspaceRect, sidebarWidth);
+    const paneIds = snapshot.panes.map((pane) => pane.id);
+    const sourceContainsOnlyPane = paneIds.length <= 1;
+    const sourceReflowLabel =
+      this.tabs.length <= 1 && sourceContainsOnlyPane
+        ? 'Only pane in workspace'
+        : sourceContainsOnlyPane
+          ? 'Source tab closes when dropped'
+          : 'Remaining panes expand';
+
+    const targets: DockTargetOption[] = [];
+    const paneTargets: PaneHitTarget[] = [];
+    for (const pane of snapshot.panes) {
+      if (pane.id === paneId) continue;
+      paneTargets.push({ paneId: pane.id, title: pane.title, rect: pane.rect });
+      const zoneBase = { targetPaneId: pane.id, active: false };
+      targets.push(
+        { ...zoneBase, kind: 'pane-left', rect: { ...pane.rect, width: pane.rect.width / 2 } },
+        {
+          ...zoneBase,
+          kind: 'pane-right',
+          rect: {
+            x: pane.rect.x + pane.rect.width / 2,
+            y: pane.rect.y,
+            width: pane.rect.width / 2,
+            height: pane.rect.height,
+          },
+        },
+        { ...zoneBase, kind: 'pane-top', rect: { ...pane.rect, height: pane.rect.height / 2 } },
+        {
+          ...zoneBase,
+          kind: 'pane-bottom',
+          rect: {
+            x: pane.rect.x,
+            y: pane.rect.y + pane.rect.height / 2,
+            width: pane.rect.width,
+            height: pane.rect.height / 2,
+          },
+        },
+        { ...zoneBase, kind: 'pane-swap', rect: { ...pane.rect } },
+      );
+    }
+
+    const thickness = Math.min(
+      LAYOUT.edgeDropThickness,
+      Math.max(16, Math.min(contentArea.width, contentArea.height) / 3),
+    );
+    const edgeRects: Partial<Record<DropZoneKind, Rect>> = {
+      'edge-left': { x: contentArea.x, y: contentArea.y, width: thickness, height: contentArea.height },
+      'edge-right': {
+        x: contentArea.x + Math.max(0, contentArea.width - thickness),
+        y: contentArea.y,
+        width: thickness,
+        height: contentArea.height,
+      },
+      'edge-top': { x: contentArea.x, y: contentArea.y, width: contentArea.width, height: thickness },
+      'edge-bottom': {
+        x: contentArea.x,
+        y: contentArea.y + Math.max(0, contentArea.height - thickness),
+        width: contentArea.width,
+        height: thickness,
+      },
+    };
+    for (const kind of ['edge-left', 'edge-right', 'edge-top', 'edge-bottom'] as DropZoneKind[]) {
+      const rect = edgeRects[kind];
+      if (rect) targets.push({ kind, rect: { ...rect }, active: false });
+    }
+
+    this.dragSession = {
+      paneId,
+      sourceTabId: tab.id,
+      sourceRect: paneSnapshot.rect,
+      sourceTitle: paneSnapshot.title,
+      sourceFaviconUrl: paneSnapshot.faviconUrl,
+      sourceReflowLabel,
+      contentArea,
+      sourceContainsOnlyPane,
+      targets,
+      paneTargets,
+      edgeRects,
+      edgeThreshold: thickness,
+    };
+
+    this.dragSnapshot = this.computeDragSnapshot(this.dragSession, pointer, false);
+    this.emitDrag();
+    return this.dragSnapshot;
+  }
+
+  updatePaneDrag(pointer: Point, shiftPressed: boolean): DragOverlaySnapshot | null {
+    if (!this.dragSession) return null;
+    this.dragSnapshot = this.computeDragSnapshot(this.dragSession, pointer, shiftPressed);
+    this.emitDrag();
+    return this.dragSnapshot;
+  }
+
+  private computeDragSnapshot(session: DragSession, pointer: Point, shiftPressed: boolean): DragOverlaySnapshot {
+    const { contentArea, paneTargets, edgeRects, edgeThreshold } = session;
+
+    let hoveredPaneId: string | null = null;
+    let activeDrop: DragActiveDrop | null = null;
+
+    const insideContent = pointInRect(pointer, contentArea);
+    const hoveredPane = paneTargets.find((target) => pointInRect(pointer, target.rect)) ?? null;
+
+    if (insideContent) {
+      hoveredPaneId = hoveredPane?.paneId ?? (pointInRect(pointer, session.sourceRect) ? session.paneId : null);
+
+      // 1. workspace edge docking (only near the workspace edges).
+      const distances: Array<{ side: 'left' | 'right' | 'top' | 'bottom'; dist: number }> = [
+        { side: 'left', dist: pointer.x - contentArea.x },
+        { side: 'right', dist: contentArea.x + contentArea.width - pointer.x },
+        { side: 'top', dist: pointer.y - contentArea.y },
+        { side: 'bottom', dist: contentArea.y + contentArea.height - pointer.y },
+      ];
+      distances.sort((a, b) => a.dist - b.dist);
+      const nearest = distances[0];
+
+      if (nearest && nearest.dist <= edgeThreshold) {
+        const kind = `edge-${nearest.side}` as DropZoneKind;
+        const strip = edgeRects[kind];
+        if (strip && pointInRect(pointer, strip)) {
+          const direction: SplitDirection =
+            nearest.side === 'left' || nearest.side === 'right' ? 'horizontal' : 'vertical';
+          const previewFirst = nearest.side === 'left' || nearest.side === 'top';
+          const { previewRect, remainderRect } = halfRects(contentArea, direction, LAYOUT.gutter, previewFirst);
+          activeDrop = {
+            kind,
+            previewRect,
+            remainderRect,
+            label: dockLabel(nearest.side, null),
+          };
+        }
+      }
+
+      // 2. pane-level docking / swapping.
+      if (!activeDrop && hoveredPane) {
+        activeDrop = this.dropForPaneTarget(hoveredPane, pointer, shiftPressed);
+      }
+    } else {
+      hoveredPaneId = hoveredPane?.paneId ?? null;
+      if (hoveredPane) {
+        activeDrop = this.dropForPaneTarget(hoveredPane, pointer, shiftPressed);
+      }
+    }
+
+    const targets: DockTargetOption[] = session.targets.map((target) => ({
+      ...target,
+      active:
+        activeDrop !== null &&
+        target.kind === activeDrop.kind &&
+        (target.targetPaneId ?? undefined) === (activeDrop.targetPaneId ?? undefined),
+    }));
+
+    const snapshot: DragOverlaySnapshot = {
+      active: true,
+      draggedPaneId: session.paneId,
+      draggedTitle: session.sourceTitle,
+      sourceRect: session.sourceRect,
+      sourceReflowLabel: session.sourceReflowLabel,
+      pointer: { x: pointer.x, y: pointer.y },
+      hoveredPaneId,
+      targets,
+      activeDrop,
+      shiftPressed,
+    };
+    if (session.sourceFaviconUrl) snapshot.draggedFaviconUrl = session.sourceFaviconUrl;
+    return snapshot;
+  }
+
+  private dropForPaneTarget(target: PaneHitTarget, pointer: Point, shiftPressed: boolean): DragActiveDrop {
+    const rect = target.rect;
+
+    if (!shiftPressed) {
+      const leftBoundary = rect.x + Math.min(rect.width * 0.3, 112);
+      const rightBoundary = rect.x + rect.width - Math.min(rect.width * 0.3, 112);
+      const topBoundary = rect.y + Math.min(rect.height * 0.3, 100);
+      const bottomBoundary = rect.y + rect.height - Math.min(rect.height * 0.3, 100);
+
+      if (pointer.x <= leftBoundary) {
+        const { previewRect, remainderRect } = halfRects(rect, 'horizontal', LAYOUT.gutter, true);
+        return {
+          kind: 'pane-left',
+          targetPaneId: target.paneId,
+          previewRect,
+          remainderRect,
+          label: dockLabel('left', target.title),
+        };
+      }
+      if (pointer.x >= rightBoundary) {
+        const { previewRect, remainderRect } = halfRects(rect, 'horizontal', LAYOUT.gutter, false);
+        return {
+          kind: 'pane-right',
+          targetPaneId: target.paneId,
+          previewRect,
+          remainderRect,
+          label: dockLabel('right', target.title),
+        };
+      }
+      if (pointer.y <= topBoundary) {
+        const { previewRect, remainderRect } = halfRects(rect, 'vertical', LAYOUT.gutter, true);
+        return {
+          kind: 'pane-top',
+          targetPaneId: target.paneId,
+          previewRect,
+          remainderRect,
+          label: dockLabel('top', target.title),
+        };
+      }
+      if (pointer.y >= bottomBoundary) {
+        const { previewRect, remainderRect } = halfRects(rect, 'vertical', LAYOUT.gutter, false);
+        return {
+          kind: 'pane-bottom',
+          targetPaneId: target.paneId,
+          previewRect,
+          remainderRect,
+          label: dockLabel('bottom', target.title),
+        };
+      }
+    }
+
+    return {
+      kind: 'pane-swap',
+      targetPaneId: target.paneId,
+      previewRect: { ...rect },
+      label: `Swap with ${target.title}`,
+    };
+  }
+
+  cancelPaneDrag(): void {
+    if (!this.dragSession && !this.dragSnapshot) return;
+    this.dragSession = null;
+    this.dragSnapshot = null;
+    this.emitDrag();
+  }
+
+  endPaneDrag(cancelled = false): boolean {
+    if (!this.dragSession) {
+      if (this.dragSnapshot) {
+        this.dragSnapshot = null;
+        this.emitDrag();
+      }
+      return false;
+    }
+    const session = this.dragSession;
+    const drop = this.dragSnapshot?.activeDrop ?? null;
+    this.dragSession = null;
+    this.dragSnapshot = null;
+
+    let changed = false;
+    if (!cancelled && drop) {
+      changed = this.applyDrop(session, drop);
+    }
+    if (changed) {
+      this.emit();
+    }
+    this.emitDrag();
+    return changed;
+  }
+
+  private applyDrop(session: DragSession, drop: DragActiveDrop): boolean {
+    const { paneId, sourceTabId } = session;
+    const sourceTab = this.tabs.find((tab) => tab.id === sourceTabId);
+    if (!sourceTab || !this.panes.has(paneId)) return false;
+
+    if (drop.kind === 'pane-swap') {
+      const targetPaneId = drop.targetPaneId;
+      if (!targetPaneId || targetPaneId === paneId) return false;
+      const targetTab = this.findTabOfPane(targetPaneId);
+      if (!targetTab) return false;
+
+      if (targetTab.id === sourceTab.id) {
+        sourceTab.layout = swapLeaves(sourceTab.layout, paneId, targetPaneId);
+        sourceTab.activePaneId = paneId;
+      } else {
+        sourceTab.layout = remapLeaf(sourceTab.layout, paneId, targetPaneId);
+        targetTab.layout = remapLeaf(targetTab.layout, targetPaneId, paneId);
+        if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = targetPaneId;
+        targetTab.activePaneId = paneId;
+        this.activeTabId = targetTab.id;
+      }
+      return true;
+    }
+
+    if (drop.kind.startsWith('pane-')) {
+      const targetPaneId = drop.targetPaneId;
+      if (!targetPaneId || targetPaneId === paneId) return false;
+      const targetTab = this.findTabOfPane(targetPaneId);
+      if (!targetTab) return false;
+      const side = drop.kind.slice('pane-'.length) as 'left' | 'right' | 'top' | 'bottom';
+      return this.movePaneToPane(sourceTab, targetTab, paneId, targetPaneId, side);
+    }
+
+    if (drop.kind.startsWith('edge-')) {
+      const side = drop.kind.slice('edge-'.length) as 'left' | 'right' | 'top' | 'bottom';
+      return this.movePaneToEdge(sourceTab, paneId, side);
+    }
+
+    return false;
+  }
+
+  private movePaneToPane(
+    sourceTab: TabState,
+    targetTab: TabState,
+    paneId: string,
+    targetPaneId: string,
+    side: 'left' | 'right' | 'top' | 'bottom',
+  ): boolean {
+    const sameTab = sourceTab.id === targetTab.id;
+
+    if (sameTab) {
+      const removal = removeLeaf(targetTab.layout, paneId);
+      if (!removal.removed || !removal.node) return false;
+      targetTab.layout = removal.node;
+    } else {
+      const removal = removeLeaf(sourceTab.layout, paneId);
+      if (!removal.removed) return false;
+      if (removal.node === null) {
+        this.tabs = this.tabs.filter((tab) => tab.id !== sourceTab.id);
+      } else {
+        sourceTab.layout = removal.node;
+        if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = firstLeafId(removal.node);
+      }
+    }
+
+    const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
+    const newFirst = side === 'left' || side === 'top';
+    const split = splitLeafWithNewPane(
+      targetTab.layout,
+      targetPaneId,
+      direction,
+      paneId,
+      newFirst,
+      () => this.nextSplitId(),
+    );
+    if (!split.found) return false;
+    targetTab.layout = split.node;
+    targetTab.activePaneId = paneId;
+    this.activeTabId = targetTab.id;
+    return true;
+  }
+
+  private movePaneToEdge(
+    sourceTab: TabState,
+    paneId: string,
+    side: 'left' | 'right' | 'top' | 'bottom',
+  ): boolean {
+    const workspaceTab = this.activeTab();
+    if (!workspaceTab) return false;
+
+    if (sourceTab.id === workspaceTab.id) {
+      const removal = removeLeaf(workspaceTab.layout, paneId);
+      if (!removal.removed || !removal.node) return false;
+      const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
+      const newFirst = side === 'left' || side === 'top';
+      const draggedLeaf = leaf(paneId);
+      workspaceTab.layout = {
+        kind: 'split',
+        id: this.nextSplitId(),
+        direction,
+        ratio: 0.5,
+        first: newFirst ? draggedLeaf : removal.node,
+        second: newFirst ? removal.node : draggedLeaf,
+      };
+      workspaceTab.activePaneId = paneId;
+      return true;
+    }
+
+    const removal = removeLeaf(sourceTab.layout, paneId);
+    if (!removal.removed) return false;
+    if (removal.node === null) {
+      this.tabs = this.tabs.filter((tab) => tab.id !== sourceTab.id);
+    } else {
+      sourceTab.layout = removal.node;
+      if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = firstLeafId(removal.node);
+    }
+
+    const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
+    const newFirst = side === 'left' || side === 'top';
+    const draggedLeaf = leaf(paneId);
+    workspaceTab.layout = {
+      kind: 'split',
+      id: this.nextSplitId(),
+      direction,
+      ratio: 0.5,
+      first: newFirst ? draggedLeaf : workspaceTab.layout,
+      second: newFirst ? workspaceTab.layout : draggedLeaf,
+    };
+    workspaceTab.activePaneId = paneId;
+    this.activeTabId = workspaceTab.id;
+    return true;
+  }
+}
+
+export function createFallbackWorkspaceController(options: WorkspaceControllerOptions = {}): WorkspaceController {
+  return new FallbackWorkspaceController(options);
+}

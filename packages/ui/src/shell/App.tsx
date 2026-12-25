@@ -1,0 +1,114 @@
+import { useEffect, useRef, useState } from 'react';
+import type { WorkspaceSnapshot } from '../bridge-types';
+import { getShellBridge, hasInjectedShellBridge, invoke } from '../bridge';
+import { TopTabBar } from './TopTabBar';
+import { SideTabBar } from './SideTabBar';
+import { PaneIsland } from './PaneIsland';
+import { Gutter } from './Gutter';
+
+export function App() {
+  const bridge = getShellBridge();
+  const [state, setState] = useState<WorkspaceSnapshot | null>(null);
+  const [editingPaneId, setEditingPaneId] = useState<string | null>(null);
+  const lastFocusRequest = useRef<string | number | undefined>(undefined);
+  const focusRequestSeen = useRef(false);
+  const mockMode = !hasInjectedShellBridge();
+
+  useEffect(() => {
+    let alive = true;
+    const shellBridge = getShellBridge();
+    shellBridge
+      .getState()
+      .then((next) => {
+        if (alive) {
+          setState(next);
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read workspace state', error);
+      });
+    const unsubscribe = shellBridge.onStateChange((next) => {
+      if (alive) {
+        setState(next);
+      }
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const urlFocusRequestId = state?.urlFocusRequestId;
+  const activePaneId = state?.activePaneId;
+
+  useEffect(() => {
+    if (urlFocusRequestId === undefined) {
+      return;
+    }
+    if (!focusRequestSeen.current) {
+      focusRequestSeen.current = true;
+      lastFocusRequest.current = urlFocusRequestId;
+      if (activePaneId) {
+        setEditingPaneId(activePaneId);
+      }
+      return;
+    }
+    if (urlFocusRequestId !== lastFocusRequest.current) {
+      lastFocusRequest.current = urlFocusRequestId;
+      if (activePaneId) {
+        setEditingPaneId(activePaneId);
+      }
+    }
+  }, [urlFocusRequestId, activePaneId]);
+
+  useEffect(() => {
+    if (!editingPaneId || !state) {
+      return;
+    }
+    if (!state.panes.some((pane) => pane.id === editingPaneId)) {
+      setEditingPaneId(null);
+    }
+  }, [editingPaneId, state]);
+
+  const handleStartUrlEdit = (paneId: string): void => {
+    setEditingPaneId(paneId);
+    if (state && state.activePaneId !== paneId) {
+      invoke(bridge.focusPane(paneId));
+    }
+  };
+
+  const handleStopUrlEdit = (): void => {
+    setEditingPaneId(null);
+  };
+
+  if (!state) {
+    return <div className="app-root" data-focused="true" aria-busy="true" />;
+  }
+
+  return (
+    <div
+      className="app-root"
+      data-focused={state.windowFocused ? 'true' : 'false'}
+      data-tab-bar={state.tabBarMode}
+    >
+      {state.tabBarMode === 'top' ? <TopTabBar state={state} bridge={bridge} /> : null}
+      {state.tabBarMode === 'side' ? <SideTabBar state={state} bridge={bridge} /> : null}
+      <div className="workspace-layer">
+        {state.panes.map((pane) => (
+          <PaneIsland
+            key={pane.id}
+            pane={pane}
+            bridge={bridge}
+            editingUrl={editingPaneId === pane.id}
+            onStartUrlEdit={handleStartUrlEdit}
+            onStopUrlEdit={handleStopUrlEdit}
+            mockMode={mockMode}
+          />
+        ))}
+        {state.gutters.map((gutter) => (
+          <Gutter key={gutter.splitPath} gutter={gutter} bridge={bridge} />
+        ))}
+      </div>
+    </div>
+  );
+}

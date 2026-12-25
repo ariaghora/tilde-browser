@@ -1,0 +1,22 @@
+{
+  "name": "@tilde/tiling-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pure TypeScript tiling layout engine, workspace state, docking geometry and design tokens for Tilde.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./types": "./src/types.ts",
+    "./tokens": "./src/tokens.ts",
+    "./layout": "./src/layout.ts",
+    "./docking": "./src/docking.ts",
+    "./workspace": "./src/workspace.ts"
+  },
+  "types": "./src/index.ts",
+  "files": ["src", "test"],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "engines": { "node": ">=24" }
+}

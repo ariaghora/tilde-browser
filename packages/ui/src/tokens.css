@@ -1,0 +1,43 @@
+:root {
+  --color-backdrop: #08090b;
+  --color-island: #16171a;
+  --color-overlay: #1c1d21;
+  --color-raised: #24262c;
+  --color-accent: #7aa2ff;
+  --color-accent-soft: #7aa2ff40;
+  --color-accent-wash: #7aa2ff26;
+  --color-rim: #ffffff1a;
+  --color-rim-strong: #ffffff33;
+  --color-glass-top: #ffffff29;
+  --color-glass-bottom: #ffffff14;
+  --color-glass-edge: #ffffff3d;
+  --color-text: #ededf0;
+  --color-text-muted: #a0a2ab;
+  --color-text-faint: #858790;
+  --color-positive: #4cc38a;
+  --color-danger: #ff6b6b;
+  --color-content-backdrop: #101114;
+
+  --space-window-inset: 8px;
+  --space-gutter: 8px;
+  --size-header: 28px;
+  --size-tab-bar: 36px;
+  --size-tab: 28px;
+  --size-sidebar: 216px;
+  --radius-island: 12px;
+  --radius-control: 8px;
+  --radius-window: 16px;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --glass-active: linear-gradient(180deg, #ffffff29 0%, #ffffff14 100%);
+  --glass-active-shadow: inset 0 1px 0 #ffffff3d, 0 1px 4px #00000080;
+  --overlay-shadow: 0 24px 64px #000000b3, 0 2px 8px #00000080;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
