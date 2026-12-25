@@ -48,3 +48,18 @@ export const TILDE_TOKENS = {
 } as const;
 
 export type TildeTokens = typeof TILDE_TOKENS;
+
+/** Geometry and sizing tokens for detached floating pane islands. */
+export const FLOATING_PANE_TOKENS = {
+  headerHeight: TILDE_TOKENS.size.header,
+  minWidth: 320,
+  minHeight: 200,
+  defaultWidth: 680,
+  defaultHeight: 460,
+  cascadeOffset: 28,
+  minVisibleWidth: 96,
+  minVisibleHeaderHeight: TILDE_TOKENS.size.header,
+  radius: TILDE_TOKENS.radius.island,
+} as const;
+
+export type FloatingPaneTokens = typeof FLOATING_PANE_TOKENS;

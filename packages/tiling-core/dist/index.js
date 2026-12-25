@@ -19,3 +19,4 @@ __exportStar(require("./tokens.js"), exports);
 __exportStar(require("./layout.js"), exports);
 __exportStar(require("./docking.js"), exports);
 __exportStar(require("./workspace.js"), exports);
+__exportStar(require("./command.js"), exports);

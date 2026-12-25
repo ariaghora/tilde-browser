@@ -12,6 +12,13 @@ export declare const SIDEBAR_MAX_WIDTH = 280;
 export declare const MIN_PANE_WIDTH = 220;
 export declare const MIN_PANE_HEIGHT = 140;
 export declare const GUTTER_HIT_SIZE = 14;
+export declare const FLOATING_HEADER_HEIGHT: 28;
+export declare const FLOATING_MIN_WIDTH: 320;
+export declare const FLOATING_MIN_HEIGHT: 200;
+export declare const FLOATING_DEFAULT_WIDTH: 680;
+export declare const FLOATING_DEFAULT_HEIGHT: 460;
+export declare const FLOATING_CASCADE_OFFSET: 28;
+export declare const FLOATING_MIN_VISIBLE_WIDTH: 96;
 export declare const TRAFFIC_LIGHT_DIAMETER = 12;
 export declare const TRAFFIC_LIGHT_GAP = 8;
 /** Leading padding from the island edge to the first traffic light. */
@@ -30,6 +37,11 @@ export interface PaneGeometry {
     headerRect: Rect;
     contentRect: Rect;
     reservesTrafficLights: boolean;
+}
+export interface FloatingPaneGeometry {
+    rect: Rect;
+    headerRect: Rect;
+    contentRect: Rect;
 }
 export interface TabLayout {
     panes: PaneGeometry[];
@@ -52,6 +64,17 @@ export interface SplitTarget {
 }
 /** Round a rect to integer window coordinates, never producing negative sizes. */
 export declare function normalizeRect(rect: Rect): Rect;
+/**
+ * Clamps a floating pane rect to minimum dimensions (`320×200`) and keeps it
+ * inside the given workspace rect or window size bounds.
+ */
+export declare function clampFloatingRect(rect: Rect, bounds: Rect | Size): Rect;
+/**
+ * Computes a centered, gently cascaded default rect for a newly floated pane.
+ */
+export declare function defaultFloatingPaneRect(workspaceRect: Rect, existingCount?: number): Rect;
+/** Computes the outer, header (28px), and content rects of a floating pane. */
+export declare function computeFloatingPaneGeometry(rect: Rect): FloatingPaneGeometry;
 export declare function clampSidebarWidth(width: number): number;
 /**
  * Computes the window chrome rects for a tab bar mode. The top bar and side
@@ -78,13 +101,13 @@ export declare function computeSplitRects(rect: Rect, direction: SplitDirection,
  * Lays out a split tree into panes and gutters in pre-order DFS order.
  * The first leaf (top-left-most) reserves traffic lights only when requested.
  */
-export declare function layoutSplitTree(root: SplitTreeNode, workspaceRect: Rect, options?: LayoutOptions): TabLayout;
+export declare function layoutSplitTree(root: SplitTreeNode | null, workspaceRect: Rect, options?: LayoutOptions): TabLayout;
 /** Minimum extent of a subtree along an axis, accounting for nested splits. */
 export declare function minimumExtent(node: SplitTreeNode, axis: SplitDirection): number;
-export declare function collectLeafIds(node: SplitTreeNode): string[];
-export declare function countLeaves(node: SplitTreeNode): number;
-export declare function findLeafNode(node: SplitTreeNode, paneId: string): LeafNode | null;
-export declare function containsPane(node: SplitTreeNode, paneId: string): boolean;
+export declare function collectLeafIds(node: SplitTreeNode | null): string[];
+export declare function countLeaves(node: SplitTreeNode | null): number;
+export declare function findLeafNode(node: SplitTreeNode | null, paneId: string): LeafNode | null;
+export declare function containsPane(node: SplitTreeNode | null, paneId: string): boolean;
 /** Immutably replaces the leaf for `paneId`; returns the same node if absent. */
 export declare function replaceLeaf(node: SplitTreeNode, paneId: string, replacement: SplitTreeNode): SplitTreeNode;
 /**
@@ -93,6 +116,6 @@ export declare function replaceLeaf(node: SplitTreeNode, paneId: string, replace
  */
 export declare function removeLeaf(node: SplitTreeNode, paneId: string): SplitTreeNode | null;
 /** Finds the split node at a split path and its rect in the current layout. */
-export declare function findSplitAtPath(root: SplitTreeNode, splitPath: string, workspaceRect: Rect): SplitTarget | null;
+export declare function findSplitAtPath(root: SplitTreeNode | null, splitPath: string, workspaceRect: Rect): SplitTarget | null;
 /** Immutably updates the ratio of the split at `splitPath`. */
-export declare function updateSplitRatioAtPath(root: SplitTreeNode, splitPath: string, ratio: number): SplitTreeNode | null;
+export declare function updateSplitRatioAtPath(root: SplitTreeNode | null, splitPath: string, ratio: number): SplitTreeNode | null;

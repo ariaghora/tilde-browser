@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TILDE_TOKENS = void 0;
+exports.FLOATING_PANE_TOKENS = exports.TILDE_TOKENS = void 0;
 /**
  * Design tokens mirrored from `design/browser-visuals.design.json`.
  * Keep these values in exact sync with the design document.
@@ -48,4 +48,16 @@ exports.TILDE_TOKENS = {
     gridUnit: 4,
     fallbackFonts: ['Noto Sans JP', 'Noto Color Emoji'],
     referenceEngine: 'webkit',
+};
+/** Geometry and sizing tokens for detached floating pane islands. */
+exports.FLOATING_PANE_TOKENS = {
+    headerHeight: exports.TILDE_TOKENS.size.header,
+    minWidth: 320,
+    minHeight: 200,
+    defaultWidth: 680,
+    defaultHeight: 460,
+    cascadeOffset: 28,
+    minVisibleWidth: 96,
+    minVisibleHeaderHeight: exports.TILDE_TOKENS.size.header,
+    radius: exports.TILDE_TOKENS.radius.island,
 };

@@ -11,7 +11,7 @@ export type VisibleTabBarMode = Exclude<TabBarMode, 'hidden'>;
 /** `horizontal` arranges children left | right; `vertical` arranges top / bottom. */
 export type SplitDirection = 'horizontal' | 'vertical';
 export type DockDirection = 'left' | 'right' | 'top' | 'bottom';
-export type DropZoneKind = 'pane-left' | 'pane-right' | 'pane-top' | 'pane-bottom' | 'pane-swap' | 'edge-left' | 'edge-right' | 'edge-top' | 'edge-bottom';
+export type DropZoneKind = 'pane-left' | 'pane-right' | 'pane-top' | 'pane-bottom' | 'pane-swap' | 'edge-left' | 'edge-right' | 'edge-top' | 'edge-bottom' | 'float-detach';
 export interface Point {
     x: number;
     y: number;
@@ -78,6 +78,29 @@ export interface PaneSnapshot {
     contentRect: Rect;
     reservesTrafficLights: boolean;
 }
+/** State for a pane detached from the tiled split tree into a floating island. */
+export interface FloatingPaneState {
+    paneId: string;
+    /** Tab the pane was floated from (used to scope non-pinned floating panes). */
+    tabId: string;
+    rect: Rect;
+    /** Stacking order among floating panes (higher renders on top). */
+    zIndex: number;
+    /** True when the floating pane stays pinned above regular floating panes and across tabs. */
+    alwaysOnTop: boolean;
+}
+export interface FloatingPaneSnapshot extends PaneSnapshot {
+    /** Marks this pane as floating above the tiled workspace. */
+    isFloating: true;
+    /** Stacking order among floating panes (higher renders on top). */
+    zIndex: number;
+    /** True when the floating pane stays pinned above regular floating panes and across tabs. */
+    alwaysOnTop: boolean;
+    /** Mirrors `isActive`: true when this floating pane is currently focused. */
+    focused: boolean;
+    /** True when this floating pane can be closed. */
+    canClose: boolean;
+}
 export interface GutterSnapshot {
     /** '' for the root split, '0'/'1' for children, '0.1' for grandchildren, etc. */
     splitPath: string;
@@ -95,7 +118,7 @@ export interface TabState {
     title: string;
     group: TabGroup;
     faviconUrl?: string;
-    root: SplitTreeNode;
+    root: SplitTreeNode | null;
     activePaneId: string;
 }
 export interface TabSummary {
@@ -115,10 +138,13 @@ export interface WorkspaceState {
     tabs: readonly TabState[];
     activeTabId: string;
     panes: Readonly<Record<string, PaneState>>;
+    /** Detached floating pane islands ordered by ascending `zIndex`. */
+    floatingPanes: readonly FloatingPaneState[];
     activePaneId: string;
     nextTabSeq: number;
     nextPaneSeq: number;
     urlFocusRequestId?: number;
+    commandBarOpen?: boolean;
 }
 export interface WorkspaceSnapshot {
     tabBarMode: TabBarMode;
@@ -131,9 +157,12 @@ export interface WorkspaceSnapshot {
     activeTabId: string;
     tabs: TabSummary[];
     panes: PaneSnapshot[];
+    /** Floating pane islands visible in the active workspace, sorted by ascending `zIndex`. */
+    floatingPanes: FloatingPaneSnapshot[];
     gutters: GutterSnapshot[];
     activePaneId: string;
     urlFocusRequestId?: number;
+    commandBarOpen?: boolean;
 }
 export interface DockTargetOption {
     kind: DropZoneKind;
@@ -160,4 +189,6 @@ export interface DragOverlaySnapshot {
     targets: DockTargetOption[];
     activeDrop: ActiveDrop | null;
     shiftPressed: boolean;
+    /** True while Option (⌥) is held to detach the dragged pane into a floating island. */
+    altPressed?: boolean;
 }

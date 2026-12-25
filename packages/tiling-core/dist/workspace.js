@@ -11,7 +11,15 @@ exports.toggleTabBarOrientation = toggleTabBarOrientation;
 exports.resizeSidebar = resizeSidebar;
 exports.splitPane = splitPane;
 exports.closePane = closePane;
+exports.focusFloatingPane = focusFloatingPane;
 exports.focusPane = focusPane;
+exports.floatPane = floatPane;
+exports.dockFloatingPane = dockFloatingPane;
+exports.moveFloatingPane = moveFloatingPane;
+exports.resizeFloatingPane = resizeFloatingPane;
+exports.setFloatingPaneAlwaysOnTop = setFloatingPaneAlwaysOnTop;
+exports.applyWorkspaceDrop = applyWorkspaceDrop;
+exports.setCommandBarOpen = setCommandBarOpen;
 exports.focusPaneInDirection = focusPaneInDirection;
 exports.updatePaneMeta = updatePaneMeta;
 exports.resizeGutter = resizeGutter;
@@ -30,6 +38,51 @@ function findTabByPane(state, paneId) {
             return tab;
     }
     return null;
+}
+function findFloatingPane(state, paneId) {
+    return state.floatingPanes.find((entry) => entry.paneId === paneId) ?? null;
+}
+function isFloatingVisibleInTab(entry, tabId) {
+    return entry.tabId === tabId || entry.alwaysOnTop;
+}
+function rectsEqual(a, b) {
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+/**
+ * Normalizes floating pane z-indices into strictly increasing positive integers
+ * while preserving the two-layer stacking invariant: all regular floating panes
+ * sit strictly below all `alwaysOnTop` floating panes.
+ *
+ * If `raisePaneId` is provided, that pane is moved to the top of its layer.
+ */
+function normalizeFloatingZOrder(floatingPanes, raisePaneId) {
+    const regular = floatingPanes
+        .filter((entry) => !entry.alwaysOnTop)
+        .sort((a, b) => a.zIndex - b.zIndex);
+    const pinned = floatingPanes
+        .filter((entry) => entry.alwaysOnTop)
+        .sort((a, b) => a.zIndex - b.zIndex);
+    if (raisePaneId) {
+        const regIdx = regular.findIndex((entry) => entry.paneId === raisePaneId);
+        if (regIdx !== -1) {
+            const [raised] = regular.splice(regIdx, 1);
+            if (raised)
+                regular.push(raised);
+        }
+        else {
+            const pinIdx = pinned.findIndex((entry) => entry.paneId === raisePaneId);
+            if (pinIdx !== -1) {
+                const [raised] = pinned.splice(pinIdx, 1);
+                if (raised)
+                    pinned.push(raised);
+            }
+        }
+    }
+    const ordered = [...regular, ...pinned];
+    return ordered.map((entry, index) => {
+        const zIndex = index + 1;
+        return entry.zIndex === zIndex ? entry : { ...entry, zIndex };
+    });
 }
 function makePane(id, url, title, overrides = {}) {
     return {
@@ -121,6 +174,7 @@ function createInitialWorkspace() {
             'pane-docking': dockingNotes,
             'pane-radio': radio,
         },
+        floatingPanes: [],
         activePaneId: 'pane-docs',
         nextTabSeq: 1,
         nextPaneSeq: 1,
@@ -159,7 +213,14 @@ function selectTab(state, tabId) {
     if (!tab)
         return state;
     const firstLeafId = (0, layout_ts_1.collectLeafIds)(tab.root)[0] ?? '';
-    const activePane = tab.activePaneId && state.panes[tab.activePaneId] ? tab.activePaneId : firstLeafId;
+    const topTabFloating = [...state.floatingPanes]
+        .filter((entry) => entry.tabId === tab.id)
+        .sort((a, b) => b.zIndex - a.zIndex)[0]?.paneId ?? '';
+    const storedValid = Boolean(tab.activePaneId) &&
+        Boolean(state.panes[tab.activePaneId]) &&
+        ((0, layout_ts_1.containsPane)(tab.root, tab.activePaneId) ||
+            state.floatingPanes.some((entry) => entry.paneId === tab.activePaneId && isFloatingVisibleInTab(entry, tab.id)));
+    const activePane = storedValid ? tab.activePaneId : firstLeafId || topTabFloating;
     if (state.activeTabId === tab.id &&
         state.activePaneId === activePane &&
         tab.activePaneId === activePane) {
@@ -181,21 +242,38 @@ function closeTab(state, tabId) {
     for (const paneId of (0, layout_ts_1.collectLeafIds)(closed.root)) {
         delete panes[paneId];
     }
+    const survivingFloating = [];
+    for (const entry of state.floatingPanes) {
+        if (entry.tabId === tabId && !entry.alwaysOnTop) {
+            delete panes[entry.paneId];
+        }
+        else {
+            survivingFloating.push(entry);
+        }
+    }
     const tabs = state.tabs.filter((tab) => tab.id !== tabId);
     if (tabs.length === 0) {
         const base = {
             ...state,
             tabs: [],
             panes,
+            floatingPanes: normalizeFloatingZOrder(survivingFloating),
             activeTabId: '',
             activePaneId: '',
         };
-        return createTab(base, {
+        const created = createTab(base, {
             url: 'about:blank',
             title: 'New Tab',
             group: closed.group,
             activate: true,
         });
+        if (created.floatingPanes.some((entry) => entry.tabId === tabId)) {
+            return {
+                ...created,
+                floatingPanes: created.floatingPanes.map((entry) => entry.tabId === tabId ? { ...entry, tabId: created.activeTabId } : entry),
+            };
+        }
+        return created;
     }
     let { activeTabId, activePaneId } = state;
     if (state.activeTabId === tabId) {
@@ -205,7 +283,15 @@ function closeTab(state, tabId) {
             activePaneId = next.activePaneId;
         }
     }
-    return { ...state, tabs, panes, activeTabId, activePaneId };
+    const rehomedFloating = normalizeFloatingZOrder(survivingFloating.map((entry) => entry.tabId === tabId ? { ...entry, tabId: activeTabId } : entry));
+    if (!panes[activePaneId]) {
+        const nextTab = tabs.find((tab) => tab.id === activeTabId);
+        activePaneId =
+            (nextTab ? (0, layout_ts_1.collectLeafIds)(nextTab.root)[0] : undefined) ??
+                rehomedFloating[rehomedFloating.length - 1]?.paneId ??
+                '';
+    }
+    return { ...state, tabs, panes, floatingPanes: rehomedFloating, activeTabId, activePaneId };
 }
 function setTabBarMode(state, mode) {
     if (mode !== 'hidden' && mode !== 'top' && mode !== 'side')
@@ -253,8 +339,36 @@ function resizeSidebar(state, width) {
 }
 function splitPane(state, paneId, direction, initialUrl) {
     const tab = findTabByPane(state, paneId);
-    if (!tab)
-        return state;
+    if (!tab) {
+        const floating = findFloatingPane(state, paneId);
+        if (!floating)
+            return state;
+        const activeTab = findTab(state, state.activeTabId) ?? findTab(state, floating.tabId);
+        if (!activeTab)
+            return state;
+        const newPaneId = `pane-${state.nextPaneSeq}`;
+        const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
+        const tiledLeaves = (0, layout_ts_1.collectLeafIds)(activeTab.root);
+        const targetId = tiledLeaves[tiledLeaves.length - 1];
+        const nextRoot = activeTab.root && targetId
+            ? (0, layout_ts_1.replaceLeaf)(activeTab.root, targetId, {
+                type: 'split',
+                direction,
+                ratio: 0.5,
+                first: makeSplitLeaf(targetId),
+                second: makeSplitLeaf(newPaneId),
+            })
+            : makeSplitLeaf(newPaneId);
+        const isActiveTab = activeTab.id === state.activeTabId;
+        const tabs = state.tabs.map((current) => current.id === activeTab.id ? { ...current, root: nextRoot, activePaneId: newPaneId } : current);
+        return {
+            ...state,
+            tabs,
+            panes: { ...state.panes, [newPaneId]: newPane },
+            nextPaneSeq: state.nextPaneSeq + 1,
+            activePaneId: isActiveTab ? newPaneId : state.activePaneId,
+        };
+    }
     const newPaneId = `pane-${state.nextPaneSeq}`;
     const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
     const replacement = {
@@ -264,7 +378,7 @@ function splitPane(state, paneId, direction, initialUrl) {
         first: makeSplitLeaf(paneId),
         second: makeSplitLeaf(newPaneId),
     };
-    const root = (0, layout_ts_1.replaceLeaf)(tab.root, paneId, replacement);
+    const root = tab.root ? (0, layout_ts_1.replaceLeaf)(tab.root, paneId, replacement) : makeSplitLeaf(newPaneId);
     const isActiveTab = tab.id === state.activeTabId;
     const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root, activePaneId: newPaneId } : current);
     return {
@@ -278,12 +392,58 @@ function splitPane(state, paneId, direction, initialUrl) {
 function closePane(state, paneId) {
     if (!state.panes[paneId])
         return state;
+    const floating = findFloatingPane(state, paneId);
+    if (floating) {
+        const remainingFloating = normalizeFloatingZOrder(state.floatingPanes.filter((entry) => entry.paneId !== paneId));
+        const panes = { ...state.panes };
+        delete panes[paneId];
+        const ownerTab = findTab(state, floating.tabId);
+        const ownerHasTiled = ownerTab ? (0, layout_ts_1.countLeaves)(ownerTab.root) > 0 : false;
+        const ownerHasFloating = remainingFloating.some((entry) => entry.tabId === floating.tabId);
+        if (ownerTab && !ownerHasTiled && !ownerHasFloating) {
+            return closeTab({ ...state, panes, floatingPanes: remainingFloating }, ownerTab.id);
+        }
+        const activeTab = findTab(state, state.activeTabId);
+        const nextActivePaneId = state.activePaneId !== paneId
+            ? state.activePaneId
+            : (remainingFloating
+                .filter((entry) => isFloatingVisibleInTab(entry, state.activeTabId))
+                .at(-1)?.paneId ??
+                (activeTab && activeTab.activePaneId !== paneId && (0, layout_ts_1.containsPane)(activeTab.root, activeTab.activePaneId)
+                    ? activeTab.activePaneId
+                    : (activeTab ? (0, layout_ts_1.collectLeafIds)(activeTab.root)[0] : undefined)) ??
+                remainingFloating.at(-1)?.paneId ??
+                '');
+        const tabs = state.tabs.map((current) => current.activePaneId === paneId
+            ? {
+                ...current,
+                activePaneId: (0, layout_ts_1.collectLeafIds)(current.root)[0] ??
+                    remainingFloating.filter((entry) => entry.tabId === current.id).at(-1)?.paneId ??
+                    '',
+            }
+            : current);
+        return { ...state, tabs, panes, floatingPanes: remainingFloating, activePaneId: nextActivePaneId };
+    }
     const tab = findTabByPane(state, paneId);
-    if (!tab)
+    if (!tab || !tab.root)
         return state;
     const root = (0, layout_ts_1.removeLeaf)(tab.root, paneId);
     if (root === null) {
-        return closeTab(state, tab.id);
+        const tabFloating = state.floatingPanes.filter((entry) => entry.tabId === tab.id);
+        if (tabFloating.length === 0) {
+            return closeTab(state, tab.id);
+        }
+        const panes = { ...state.panes };
+        delete panes[paneId];
+        const nextActive = tabFloating[tabFloating.length - 1]?.paneId ?? '';
+        const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root: null, activePaneId: nextActive } : current);
+        const isActiveTab = tab.id === state.activeTabId;
+        return {
+            ...state,
+            tabs,
+            panes,
+            activePaneId: isActiveTab ? nextActive : state.activePaneId,
+        };
     }
     const panes = { ...state.panes };
     delete panes[paneId];
@@ -301,9 +461,42 @@ function closePane(state, paneId) {
         activePaneId: isActiveTab ? replacementActive : state.activePaneId,
     };
 }
+/**
+ * Focuses a floating pane and raises it to the top of its stacking layer
+ * (regular floating panes stay below `alwaysOnTop` floating panes).
+ */
+function focusFloatingPane(state, paneId) {
+    if (!state.panes[paneId])
+        return state;
+    const floating = findFloatingPane(state, paneId);
+    if (!floating)
+        return state;
+    const targetTabId = floating.alwaysOnTop || !findTab(state, floating.tabId) ? state.activeTabId : floating.tabId;
+    const nextFloating = normalizeFloatingZOrder(state.floatingPanes, paneId);
+    const zChanged = nextFloating.some((entry, index) => entry.paneId !== state.floatingPanes[index]?.paneId ||
+        entry.zIndex !== state.floatingPanes[index]?.zIndex);
+    const targetTab = findTab(state, targetTabId);
+    if (!zChanged &&
+        state.activeTabId === targetTabId &&
+        state.activePaneId === paneId &&
+        (!targetTab || targetTab.activePaneId === paneId)) {
+        return state;
+    }
+    const tabs = state.tabs.map((current) => current.id === targetTabId ? { ...current, activePaneId: paneId } : current);
+    return {
+        ...state,
+        tabs,
+        floatingPanes: nextFloating,
+        activeTabId: targetTabId,
+        activePaneId: paneId,
+    };
+}
 function focusPane(state, paneId) {
     if (!state.panes[paneId])
         return state;
+    if (findFloatingPane(state, paneId)) {
+        return focusFloatingPane(state, paneId);
+    }
     const tab = findTabByPane(state, paneId);
     if (!tab)
         return state;
@@ -314,6 +507,222 @@ function focusPane(state, paneId) {
     }
     const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, activePaneId: paneId } : current);
     return { ...state, tabs, activeTabId: tab.id, activePaneId: paneId };
+}
+/**
+ * Detaches a tiled pane into a floating island, collapsing its parent split
+ * cleanly. Handles detaching the last tiled pane of a tab gracefully (`root: null`).
+ * If `paneId` is already floating, clamps/updates its rect (when given) and raises it.
+ */
+function floatPane(state, paneId, rect, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    if (!state.panes[paneId])
+        return state;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const workspaceRect = windowLayout.workspaceRect;
+    const existing = findFloatingPane(state, paneId);
+    if (existing) {
+        const nextRect = rect ? (0, layout_ts_1.clampFloatingRect)(rect, workspaceRect) : existing.rect;
+        const updatedList = state.floatingPanes.map((entry) => entry.paneId === paneId && !rectsEqual(entry.rect, nextRect)
+            ? { ...entry, rect: nextRect }
+            : entry);
+        const raised = normalizeFloatingZOrder(updatedList, paneId);
+        const sameRect = rectsEqual(existing.rect, nextRect);
+        const sameOrder = raised.every((entry, idx) => entry.paneId === state.floatingPanes[idx]?.paneId &&
+            entry.zIndex === state.floatingPanes[idx]?.zIndex);
+        if (sameRect && sameOrder && state.activePaneId === paneId) {
+            return state;
+        }
+        return {
+            ...state,
+            floatingPanes: raised,
+            activePaneId: paneId,
+        };
+    }
+    const tab = findTabByPane(state, paneId);
+    if (!tab || !tab.root)
+        return state;
+    const nextRoot = (0, layout_ts_1.removeLeaf)(tab.root, paneId);
+    const targetRect = rect
+        ? (0, layout_ts_1.clampFloatingRect)(rect, workspaceRect)
+        : (0, layout_ts_1.defaultFloatingPaneRect)(workspaceRect, state.floatingPanes.length);
+    const newEntry = {
+        paneId,
+        tabId: tab.id,
+        rect: targetRect,
+        zIndex: state.floatingPanes.length + 1,
+        alwaysOnTop: false,
+    };
+    const floatingPanes = normalizeFloatingZOrder([...state.floatingPanes, newEntry], paneId);
+    const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root: nextRoot, activePaneId: paneId } : current);
+    return {
+        ...state,
+        tabs,
+        floatingPanes,
+        activeTabId: tab.id,
+        activePaneId: paneId,
+    };
+}
+/**
+ * Re-docks a floating pane back into the tiled split tree (splitting
+ * `targetPaneId` in `direction`, or inserting as root / right split of the
+ * active tiled pane when omitted) and focuses it.
+ */
+function dockFloatingPane(state, paneId, targetPaneId, direction = 'right') {
+    const floating = findFloatingPane(state, paneId);
+    if (!floating || !state.panes[paneId])
+        return state;
+    const remainingFloating = normalizeFloatingZOrder(state.floatingPanes.filter((entry) => entry.paneId !== paneId));
+    const targetTab = (targetPaneId ? findTabByPane(state, targetPaneId) : null) ??
+        findTab(state, state.activeTabId) ??
+        findTab(state, floating.tabId);
+    if (!targetTab)
+        return state;
+    let nextRoot;
+    if (!targetTab.root) {
+        nextRoot = makeSplitLeaf(paneId);
+    }
+    else {
+        const tiledIds = (0, layout_ts_1.collectLeafIds)(targetTab.root);
+        const resolvedTarget = (targetPaneId && (0, layout_ts_1.containsPane)(targetTab.root, targetPaneId) ? targetPaneId : undefined) ??
+            ((0, layout_ts_1.containsPane)(targetTab.root, state.activePaneId) ? state.activePaneId : undefined) ??
+            ((0, layout_ts_1.containsPane)(targetTab.root, targetTab.activePaneId) ? targetTab.activePaneId : undefined) ??
+            tiledIds[tiledIds.length - 1];
+        if (!resolvedTarget) {
+            nextRoot = makeSplitLeaf(paneId);
+        }
+        else {
+            const splitDirection = direction === 'left' || direction === 'right' ? 'horizontal' : 'vertical';
+            const insertFirst = direction === 'left' || direction === 'top';
+            const replacement = {
+                type: 'split',
+                direction: splitDirection,
+                ratio: 0.5,
+                first: insertFirst ? makeSplitLeaf(paneId) : makeSplitLeaf(resolvedTarget),
+                second: insertFirst ? makeSplitLeaf(resolvedTarget) : makeSplitLeaf(paneId),
+            };
+            nextRoot = (0, layout_ts_1.replaceLeaf)(targetTab.root, resolvedTarget, replacement);
+        }
+    }
+    const tabs = state.tabs.map((current) => current.id === targetTab.id ? { ...current, root: nextRoot, activePaneId: paneId } : current);
+    return {
+        ...state,
+        tabs,
+        floatingPanes: remainingFloating,
+        activeTabId: targetTab.id,
+        activePaneId: paneId,
+    };
+}
+/**
+ * Moves a floating pane to `(x, y)` while clamping its bounds within the
+ * workspace viewport so it cannot be dragged off-screen.
+ */
+function moveFloatingPane(state, paneId, x, y, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    if (!Number.isFinite(x) || !Number.isFinite(y))
+        return state;
+    const floating = findFloatingPane(state, paneId);
+    if (!floating)
+        return state;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const nextRect = (0, layout_ts_1.clampFloatingRect)({ ...floating.rect, x: Math.round(x), y: Math.round(y) }, windowLayout.workspaceRect);
+    if (rectsEqual(floating.rect, nextRect))
+        return state;
+    const floatingPanes = state.floatingPanes.map((entry) => entry.paneId === paneId ? { ...entry, rect: nextRect } : entry);
+    return { ...state, floatingPanes };
+}
+/**
+ * Resizes a floating pane enforcing minimum dimensions (`320×200`) and clamping
+ * to the workspace viewport.
+ */
+function resizeFloatingPane(state, paneId, rect, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    const floating = findFloatingPane(state, paneId);
+    if (!floating)
+        return state;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const nextRect = (0, layout_ts_1.clampFloatingRect)(rect, windowLayout.workspaceRect);
+    if (rectsEqual(floating.rect, nextRect))
+        return state;
+    const floatingPanes = state.floatingPanes.map((entry) => entry.paneId === paneId ? { ...entry, rect: nextRect } : entry);
+    return { ...state, floatingPanes };
+}
+/**
+ * Toggles pinned `alwaysOnTop` status for a floating pane and maintains the
+ * two-layer z-order invariant (pinned panes always stay above regular floating panes).
+ */
+function setFloatingPaneAlwaysOnTop(state, paneId, alwaysOnTop) {
+    const floating = findFloatingPane(state, paneId);
+    if (!floating)
+        return state;
+    if (floating.alwaysOnTop === alwaysOnTop)
+        return state;
+    const updated = state.floatingPanes.map((entry) => entry.paneId === paneId
+        ? {
+            ...entry,
+            alwaysOnTop,
+            tabId: !alwaysOnTop && state.activeTabId ? state.activeTabId : entry.tabId,
+        }
+        : entry);
+    const floatingPanes = normalizeFloatingZOrder(updated, paneId);
+    return { ...state, floatingPanes };
+}
+/**
+ * Applies any resolved drop (tiled split, edge dock, swap, `⌥`-drag float-detach,
+ * or floating pane dock-back) to the workspace state.
+ */
+function applyWorkspaceDrop(state, draggedPaneId, activeDrop, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    if (!activeDrop || !state.panes[draggedPaneId])
+        return state;
+    if (activeDrop.kind === 'float-detach') {
+        return floatPane(state, draggedPaneId, activeDrop.previewRect, windowSize);
+    }
+    const activeTab = findTab(state, state.activeTabId);
+    if (!activeTab)
+        return state;
+    const floating = findFloatingPane(state, draggedPaneId);
+    if (floating) {
+        if (activeDrop.kind === 'pane-swap' && activeDrop.targetPaneId && activeTab.root) {
+            const targetPaneId = activeDrop.targetPaneId;
+            if (!(0, layout_ts_1.containsPane)(activeTab.root, targetPaneId))
+                return state;
+            const nextRoot = (0, layout_ts_1.replaceLeaf)(activeTab.root, targetPaneId, makeSplitLeaf(draggedPaneId));
+            const swappedFloating = normalizeFloatingZOrder(state.floatingPanes.map((entry) => entry.paneId === draggedPaneId
+                ? { ...entry, paneId: targetPaneId, tabId: activeTab.id }
+                : entry));
+            const tabs = state.tabs.map((current) => current.id === activeTab.id
+                ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
+                : current);
+            return {
+                ...state,
+                tabs,
+                floatingPanes: swappedFloating,
+                activePaneId: draggedPaneId,
+            };
+        }
+        const nextRoot = (0, docking_ts_1.applyDrop)(activeTab.root, draggedPaneId, activeDrop, { allowExternal: true });
+        if (nextRoot === activeTab.root)
+            return state;
+        const remainingFloating = normalizeFloatingZOrder(state.floatingPanes.filter((entry) => entry.paneId !== draggedPaneId));
+        const tabs = state.tabs.map((current) => current.id === activeTab.id
+            ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
+            : current);
+        return {
+            ...state,
+            tabs,
+            floatingPanes: remainingFloating,
+            activePaneId: draggedPaneId,
+        };
+    }
+    const nextRoot = (0, docking_ts_1.applyDrop)(activeTab.root, draggedPaneId, activeDrop);
+    if (nextRoot === activeTab.root)
+        return state;
+    const tabs = state.tabs.map((current) => current.id === activeTab.id
+        ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
+        : current);
+    return { ...state, tabs, activePaneId: draggedPaneId };
+}
+function setCommandBarOpen(state, open) {
+    if (Boolean(state.commandBarOpen) === open && state.commandBarOpen !== undefined) {
+        return state;
+    }
+    return { ...state, commandBarOpen: open };
 }
 function intervalOverlap(aStart, aEnd, bStart, bEnd) {
     return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
@@ -513,8 +922,45 @@ function computeWorkspaceSnapshot(state, windowSize, windowFocused) {
         };
         panes.push(snapshot);
     }
+    const floatingPanes = [...state.floatingPanes]
+        .filter((entry) => isFloatingVisibleInTab(entry, state.activeTabId))
+        .sort((a, b) => a.zIndex - b.zIndex)
+        .flatMap((entry) => {
+        const meta = state.panes[entry.paneId];
+        if (!meta)
+            return [];
+        const clamped = (0, layout_ts_1.clampFloatingRect)(entry.rect, windowLayout.workspaceRect);
+        const geometry = (0, layout_ts_1.computeFloatingPaneGeometry)(clamped);
+        const isActive = entry.paneId === activePaneId;
+        const snapshot = {
+            id: meta.id,
+            url: meta.url,
+            title: meta.title,
+            ...(meta.faviconUrl !== undefined ? { faviconUrl: meta.faviconUrl } : {}),
+            isLoading: meta.isLoading,
+            canGoBack: meta.canGoBack,
+            canGoForward: meta.canGoForward,
+            isAudible: meta.isAudible,
+            isMuted: meta.isMuted,
+            isActive,
+            focused: isActive,
+            canClose: true,
+            rect: geometry.rect,
+            headerRect: geometry.headerRect,
+            contentRect: geometry.contentRect,
+            reservesTrafficLights: false,
+            isFloating: true,
+            zIndex: entry.zIndex,
+            alwaysOnTop: entry.alwaysOnTop,
+        };
+        return [snapshot];
+    });
     const tabs = state.tabs.map((tab) => {
-        const paneIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+        const tiledIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+        const floatingIds = state.floatingPanes
+            .filter((entry) => entry.tabId === tab.id)
+            .map((entry) => entry.paneId);
+        const paneIds = [...tiledIds, ...floatingIds];
         const activePane = state.panes[tab.activePaneId];
         const faviconUrl = tab.faviconUrl ?? activePane?.faviconUrl;
         return {
@@ -538,11 +984,15 @@ function computeWorkspaceSnapshot(state, windowSize, windowFocused) {
         activeTabId: state.activeTabId,
         tabs,
         panes,
+        floatingPanes,
         gutters: tabLayout.gutters,
         activePaneId,
     };
     if (state.urlFocusRequestId !== undefined) {
         snapshot.urlFocusRequestId = state.urlFocusRequestId;
+    }
+    if (state.commandBarOpen !== undefined) {
+        snapshot.commandBarOpen = state.commandBarOpen;
     }
     return snapshot;
 }
@@ -562,14 +1012,21 @@ function computeDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
         reservesTrafficLights: state.tabBarMode === 'hidden',
     });
     const draggedGeometry = tabLayout.panes.find((pane) => pane.paneId === drag.draggedPaneId);
+    const draggedFloating = findFloatingPane(state, drag.draggedPaneId);
+    const floatingVisible = draggedFloating !== null && isFloatingVisibleInTab(draggedFloating, activeTab.id);
     const draggedPane = state.panes[drag.draggedPaneId];
-    if (!draggedGeometry || !draggedPane)
+    if (!draggedPane || (!draggedGeometry && !floatingVisible))
         return null;
+    const isFloatingDrag = !draggedGeometry && floatingVisible && draggedFloating !== null;
+    const sourceRect = draggedGeometry
+        ? draggedGeometry.rect
+        : (0, layout_ts_1.clampFloatingRect)(draggedFloating.rect, windowLayout.workspaceRect);
     const paneTitles = {};
     for (const paneId of (0, layout_ts_1.collectLeafIds)(activeTab.root)) {
         paneTitles[paneId] = state.panes[paneId]?.title ?? 'Pane';
     }
     const shiftPressed = drag.shiftPressed === true;
+    const altPressed = drag.altPressed === true;
     const resolution = (0, docking_ts_1.resolveDocking)({
         workspaceRect: windowLayout.workspaceRect,
         panes: tabLayout.panes,
@@ -577,6 +1034,9 @@ function computeDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
         draggedPaneId: drag.draggedPaneId,
         pointer: drag.pointer,
         shiftPressed,
+        altPressed,
+        isFloatingDrag,
+        ...(isFloatingDrag ? { draggedRect: sourceRect } : {}),
         paneTitles,
     });
     const overlay = {
@@ -586,13 +1046,14 @@ function computeDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
         ...(draggedPane.faviconUrl !== undefined
             ? { draggedFaviconUrl: draggedPane.faviconUrl }
             : {}),
-        sourceRect: draggedGeometry.rect,
+        sourceRect,
         sourceReflowLabel: resolution.sourceReflowLabel,
         pointer: { x: drag.pointer.x, y: drag.pointer.y },
         hoveredPaneId: resolution.hoveredPaneId,
         targets: resolution.targets,
         activeDrop: resolution.activeDrop,
         shiftPressed,
+        ...(altPressed ? { altPressed: true } : {}),
     };
     return overlay;
 }
@@ -609,11 +1070,19 @@ exports.WorkspaceEngine = {
     splitPane,
     closePane,
     focusPane,
+    focusFloatingPane,
     focusPaneInDirection,
+    floatPane,
+    dockFloatingPane,
+    moveFloatingPane,
+    resizeFloatingPane,
+    setFloatingPaneAlwaysOnTop,
+    applyWorkspaceDrop,
     updatePaneMeta,
     resizeGutter,
     requestUrlFocus,
     clearUrlFocusRequest,
+    setCommandBarOpen,
     computeWorkspaceSnapshot,
     computeDragOverlaySnapshot,
 };

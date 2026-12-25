@@ -4,6 +4,7 @@ exports.EDGE_PROXIMITY = exports.EDGE_TARGET_INSET = exports.DOCK_CLUSTER_SIZE =
 exports.pointInRect = pointInRect;
 exports.computePaneTargetRects = computePaneTargetRects;
 exports.computeEdgeTargetRects = computeEdgeTargetRects;
+exports.computeFloatDetachPreviewRect = computeFloatDetachPreviewRect;
 exports.resolveDocking = resolveDocking;
 exports.applyDrop = applyDrop;
 const layout_ts_1 = require("./layout.js");
@@ -36,6 +37,7 @@ const DROP_KIND_LABELS = {
     'edge-right': 'Dock to right edge',
     'edge-top': 'Dock to top edge',
     'edge-bottom': 'Dock to bottom edge',
+    'float-detach': 'Float pane',
 };
 /** Half-open point-in-rect test (left/top inclusive, right/bottom exclusive). */
 function pointInRect(rect, point) {
@@ -83,6 +85,8 @@ function isEdgeKind(kind) {
     return kind.startsWith('edge-');
 }
 function findLeafContext(node, paneId, rect) {
+    if (!node)
+        return null;
     if (node.type === 'leaf') {
         return node.paneId === paneId ? { rect, parentRect: null, sibling: null } : null;
     }
@@ -138,9 +142,25 @@ function quadrantZone(paneRect, point) {
 }
 function formatDropLabel(kind, previewRect) {
     const base = DROP_KIND_LABELS[kind];
-    if (kind === 'pane-swap')
+    if (kind === 'pane-swap' || kind === 'float-detach')
         return base;
     return `${base} · ${previewRect.width} × ${previewRect.height}`;
+}
+/**
+ * Computes the clamped floating preview rect centered around the drag pointer
+ * during an `⌥`-drag detach gesture.
+ */
+function computeFloatDetachPreviewRect(workspaceRect, pointer, sourceRect) {
+    const viewport = (0, layout_ts_1.normalizeRect)(workspaceRect);
+    const width = sourceRect
+        ? Math.min(layout_ts_1.FLOATING_DEFAULT_WIDTH, Math.max(layout_ts_1.FLOATING_MIN_WIDTH, Math.round(sourceRect.width)))
+        : layout_ts_1.FLOATING_DEFAULT_WIDTH;
+    const height = sourceRect
+        ? Math.min(layout_ts_1.FLOATING_DEFAULT_HEIGHT, Math.max(layout_ts_1.FLOATING_MIN_HEIGHT, Math.round(sourceRect.height)))
+        : layout_ts_1.FLOATING_DEFAULT_HEIGHT;
+    const x = Math.round(pointer.x - width / 2);
+    const y = Math.round(pointer.y - layout_ts_1.FLOATING_HEADER_HEIGHT / 2);
+    return (0, layout_ts_1.clampFloatingRect)({ x, y, width, height }, viewport);
 }
 function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, postRemovalTargetRect) {
     if (kind === 'pane-swap') {
@@ -190,12 +210,66 @@ function targetKey(kind, targetPaneId) {
 function resolveDocking(input) {
     const { root, draggedPaneId, pointer, paneTitles } = input;
     const shiftPressed = input.shiftPressed === true;
+    const altPressed = input.altPressed === true;
     const workspaceRect = (0, layout_ts_1.normalizeRect)(input.workspaceRect);
     const draggedGeometry = input.panes.find((pane) => pane.paneId === draggedPaneId) ?? null;
     const context = findLeafContext(root, draggedPaneId, workspaceRect);
-    const sourceReflowLabel = buildSourceReflowLabel(context, paneTitles);
-    if (!draggedGeometry || !context || (0, layout_ts_1.countLeaves)(root) <= 1) {
+    const isFloatingDrag = input.isFloatingDrag === true || (!draggedGeometry && !context && input.draggedRect !== undefined);
+    const sourceReflowLabel = isFloatingDrag
+        ? 'Dock floating pane'
+        : buildSourceReflowLabel(context, paneTitles);
+    if (altPressed) {
+        const baseRect = isFloatingDrag ? input.draggedRect : draggedGeometry?.rect;
+        if (!baseRect && !isFloatingDrag) {
+            return { hoveredPaneId: null, targets: [], activeDrop: null, sourceReflowLabel };
+        }
+        const previewRect = computeFloatDetachPreviewRect(workspaceRect, pointer, baseRect);
+        return {
+            hoveredPaneId: null,
+            targets: [],
+            activeDrop: {
+                kind: 'float-detach',
+                previewRect,
+                label: DROP_KIND_LABELS['float-detach'],
+            },
+            sourceReflowLabel,
+        };
+    }
+    if (!isFloatingDrag && (!draggedGeometry || !context || (0, layout_ts_1.countLeaves)(root) <= 1)) {
         return { hoveredPaneId: null, targets: [], activeDrop: null, sourceReflowLabel };
+    }
+    if (isFloatingDrag && (!root || input.panes.length === 0)) {
+        const edgeRects = computeEdgeTargetRects(workspaceRect);
+        const edgeTargets = EDGE_TARGET_KINDS.map((kind) => ({
+            kind,
+            rect: edgeRects[kind],
+            active: false,
+        }));
+        let activeKind = null;
+        const edgeHit = edgeTargets.find((target) => pointInRect(target.rect, pointer));
+        if (edgeHit) {
+            activeKind = edgeHit.kind;
+        }
+        else if (pointInRect(workspaceRect, pointer)) {
+            activeKind = edgeProximity(workspaceRect, pointer) ?? 'edge-left';
+        }
+        const activeDrop = activeKind
+            ? {
+                kind: activeKind,
+                previewRect: workspaceRect,
+                label: formatDropLabel(activeKind, workspaceRect),
+            }
+            : null;
+        const activeKey = activeDrop ? targetKey(activeDrop.kind, activeDrop.targetPaneId) : null;
+        return {
+            hoveredPaneId: null,
+            targets: edgeTargets.map((target) => ({
+                ...target,
+                active: activeKey !== null && targetKey(target.kind, target.targetPaneId) === activeKey,
+            })),
+            activeDrop,
+            sourceReflowLabel,
+        };
     }
     const hovered = input.panes.find((pane) => pane.paneId !== draggedPaneId && pointInRect(pane.rect, pointer)) ?? null;
     const hoveredPaneId = hovered ? hovered.paneId : null;
@@ -250,14 +324,19 @@ function resolveDocking(input) {
     }
     let activeDrop = null;
     if (activeKind) {
-        const afterRemoval = (0, layout_ts_1.removeLeaf)(root, draggedPaneId);
         let postRemovalTargetRect = null;
-        if (afterRemoval && activeTargetPaneId && (0, layout_ts_1.containsPane)(afterRemoval, activeTargetPaneId)) {
-            const postLayout = (0, layout_ts_1.layoutSplitTree)(afterRemoval, workspaceRect, {
-                reservesTrafficLights: false,
-            });
-            postRemovalTargetRect =
-                postLayout.panes.find((pane) => pane.paneId === activeTargetPaneId)?.rect ?? null;
+        if (isFloatingDrag) {
+            postRemovalTargetRect = hovered ? hovered.rect : null;
+        }
+        else if (root) {
+            const afterRemoval = (0, layout_ts_1.removeLeaf)(root, draggedPaneId);
+            if (afterRemoval && activeTargetPaneId && (0, layout_ts_1.containsPane)(afterRemoval, activeTargetPaneId)) {
+                const postLayout = (0, layout_ts_1.layoutSplitTree)(afterRemoval, workspaceRect, {
+                    reservesTrafficLights: false,
+                });
+                postRemovalTargetRect =
+                    postLayout.panes.find((pane) => pane.paneId === activeTargetPaneId)?.rect ?? null;
+            }
         }
         activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hovered ? hovered.rect : null, postRemovalTargetRect);
     }
@@ -285,19 +364,62 @@ function swapLeaves(node, firstPaneId, secondPaneId) {
 function draggedLeaf(paneId) {
     return { type: 'leaf', paneId };
 }
-/**
- * Pure drop mutation. Handles pane-swap, pane splits and edge docks. Self
- * drops, missing targets, null drops and single-pane workspaces are no-ops
- * that return the original root unchanged.
- */
-function applyDrop(root, draggedPaneId, activeDrop) {
+function applyDrop(root, draggedPaneId, activeDrop, options) {
     if (!activeDrop)
         return root;
+    const { kind } = activeDrop;
+    if (kind === 'float-detach')
+        return root;
+    if (!isPaneKind(kind) && !isEdgeKind(kind))
+        return root;
+    const allowExternal = options?.allowExternal === true;
+    if (!root) {
+        return allowExternal ? draggedLeaf(draggedPaneId) : null;
+    }
+    const isExternalPane = !(0, layout_ts_1.containsPane)(root, draggedPaneId);
+    if (isExternalPane) {
+        if (!allowExternal)
+            return root;
+        if (kind === 'pane-swap') {
+            const targetPaneId = activeDrop.targetPaneId;
+            if (!targetPaneId || targetPaneId === draggedPaneId)
+                return root;
+            if (!(0, layout_ts_1.containsPane)(root, targetPaneId))
+                return root;
+            return (0, layout_ts_1.replaceLeaf)(root, targetPaneId, draggedLeaf(draggedPaneId));
+        }
+        if (isPaneKind(kind)) {
+            const targetPaneId = activeDrop.targetPaneId;
+            if (!targetPaneId || targetPaneId === draggedPaneId)
+                return root;
+            if (!(0, layout_ts_1.containsPane)(root, targetPaneId))
+                return root;
+            const direction = kind === 'pane-left' || kind === 'pane-right' ? 'horizontal' : 'vertical';
+            const draggedFirst = kind === 'pane-left' || kind === 'pane-top';
+            const targetLeaf = { type: 'leaf', paneId: targetPaneId };
+            const dragged = draggedLeaf(draggedPaneId);
+            const replacement = {
+                type: 'split',
+                direction,
+                ratio: 0.5,
+                first: draggedFirst ? dragged : targetLeaf,
+                second: draggedFirst ? targetLeaf : dragged,
+            };
+            return (0, layout_ts_1.replaceLeaf)(root, targetPaneId, replacement);
+        }
+        const direction = kind === 'edge-left' || kind === 'edge-right' ? 'horizontal' : 'vertical';
+        const draggedFirst = kind === 'edge-left' || kind === 'edge-top';
+        const dragged = draggedLeaf(draggedPaneId);
+        return {
+            type: 'split',
+            direction,
+            ratio: 0.5,
+            first: draggedFirst ? dragged : root,
+            second: draggedFirst ? root : dragged,
+        };
+    }
     if ((0, layout_ts_1.countLeaves)(root) <= 1)
         return root;
-    if (!(0, layout_ts_1.containsPane)(root, draggedPaneId))
-        return root;
-    const { kind } = activeDrop;
     if (kind === 'pane-swap') {
         const targetPaneId = activeDrop.targetPaneId;
         if (!targetPaneId || targetPaneId === draggedPaneId)
@@ -306,8 +428,6 @@ function applyDrop(root, draggedPaneId, activeDrop) {
             return root;
         return swapLeaves(root, draggedPaneId, targetPaneId);
     }
-    if (!isPaneKind(kind) && !isEdgeKind(kind))
-        return root;
     let targetPaneId;
     if (isPaneKind(kind)) {
         targetPaneId = activeDrop.targetPaneId;

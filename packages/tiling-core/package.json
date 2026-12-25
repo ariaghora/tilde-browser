@@ -42,6 +42,12 @@
       "require": "./dist/workspace.js",
       "import": "./dist/workspace.js",
       "default": "./dist/workspace.js"
+    },
+    "./command": {
+      "types": "./dist/command.d.ts",
+      "require": "./dist/command.js",
+      "import": "./dist/command.js",
+      "default": "./dist/command.js"
     }
   },
   "files": ["src", "test", "dist"],

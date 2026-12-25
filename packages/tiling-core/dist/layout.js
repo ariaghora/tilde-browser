@@ -1,7 +1,10 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.DEFAULT_WINDOW_SIZE = exports.TRAFFIC_LIGHT_LEADING_INSET = exports.TRAFFIC_LIGHT_GAP = exports.TRAFFIC_LIGHT_DIAMETER = exports.GUTTER_HIT_SIZE = exports.MIN_PANE_HEIGHT = exports.MIN_PANE_WIDTH = exports.SIDEBAR_MAX_WIDTH = exports.SIDEBAR_MIN_WIDTH = exports.DEFAULT_SIDEBAR_WIDTH = exports.HEADER_HEIGHT = exports.TAB_BAR_HEIGHT = exports.GUTTER_SIZE = exports.WINDOW_INSET = void 0;
+exports.DEFAULT_WINDOW_SIZE = exports.TRAFFIC_LIGHT_LEADING_INSET = exports.TRAFFIC_LIGHT_GAP = exports.TRAFFIC_LIGHT_DIAMETER = exports.FLOATING_MIN_VISIBLE_WIDTH = exports.FLOATING_CASCADE_OFFSET = exports.FLOATING_DEFAULT_HEIGHT = exports.FLOATING_DEFAULT_WIDTH = exports.FLOATING_MIN_HEIGHT = exports.FLOATING_MIN_WIDTH = exports.FLOATING_HEADER_HEIGHT = exports.GUTTER_HIT_SIZE = exports.MIN_PANE_HEIGHT = exports.MIN_PANE_WIDTH = exports.SIDEBAR_MAX_WIDTH = exports.SIDEBAR_MIN_WIDTH = exports.DEFAULT_SIDEBAR_WIDTH = exports.HEADER_HEIGHT = exports.TAB_BAR_HEIGHT = exports.GUTTER_SIZE = exports.WINDOW_INSET = void 0;
 exports.normalizeRect = normalizeRect;
+exports.clampFloatingRect = clampFloatingRect;
+exports.defaultFloatingPaneRect = defaultFloatingPaneRect;
+exports.computeFloatingPaneGeometry = computeFloatingPaneGeometry;
 exports.clampSidebarWidth = clampSidebarWidth;
 exports.computeWindowLayout = computeWindowLayout;
 exports.getTrafficLightPosition = getTrafficLightPosition;
@@ -28,6 +31,13 @@ exports.SIDEBAR_MAX_WIDTH = 280;
 exports.MIN_PANE_WIDTH = 220;
 exports.MIN_PANE_HEIGHT = 140;
 exports.GUTTER_HIT_SIZE = 14;
+exports.FLOATING_HEADER_HEIGHT = tokens_ts_1.FLOATING_PANE_TOKENS.headerHeight;
+exports.FLOATING_MIN_WIDTH = tokens_ts_1.FLOATING_PANE_TOKENS.minWidth;
+exports.FLOATING_MIN_HEIGHT = tokens_ts_1.FLOATING_PANE_TOKENS.minHeight;
+exports.FLOATING_DEFAULT_WIDTH = tokens_ts_1.FLOATING_PANE_TOKENS.defaultWidth;
+exports.FLOATING_DEFAULT_HEIGHT = tokens_ts_1.FLOATING_PANE_TOKENS.defaultHeight;
+exports.FLOATING_CASCADE_OFFSET = tokens_ts_1.FLOATING_PANE_TOKENS.cascadeOffset;
+exports.FLOATING_MIN_VISIBLE_WIDTH = tokens_ts_1.FLOATING_PANE_TOKENS.minVisibleWidth;
 exports.TRAFFIC_LIGHT_DIAMETER = 12;
 exports.TRAFFIC_LIGHT_GAP = 8;
 /** Leading padding from the island edge to the first traffic light. */
@@ -44,6 +54,69 @@ function normalizeRect(rect) {
         width: Math.max(0, Math.round(rect.width)),
         height: Math.max(0, Math.round(rect.height)),
     };
+}
+function toViewportRect(bounds) {
+    if ('x' in bounds && 'y' in bounds) {
+        return normalizeRect(bounds);
+    }
+    const width = Math.max(0, Math.round(Number.isFinite(bounds.width) ? bounds.width : 0));
+    const height = Math.max(0, Math.round(Number.isFinite(bounds.height) ? bounds.height : 0));
+    return {
+        x: exports.WINDOW_INSET,
+        y: exports.WINDOW_INSET,
+        width: Math.max(0, width - exports.WINDOW_INSET * 2),
+        height: Math.max(0, height - exports.WINDOW_INSET * 2),
+    };
+}
+/**
+ * Clamps a floating pane rect to minimum dimensions (`320×200`) and keeps it
+ * inside the given workspace rect or window size bounds.
+ */
+function clampFloatingRect(rect, bounds) {
+    const viewport = toViewportRect(bounds);
+    const maxWidth = Math.max(exports.FLOATING_MIN_WIDTH, viewport.width);
+    const maxHeight = Math.max(exports.FLOATING_MIN_HEIGHT, viewport.height);
+    const rawWidth = Number.isFinite(rect.width) ? Math.round(rect.width) : exports.FLOATING_DEFAULT_WIDTH;
+    const rawHeight = Number.isFinite(rect.height) ? Math.round(rect.height) : exports.FLOATING_DEFAULT_HEIGHT;
+    const width = Math.min(maxWidth, Math.max(exports.FLOATING_MIN_WIDTH, rawWidth));
+    const height = Math.min(maxHeight, Math.max(exports.FLOATING_MIN_HEIGHT, rawHeight));
+    const rawX = Number.isFinite(rect.x) ? Math.round(rect.x) : viewport.x;
+    const rawY = Number.isFinite(rect.y) ? Math.round(rect.y) : viewport.y;
+    const maxX = Math.max(viewport.x, viewport.x + viewport.width - width);
+    const maxY = Math.max(viewport.y, viewport.y + viewport.height - height);
+    const x = Math.min(maxX, Math.max(viewport.x, rawX));
+    const y = Math.min(maxY, Math.max(viewport.y, rawY));
+    return { x, y, width, height };
+}
+/**
+ * Computes a centered, gently cascaded default rect for a newly floated pane.
+ */
+function defaultFloatingPaneRect(workspaceRect, existingCount = 0) {
+    const viewport = normalizeRect(workspaceRect);
+    const targetWidth = Math.min(exports.FLOATING_DEFAULT_WIDTH, Math.max(exports.FLOATING_MIN_WIDTH, Math.round(viewport.width * 0.52)));
+    const targetHeight = Math.min(exports.FLOATING_DEFAULT_HEIGHT, Math.max(exports.FLOATING_MIN_HEIGHT, Math.round(viewport.height * 0.56)));
+    const cascade = (Math.max(0, Math.floor(existingCount)) % 6) * exports.FLOATING_CASCADE_OFFSET;
+    const x = Math.round(viewport.x + (viewport.width - targetWidth) / 2) + cascade;
+    const y = Math.round(viewport.y + (viewport.height - targetHeight) / 2) + cascade;
+    return clampFloatingRect({ x, y, width: targetWidth, height: targetHeight }, viewport);
+}
+/** Computes the outer, header (28px), and content rects of a floating pane. */
+function computeFloatingPaneGeometry(rect) {
+    const normalized = normalizeRect(rect);
+    const headerHeight = Math.min(exports.FLOATING_HEADER_HEIGHT, normalized.height);
+    const headerRect = {
+        x: normalized.x,
+        y: normalized.y,
+        width: normalized.width,
+        height: headerHeight,
+    };
+    const contentRect = {
+        x: normalized.x,
+        y: normalized.y + headerHeight,
+        width: normalized.width,
+        height: Math.max(0, normalized.height - headerHeight),
+    };
+    return { rect: normalized, headerRect, contentRect };
 }
 function clampSidebarWidth(width) {
     if (!Number.isFinite(width))
@@ -195,6 +268,9 @@ function gutterHitRect(gutter, direction) {
  * The first leaf (top-left-most) reserves traffic lights only when requested.
  */
 function layoutSplitTree(root, workspaceRect, options = {}) {
+    if (!root) {
+        return { panes: [], gutters: [] };
+    }
     const panes = [];
     const gutters = [];
     const base = normalizeRect(workspaceRect);
@@ -250,6 +326,8 @@ function minimumExtent(node, axis) {
     return Math.max(minimumExtent(node.first, axis), minimumExtent(node.second, axis));
 }
 function collectLeafIds(node) {
+    if (!node)
+        return [];
     const ids = [];
     const visit = (current) => {
         if (current.type === 'leaf') {
@@ -263,11 +341,15 @@ function collectLeafIds(node) {
     return ids;
 }
 function countLeaves(node) {
+    if (!node)
+        return 0;
     if (node.type === 'leaf')
         return 1;
     return countLeaves(node.first) + countLeaves(node.second);
 }
 function findLeafNode(node, paneId) {
+    if (!node)
+        return null;
     if (node.type === 'leaf')
         return node.paneId === paneId ? node : null;
     return findLeafNode(node.first, paneId) ?? findLeafNode(node.second, paneId);
@@ -313,6 +395,8 @@ function parseSplitPath(splitPath) {
 }
 /** Finds the split node at a split path and its rect in the current layout. */
 function findSplitAtPath(root, splitPath, workspaceRect) {
+    if (!root)
+        return null;
     const segments = parseSplitPath(splitPath);
     if (segments === null)
         return null;
@@ -335,6 +419,8 @@ function findSplitAtPath(root, splitPath, workspaceRect) {
 }
 /** Immutably updates the ratio of the split at `splitPath`. */
 function updateSplitRatioAtPath(root, splitPath, ratio) {
+    if (!root)
+        return null;
     const segments = parseSplitPath(splitPath);
     if (segments === null)
         return null;

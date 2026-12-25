@@ -12,7 +12,7 @@ import type {
   SplitTreeNode,
   TabBarMode,
 } from './types.ts';
-import { TILDE_TOKENS } from './tokens.ts';
+import { FLOATING_PANE_TOKENS, TILDE_TOKENS } from './tokens.ts';
 
 export const WINDOW_INSET = TILDE_TOKENS.space.windowInset;
 export const GUTTER_SIZE = TILDE_TOKENS.space.gutter;
@@ -24,6 +24,14 @@ export const SIDEBAR_MAX_WIDTH = 280;
 export const MIN_PANE_WIDTH = 220;
 export const MIN_PANE_HEIGHT = 140;
 export const GUTTER_HIT_SIZE = 14;
+
+export const FLOATING_HEADER_HEIGHT = FLOATING_PANE_TOKENS.headerHeight;
+export const FLOATING_MIN_WIDTH = FLOATING_PANE_TOKENS.minWidth;
+export const FLOATING_MIN_HEIGHT = FLOATING_PANE_TOKENS.minHeight;
+export const FLOATING_DEFAULT_WIDTH = FLOATING_PANE_TOKENS.defaultWidth;
+export const FLOATING_DEFAULT_HEIGHT = FLOATING_PANE_TOKENS.defaultHeight;
+export const FLOATING_CASCADE_OFFSET = FLOATING_PANE_TOKENS.cascadeOffset;
+export const FLOATING_MIN_VISIBLE_WIDTH = FLOATING_PANE_TOKENS.minVisibleWidth;
 
 export const TRAFFIC_LIGHT_DIAMETER = 12;
 export const TRAFFIC_LIGHT_GAP = 8;
@@ -46,6 +54,12 @@ export interface PaneGeometry {
   headerRect: Rect;
   contentRect: Rect;
   reservesTrafficLights: boolean;
+}
+
+export interface FloatingPaneGeometry {
+  rect: Rect;
+  headerRect: Rect;
+  contentRect: Rect;
 }
 
 export interface TabLayout {
@@ -83,6 +97,79 @@ export function normalizeRect(rect: Rect): Rect {
     width: Math.max(0, Math.round(rect.width)),
     height: Math.max(0, Math.round(rect.height)),
   };
+}
+
+function toViewportRect(bounds: Rect | Size): Rect {
+  if ('x' in bounds && 'y' in bounds) {
+    return normalizeRect(bounds);
+  }
+  const width = Math.max(0, Math.round(Number.isFinite(bounds.width) ? bounds.width : 0));
+  const height = Math.max(0, Math.round(Number.isFinite(bounds.height) ? bounds.height : 0));
+  return {
+    x: WINDOW_INSET,
+    y: WINDOW_INSET,
+    width: Math.max(0, width - WINDOW_INSET * 2),
+    height: Math.max(0, height - WINDOW_INSET * 2),
+  };
+}
+
+/**
+ * Clamps a floating pane rect to minimum dimensions (`320×200`) and keeps it
+ * inside the given workspace rect or window size bounds.
+ */
+export function clampFloatingRect(rect: Rect, bounds: Rect | Size): Rect {
+  const viewport = toViewportRect(bounds);
+  const maxWidth = Math.max(FLOATING_MIN_WIDTH, viewport.width);
+  const maxHeight = Math.max(FLOATING_MIN_HEIGHT, viewport.height);
+  const rawWidth = Number.isFinite(rect.width) ? Math.round(rect.width) : FLOATING_DEFAULT_WIDTH;
+  const rawHeight = Number.isFinite(rect.height) ? Math.round(rect.height) : FLOATING_DEFAULT_HEIGHT;
+  const width = Math.min(maxWidth, Math.max(FLOATING_MIN_WIDTH, rawWidth));
+  const height = Math.min(maxHeight, Math.max(FLOATING_MIN_HEIGHT, rawHeight));
+  const rawX = Number.isFinite(rect.x) ? Math.round(rect.x) : viewport.x;
+  const rawY = Number.isFinite(rect.y) ? Math.round(rect.y) : viewport.y;
+  const maxX = Math.max(viewport.x, viewport.x + viewport.width - width);
+  const maxY = Math.max(viewport.y, viewport.y + viewport.height - height);
+  const x = Math.min(maxX, Math.max(viewport.x, rawX));
+  const y = Math.min(maxY, Math.max(viewport.y, rawY));
+  return { x, y, width, height };
+}
+
+/**
+ * Computes a centered, gently cascaded default rect for a newly floated pane.
+ */
+export function defaultFloatingPaneRect(workspaceRect: Rect, existingCount = 0): Rect {
+  const viewport = normalizeRect(workspaceRect);
+  const targetWidth = Math.min(
+    FLOATING_DEFAULT_WIDTH,
+    Math.max(FLOATING_MIN_WIDTH, Math.round(viewport.width * 0.52)),
+  );
+  const targetHeight = Math.min(
+    FLOATING_DEFAULT_HEIGHT,
+    Math.max(FLOATING_MIN_HEIGHT, Math.round(viewport.height * 0.56)),
+  );
+  const cascade = (Math.max(0, Math.floor(existingCount)) % 6) * FLOATING_CASCADE_OFFSET;
+  const x = Math.round(viewport.x + (viewport.width - targetWidth) / 2) + cascade;
+  const y = Math.round(viewport.y + (viewport.height - targetHeight) / 2) + cascade;
+  return clampFloatingRect({ x, y, width: targetWidth, height: targetHeight }, viewport);
+}
+
+/** Computes the outer, header (28px), and content rects of a floating pane. */
+export function computeFloatingPaneGeometry(rect: Rect): FloatingPaneGeometry {
+  const normalized = normalizeRect(rect);
+  const headerHeight = Math.min(FLOATING_HEADER_HEIGHT, normalized.height);
+  const headerRect: Rect = {
+    x: normalized.x,
+    y: normalized.y,
+    width: normalized.width,
+    height: headerHeight,
+  };
+  const contentRect: Rect = {
+    x: normalized.x,
+    y: normalized.y + headerHeight,
+    width: normalized.width,
+    height: Math.max(0, normalized.height - headerHeight),
+  };
+  return { rect: normalized, headerRect, contentRect };
 }
 
 export function clampSidebarWidth(width: number): number {
@@ -247,10 +334,13 @@ function gutterHitRect(gutter: Rect, direction: SplitDirection): Rect {
  * The first leaf (top-left-most) reserves traffic lights only when requested.
  */
 export function layoutSplitTree(
-  root: SplitTreeNode,
+  root: SplitTreeNode | null,
   workspaceRect: Rect,
   options: LayoutOptions = {},
 ): TabLayout {
+  if (!root) {
+    return { panes: [], gutters: [] };
+  }
   const panes: PaneGeometry[] = [];
   const gutters: GutterSnapshot[] = [];
   const base = normalizeRect(workspaceRect);
@@ -310,7 +400,8 @@ export function minimumExtent(node: SplitTreeNode, axis: SplitDirection): number
   return Math.max(minimumExtent(node.first, axis), minimumExtent(node.second, axis));
 }
 
-export function collectLeafIds(node: SplitTreeNode): string[] {
+export function collectLeafIds(node: SplitTreeNode | null): string[] {
+  if (!node) return [];
   const ids: string[] = [];
   const visit = (current: SplitTreeNode): void => {
     if (current.type === 'leaf') {
@@ -324,17 +415,19 @@ export function collectLeafIds(node: SplitTreeNode): string[] {
   return ids;
 }
 
-export function countLeaves(node: SplitTreeNode): number {
+export function countLeaves(node: SplitTreeNode | null): number {
+  if (!node) return 0;
   if (node.type === 'leaf') return 1;
   return countLeaves(node.first) + countLeaves(node.second);
 }
 
-export function findLeafNode(node: SplitTreeNode, paneId: string): LeafNode | null {
+export function findLeafNode(node: SplitTreeNode | null, paneId: string): LeafNode | null {
+  if (!node) return null;
   if (node.type === 'leaf') return node.paneId === paneId ? node : null;
   return findLeafNode(node.first, paneId) ?? findLeafNode(node.second, paneId);
 }
 
-export function containsPane(node: SplitTreeNode, paneId: string): boolean {
+export function containsPane(node: SplitTreeNode | null, paneId: string): boolean {
   return findLeafNode(node, paneId) !== null;
 }
 
@@ -377,10 +470,11 @@ function parseSplitPath(splitPath: string): readonly ('0' | '1')[] | null {
 
 /** Finds the split node at a split path and its rect in the current layout. */
 export function findSplitAtPath(
-  root: SplitTreeNode,
+  root: SplitTreeNode | null,
   splitPath: string,
   workspaceRect: Rect,
 ): SplitTarget | null {
+  if (!root) return null;
   const segments = parseSplitPath(splitPath);
   if (segments === null) return null;
   let node: SplitTreeNode = root;
@@ -401,10 +495,11 @@ export function findSplitAtPath(
 
 /** Immutably updates the ratio of the split at `splitPath`. */
 export function updateSplitRatioAtPath(
-  root: SplitTreeNode,
+  root: SplitTreeNode | null,
   splitPath: string,
   ratio: number,
 ): SplitTreeNode | null {
+  if (!root) return null;
   const segments = parseSplitPath(splitPath);
   if (segments === null) return null;
   const update = (node: SplitTreeNode, index: number): SplitTreeNode | null => {
