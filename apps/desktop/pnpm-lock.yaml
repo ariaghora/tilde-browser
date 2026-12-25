@@ -4,6 +4,14 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+onlyBuiltDependencies:
+  - esbuild
+
+dependencies:
+  '@tilde/tiling-core':
+    specifier: workspace:*
+    version: link:../../packages/tiling-core
+
 devDependencies:
   '@types/node':
     specifier: ^22.10.2
@@ -112,7 +120,6 @@ packages:
   /undici@7.30.5:
     resolution: {integrity: sha512-i3Q7zyqV+qOwVSWUtILr0mXTQt0oUevFobbyCKiQ2MZKgYufbel4+RtdTcfvFt89g0kIaLkTzuYsNZNrUNnwHA==}
     engines: {node: '>=20.18.1'}
-    requiresBuild: true
     dev: true
     optional: true
 

@@ -9,8 +9,11 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
-    "smoke": "electron . --smoke-check",
+    "smoke": "electron --no-sandbox . --smoke-check",
     "evs:sign": "bash scripts/evs-sign.sh"
+  },
+  "dependencies": {
+    "@tilde/tiling-core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
