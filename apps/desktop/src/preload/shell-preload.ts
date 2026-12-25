@@ -8,6 +8,7 @@
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
+  DevToolsMode,
   DockDirection,
   ExtensionLoadResult,
   ExtensionSnapshot,
@@ -83,7 +84,13 @@ const CH = {
   toggleExtensionEnabled: 'tilde:toggle-extension-enabled',
   toggleExtensionPinned: 'tilde:toggle-extension-pinned',
   reloadExtension: 'tilde:reload-extension',
+  openExtensionOptions: 'tilde:open-extension-options',
   removeExtension: 'tilde:remove-extension',
+  openExtensionPopup: 'tilde:open-extension-popup',
+  closeExtensionPopup: 'tilde:close-extension-popup',
+  openDevTools: 'tilde:open-devtools',
+  toggleDevTools: 'tilde:toggle-devtools',
+  closeDevTools: 'tilde:close-devtools',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -388,8 +395,32 @@ const bridge: TildeShellBridge = {
     return ipcRenderer.invoke(CH.reloadExtension, extensionId) as Promise<ExtensionSnapshot | null>;
   },
 
+  openExtensionOptions(extensionId: string): Promise<void> {
+    return invokeVoid(CH.openExtensionOptions, extensionId);
+  },
+
   removeExtension(extensionId: string): Promise<boolean> {
     return ipcRenderer.invoke(CH.removeExtension, extensionId) as Promise<boolean>;
+  },
+
+  openExtensionPopup(extensionId: string, anchorRect?: Rect): Promise<void> {
+    return invokeVoid(CH.openExtensionPopup, extensionId, anchorRect);
+  },
+
+  closeExtensionPopup(): Promise<void> {
+    return invokeVoid(CH.closeExtensionPopup);
+  },
+
+  openDevTools(paneId: string, mode?: DevToolsMode): Promise<void> {
+    return invokeVoid(CH.openDevTools, paneId, mode);
+  },
+
+  toggleDevTools(paneId: string, mode?: DevToolsMode): Promise<void> {
+    return invokeVoid(CH.toggleDevTools, paneId, mode);
+  },
+
+  closeDevTools(paneId: string): Promise<void> {
+    return invokeVoid(CH.closeDevTools, paneId);
   },
 };
 

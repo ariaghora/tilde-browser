@@ -71,6 +71,12 @@ export interface PaneSnapshot {
   isBookmarked?: boolean;
   /** Page zoom factor (1.0 = 100%). Absent or 1 means default zoom. */
   zoomLevel?: number;
+  /** True when DevTools is currently inspecting this pane. */
+  devToolsOpen?: boolean;
+  /** Active DevTools presentation mode for this pane, when open. */
+  devToolsMode?: DevToolsMode | null;
+  /** True when this pane hosts a docked companion DevTools view for another pane. */
+  isDevToolsPane?: boolean;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -167,6 +173,14 @@ export interface DownloadItemSnapshot {
   canResume?: boolean;
 }
 
+export type DevToolsMode = 'companion-split' | 'detached';
+
+export interface ExtensionActionBadge {
+  text?: string;
+  backgroundColor?: string;
+  textColor?: string;
+}
+
 export type ExtensionSource = 'unpacked' | 'crx';
 
 export interface ExtensionSnapshot {
@@ -192,6 +206,8 @@ export interface ExtensionSnapshot {
   hasPopup?: boolean;
   /** Action tooltip title (`action.default_title` / `browser_action.default_title`). */
   actionTitle?: string;
+  /** Optional toolbar action badge (text and colors). */
+  badge?: ExtensionActionBadge;
   /** Relative options page path declared in `options_ui.page` or `options_page`. */
   optionsPage?: string;
   /** True when the extension declares an options page. */
@@ -213,6 +229,9 @@ export interface ExtensionSnapshot {
   /** Last load or validation error message if loading failed. */
   error?: string;
 }
+
+/** Alias kept in sync with `packages/ui/src/bridge-types.ts`. */
+export type ExtensionItemSnapshot = ExtensionSnapshot;
 
 export interface ExtensionLoadResult {
   canceled?: boolean;
@@ -445,7 +464,14 @@ export interface TildeShellBridge {
   toggleExtensionPinned?(extensionId: string, pinned?: boolean): Promise<ExtensionSnapshot | null>;
   setExtensionPinned?(extensionId: string, pinned: boolean): Promise<ExtensionSnapshot | null>;
   reloadExtension?(extensionId: string): Promise<ExtensionSnapshot | null>;
+  openExtensionOptions?(extensionId: string): Promise<void>;
   removeExtension?(extensionId: string): Promise<boolean>;
+  openExtensionPopup?(extensionId: string, anchorRect?: Rect): Promise<void>;
+  closeExtensionPopup?(): Promise<void>;
+  /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
+  openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
+  toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
+  closeDevTools?(paneId: string): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -537,7 +563,13 @@ export const IPC_CHANNELS = {
     toggleExtensionEnabled: 'tilde:toggle-extension-enabled',
     toggleExtensionPinned: 'tilde:toggle-extension-pinned',
     reloadExtension: 'tilde:reload-extension',
+    openExtensionOptions: 'tilde:open-extension-options',
     removeExtension: 'tilde:remove-extension',
+    openExtensionPopup: 'tilde:open-extension-popup',
+    closeExtensionPopup: 'tilde:close-extension-popup',
+    openDevTools: 'tilde:open-devtools',
+    toggleDevTools: 'tilde:toggle-devtools',
+    closeDevTools: 'tilde:close-devtools',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',

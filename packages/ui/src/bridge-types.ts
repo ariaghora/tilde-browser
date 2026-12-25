@@ -59,6 +59,8 @@ export interface PaneSnapshot {
   devToolsOpen?: boolean;
   /** Active DevTools presentation mode for this pane, when open. */
   devToolsMode?: DevToolsMode | null;
+  /** True when this pane hosts a docked companion DevTools view for another pane. */
+  isDevToolsPane?: boolean;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -158,25 +160,55 @@ export interface ExtensionActionBadge {
   textColor?: string;
 }
 
+export type ExtensionSource = 'unpacked' | 'crx';
+
 export interface ExtensionItemSnapshot {
   id: string;
   name: string;
   version: string;
   description?: string;
+  /** Manifest format version (2 or 3). */
+  manifestVersion?: number;
   enabled: boolean;
   pinned: boolean;
+  /** True when currently loaded in the active Chromium browsing session. */
+  loaded?: boolean;
+  /** Resolved `data:image/...;base64,...` icon URL from manifest icons, if present. */
+  iconDataUrl?: string;
   /** Optional icon data URL or extension URL; falls back to monogram/puzzle glyph. */
   iconUrl?: string;
+  /** Relative popup page path declared in MV3 `action.default_popup` or MV2 `browser_action.default_popup`. */
+  defaultPopup?: string;
+  /** Full `chrome-extension://<id>/<defaultPopup>` URL when `defaultPopup` is declared. */
+  popupUrl?: string;
   /** Optional toolbar action tooltip / title (defaults to `name`). */
   actionTitle?: string;
   /** Optional toolbar action badge (text and colors). */
   badge?: ExtensionActionBadge;
   /** True when the extension exposes a browser action popup. */
   hasPopup?: boolean;
+  /** Relative options page path declared in `options_ui.page` or `options_page`. */
+  optionsPage?: string;
   /** True when the extension exposes an options page. */
   hasOptionsPage?: boolean;
+  /** Full `chrome-extension://<id>/<optionsPage>` URL when `optionsPage` is declared. */
+  optionsUrl?: string;
   /** Filesystem path for unpacked extensions, when known. */
   path?: string;
+  /** How this extension was registered (`unpacked` folder or extracted `crx` package). */
+  source?: ExtensionSource;
+  /** Base `chrome-extension://<id>/` URL when loaded. */
+  url?: string;
+  /** Last load or validation error message if loading failed. */
+  error?: string;
+}
+
+export type ExtensionSnapshot = ExtensionItemSnapshot;
+
+export interface ExtensionLoadResult {
+  canceled?: boolean;
+  extension?: ExtensionItemSnapshot;
+  error?: string;
 }
 
 export type DevToolsMode = 'companion-split' | 'detached';
@@ -399,13 +431,18 @@ export interface TildeShellBridge {
   reorderTabGroups?(orderedIds: string[]): Promise<void>;
   /** Browser extensions management and toolbar action IPC methods. */
   listExtensions?(): Promise<ExtensionItemSnapshot[]>;
+  pickAndLoadExtension?(): Promise<ExtensionLoadResult>;
+  loadExtension?(targetPath: string): Promise<ExtensionLoadResult>;
   installUnpackedExtension?(directoryPath?: string): Promise<ExtensionItemSnapshot | null>;
-  setExtensionEnabled?(extensionId: string, enabled: boolean): Promise<void>;
-  setExtensionPinned?(extensionId: string, pinned: boolean): Promise<void>;
-  reloadExtension?(extensionId: string): Promise<void>;
+  toggleExtensionEnabled?(extensionId: string, enabled?: boolean): Promise<ExtensionItemSnapshot | null | void>;
+  setExtensionEnabled?(extensionId: string, enabled: boolean): Promise<ExtensionItemSnapshot | null | void>;
+  toggleExtensionPinned?(extensionId: string, pinned?: boolean): Promise<ExtensionItemSnapshot | null | void>;
+  setExtensionPinned?(extensionId: string, pinned: boolean): Promise<ExtensionItemSnapshot | null | void>;
+  reloadExtension?(extensionId: string): Promise<ExtensionItemSnapshot | null | void>;
   openExtensionOptions?(extensionId: string): Promise<void>;
-  removeExtension?(extensionId: string): Promise<void>;
+  removeExtension?(extensionId: string): Promise<boolean | void>;
   openExtensionPopup?(extensionId: string, anchorRect?: Rect): Promise<void>;
+  closeExtensionPopup?(): Promise<void>;
   /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;

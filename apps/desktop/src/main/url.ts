@@ -30,7 +30,7 @@ export function normalizeAddressInput(raw: string): string {
   const input = raw.trim();
   if (!input) return 'about:blank';
 
-  if (/^(https?|about|file|view-source|data):/i.test(input)) {
+  if (/^(https?|about|file|view-source|data|chrome-extension|devtools):/i.test(input)) {
     return input;
   }
 
