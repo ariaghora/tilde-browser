@@ -33,6 +33,15 @@ export function getOverlayBridge(): TildeOverlayBridge {
   }
   return mockOverlayBridge;
 }
+/**
+ * Marks the document as running in the Electron shell or in a plain browser,
+ * so the stylesheet can leave the page clear over the native window glass.
+ */
+export function tagDocumentRuntime(): 'electron' | 'browser' {
+  const runtime = hasInjectedShellBridge() ? 'electron' : 'browser';
+  document.documentElement.dataset.runtime = runtime;
+  return runtime;
+}
 
 export function invoke(promise: Promise<void>): void {
   promise.catch((error) => {

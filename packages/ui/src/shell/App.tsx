@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkspaceSnapshot } from '../bridge-types';
-import { getShellBridge, hasInjectedShellBridge, invoke } from '../bridge';
+import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import { TopTabBar } from './TopTabBar';
 import { SideTabBar } from './SideTabBar';
 import { PaneIsland } from './PaneIsland';
@@ -13,6 +13,10 @@ export function App() {
   const lastFocusRequest = useRef<string | number | undefined>(undefined);
   const focusRequestSeen = useRef(false);
   const mockMode = !hasInjectedShellBridge();
+
+  useLayoutEffect(() => {
+    tagDocumentRuntime();
+  }, []);
 
   useEffect(() => {
     let alive = true;

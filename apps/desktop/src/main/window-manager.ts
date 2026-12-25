@@ -27,6 +27,7 @@ import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engi
 import { OverlayWindowController } from './overlay-window';
 import { PaneViewManager } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
+import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -135,6 +136,8 @@ export class MainWindow {
   readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
   /** Last traffic-light top-left position applied through setWindowButtonPosition. */
   trafficLightPosition: { x: number; y: number } | null = null;
+  /** Window backdrop in effect: native Liquid Glass, vibrancy, or an opaque window. */
+  readonly glassBackend: GlassBackend;
 
   onClosed?: () => void;
 
@@ -153,16 +156,17 @@ export class MainWindow {
     this.log = options.log ?? ((message) => console.log(`[tilde:window] ${message}`));
     this.shouldShow = options.show !== false;
 
+    const glass = planWindowGlass(this.log);
     this.window = new BaseWindow({
       width: 1440,
       height: 900,
       minWidth: 800,
       minHeight: 540,
-      backgroundColor: '#08090b',
       title: 'Tilde',
-      titleBarStyle: 'hidden',
       show: false,
+      ...glass.windowOptions,
     });
+    this.glassBackend = applyWindowGlass(this.window, glass, this.log);
 
     const initialBounds = this.window.getContentBounds();
 
@@ -177,9 +181,10 @@ export class MainWindow {
         backgroundThrottling: false,
       },
     });
+    // Clear, so the window backdrop shows through the shell chrome.
     try {
       (this.chromeView as unknown as { setBackgroundColor?: (color: string) => void }).setBackgroundColor?.(
-        '#08090b',
+        '#00000000',
       );
     } catch {
       // optional

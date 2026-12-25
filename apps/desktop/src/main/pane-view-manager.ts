@@ -6,12 +6,13 @@
  * keep their live webContents (history, media, login state) but are detached
  * from the view hierarchy so they consume no compositing or pointer events.
  *
- * Islands are 12 pt rounded (design token `radius.island`). Each pane view is
- * sized to `contentRect`, i.e. the island area below the 28 pt pane header.
- * `setBorderRadius(12)` clips the page to the same radius as the island frame,
- * so the bottom corners line up with the island corners; the top corners sit
- * under the straight bottom edge of the header and reveal the island fill
- * painted by the chrome view behind the view.
+ * Islands are 12 pt rounded (design token `radius.island`). Each pane view
+ * covers `contentRect`, the island area below the 28 pt pane header, inset by
+ * 1 px on the left, right and bottom. The chrome view draws the island's 1 px
+ * rim in that margin, so the page never covers it. `setBorderRadius(11)` is
+ * the radius concentric with the island's 12 pt corners at that inset; the
+ * top corners sit under the straight bottom edge of the header and reveal the
+ * island fill painted by the chrome view behind the view.
  */
 
 import { WebContentsView } from 'electron';
@@ -65,6 +66,27 @@ interface GuardedView {
   setVisible?: (visible: boolean) => void;
 }
 
+/** Margin kept free on the left, right and bottom of a pane view for the island rim. */
+export const PANE_VIEW_RIM_INSET = 1;
+
+/** Corner radius of a pane view, concentric with the island corners. */
+export const PANE_VIEW_RADIUS = Math.max(0, LAYOUT.islandRadius - PANE_VIEW_RIM_INSET);
+
+/** Integral bounds of the pane view for a pane's content rect. */
+export function paneViewBoundsFor(rect: Rect): Rect {
+  // Integral bounds: avoid subpixel seams between adjacent pane views.
+  const left = Math.round(rect.x);
+  const top = Math.round(rect.y);
+  const right = Math.round(rect.x + rect.width);
+  const bottom = Math.round(rect.y + rect.height);
+  return {
+    x: left + PANE_VIEW_RIM_INSET,
+    y: top,
+    width: Math.max(0, right - left - PANE_VIEW_RIM_INSET * 2),
+    height: Math.max(0, bottom - top - PANE_VIEW_RIM_INSET),
+  };
+}
+
 export class PaneViewManager {
   private readonly contentView: ContentView;
   private readonly userAgent: string;
@@ -74,7 +96,7 @@ export class PaneViewManager {
 
   private borderRadiusSupported = false;
   private borderRadiusApplied = false;
-  private borderRadiusRadius: number = LAYOUT.islandRadius;
+  private borderRadiusRadius: number = PANE_VIEW_RADIUS;
   private borderRadiusChecked = false;
   private setVisibleSupported = false;
 
@@ -93,6 +115,12 @@ export class PaneViewManager {
       setVisibleSupported: this.setVisibleSupported,
       viewCount: this.records.size,
     };
+  }
+
+  /** Bounds last applied to a pane's view, or null when it has none. */
+  getAppliedBounds(paneId: string): Rect | null {
+    const applied = this.records.get(paneId)?.appliedBounds;
+    return applied ? { ...applied } : null;
   }
 
   getWebContents(paneId: string): WebContents | null {
@@ -402,11 +430,7 @@ export class PaneViewManager {
   }
 
   private applyBounds(record: PaneViewRecord, rect: Rect): void {
-    // Integral bounds: avoid subpixel seams between adjacent pane views.
-    const x = Math.round(rect.x);
-    const y = Math.round(rect.y);
-    const width = Math.max(0, Math.round(rect.x + rect.width) - x);
-    const height = Math.max(0, Math.round(rect.y + rect.height) - y);
+    const { x, y, width, height } = paneViewBoundsFor(rect);
     const previous = record.appliedBounds;
     if (previous && previous.x === x && previous.y === y && previous.width === width && previous.height === height) {
       return;

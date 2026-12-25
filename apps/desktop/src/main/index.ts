@@ -6,7 +6,7 @@
  * deterministic headless verification.
  */
 
-import { app, nativeImage } from 'electron';
+import { app, nativeImage, nativeTheme } from 'electron';
 import * as path from 'node:path';
 import { getDrmStatus, initDrm } from './drm';
 import type { WorkspaceController } from './engine-adapter';
@@ -77,6 +77,9 @@ function createMainWindow(): MainWindow {
 
 async function bootstrap(): Promise<void> {
   await app.whenReady();
+
+  // Tilde is a dark shell: keep the window glass smoked in system Light mode too.
+  nativeTheme.themeSource = 'dark';
 
   const drmStatus = await initDrm({ log: (message) => console.log(`[tilde:drm] ${message}`) });
 

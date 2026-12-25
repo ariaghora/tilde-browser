@@ -15,6 +15,7 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createFallbackWorkspaceController } from './engine-adapter';
+import { paneViewBoundsFor } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
@@ -209,6 +210,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     setVisibleSupported: false,
     viewCount: 0,
   };
+  let paneViewInsetApplied = false;
+  let glassBackend = 'unknown';
   let emeResult: EmeResult = { supported: false, reason: 'not run' };
   let appliedUserAgent = '';
   let gpuFeatureStatus: Record<string, unknown> | null = null;
@@ -252,6 +255,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     });
     setActiveMainWindow(mainWindow);
     registerShellIpcHandlers();
+    glassBackend = mainWindow.glassBackend;
 
     const win = mainWindow.window;
     baseWindowCreated = win instanceof BaseWindow;
@@ -292,6 +296,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     }
 
     paneCapabilities = mainWindow.paneViews.getCapabilities();
+    const insetPaneViews = mainWindow.paneViews;
+    const insetSnapshot = mainWindow.controller.getSnapshot();
+    paneViewInsetApplied =
+      insetSnapshot.panes.length > 0 &&
+      insetSnapshot.panes.every((pane) => {
+        const applied = insetPaneViews.getAppliedBounds(pane.id);
+        const expected = paneViewBoundsFor(pane.contentRect);
+        return (
+          applied !== null &&
+          applied.x === expected.x &&
+          applied.y === expected.y &&
+          applied.width === expected.width &&
+          applied.height === expected.height
+        );
+      });
     notes.push(
       paneCapabilities.borderRadiusSupported && paneCapabilities.borderRadiusApplied
         ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied. Content rect begins below the 28 pt header: bottom corners clip to the 12 pt island frame, top corners reveal the island fill painted by the chrome view behind the pane view.`
@@ -611,7 +630,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     trafficLightPositionApplied: trafficLightPositions.some((entry) => entry.position !== null),
     borderRadiusSupported: paneCapabilities.borderRadiusSupported,
     borderRadiusApplied: paneCapabilities.borderRadiusApplied,
-    borderRadiusRadius12: paneCapabilities.borderRadiusRadius === 12,
+    borderRadiusRadius11: paneCapabilities.borderRadiusRadius === 11,
+    paneViewInsetApplied,
     overlayCreated,
     overlayIgnoreMouseEventsAvailable,
     componentsReady: drm.componentsReady && drm.widevine.ready,
@@ -669,6 +689,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       path: dockIconPath,
       loaded: dockIconLoaded,
       size: dockIconSize,
+    },
+    glass: {
+      backend: glassBackend,
+      paneViewInsetApplied,
     },
     trafficLightPositions,
     drm: {
