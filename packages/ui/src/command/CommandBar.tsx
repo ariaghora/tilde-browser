@@ -1,0 +1,734 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type {
+  CSSProperties,
+  KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
+} from 'react';
+import type {
+  CommandBarSnapshot,
+  CommandExecutionRequest,
+  CommandOpenTarget,
+  TildeCommandBridge,
+} from '../bridge-types';
+import { getCommandBridge } from '../bridge';
+import { Favicon } from '../shared/Favicon';
+import { compactDomain, displayTitle } from '../shared/format';
+import {
+  ArrowUpRightIcon,
+  Columns2Icon,
+  CommandIcon,
+  GlobeIcon,
+  HistoryIcon,
+  LayersIcon,
+  PanelBottomCloseIcon,
+  PanelLeftCloseIcon,
+  PanelLeftIcon,
+  PanelTopIcon,
+  PictureInPicture2Icon,
+  PinIcon,
+  PinOffIcon,
+  PlusIcon,
+  ReloadIcon,
+  Rows2Icon,
+  SearchIcon,
+  XIcon,
+} from '../shared/icons';
+import {
+  LiquidGlassLensFilter,
+  trackGlassPointer,
+  useLiquidGlassLens,
+} from '../shell/LiquidGlass';
+import { fuzzyMatch, looksLikeNavigableUrl, splitHighlightSegments } from './fuzzy';
+
+type CommandGroupKey = 'open' | 'actions' | 'navigate';
+
+interface CommandResultItem {
+  id: string;
+  group: CommandGroupKey;
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  meta?: string;
+  shortcut?: string;
+  icon: ReactNode;
+  matchIndices: number[];
+  score: number;
+  supportsOpenTargets?: boolean;
+  request: CommandExecutionRequest;
+}
+
+interface CommandGroup {
+  key: CommandGroupKey;
+  label: string;
+  items: CommandResultItem[];
+}
+
+export interface CommandBarProps {
+  bridge?: TildeCommandBridge;
+  /** True when rendered in `command.html` as its own transparent overlay document. */
+  standalone?: boolean;
+}
+
+const EXIT_DURATION_MS = 120;
+
+export function CommandBar({ bridge: propBridge, standalone = false }: CommandBarProps) {
+  const bridge = propBridge ?? getCommandBridge();
+  const [snapshot, setSnapshot] = useState<CommandBarSnapshot | null>(null);
+  const [mounted, setMounted] = useState(false);
+  const [visualState, setVisualState] = useState<'entering' | 'open' | 'closing'>('entering');
+  const [query, setQuery] = useState('');
+  const [commandsOnly, setCommandsOnly] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [setDialogNode, lens] = useLiquidGlassLens();
+
+  useEffect(() => {
+    let alive = true;
+    bridge
+      .getState()
+      .then((next) => {
+        if (alive) {
+          setSnapshot(next);
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read command bar state', error);
+      });
+    const unsubscribe = bridge.onStateChange((next) => {
+      if (alive) {
+        setSnapshot(next);
+      }
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [bridge]);
+
+  const isOpen = Boolean(snapshot?.open);
+
+  useEffect(() => {
+    if (isOpen) {
+      setMounted(true);
+      setQuery(snapshot?.initialQuery ?? '');
+      setCommandsOnly(Boolean(snapshot?.commandsOnly));
+      setSelectedIndex(0);
+      setVisualState('entering');
+      const raf = window.requestAnimationFrame(() => {
+        setVisualState('open');
+      });
+      return () => {
+        window.cancelAnimationFrame(raf);
+      };
+    }
+    if (!mounted) {
+      return undefined;
+    }
+    setVisualState('closing');
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+    }, EXIT_DURATION_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, snapshot?.initialQuery, snapshot?.commandsOnly, mounted]);
+
+  useLayoutEffect(() => {
+    if (!mounted || !isOpen) {
+      return;
+    }
+    const input = inputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [mounted, isOpen]);
+
+  // Global keyboard handler for standalone command.html so ⌘K / Esc always work
+  // even if focus slips off the text field.
+  useEffect(() => {
+    if (!mounted || !isOpen) {
+      return undefined;
+    }
+    const handleGlobalKeyDown = (event: KeyboardEvent): void => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        bridge.close().catch((error) => {
+          console.error('[tilde] command bar close failed', error);
+        });
+        return;
+      }
+      if (standalone && mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        event.stopPropagation();
+        bridge.close().catch((error) => {
+          console.error('[tilde] command bar toggle failed', error);
+        });
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown, true);
+    };
+  }, [bridge, isOpen, mounted, standalone]);
+
+  const effectiveCommandsOnly = commandsOnly || query.trimStart().startsWith('>');
+  const normalizedQuery = effectiveCommandsOnly
+    ? query.trimStart().replace(/^>\s*/, '').trim()
+    : query.trim();
+
+  const groups = useMemo<CommandGroup[]>(() => {
+    if (!snapshot) {
+      return [];
+    }
+    const { workspace, history = [] } = snapshot;
+    const floatingPanes = workspace.floatingPanes ?? [];
+    const activeIsFloating = floatingPanes.some((pane) => pane.id === workspace.activePaneId);
+
+    // 1. Open Panes & Tabs
+    const openItems: CommandResultItem[] = [];
+    if (!effectiveCommandsOnly) {
+      for (const pane of floatingPanes) {
+        const title = displayTitle(pane);
+        const host = compactDomain(pane.url);
+        const titleMatch = fuzzyMatch(normalizedQuery, title);
+        const hostMatch = !titleMatch && host ? fuzzyMatch(normalizedQuery, host) : null;
+        if (normalizedQuery && !titleMatch && !hostMatch) {
+          continue;
+        }
+        openItems.push({
+          id: `floating-pane-${pane.id}`,
+          group: 'open',
+          title,
+          subtitle: host,
+          badge: 'Floating',
+          meta: pane.isActive ? 'Active' : undefined,
+          icon: <Favicon faviconUrl={pane.faviconUrl} title={title} url={pane.url} size={16} />,
+          matchIndices: titleMatch?.indices ?? [],
+          score: (titleMatch?.score ?? hostMatch?.score ?? 0) + (pane.isActive ? 6 : 4),
+          supportsOpenTargets: true,
+          request: { kind: 'pane', paneId: pane.id },
+        });
+      }
+
+      for (const pane of workspace.panes) {
+        const title = displayTitle(pane);
+        const host = compactDomain(pane.url);
+        const titleMatch = fuzzyMatch(normalizedQuery, title);
+        const hostMatch = !titleMatch && host ? fuzzyMatch(normalizedQuery, host) : null;
+        if (normalizedQuery && !titleMatch && !hostMatch) {
+          continue;
+        }
+        openItems.push({
+          id: `pane-${pane.id}`,
+          group: 'open',
+          title,
+          subtitle: host,
+          meta: pane.isActive ? 'Active pane' : 'Open pane',
+          icon: <Favicon faviconUrl={pane.faviconUrl} title={title} url={pane.url} size={16} />,
+          matchIndices: titleMatch?.indices ?? [],
+          score: (titleMatch?.score ?? hostMatch?.score ?? 0) + (pane.isActive ? 8 : 2),
+          supportsOpenTargets: true,
+          request: { kind: 'pane', paneId: pane.id },
+        });
+      }
+
+      for (const tab of workspace.tabs) {
+        if (tab.isActive) {
+          continue;
+        }
+        const titleMatch = fuzzyMatch(normalizedQuery, tab.title);
+        const groupMatch = !titleMatch && tab.group ? fuzzyMatch(normalizedQuery, tab.group) : null;
+        if (normalizedQuery && !titleMatch && !groupMatch) {
+          continue;
+        }
+        openItems.push({
+          id: `tab-${tab.id}`,
+          group: 'open',
+          title: tab.title,
+          subtitle: tab.group || undefined,
+          meta: tab.paneCount > 1 ? `Tab · ${tab.paneCount} panes` : 'Tab',
+          icon: tab.faviconUrl ? (
+            <Favicon faviconUrl={tab.faviconUrl} title={tab.title} size={16} />
+          ) : (
+            <LayersIcon size={15} />
+          ),
+          matchIndices: titleMatch?.indices ?? [],
+          score: (titleMatch?.score ?? groupMatch?.score ?? 0) + 1,
+          request: { kind: 'tab', tabId: tab.id },
+        });
+      }
+
+      if (normalizedQuery) {
+        openItems.sort((a, b) => b.score - a.score);
+      }
+    }
+
+    // 2. Actions
+    const actionDefs: Array<{
+      actionId: string;
+      title: string;
+      keywords: string;
+      shortcut?: string;
+      icon: ReactNode;
+    }> = [
+      {
+        actionId: 'toggle-tab-bar',
+        title: workspace.tabBarMode === 'hidden' ? 'Show tab bar' : 'Hide tab bar',
+        keywords: 'tabs sidebar top bar view toggle',
+        shortcut: '⌘/',
+        icon: <PanelLeftCloseIcon size={16} />,
+      },
+      {
+        actionId: 'toggle-tab-bar-orientation',
+        title: workspace.tabBarMode === 'top' ? 'Move tab bar to side' : 'Move tab bar to top',
+        keywords: 'sidebar top orientation tabs layout',
+        shortcut: '⌥⌘/',
+        icon: workspace.tabBarMode === 'top' ? <PanelLeftIcon size={16} /> : <PanelTopIcon size={16} />,
+      },
+      {
+        actionId: activeIsFloating ? 'dock-active-pane' : 'float-active-pane',
+        title: activeIsFloating ? 'Dock floating pane into grid' : 'Float active pane',
+        keywords: 'float detach island dock tile picture in picture',
+        shortcut: '⌘⇧F',
+        icon: activeIsFloating ? (
+          <PanelBottomCloseIcon size={16} />
+        ) : (
+          <PictureInPicture2Icon size={16} />
+        ),
+      },
+      {
+        actionId: 'split-right',
+        title: 'Split pane right',
+        keywords: 'split horizontal column new pane',
+        shortcut: '⌘D',
+        icon: <Columns2Icon size={16} />,
+      },
+      {
+        actionId: 'split-down',
+        title: 'Split pane down',
+        keywords: 'split vertical row below new pane',
+        shortcut: '⇧⌘D',
+        icon: <Rows2Icon size={16} />,
+      },
+      {
+        actionId: 'toggle-pane-header-autohide',
+        title: workspace.paneHeaderAutoHide ? 'Pin pane titlebars' : 'Auto-hide pane titlebars',
+        keywords: 'header titlebar chrome pin autohide',
+        shortcut: '⇧⌘H',
+        icon: workspace.paneHeaderAutoHide ? <PinIcon size={16} /> : <PinOffIcon size={16} />,
+      },
+      {
+        actionId: 'new-tab',
+        title: 'New tab',
+        keywords: 'create open blank tab',
+        shortcut: '⌘T',
+        icon: <PlusIcon size={16} />,
+      },
+      {
+        actionId: 'focus-url',
+        title: 'Edit active pane URL',
+        keywords: 'address location bar navigate url',
+        shortcut: '⌘L',
+        icon: <GlobeIcon size={16} />,
+      },
+      {
+        actionId: 'reload-pane',
+        title: 'Reload active pane',
+        keywords: 'refresh page reload',
+        shortcut: '⌘R',
+        icon: <ReloadIcon size={16} />,
+      },
+      {
+        actionId: 'close-pane',
+        title: 'Close active pane',
+        keywords: 'remove dismiss close',
+        shortcut: '⌘W',
+        icon: <XIcon size={16} />,
+      },
+    ];
+
+    const actionItems: CommandResultItem[] = [];
+    for (const def of actionDefs) {
+      const titleMatch = fuzzyMatch(normalizedQuery, def.title);
+      const keywordMatch = !titleMatch ? fuzzyMatch(normalizedQuery, def.keywords) : null;
+      if (normalizedQuery && !titleMatch && !keywordMatch) {
+        continue;
+      }
+      actionItems.push({
+        id: `action-${def.actionId}`,
+        group: 'actions',
+        title: def.title,
+        shortcut: def.shortcut,
+        icon: def.icon,
+        matchIndices: titleMatch?.indices ?? [],
+        score: titleMatch?.score ?? (keywordMatch ? keywordMatch.score * 0.65 : 0),
+        request: { kind: 'action', actionId: def.actionId },
+      });
+    }
+    if (normalizedQuery) {
+      actionItems.sort((a, b) => b.score - a.score);
+    }
+
+    // 3. Navigate / Search URL & History
+    const navItems: CommandResultItem[] = [];
+    if (!effectiveCommandsOnly) {
+      if (normalizedQuery) {
+        if (looksLikeNavigableUrl(normalizedQuery)) {
+          navItems.push({
+            id: `nav-url-${normalizedQuery}`,
+            group: 'navigate',
+            title: `Open ${normalizedQuery}`,
+            meta: 'Navigate',
+            icon: <ArrowUpRightIcon size={16} />,
+            matchIndices: [],
+            score: 100,
+            supportsOpenTargets: true,
+            request: { kind: 'navigate', input: normalizedQuery },
+          });
+        }
+        navItems.push({
+          id: `nav-search-${normalizedQuery}`,
+          group: 'navigate',
+          title: `Search the web for “${normalizedQuery}”`,
+          meta: 'Search',
+          icon: <SearchIcon size={16} />,
+          matchIndices: [],
+          score: 80,
+          supportsOpenTargets: true,
+          request: { kind: 'search', input: normalizedQuery },
+        });
+      }
+
+      const historyMatches: CommandResultItem[] = [];
+      for (const entry of history) {
+        const host = compactDomain(entry.url);
+        const titleMatch = fuzzyMatch(normalizedQuery, entry.title);
+        const urlMatch = !titleMatch ? fuzzyMatch(normalizedQuery, entry.url) : null;
+        if (normalizedQuery && !titleMatch && !urlMatch) {
+          continue;
+        }
+        if (!normalizedQuery && historyMatches.length >= 2) {
+          break;
+        }
+        historyMatches.push({
+          id: `history-${entry.url}`,
+          group: 'navigate',
+          title: entry.title,
+          subtitle: host,
+          meta: 'History',
+          icon: <HistoryIcon size={16} />,
+          matchIndices: titleMatch?.indices ?? [],
+          score: titleMatch?.score ?? (urlMatch ? urlMatch.score * 0.85 : 0),
+          supportsOpenTargets: true,
+          request: { kind: 'navigate', input: entry.url },
+        });
+      }
+      if (normalizedQuery) {
+        historyMatches.sort((a, b) => b.score - a.score);
+      }
+      navItems.push(...historyMatches.slice(0, 4));
+    }
+
+    const built: CommandGroup[] = [];
+    if (openItems.length > 0) {
+      built.push({
+        key: 'open',
+        label: 'Open Panes & Tabs',
+        items: normalizedQuery ? openItems.slice(0, 6) : openItems.slice(0, 5),
+      });
+    }
+    if (navItems.length > 0 && normalizedQuery) {
+      built.push({
+        key: 'navigate',
+        label: 'Navigate & Search',
+        items: navItems,
+      });
+    }
+    if (actionItems.length > 0) {
+      built.push({
+        key: 'actions',
+        label: 'Actions',
+        items: effectiveCommandsOnly || normalizedQuery ? actionItems : actionItems.slice(0, 5),
+      });
+    }
+    if (navItems.length > 0 && !normalizedQuery) {
+      built.push({
+        key: 'navigate',
+        label: 'Recent History',
+        items: navItems,
+      });
+    }
+
+    return built;
+  }, [snapshot, effectiveCommandsOnly, normalizedQuery]);
+
+  const flatItems = useMemo(
+    () => groups.flatMap((group) => group.items),
+    [groups],
+  );
+
+  const clampedIndex = flatItems.length > 0 ? Math.min(selectedIndex, flatItems.length - 1) : 0;
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [normalizedQuery, effectiveCommandsOnly]);
+
+  useEffect(() => {
+    const el = itemRefs.current[clampedIndex];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [clampedIndex]);
+
+  const runItem = (item: CommandResultItem | undefined, target: CommandOpenTarget = 'current'): void => {
+    if (!item) {
+      if (normalizedQuery) {
+        bridge
+          .execute({
+            kind: looksLikeNavigableUrl(normalizedQuery) ? 'navigate' : 'search',
+            input: normalizedQuery,
+            target,
+          })
+          .catch((error) => {
+            console.error('[tilde] command execute failed', error);
+          });
+      }
+      return;
+    }
+    bridge
+      .execute({
+        ...item.request,
+        target: item.supportsOpenTargets ? target : 'current',
+      })
+      .catch((error) => {
+        console.error('[tilde] command execute failed', error);
+      });
+  };
+
+  const handleClose = (): void => {
+    bridge.close().catch((error) => {
+      console.error('[tilde] command close failed', error);
+    });
+  };
+
+  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const mod = event.metaKey || event.ctrlKey;
+    if (event.key === 'ArrowDown' || (event.ctrlKey && event.key.toLowerCase() === 'n')) {
+      event.preventDefault();
+      if (flatItems.length > 0) {
+        setSelectedIndex((prev) => (prev + 1) % flatItems.length);
+      }
+      return;
+    }
+    if (event.key === 'ArrowUp' || (event.ctrlKey && event.key.toLowerCase() === 'p')) {
+      event.preventDefault();
+      if (flatItems.length > 0) {
+        setSelectedIndex((prev) => (prev - 1 + flatItems.length) % flatItems.length);
+      }
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      if (flatItems.length > 0) {
+        setSelectedIndex((prev) =>
+          event.shiftKey
+            ? (prev - 1 + flatItems.length) % flatItems.length
+            : (prev + 1) % flatItems.length,
+        );
+      }
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      let target: CommandOpenTarget = 'current';
+      if (event.altKey) {
+        target = 'floating';
+      } else if (mod) {
+        target = 'split';
+      }
+      runItem(flatItems[clampedIndex], target);
+      return;
+    }
+    if (event.key === 'Backspace' && !query && commandsOnly) {
+      event.preventDefault();
+      setCommandsOnly(false);
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      handleClose();
+      return;
+    }
+    if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      handleClose();
+    }
+  };
+
+  if (!mounted || !snapshot) {
+    return null;
+  }
+
+  const dialogStyle = lens
+    ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties)
+    : undefined;
+
+  let runningIndex = 0;
+
+  return (
+    <div
+      className={`cmd-backdrop${visualState === 'open' ? ' is-open' : ''}${visualState === 'closing' ? ' is-closing' : ''}`}
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) {
+          handleClose();
+        }
+      }}
+    >
+      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
+      <div
+        ref={setDialogNode}
+        className={`cmd-dialog${lens ? ' has-lens' : ''}`}
+        style={dialogStyle}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tilde Command Bar"
+        onPointerMove={trackGlassPointer}
+      >
+        <div className="cmd-input-row">
+          <span className="cmd-input-icon" aria-hidden="true">
+            {effectiveCommandsOnly ? <CommandIcon size={16} /> : <SearchIcon size={16} />}
+          </span>
+          {effectiveCommandsOnly ? <span className="cmd-mode-chip">Commands</span> : null}
+          <input
+            ref={inputRef}
+            className="cmd-input"
+            type="text"
+            value={query}
+            placeholder={
+              effectiveCommandsOnly
+                ? 'Type a command…'
+                : 'Search panes, tabs, commands, or enter URL…'
+            }
+            spellCheck={false}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="tilde-command-listbox"
+            aria-activedescendant={flatItems[clampedIndex]?.id}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={handleInputKeyDown}
+          />
+          <div className="cmd-input-hint" aria-hidden="true">
+            <kbd className="cmd-keycap">⌘L</kbd>
+            <span className="cmd-hint">URL</span>
+          </div>
+        </div>
+
+        <div
+          id="tilde-command-listbox"
+          className="cmd-results"
+          role="listbox"
+          aria-label="Command bar results"
+        >
+          {groups.length === 0 ? (
+            <div className="cmd-empty">No matching panes, tabs, or commands</div>
+          ) : (
+            groups.map((group) => (
+              <div key={group.key} className="cmd-group" role="group" aria-label={group.label}>
+                <div className="cmd-group-header">{group.label}</div>
+                {group.items.map((item) => {
+                  const index = runningIndex;
+                  runningIndex += 1;
+                  const isSelected = index === clampedIndex;
+                  const segments = splitHighlightSegments(item.title, item.matchIndices);
+
+                  return (
+                    <button
+                      key={item.id}
+                      id={item.id}
+                      ref={(node) => {
+                        itemRefs.current[index] = node;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`cmd-item${isSelected ? ' is-selected' : ''}`}
+                      onPointerEnter={() => setSelectedIndex(index)}
+                      onClick={(event) => {
+                        const target: CommandOpenTarget = event.altKey
+                          ? 'floating'
+                          : event.metaKey || event.ctrlKey
+                            ? 'split'
+                            : 'current';
+                        runItem(item, target);
+                      }}
+                    >
+                      <span className="cmd-item__icon" aria-hidden="true">
+                        {item.icon}
+                      </span>
+                      <span className="cmd-item__body">
+                        <span className="cmd-item__title">
+                          {segments.map((segment, segIdx) =>
+                            segment.highlighted ? (
+                              <mark key={segIdx} className="cmd-match">
+                                {segment.text}
+                              </mark>
+                            ) : (
+                              <span key={segIdx}>{segment.text}</span>
+                            ),
+                          )}
+                        </span>
+                        {item.subtitle ? (
+                          <span className="cmd-item__subtitle">{item.subtitle}</span>
+                        ) : null}
+                      </span>
+                      <span className="cmd-item__meta">
+                        {item.badge ? <span className="cmd-item__badge">{item.badge}</span> : null}
+                        {item.meta ? <span>{item.meta}</span> : null}
+                        {item.shortcut ? <kbd className="cmd-shortcut">{item.shortcut}</kbd> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="cmd-footer">
+          <span className="cmd-hint">
+            <kbd className="cmd-keycap">↵</kbd>
+            <span>Open</span>
+          </span>
+          <span className="cmd-hint">
+            <kbd className="cmd-keycap">⌘↵</kbd>
+            <span>Open in split</span>
+          </span>
+          <span className="cmd-hint">
+            <kbd className="cmd-keycap">⌥↵</kbd>
+            <span>Open floating</span>
+          </span>
+          <span className="cmd-footer__spacer" />
+          <button
+            type="button"
+            className={`cmd-hint-button${effectiveCommandsOnly ? ' is-active' : ''}`}
+            onClick={() => {
+              setCommandsOnly((prev) => !prev);
+              inputRef.current?.focus();
+            }}
+          >
+            <kbd className="cmd-keycap">&gt;</kbd>
+            <span>Commands only</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

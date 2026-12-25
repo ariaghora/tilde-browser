@@ -1,0 +1,453 @@
+/* Standalone command-bar surface (`command.html`): transparent above live views. */
+:root[data-surface='command'],
+:root[data-surface='command'] body,
+:root[data-surface='command'] #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+:root[data-surface='command'] body {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.3;
+  color: var(--color-text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+}
+
+.cmd-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: clamp(68px, 16vh, 160px) 16px 24px;
+  background: rgba(6, 7, 10, 0.28);
+  opacity: 0;
+  transition: opacity 150ms var(--ease-glass);
+}
+
+.cmd-backdrop.is-open {
+  opacity: 1;
+}
+
+.cmd-backdrop.is-closing {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms var(--ease-glass);
+}
+
+/* Liquid Glass command dialog matching Frame 3 · Command bar. */
+.cmd-dialog {
+  --gx: 50%;
+  --gy: 0%;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(560px, calc(100vh - 120px));
+  overflow: hidden;
+  border-radius: var(--radius-window);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.025) 100%),
+    rgba(24, 25, 30, 0.78);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.1),
+    var(--overlay-shadow);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  transform: scale(0.98) translateY(-6px);
+  opacity: 0;
+  transition:
+    transform 160ms var(--ease-glass),
+    opacity 150ms var(--ease-glass);
+}
+
+.cmd-dialog.has-lens {
+  backdrop-filter: var(--lens) blur(22px) saturate(1.75) brightness(1.08);
+}
+
+.cmd-backdrop.is-open .cmd-dialog {
+  transform: none;
+  opacity: 1;
+}
+
+.cmd-backdrop.is-closing .cmd-dialog {
+  transform: scale(0.985) translateY(-4px);
+  opacity: 0;
+  transition:
+    transform 110ms var(--ease-glass),
+    opacity 100ms var(--ease-glass);
+}
+
+/* Specular Liquid Glass rim around the command panel. */
+.cmd-dialog::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 130% at 6% -12%,
+      rgba(246, 250, 255, 0.65) 0%,
+      rgba(212, 230, 255, 0.28) 28%,
+      rgba(212, 230, 255, 0) 58%
+    ),
+    radial-gradient(
+      100% 120% at 95% 112%,
+      rgba(214, 230, 255, 0.38) 0%,
+      rgba(214, 230, 255, 0.14) 26%,
+      rgba(214, 230, 255, 0) 54%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.22),
+      rgba(255, 255, 255, 0.04) 48%,
+      rgba(255, 255, 255, 0.1)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* Subtle catchlight sheen tracking the pointer inside the glass container. */
+.cmd-dialog::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    260px 140px at var(--gx) var(--gy),
+    rgba(255, 255, 255, 0.08),
+    rgba(255, 255, 255, 0.02) 45%,
+    rgba(255, 255, 255, 0) 72%
+  );
+}
+
+.cmd-input-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+  height: 52px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--color-rim);
+}
+
+.cmd-input-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+}
+
+.cmd-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--color-accent-wash);
+  border: 1px solid rgba(122, 162, 255, 0.35);
+  color: var(--color-accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.cmd-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-text);
+  caret-color: var(--color-accent);
+  font-family: var(--font-ui);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.cmd-input::placeholder {
+  color: var(--color-text-faint);
+}
+
+.cmd-input::selection {
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.cmd-input-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.cmd-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.cmd-results::-webkit-scrollbar {
+  width: 6px;
+}
+
+.cmd-results::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.cmd-group + .cmd-group {
+  margin-top: 4px;
+}
+
+.cmd-group-header {
+  display: flex;
+  align-items: flex-end;
+  height: 28px;
+  padding: 0 12px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text-faint);
+}
+
+.cmd-group:first-child .cmd-group-header {
+  height: 24px;
+}
+
+.cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 90ms ease,
+    box-shadow 90ms ease;
+}
+
+.cmd-item:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.cmd-item.is-selected {
+  background: var(--color-accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.28);
+}
+
+.cmd-item__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-muted);
+}
+
+.cmd-item.is-selected .cmd-item__icon {
+  color: var(--color-accent);
+}
+
+.cmd-item__body {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cmd-item__title {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--color-text);
+}
+
+.cmd-item.is-selected .cmd-item__title {
+  font-weight: 500;
+}
+
+.cmd-item__subtitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--color-text-faint);
+}
+
+.cmd-match {
+  background: transparent;
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.cmd-item__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--color-text-faint);
+  white-space: nowrap;
+}
+
+.cmd-item__badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: rgba(122, 162, 255, 0.14);
+  color: var(--color-accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.cmd-shortcut {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.cmd-item.is-selected .cmd-shortcut {
+  background: rgba(122, 162, 255, 0.2);
+  color: var(--color-text);
+}
+
+.cmd-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 72px;
+  color: var(--color-text-faint);
+  font-size: 13px;
+}
+
+.cmd-footer {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 16px;
+  border-top: 1px solid var(--color-rim);
+  background: rgba(16, 17, 21, 0.36);
+}
+
+.cmd-footer__spacer {
+  flex: 1 1 auto;
+}
+
+.cmd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cmd-hint-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.cmd-hint-button:hover,
+.cmd-hint-button.is-active {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text);
+}
+
+.cmd-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--color-raised);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cmd-backdrop,
+  .cmd-dialog {
+    transition-duration: 0.001ms !important;
+  }
+}
