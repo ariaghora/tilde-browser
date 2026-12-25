@@ -54,8 +54,13 @@ export function FloatingPaneHeaderApp() {
       ...bridge,
       startPaneDrag: (paneId, x, y) =>
         bridge.startPaneDrag(paneId, x + originRef.current.x, y + originRef.current.y),
-      updatePaneDrag: (x, y, shiftPressed) =>
-        bridge.updatePaneDrag(x + originRef.current.x, y + originRef.current.y, shiftPressed),
+      updatePaneDrag: (x, y, shiftPressed, altPressed) =>
+        bridge.updatePaneDrag(
+          x + originRef.current.x,
+          y + originRef.current.y,
+          shiftPressed,
+          altPressed,
+        ),
     }),
     [bridge],
   );

@@ -1,13 +1,18 @@
 import type {
+  CommandBarSnapshot,
+  CommandExecutionRequest,
+  CommandHistoryEntry,
   DockTargetOption,
   DragOverlaySnapshot,
   DropZoneKind,
+  FloatingPaneSnapshot,
   GutterSnapshot,
   PaneSnapshot,
   Rect,
   SplitDirection,
   TabBarMode,
   TabSummary,
+  TildeCommandBridge,
   TildeOverlayBridge,
   TildeShellBridge,
   WorkspaceSnapshot,
@@ -25,6 +30,10 @@ const TAB_BAR_HEIGHT = 36;
 const HEADER_HEIGHT = 28;
 const MIN_SIDEBAR = 180;
 const MAX_SIDEBAR = 280;
+const MIN_FLOATING_WIDTH = 320;
+const MIN_FLOATING_HEIGHT = 200;
+const DEFAULT_FLOATING_WIDTH = 504;
+const DEFAULT_FLOATING_HEIGHT = 320;
 
 interface MockPaneState {
   id: string;
@@ -48,11 +57,19 @@ type MockNode =
       second: MockNode;
     };
 
+interface MockFloatingPaneState {
+  pane: MockPaneState;
+  tabId: string;
+  rect: Rect;
+  zIndex: number;
+  alwaysOnTop: boolean;
+}
+
 interface MockTabState {
   id: string;
   title: string;
   group: string;
-  root: MockNode;
+  root: MockNode | null;
 }
 
 interface MockStore {
@@ -62,9 +79,15 @@ interface MockStore {
   activeTabId: string;
   activePaneId: string;
   tabs: MockTabState[];
+  floatingPanes: MockFloatingPaneState[];
+  zCounter: number;
   urlFocusRequestId: number | undefined;
   urlFocusCounter: number;
   paneHeaderAutoHide: boolean;
+  commandBarOpen: boolean;
+  commandBarInitialQuery: string;
+  commandBarCommandsOnly: boolean;
+  history: CommandHistoryEntry[];
 }
 
 interface Geometry {
@@ -239,6 +262,25 @@ function createInitialStore(): MockStore {
     },
   ];
 
+  const history: CommandHistoryEntry[] = [
+    {
+      url: 'https://developer.apple.com/documentation/appkit/nssplitviewcontroller',
+      title: 'NSSplitViewController — Apple Developer',
+    },
+    {
+      url: 'https://developer.apple.com/documentation/appkit/nsvisualeffectview',
+      title: 'NSVisualEffectView — Apple Developer',
+    },
+    {
+      url: 'https://github.com/tilde/browser/issues/418',
+      title: 'Liquid Glass command bar & floating panes #418',
+    },
+    {
+      url: 'https://thequietreturn.example/window-geometry',
+      title: 'Notes on Window Geometry and Focus',
+    },
+  ];
+
   return {
     tabBarMode: 'top',
     sidebarWidth: 216,
@@ -246,13 +288,22 @@ function createInitialStore(): MockStore {
     activeTabId: 'tab-work',
     activePaneId: 'pane-docs',
     tabs,
+    floatingPanes: [],
+    zCounter: 1,
     urlFocusRequestId: undefined,
     paneHeaderAutoHide: true,
     urlFocusCounter: 0,
+    commandBarOpen: false,
+    commandBarInitialQuery: '',
+    commandBarCommandsOnly: false,
+    history,
   };
 }
 
-function collectPanes(node: MockNode, out: MockPaneState[] = []): MockPaneState[] {
+function collectPanes(node: MockNode | null, out: MockPaneState[] = []): MockPaneState[] {
+  if (!node) {
+    return out;
+  }
   if (node.kind === 'pane') {
     out.push(node.pane);
   } else {
@@ -262,7 +313,10 @@ function collectPanes(node: MockNode, out: MockPaneState[] = []): MockPaneState[
   return out;
 }
 
-function findPaneInTree(node: MockNode, paneId: string): MockPaneState | null {
+function findPaneInTree(node: MockNode | null, paneId: string): MockPaneState | null {
+  if (!node) {
+    return null;
+  }
   if (node.kind === 'pane') {
     return node.pane.id === paneId ? node.pane : null;
   }
@@ -272,17 +326,27 @@ function findPaneInTree(node: MockNode, paneId: string): MockPaneState | null {
 function findPaneLocation(
   store: MockStore,
   paneId: string,
-): { tab: MockTabState; pane: MockPaneState } | null {
+): { tab: MockTabState; pane: MockPaneState; floating?: MockFloatingPaneState } | null {
   for (const tab of store.tabs) {
     const pane = findPaneInTree(tab.root, paneId);
     if (pane) {
       return { tab, pane };
     }
   }
+  const floating = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+  if (floating) {
+    const tab =
+      store.tabs.find((candidate) => candidate.id === floating.tabId) ??
+      getActiveTab(store);
+    return { tab, pane: floating.pane, floating };
+  }
   return null;
 }
 
-function findSiblingPaneInTree(node: MockNode, paneId: string): MockPaneState | null {
+function findSiblingPaneInTree(node: MockNode | null, paneId: string): MockPaneState | null {
+  if (!node) {
+    return null;
+  }
   if (node.kind === 'pane') {
     return null;
   }
@@ -337,7 +401,10 @@ function splitChildRects(
   return { first, second, gap };
 }
 
-function findPaneParentRect(node: MockNode, rect: Rect, paneId: string): Rect | null {
+function findPaneParentRect(node: MockNode | null, rect: Rect, paneId: string): Rect | null {
+  if (!node) {
+    return null;
+  }
   if (node.kind === 'pane') {
     return null;
   }
@@ -461,7 +528,9 @@ function layoutTab(
     walk(node.second, childRects.second);
   };
 
-  walk(tab.root, geometry.workspaceRect);
+  if (tab.root) {
+    walk(tab.root, geometry.workspaceRect);
+  }
 
   if (tabBarMode === 'hidden') {
     let topLeft: PaneSnapshot | null = null;
@@ -501,14 +570,17 @@ function getActiveTab(store: MockStore): MockTabState {
 function ensureActivePane(store: MockStore): void {
   const tab = getActiveTab(store);
   const panes = collectPanes(tab.root);
-  if (panes.length === 0) {
+  const floating = store.floatingPanes;
+  if (panes.length === 0 && floating.length === 0) {
     const pane = makePane(nextId('pane'), 'about:blank', 'New tab');
     tab.root = { kind: 'pane', pane };
     store.activePaneId = pane.id;
     return;
   }
-  if (!panes.some((pane) => pane.id === store.activePaneId)) {
-    store.activePaneId = panes[0].id;
+  const matchesTiled = panes.some((pane) => pane.id === store.activePaneId);
+  const matchesFloating = floating.some((entry) => entry.pane.id === store.activePaneId);
+  if (!matchesTiled && !matchesFloating) {
+    store.activePaneId = panes[0]?.id ?? floating[floating.length - 1]?.pane.id ?? '';
   }
 }
 
@@ -519,15 +591,53 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
   const layout = layoutTab(activeTab, geometry, store.tabBarMode, store.activePaneId);
   const tabs: TabSummary[] = store.tabs.map((tab) => {
     const panes = collectPanes(tab.root);
+    const tabFloating = store.floatingPanes.filter((entry) => entry.tabId === tab.id);
     return {
       id: tab.id,
       title: tab.title,
       group: tab.group,
-      paneCount: panes.length,
+      paneCount: panes.length + tabFloating.length,
       isActive: tab.id === activeTab.id,
-      isAudible: panes.some((pane) => pane.isAudible),
+      isAudible:
+        panes.some((pane) => pane.isAudible) ||
+        tabFloating.some((entry) => entry.pane.isAudible),
     };
   });
+
+  const floatingPanes: FloatingPaneSnapshot[] = [...store.floatingPanes]
+    .sort((a, b) => a.zIndex - b.zIndex)
+    .map((entry) => {
+      const rect = clampFloatingRect(entry.rect, geometry.windowSize);
+      const headerRect: Rect = {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: HEADER_HEIGHT,
+      };
+      return {
+        id: entry.pane.id,
+        url: entry.pane.url,
+        title: entry.pane.title,
+        isLoading: entry.pane.isLoading,
+        canGoBack: entry.pane.historyIndex > 0,
+        canGoForward: entry.pane.historyIndex < entry.pane.history.length - 1,
+        isAudible: entry.pane.isAudible,
+        isMuted: entry.pane.isMuted,
+        isActive: entry.pane.id === store.activePaneId,
+        rect,
+        headerRect,
+        contentRect: {
+          x: rect.x,
+          y: rect.y + HEADER_HEIGHT,
+          width: rect.width,
+          height: Math.max(0, rect.height - HEADER_HEIGHT),
+        },
+        reservesTrafficLights: false,
+        isFloating: true,
+        zIndex: entry.zIndex,
+        alwaysOnTop: entry.alwaysOnTop,
+      };
+    });
 
   return {
     tabBarMode: store.tabBarMode,
@@ -540,11 +650,40 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     activeTabId: activeTab.id,
     tabs,
     panes: layout.panes,
+    floatingPanes,
     gutters: layout.gutters,
     activePaneId: store.activePaneId,
     urlFocusRequestId: store.urlFocusRequestId,
     paneHeaderAutoHide: store.paneHeaderAutoHide,
+    commandBarOpen: store.commandBarOpen,
   };
+}
+
+function clampFloatingRect(rect: Rect, windowSize: { width: number; height: number }): Rect {
+  const maxWidth = Math.max(MIN_FLOATING_WIDTH, windowSize.width - WINDOW_INSET * 2);
+  const maxHeight = Math.max(MIN_FLOATING_HEIGHT, windowSize.height - WINDOW_INSET * 2);
+  const width = clamp(Math.round(rect.width), MIN_FLOATING_WIDTH, maxWidth);
+  const height = clamp(Math.round(rect.height), MIN_FLOATING_HEIGHT, maxHeight);
+  const minX = Math.min(WINDOW_INSET, windowSize.width - 120);
+  const maxX = Math.max(minX, windowSize.width - Math.min(width, 120));
+  const minY = WINDOW_INSET;
+  const maxY = Math.max(minY, windowSize.height - HEADER_HEIGHT - WINDOW_INSET);
+  return {
+    x: clamp(Math.round(rect.x), Math.min(WINDOW_INSET - width + 120, minX), maxX),
+    y: clamp(Math.round(rect.y), minY, maxY),
+    width,
+    height,
+  };
+}
+
+function defaultFloatingRect(store: MockStore, geometry: Geometry): Rect {
+  const { width: winWidth, height: winHeight } = geometry.windowSize;
+  const width = Math.min(DEFAULT_FLOATING_WIDTH, Math.max(MIN_FLOATING_WIDTH, winWidth - 48));
+  const height = Math.min(DEFAULT_FLOATING_HEIGHT, Math.max(MIN_FLOATING_HEIGHT, winHeight - 64));
+  const offset = (store.floatingPanes.length % 5) * 28;
+  const x = clamp(winWidth - width - 24 - offset, WINDOW_INSET, Math.max(WINDOW_INSET, winWidth - width - WINDOW_INSET));
+  const y = clamp(winHeight - height - 24 - offset, WINDOW_INSET + 44, Math.max(WINDOW_INSET, winHeight - height - WINDOW_INSET));
+  return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
 }
 
 function removePaneFromTree(node: MockNode, paneId: string): MockNode | null {
@@ -619,10 +758,13 @@ function swapPanesInTree(
 }
 
 function findSplitByPath(
-  node: MockNode,
+  node: MockNode | null,
   path: string,
   rect: Rect,
 ): { node: MockSplitNode; rect: Rect } | null {
+  if (!node) {
+    return null;
+  }
   if (node.kind === 'pane') {
     return null;
   }
@@ -701,6 +843,7 @@ function buildDragSnapshot(
   x: number,
   y: number,
   shiftPressed: boolean,
+  altPressed = false,
 ): DragOverlaySnapshot | null {
   const geometry = computeGeometry(store);
   const snapshot = buildWorkspaceSnapshot(store);
@@ -710,6 +853,48 @@ function buildDragSnapshot(
   }
   const activeTab = store.tabs.find((tab) => tab.id === snapshot.activeTabId) ?? store.tabs[0];
   const hovered = pickHoveredPane(snapshot, draggedPaneId, x, y);
+
+  const parentRect = findPaneParentRect(activeTab.root, geometry.workspaceRect, dragged.id);
+  const sibling = findSiblingPaneInTree(activeTab.root, dragged.id);
+  const reflowRect = parentRect ?? geometry.workspaceRect;
+  const reflowLabel = `Source · ${shortPaneLabel(displayTitle(sibling ?? dragged))} reflows to ${formatDimensions(reflowRect)}`;
+
+  if (altPressed) {
+    const floatW = Math.min(DEFAULT_FLOATING_WIDTH, Math.max(MIN_FLOATING_WIDTH, geometry.windowSize.width - 48));
+    const floatH = Math.min(DEFAULT_FLOATING_HEIGHT, Math.max(MIN_FLOATING_HEIGHT, geometry.windowSize.height - 64));
+    const previewRect: Rect = {
+      x: clamp(
+        Math.round(x - floatW / 2),
+        WINDOW_INSET,
+        Math.max(WINDOW_INSET, geometry.windowSize.width - floatW - WINDOW_INSET),
+      ),
+      y: clamp(
+        Math.round(y - 16),
+        WINDOW_INSET,
+        Math.max(WINDOW_INSET, geometry.windowSize.height - floatH - WINDOW_INSET),
+      ),
+      width: floatW,
+      height: floatH,
+    };
+    return {
+      active: true,
+      draggedPaneId: dragged.id,
+      draggedTitle: displayTitle(dragged),
+      draggedFaviconUrl: dragged.faviconUrl,
+      sourceRect: { ...dragged.rect },
+      sourceReflowLabel: reflowLabel,
+      pointer: { x, y },
+      hoveredPaneId: null,
+      targets: [],
+      activeDrop: {
+        kind: 'float-detach',
+        previewRect,
+        label: `Release to float · ${formatDimensions(previewRect)}`,
+      },
+      shiftPressed,
+      altPressed: true,
+    };
+  }
 
   const targets: DockTargetOption[] = [];
   if (hovered) {
@@ -912,11 +1097,6 @@ function buildDragSnapshot(
     }
   }
 
-  const parentRect = findPaneParentRect(activeTab.root, geometry.workspaceRect, dragged.id);
-  const sibling = findSiblingPaneInTree(activeTab.root, dragged.id);
-  const reflowRect = parentRect ?? geometry.workspaceRect;
-  const reflowLabel = `Source · ${shortPaneLabel(displayTitle(sibling ?? dragged))} reflows to ${formatDimensions(reflowRect)}`;
-
   return {
     active: true,
     draggedPaneId: dragged.id,
@@ -929,6 +1109,7 @@ function buildDragSnapshot(
     targets,
     activeDrop,
     shiftPressed,
+    altPressed: false,
   };
 }
 
@@ -944,8 +1125,15 @@ function applyMockDrop(
   if (!location) {
     return;
   }
+  if (drop.kind === 'float-detach') {
+    floatPaneInStore(store, draggedPaneId, drop.previewRect);
+    return;
+  }
   const activeTab = location.tab;
   const draggedPane = location.pane;
+  if (!activeTab.root) {
+    return;
+  }
 
   if (drop.kind === 'pane-swap') {
     if (!drop.targetPaneId || drop.targetPaneId === draggedPaneId) {
@@ -998,6 +1186,88 @@ function applyMockDrop(
     insertFirst,
   );
   store.activePaneId = draggedPaneId;
+}
+
+function floatPaneInStore(store: MockStore, paneId: string, rect?: Rect): void {
+  const existing = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+  const geometry = computeGeometry(store);
+  if (existing) {
+    if (rect) {
+      existing.rect = clampFloatingRect(rect, geometry.windowSize);
+    }
+    store.zCounter += 1;
+    existing.zIndex = store.zCounter;
+    store.activePaneId = paneId;
+    return;
+  }
+  const location = findPaneLocation(store, paneId);
+  if (!location || location.floating) {
+    return;
+  }
+  const { tab, pane } = location;
+  if (tab.root) {
+    tab.root = removePaneFromTree(tab.root, paneId);
+  }
+  const targetRect = rect
+    ? clampFloatingRect(rect, geometry.windowSize)
+    : defaultFloatingRect(store, geometry);
+  store.zCounter += 1;
+  store.floatingPanes.push({
+    pane,
+    tabId: tab.id,
+    rect: targetRect,
+    zIndex: store.zCounter,
+    alwaysOnTop: true,
+  });
+  store.activePaneId = paneId;
+}
+
+function dockFloatingPaneInStore(
+  store: MockStore,
+  paneId: string,
+  targetPaneId?: string,
+  direction: 'left' | 'right' | 'top' | 'bottom' = 'right',
+): void {
+  const index = store.floatingPanes.findIndex((entry) => entry.pane.id === paneId);
+  if (index === -1) {
+    return;
+  }
+  const [floating] = store.floatingPanes.splice(index, 1);
+  const tab = getActiveTab(store);
+  if (!tab.root) {
+    tab.root = { kind: 'pane', pane: floating.pane };
+    store.activePaneId = floating.pane.id;
+    return;
+  }
+  const tiledPanes = collectPanes(tab.root);
+  const resolvedTarget =
+    (targetPaneId && tiledPanes.some((p) => p.id === targetPaneId) ? targetPaneId : undefined) ??
+    (tiledPanes.some((p) => p.id === store.activePaneId) ? store.activePaneId : undefined) ??
+    tiledPanes[tiledPanes.length - 1]?.id;
+  if (!resolvedTarget) {
+    tab.root = { kind: 'pane', pane: floating.pane };
+  } else {
+    const isHorizontal = direction === 'left' || direction === 'right';
+    const insertFirst = direction === 'left' || direction === 'top';
+    tab.root = splitPaneInTree(
+      tab.root,
+      resolvedTarget,
+      floating.pane,
+      isHorizontal ? 'horizontal' : 'vertical',
+      insertFirst,
+    );
+  }
+  store.activePaneId = floating.pane.id;
+}
+
+function recordHistory(store: MockStore, url: string, title: string): void {
+  if (!url || url === 'about:blank') {
+    return;
+  }
+  store.history = [
+    { url, title },
+    ...store.history.filter((entry) => entry.url !== url),
+  ].slice(0, 20);
 }
 
 function deriveTitleForUrl(url: string): string {
@@ -1055,29 +1325,83 @@ function createDragBroadcast(): DragBroadcast | null {
   }
 }
 
-export function createMockShellBridge(): TildeShellBridge {
+interface MockRuntime {
+  store: MockStore;
+  shellListeners: Set<(state: WorkspaceSnapshot) => void>;
+  commandListeners: Set<(state: CommandBarSnapshot) => void>;
+  broadcast: DragBroadcast | null;
+  dragState: DragOverlaySnapshot | null;
+  dragPaneId: string | null;
+  emit: () => void;
+  publishDrag: (next: DragOverlaySnapshot | null) => void;
+  buildCommandSnapshot: () => CommandBarSnapshot;
+  shellBridge: TildeShellBridge | null;
+}
+
+let sharedRuntime: MockRuntime | null = null;
+
+function getMockRuntime(): MockRuntime {
+  if (sharedRuntime) {
+    return sharedRuntime;
+  }
   const store = createInitialStore();
-  const listeners = new Set<(state: WorkspaceSnapshot) => void>();
+  const shellListeners = new Set<(state: WorkspaceSnapshot) => void>();
+  const commandListeners = new Set<(state: CommandBarSnapshot) => void>();
   const broadcast = createDragBroadcast();
 
-  let dragState: DragOverlaySnapshot | null = null;
-  let dragPaneId: string | null = null;
+  const buildCommandSnapshot = (): CommandBarSnapshot => ({
+    open: store.commandBarOpen,
+    initialQuery: store.commandBarInitialQuery || undefined,
+    commandsOnly: store.commandBarCommandsOnly,
+    workspace: buildWorkspaceSnapshot(store),
+    history: [...store.history],
+  });
 
   const emit = (): void => {
     const snapshot = buildWorkspaceSnapshot(store);
-    listeners.forEach((listener) => {
+    shellListeners.forEach((listener) => {
       try {
         listener(snapshot);
       } catch (error) {
         console.error('[tilde mock] state listener failed', error);
       }
     });
+    const commandSnapshot = buildCommandSnapshot();
+    commandListeners.forEach((listener) => {
+      try {
+        listener(commandSnapshot);
+      } catch (error) {
+        console.error('[tilde mock] command listener failed', error);
+      }
+    });
   };
 
-  const publishDrag = (next: DragOverlaySnapshot | null): void => {
-    dragState = next;
-    broadcast?.post(next);
+  const runtime: MockRuntime = {
+    store,
+    shellListeners,
+    commandListeners,
+    broadcast,
+    dragState: null,
+    dragPaneId: null,
+    emit,
+    publishDrag(next) {
+      runtime.dragState = next;
+      broadcast?.post(next);
+    },
+    buildCommandSnapshot,
+    shellBridge: null,
   };
+
+  sharedRuntime = runtime;
+  return runtime;
+}
+
+export function createMockShellBridge(): TildeShellBridge {
+  const runtime = getMockRuntime();
+  if (runtime.shellBridge) {
+    return runtime.shellBridge;
+  }
+  const { store, shellListeners: listeners, emit, publishDrag } = runtime;
 
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', emit);
@@ -1090,11 +1414,52 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
     });
     window.addEventListener('keydown', (event) => {
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'l') {
+      const mod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if (mod && !event.altKey && !event.shiftKey && key === 'k') {
         event.preventDefault();
+        store.commandBarOpen = !store.commandBarOpen;
+        store.commandBarInitialQuery = '';
+        store.commandBarCommandsOnly = false;
+        emit();
+        return;
+      }
+      if (mod && !event.altKey && !event.shiftKey && key === 'l') {
+        event.preventDefault();
+        store.commandBarOpen = false;
         store.urlFocusCounter += 1;
         store.urlFocusRequestId = store.urlFocusCounter;
         emit();
+        return;
+      }
+      if (mod && !event.shiftKey && event.key === '/') {
+        event.preventDefault();
+        if (event.altKey) {
+          store.tabBarMode = store.tabBarMode === 'top' ? 'side' : 'top';
+        } else {
+          store.tabBarMode = store.tabBarMode === 'hidden' ? 'top' : 'hidden';
+        }
+        emit();
+        return;
+      }
+      if (mod && event.shiftKey && !event.altKey && key === 'h') {
+        event.preventDefault();
+        store.paneHeaderAutoHide = !store.paneHeaderAutoHide;
+        emit();
+        return;
+      }
+      if (mod && event.shiftKey && !event.altKey && key === 'f') {
+        event.preventDefault();
+        const activeId = store.activePaneId;
+        if (activeId) {
+          if (store.floatingPanes.some((entry) => entry.pane.id === activeId)) {
+            dockFloatingPaneInStore(store, activeId);
+          } else {
+            floatPaneInStore(store, activeId);
+          }
+          emit();
+        }
+        return;
       }
     });
   }
@@ -1162,6 +1527,10 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!location) {
         return;
       }
+      if (location.floating) {
+        store.zCounter += 1;
+        location.floating.zIndex = store.zCounter;
+      }
       store.activeTabId = location.tab.id;
       store.activePaneId = paneId;
       emit();
@@ -1180,6 +1549,7 @@ export function createMockShellBridge(): TildeShellBridge {
       pane.url = parsed.url;
       pane.title = parsed.title;
       pane.isLoading = true;
+      recordHistory(store, parsed.url, parsed.title);
       if (tab.title === 'New tab') {
         tab.title = parsed.title;
       }
@@ -1244,6 +1614,9 @@ export function createMockShellBridge(): TildeShellBridge {
         return;
       }
       const { tab } = location;
+      if (!tab.root) {
+        return;
+      }
       const targetUrl = url ?? 'https://tilde.example/new-pane';
       const normalized = normalizeAddressInput(targetUrl);
       const newPane = makePane(nextId('pane'), normalized.url, normalized.title);
@@ -1266,14 +1639,29 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!location) {
         return;
       }
+      if (location.floating) {
+        store.floatingPanes = store.floatingPanes.filter((entry) => entry.pane.id !== paneId);
+        if (store.activePaneId === paneId) {
+          const activeTab = getActiveTab(store);
+          store.activePaneId =
+            collectPanes(activeTab.root)[0]?.id ??
+            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ??
+            '';
+        }
+        emit();
+        return;
+      }
       const { tab } = location;
-      const nextRoot = removePaneFromTree(tab.root, paneId);
+      const nextRoot = tab.root ? removePaneFromTree(tab.root, paneId) : null;
       if (!nextRoot) {
         closeTabInternal(store, tab.id);
       } else {
         tab.root = nextRoot;
         if (store.activePaneId === paneId) {
-          store.activePaneId = collectPanes(nextRoot)[0]?.id ?? '';
+          store.activePaneId =
+            collectPanes(nextRoot)[0]?.id ??
+            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ??
+            '';
         }
       }
       emit();
@@ -1283,7 +1671,7 @@ export function createMockShellBridge(): TildeShellBridge {
       const geometry = computeGeometry(store);
       const tab = getActiveTab(store);
       const found = findSplitByPath(tab.root, splitPath, geometry.workspaceRect);
-      if (!found) {
+      if (!found || !tab.root) {
         return;
       }
       const available =
@@ -1309,25 +1697,94 @@ export function createMockShellBridge(): TildeShellBridge {
       // The browser preview reveals the titlebar with CSS; nothing to hold.
     },
 
-    async startPaneDrag(paneId, pointerX, pointerY) {
-      dragPaneId = paneId;
-      dragState = buildDragSnapshot(store, paneId, pointerX, pointerY, false);
-      publishDrag(dragState);
+    async floatPane(paneId, rect) {
+      floatPaneInStore(store, paneId, rect);
+      emit();
     },
 
-    async updatePaneDrag(pointerX, pointerY, shiftPressed) {
-      if (!dragState || !dragPaneId) {
+    async dockFloatingPane(paneId, targetPaneId, direction) {
+      dockFloatingPaneInStore(store, paneId, targetPaneId, direction);
+      emit();
+    },
+
+    async moveFloatingPane(paneId, x, y) {
+      const floating = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+      if (!floating) {
         return;
       }
-      dragState = buildDragSnapshot(store, dragPaneId, pointerX, pointerY, shiftPressed);
-      publishDrag(dragState);
+      const geometry = computeGeometry(store);
+      floating.rect = clampFloatingRect(
+        { ...floating.rect, x, y },
+        geometry.windowSize,
+      );
+      store.zCounter += 1;
+      floating.zIndex = store.zCounter;
+      store.activePaneId = paneId;
+      emit();
+    },
+
+    async resizeFloatingPane(paneId, rect) {
+      const floating = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+      if (!floating) {
+        return;
+      }
+      const geometry = computeGeometry(store);
+      floating.rect = clampFloatingRect(rect, geometry.windowSize);
+      store.zCounter += 1;
+      floating.zIndex = store.zCounter;
+      store.activePaneId = paneId;
+      emit();
+    },
+
+    async setFloatingPaneAlwaysOnTop(paneId, alwaysOnTop) {
+      const floating = store.floatingPanes.find((entry) => entry.pane.id === paneId);
+      if (!floating) {
+        return;
+      }
+      floating.alwaysOnTop = alwaysOnTop;
+      emit();
+    },
+
+    async openCommandBar(initialQuery) {
+      store.commandBarOpen = true;
+      store.commandBarInitialQuery = initialQuery ?? '';
+      store.commandBarCommandsOnly = false;
+      emit();
+    },
+
+    async closeCommandBar() {
+      store.commandBarOpen = false;
+      store.commandBarInitialQuery = '';
+      store.commandBarCommandsOnly = false;
+      emit();
+    },
+
+    async startPaneDrag(paneId, pointerX, pointerY) {
+      runtime.dragPaneId = paneId;
+      runtime.dragState = buildDragSnapshot(store, paneId, pointerX, pointerY, false, false);
+      publishDrag(runtime.dragState);
+    },
+
+    async updatePaneDrag(pointerX, pointerY, shiftPressed, altPressed = false) {
+      if (!runtime.dragState || !runtime.dragPaneId) {
+        return;
+      }
+      runtime.dragState = buildDragSnapshot(
+        store,
+        runtime.dragPaneId,
+        pointerX,
+        pointerY,
+        shiftPressed,
+        altPressed,
+      );
+      publishDrag(runtime.dragState);
     },
 
     async endPaneDrag(commit) {
-      const current = dragState;
-      const draggedId = dragPaneId;
-      dragState = null;
-      dragPaneId = null;
+      const current = runtime.dragState;
+      const draggedId = runtime.dragPaneId;
+      runtime.dragState = null;
+      runtime.dragPaneId = null;
       if (commit && current && draggedId) {
         applyMockDrop(store, draggedId, current.activeDrop);
       }
@@ -1336,7 +1793,161 @@ export function createMockShellBridge(): TildeShellBridge {
     },
   };
 
+  runtime.shellBridge = bridge;
   return bridge;
+}
+
+export function createMockCommandBridge(): TildeCommandBridge {
+  const runtime = getMockRuntime();
+  const shell = createMockShellBridge();
+  const { store, commandListeners, emit, buildCommandSnapshot } = runtime;
+
+  // When `command.html` is opened directly in a browser for standalone preview,
+  // show the command bar open by default unless `?closed` is passed.
+  if (typeof window !== 'undefined') {
+    const isStandaloneCommandDoc =
+      window.location.pathname.endsWith('/command.html') ||
+      window.location.pathname.endsWith('command.html');
+    const params = new URLSearchParams(window.location.search);
+    if (isStandaloneCommandDoc && !params.has('closed')) {
+      store.commandBarOpen = true;
+    }
+  }
+
+  const executeRequest = async (request: CommandExecutionRequest): Promise<void> => {
+    const target = request.target ?? 'current';
+
+    if (request.kind === 'pane' && request.paneId) {
+      if (target === 'floating') {
+        await shell.floatPane(request.paneId);
+      } else {
+        await shell.focusPane(request.paneId);
+      }
+      await shell.closeCommandBar();
+      return;
+    }
+
+    if (request.kind === 'tab' && request.tabId) {
+      await shell.selectTab(request.tabId);
+      await shell.closeCommandBar();
+      return;
+    }
+
+    if ((request.kind === 'navigate' || request.kind === 'search') && request.input) {
+      const parsed = normalizeAddressInput(request.input);
+      if (target === 'floating') {
+        const pane = makePane(nextId('pane'), parsed.url, parsed.title);
+        recordHistory(store, parsed.url, parsed.title);
+        const geometry = computeGeometry(store);
+        store.zCounter += 1;
+        store.floatingPanes.push({
+          pane,
+          tabId: store.activeTabId,
+          rect: defaultFloatingRect(store, geometry),
+          zIndex: store.zCounter,
+          alwaysOnTop: true,
+        });
+        store.activePaneId = pane.id;
+        store.commandBarOpen = false;
+        emit();
+        return;
+      }
+      if (target === 'split') {
+        const activeTab = getActiveTab(store);
+        const tiled = collectPanes(activeTab.root);
+        const targetId = tiled.some((p) => p.id === store.activePaneId)
+          ? store.activePaneId
+          : tiled[0]?.id;
+        if (targetId) {
+          recordHistory(store, parsed.url, parsed.title);
+          await shell.splitPane(targetId, 'right', parsed.url);
+          await shell.closeCommandBar();
+          return;
+        }
+      }
+      const activeId = store.activePaneId;
+      if (activeId) {
+        await shell.navigatePane(activeId, parsed.url);
+      } else {
+        await shell.createTab({ url: parsed.url });
+      }
+      await shell.closeCommandBar();
+      return;
+    }
+
+    if (request.kind === 'action' && request.actionId) {
+      const activeId = store.activePaneId;
+      switch (request.actionId) {
+        case 'toggle-tab-bar':
+          await shell.toggleTabBar();
+          break;
+        case 'toggle-tab-bar-orientation':
+          await shell.toggleTabBarOrientation();
+          break;
+        case 'toggle-pane-header-autohide':
+          await shell.togglePaneHeaderAutoHide();
+          break;
+        case 'float-active-pane':
+          if (activeId) {
+            await shell.floatPane(activeId);
+          }
+          break;
+        case 'dock-active-pane':
+          if (activeId) {
+            await shell.dockFloatingPane(activeId);
+          }
+          break;
+        case 'split-right':
+          if (activeId) {
+            await shell.splitPane(activeId, 'right');
+          }
+          break;
+        case 'split-down':
+          if (activeId) {
+            await shell.splitPane(activeId, 'bottom');
+          }
+          break;
+        case 'new-tab':
+          await shell.createTab();
+          break;
+        case 'focus-url':
+          store.urlFocusCounter += 1;
+          store.urlFocusRequestId = store.urlFocusCounter;
+          break;
+        case 'reload-pane':
+          if (activeId) {
+            await shell.reloadPane(activeId);
+          }
+          break;
+        case 'close-pane':
+          if (activeId) {
+            await shell.closePane(activeId);
+          }
+          break;
+        default:
+          break;
+      }
+      await shell.closeCommandBar();
+    }
+  };
+
+  return {
+    async getState() {
+      return buildCommandSnapshot();
+    },
+    onStateChange(listener) {
+      commandListeners.add(listener);
+      return () => {
+        commandListeners.delete(listener);
+      };
+    },
+    async close() {
+      await shell.closeCommandBar();
+    },
+    async execute(request) {
+      await executeRequest(request);
+    },
+  };
 }
 
 function buildDemoOverlaySnapshot(): DragOverlaySnapshot {
@@ -1508,7 +2119,7 @@ export function createMockOverlayBridge(): TildeOverlayBridge {
         listeners.delete(listener);
       };
     },
-    async updatePaneDrag(pointerX, pointerY, shiftPressed) {
+    async updatePaneDrag(pointerX, pointerY, shiftPressed, altPressed = false) {
       if (!dragState || !dragState.active) {
         return;
       }
@@ -1516,6 +2127,7 @@ export function createMockOverlayBridge(): TildeOverlayBridge {
         ...dragState,
         pointer: { x: pointerX, y: pointerY },
         shiftPressed,
+        altPressed,
       };
       notify();
     },

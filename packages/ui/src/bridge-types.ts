@@ -1,7 +1,8 @@
 /**
- * Shared IPC contract between the Tilde main/preload process and the two
- * renderer documents: the main workspace shell (`index.html`) and the
- * transparent drag-and-docking overlay (`overlay.html`).
+ * Shared IPC contract between the Tilde main/preload process and the three
+ * renderer documents: the main workspace shell (`index.html`), the transparent
+ * drag-and-docking overlay (`overlay.html`), and the transparent command bar
+ * overlay (`command.html`).
  */
 
 export type TabBarMode = 'hidden' | 'top' | 'side';
@@ -19,7 +20,8 @@ export type DropZoneKind =
   | 'edge-left'
   | 'edge-right'
   | 'edge-top'
-  | 'edge-bottom';
+  | 'edge-bottom'
+  | 'float-detach';
 
 export interface Rect {
   x: number;
@@ -45,6 +47,15 @@ export interface PaneSnapshot {
   reservesTrafficLights: boolean;
   /** Background colour of the loaded page, sent while titlebars are pinned. */
   pageBackground?: string;
+}
+
+export interface FloatingPaneSnapshot extends PaneSnapshot {
+  /** Marks this pane as floating above the tiled workspace. */
+  isFloating: true;
+  /** Stacking order among floating panes (higher renders on top). */
+  zIndex: number;
+  /** True when the floating pane stays pinned above other panes/windows. */
+  alwaysOnTop: boolean;
 }
 
 export interface GutterSnapshot {
@@ -79,6 +90,8 @@ export interface WorkspaceSnapshot {
   activeTabId: string;
   tabs: TabSummary[];
   panes: PaneSnapshot[];
+  /** Floating pane islands detached above the tiled workspace. */
+  floatingPanes: FloatingPaneSnapshot[];
   gutters: GutterSnapshot[];
   activePaneId: string;
   /**
@@ -93,6 +106,8 @@ export interface WorkspaceSnapshot {
   floatingHeader?: FloatingHeaderSnapshot | null;
   /** True while a pane drag session is active in the window. */
   dragActive?: boolean;
+  /** True while the command bar overlay is open. */
+  commandBarOpen?: boolean;
 }
 
 export interface FloatingHeaderSnapshot {
@@ -133,6 +148,33 @@ export interface DragOverlaySnapshot {
     label: string;
   } | null;
   shiftPressed: boolean;
+  /** True while Option (⌥) is held to detach the dragged pane into a floating island. */
+  altPressed?: boolean;
+}
+
+export interface CommandHistoryEntry {
+  url: string;
+  title: string;
+  faviconUrl?: string;
+}
+
+export interface CommandBarSnapshot {
+  open: boolean;
+  initialQuery?: string;
+  commandsOnly?: boolean;
+  workspace: WorkspaceSnapshot;
+  history?: CommandHistoryEntry[];
+}
+
+export type CommandOpenTarget = 'current' | 'split' | 'floating';
+
+export interface CommandExecutionRequest {
+  kind: 'pane' | 'tab' | 'action' | 'navigate' | 'search';
+  paneId?: string;
+  tabId?: string;
+  actionId?: string;
+  input?: string;
+  target?: CommandOpenTarget;
 }
 
 export interface TildeShellBridge {
@@ -154,19 +196,43 @@ export interface TildeShellBridge {
   closePane(paneId: string): Promise<void>;
   resizeGutter(splitPath: string, deltaPx: number): Promise<void>;
   startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void>;
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
   togglePaneHeaderAutoHide(): Promise<void>;
   setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
   /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
   holdPaneHeader(hold: boolean): Promise<void>;
+  floatPane(paneId: string, rect?: Rect): Promise<void>;
+  dockFloatingPane(paneId: string, targetPaneId?: string, direction?: DockDirection): Promise<void>;
+  moveFloatingPane(paneId: string, x: number, y: number): Promise<void>;
+  resizeFloatingPane(paneId: string, rect: Rect): Promise<void>;
+  setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): Promise<void>;
+  openCommandBar(initialQuery?: string): Promise<void>;
+  closeCommandBar(): Promise<void>;
 }
 
 export interface TildeOverlayBridge {
   getDragState(): Promise<DragOverlaySnapshot | null>;
   onDragStateChange(listener: (state: DragOverlaySnapshot | null) => void): () => void;
-  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  updatePaneDrag(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed?: boolean,
+  ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+}
+
+export interface TildeCommandBridge {
+  getState(): Promise<CommandBarSnapshot>;
+  onStateChange(listener: (state: CommandBarSnapshot) => void): () => void;
+  close(): Promise<void>;
+  execute(request: CommandExecutionRequest): Promise<void>;
 }
 
 declare global {
@@ -175,5 +241,7 @@ declare global {
     tilde: TildeShellBridge;
     /** Injected by the overlay preload script on `overlay.html`. */
     tildeOverlay: TildeOverlayBridge;
+    /** Injected by the command bar preload script on `command.html`. */
+    tildeCommand: TildeCommandBridge;
   }
 }

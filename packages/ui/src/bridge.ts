@@ -1,8 +1,17 @@
-import type { TildeOverlayBridge, TildeShellBridge } from './bridge-types';
-import { createMockOverlayBridge, createMockShellBridge } from './mockBridge';
+import type {
+  TildeCommandBridge,
+  TildeOverlayBridge,
+  TildeShellBridge,
+} from './bridge-types';
+import {
+  createMockCommandBridge,
+  createMockOverlayBridge,
+  createMockShellBridge,
+} from './mockBridge';
 
 let mockShellBridge: TildeShellBridge | null = null;
 let mockOverlayBridge: TildeOverlayBridge | null = null;
+let mockCommandBridge: TildeCommandBridge | null = null;
 
 export function hasInjectedShellBridge(): boolean {
   return Boolean((window as Partial<Window>).tilde);
@@ -10,6 +19,10 @@ export function hasInjectedShellBridge(): boolean {
 
 export function hasInjectedOverlayBridge(): boolean {
   return Boolean((window as Partial<Window>).tildeOverlay);
+}
+
+export function hasInjectedCommandBridge(): boolean {
+  return Boolean((window as Partial<Window>).tildeCommand);
 }
 
 export function getShellBridge(): TildeShellBridge {
@@ -33,6 +46,18 @@ export function getOverlayBridge(): TildeOverlayBridge {
   }
   return mockOverlayBridge;
 }
+
+export function getCommandBridge(): TildeCommandBridge {
+  const injected = (window as Partial<Window>).tildeCommand;
+  if (injected) {
+    return injected;
+  }
+  if (!mockCommandBridge) {
+    mockCommandBridge = createMockCommandBridge();
+  }
+  return mockCommandBridge;
+}
+
 /**
  * Marks the document as running in the Electron shell or in a plain browser,
  * so the stylesheet can leave the page clear over the native window glass.
