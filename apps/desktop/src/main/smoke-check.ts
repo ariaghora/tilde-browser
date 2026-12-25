@@ -25,6 +25,7 @@ export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
   preloadPath: string;
   overlayPreloadPath: string;
+  commandPreloadPath?: string;
 }
 
 interface EmeResult {
@@ -254,6 +255,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       controller,
       preloadPath: options.preloadPath,
       overlayPreloadPath: options.overlayPreloadPath,
+      commandPreloadPath: options.commandPreloadPath,
       userAgent: drm.userAgent,
       show: false,
       animateLayout: false,

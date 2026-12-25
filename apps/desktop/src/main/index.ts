@@ -35,6 +35,10 @@ function overlayPreloadPath(): string {
   return path.join(__dirname, '../preload/overlay-preload.js');
 }
 
+function commandPreloadPath(): string {
+  return path.join(__dirname, '../preload/command-preload.js');
+}
+
 function applyDockIcon(): void {
   if (process.platform !== 'darwin') return;
   try {

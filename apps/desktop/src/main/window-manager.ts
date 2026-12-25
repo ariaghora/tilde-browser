@@ -25,9 +25,13 @@ import type { IpcMainInvokeEvent, MenuItemConstructorOptions, WebContents } from
 import { getTrafficLightPosition, TRAFFIC_LIGHT_DIAMETER } from '@tilde/tiling-core';
 import {
   IPC_CHANNELS,
+  type CommandBarSnapshot,
+  type CommandExecutionRequest,
+  type CommandHistoryEntry,
   type DockDirection,
   type DockTargetOption,
   type DragOverlaySnapshot,
+  type FloatingPaneSnapshot,
   type PaneSnapshot,
   type Point,
   type Rect,
@@ -54,6 +58,7 @@ export interface MainWindowOptions {
   controller: WorkspaceController;
   preloadPath: string;
   overlayPreloadPath: string;
+  commandPreloadPath?: string;
   userAgent: string;
   /** Set to false for smoke checks / headless runs. Default true. */
   show?: boolean;
@@ -143,10 +148,14 @@ function sanitizeDockDirection(value: unknown): DockDirection {
 }
 
 export class MainWindow {
+  private static readonly MAX_COMMAND_HISTORY = 50;
+
   readonly controller: WorkspaceController;
   readonly window: BaseWindow;
   readonly chromeView: WebContentsView;
   readonly paneViews: PaneViewManager;
+  readonly floatingChrome: FloatingPaneChromeManager;
+  readonly commandBar: CommandBarController;
   readonly overlay: OverlayWindowController;
   /** Resolves when the chrome UI document (or fallback page) finished loading. */
   readonly chromeReady: Promise<void>;
@@ -168,6 +177,7 @@ export class MainWindow {
   private shown = false;
   private showFallbackTimer: NodeJS.Timeout | null = null;
   private trafficLightWarned = false;
+  private history: CommandHistoryEntry[] = [];
 
   constructor(options: MainWindowOptions) {
     this.controller = options.controller;
@@ -225,13 +235,14 @@ export class MainWindow {
     };
     this.window.contentView.addChildView(this.chromeView);
 
-    // 2. Pane views, mounted above the chrome view on top of the active tab.
+    // 2. Pane views (both tiled and floating), stacked above the chrome view.
     this.paneViews = new PaneViewManager({
       contentView: this.window.contentView,
       userAgent: options.userAgent,
       callbacks: {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
+          this.recordPaneHistory(paneId);
         },
         onRequestNewTab: (url: string) => {
           this.controller.createTab({ url });
@@ -240,25 +251,35 @@ export class MainWindow {
           this.controller.focusPane(paneId);
         },
         onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
-          this.attachDragKeyboardHandler(webContents);
+          this.attachGlobalKeyboardHandler(webContents);
         },
         onPageBackground: () => {
-          // Only pinned titlebars paint the page colour behind the page view.
-          if (!this.isPaneHeaderAutoHide()) this.refresh(false);
+          this.refresh(false);
         },
       },
       log: options.log ? options.log : undefined,
     });
 
-    // 3. Transparent drag overlay child window (click-through at rest; input shield while dragging).
+    // 3. Per-floating-pane transparent chrome/rim views stacked above tiled panes.
+    this.floatingChrome = new FloatingPaneChromeManager({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
+        this.attachGlobalKeyboardHandler(webContents);
+      },
+    });
+
+    // 4. Transparent drag overlay child window (click-through at rest; input shield while dragging).
     this.overlay = new OverlayWindowController(
       this.window,
       options.overlayPreloadPath,
       options.log,
-      (webContents) => this.attachDragKeyboardHandler(webContents),
+      (webContents) => this.attachGlobalKeyboardHandler(webContents),
     );
 
-    // 4. Floating pane titlebar, attached above the pane views only while revealed.
+    // 5. Auto-hide tiled pane titlebar, attached above tiled panes only while revealed.
     this.header = new FloatingHeaderController({
       window: this.window,
       preloadPath: options.preloadPath,
@@ -266,17 +287,37 @@ export class MainWindow {
       log: this.log,
       onChange: () => this.refresh(false),
       onHidden: (hadFocus: boolean) => {
-        if (!hadFocus || this.disposed) return;
+        if (!hadFocus || this.disposed || this.commandBar.isOpen()) return;
         const activePaneId = this.controller.getSnapshot().activePaneId;
         if (activePaneId) this.paneViews.focusPaneView(activePaneId);
       },
     });
     this.header.setEnabled(this.paneHeaderAutoHide);
     const headerWebContents = this.header.getWebContents();
-    if (headerWebContents) this.attachDragKeyboardHandler(headerWebContents);
+    if (headerWebContents) this.attachGlobalKeyboardHandler(headerWebContents);
+
+    // 6. Top-layer Command Bar (`⌘K`) host, stacked above all tiled and floating panes only while open.
+    const commandPreloadPath =
+      options.commandPreloadPath ?? path.join(path.dirname(options.preloadPath), 'command-preload.js');
+    this.commandBar = new CommandBarController({
+      window: this.window,
+      preloadPath: commandPreloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
+      onOpenChange: (open) => {
+        this.controller.setCommandBarOpen(open);
+        this.refresh(false);
+      },
+      onClosed: (restoreFocus) => {
+        if (!restoreFocus || this.disposed) return;
+        const activePaneId = this.controller.getSnapshot().activePaneId;
+        if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+      },
+    });
 
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
-    this.attachDragKeyboardHandler(this.chromeView.webContents);
+    this.attachGlobalKeyboardHandler(this.chromeView.webContents);
 
     this.chromeReady = new Promise<void>((resolve) => {
       let resolved = false;
@@ -311,6 +352,9 @@ export class MainWindow {
     this.window.on('blur', () => {
       this.controller.setWindowFocused(false);
       this.header.setWindowActive(false);
+      if (this.commandBar.isOpen()) {
+        this.commandBar.close({ immediate: true, restoreFocus: false });
+      }
       if (this.controller.getDragState()?.active) {
         this.controller.cancelPaneDrag();
       }
@@ -323,6 +367,7 @@ export class MainWindow {
     });
 
     this.controller.setWindowSize({ width: initialBounds.width, height: initialBounds.height });
+    this.seedInitialHistory();
     this.unsubscribeState = this.controller.subscribe((snapshot) => this.handleStateChange(snapshot));
     this.unsubscribeDrag = this.controller.subscribeDrag((state) => this.handleDragChange(state));
 
@@ -361,6 +406,15 @@ export class MainWindow {
   focusActiveUrlBar(): void {
     const snapshot = this.controller.getSnapshot();
     if (!snapshot.activePaneId) return;
+    const activeIsFloating = (snapshot.floatingPanes ?? []).some(
+      (pane) => pane.id === snapshot.activePaneId,
+    );
+    if (activeIsFloating) {
+      this.controller.requestUrlBarFocus(snapshot.activePaneId);
+      this.refresh(false);
+      this.floatingChrome.focusPaneChrome(snapshot.activePaneId);
+      return;
+    }
     // Reveal first, so the snapshot that carries the request already has the titlebar.
     const floating =
       this.isPaneHeaderAutoHide() && this.header.reveal(snapshot.activePaneId, 900);
@@ -407,11 +461,207 @@ export class MainWindow {
     this.controller.toggleTabBarOrientation();
   }
 
+  /** ⌘⇧F: floats the active tiled pane, or docks the active floating pane back into the grid. */
+  toggleFloatActivePane(): void {
+    const snapshot = this.controller.getSnapshot();
+    const activeId = snapshot.activePaneId;
+    if (!activeId) return;
+    const isFloating = (snapshot.floatingPanes ?? []).some((pane) => pane.id === activeId);
+    if (isFloating) {
+      this.controller.dockFloatingPane(activeId);
+    } else {
+      this.controller.floatPane(activeId);
+    }
+    this.paneViews.focusPaneView(activeId);
+  }
+
   cancelActiveDrag(): void {
     this.controller.cancelPaneDrag();
   }
 
+  // -------------------------------------------------------------- command bar
+
+  openCommandBar(initialQuery?: string, commandsOnly = false): void {
+    if (this.disposed) return;
+    if (this.controller.getDragState()?.active) {
+      this.controller.cancelPaneDrag();
+    }
+    const workspace = this.getPresentedSnapshot();
+    this.commandBar.open(workspace, this.history, { initialQuery, commandsOnly });
+    this.reconcileViewStack(this.getPresentedSnapshot());
+  }
+
+  closeCommandBar(options?: { immediate?: boolean; restoreFocus?: boolean }): void {
+    if (this.disposed) return;
+    this.commandBar.close(options);
+  }
+
+  toggleCommandBar(initialQuery?: string): void {
+    if (this.commandBar.isOpen()) {
+      this.closeCommandBar();
+    } else {
+      this.openCommandBar(initialQuery);
+    }
+  }
+
+  getCommandBarSnapshot(): CommandBarSnapshot {
+    return this.commandBar.getState(this.getPresentedSnapshot(), this.history);
+  }
+
+  isCommandBarSender(sender: WebContents): boolean {
+    return this.commandBar.isSender(sender);
+  }
+
+  executeCommand(request: CommandExecutionRequest): void {
+    if (this.disposed || !request || typeof request !== 'object') return;
+    const target = request.target ?? 'current';
+    const snapshot = this.controller.getSnapshot();
+    const activeId = snapshot.activePaneId;
+
+    // Close immediately on execute so focus/scroll lands on the resulting surface without delay.
+    this.commandBar.close({ immediate: true, restoreFocus: false });
+
+    if (request.kind === 'pane' && request.paneId) {
+      if (target === 'floating') {
+        this.controller.floatPane(request.paneId);
+      } else if (
+        target === 'split' &&
+        (snapshot.floatingPanes ?? []).some((pane) => pane.id === request.paneId)
+      ) {
+        this.controller.dockFloatingPane(request.paneId);
+      } else {
+        this.controller.focusPane(request.paneId);
+      }
+      this.paneViews.focusPaneView(request.paneId);
+      return;
+    }
+
+    if (request.kind === 'tab' && request.tabId) {
+      this.controller.selectTab(request.tabId);
+      const nextActive = this.controller.getSnapshot().activePaneId;
+      if (nextActive) this.paneViews.focusPaneView(nextActive);
+      return;
+    }
+
+    if ((request.kind === 'navigate' || request.kind === 'search') && request.input) {
+      const trimmed = request.input.trim();
+      if (!trimmed) return;
+      const resolvedUrl =
+        request.kind === 'search' ? searchUrl(trimmed) : normalizeAddressInput(trimmed);
+
+      if (target === 'floating') {
+        const newPaneId = this.controller.createFloatingPane(resolvedUrl);
+        if (newPaneId) this.paneViews.focusPaneView(newPaneId);
+        return;
+      }
+
+      if (target === 'split') {
+        const tiledTarget =
+          snapshot.panes.find((pane) => pane.id === activeId)?.id ?? snapshot.panes[0]?.id;
+        if (tiledTarget) {
+          const newPaneId = this.controller.splitPane(tiledTarget, 'right', resolvedUrl);
+          if (newPaneId) this.paneViews.focusPaneView(newPaneId);
+          return;
+        }
+      }
+
+      if (activeId) {
+        this.controller.navigatePane(activeId, resolvedUrl);
+        this.paneViews.focusPaneView(activeId);
+      } else {
+        this.controller.createTab({ url: resolvedUrl });
+        const nextActive = this.controller.getSnapshot().activePaneId;
+        if (nextActive) this.paneViews.focusPaneView(nextActive);
+      }
+      return;
+    }
+
+    if (request.kind === 'action' && request.actionId) {
+      switch (request.actionId) {
+        case 'toggle-tab-bar':
+          this.toggleTabBar();
+          break;
+        case 'toggle-tab-bar-orientation':
+          this.toggleTabBarOrientation();
+          break;
+        case 'toggle-pane-header-autohide':
+          this.togglePaneHeaderAutoHide();
+          break;
+        case 'float-active-pane':
+          if (activeId) this.controller.floatPane(activeId);
+          break;
+        case 'dock-active-pane':
+          if (activeId) this.controller.dockFloatingPane(activeId);
+          break;
+        case 'split-right':
+          this.splitActivePane('right');
+          return;
+        case 'split-down':
+          this.splitActivePane('bottom');
+          return;
+        case 'new-tab':
+          this.createTab();
+          break;
+        case 'focus-url':
+          this.focusActiveUrlBar();
+          return;
+        case 'reload-pane':
+          this.reloadActivePane();
+          break;
+        case 'close-pane':
+          this.closeActivePaneOrTab();
+          break;
+        default:
+          break;
+      }
+      const nextActive = this.controller.getSnapshot().activePaneId;
+      if (nextActive) this.paneViews.focusPaneView(nextActive);
+    }
+  }
+
   // ----------------------------------------------------------------- internals
+
+  private seedInitialHistory(): void {
+    const snap = this.controller.getSnapshot();
+    for (const pane of [...snap.panes, ...(snap.floatingPanes ?? [])]) {
+      this.upsertHistoryEntry(pane.url, pane.title, pane.faviconUrl);
+    }
+  }
+
+  private recordPaneHistory(paneId: string): void {
+    const snap = this.controller.getSnapshot();
+    const pane =
+      snap.panes.find((candidate) => candidate.id === paneId) ??
+      (snap.floatingPanes ?? []).find((candidate) => candidate.id === paneId);
+    if (!pane) return;
+    this.upsertHistoryEntry(pane.url, pane.title, pane.faviconUrl);
+  }
+
+  private upsertHistoryEntry(url: string, title: string, faviconUrl?: string): void {
+    if (!url || !isWebUrl(url)) return;
+    const cleanTitle = title.trim() || url;
+    const existingIdx = this.history.findIndex((entry) => entry.url === url);
+    if (existingIdx !== -1) {
+      const existing = this.history[existingIdx]!;
+      const updated: CommandHistoryEntry = {
+        url,
+        title: cleanTitle,
+        ...(faviconUrl ?? existing.faviconUrl ? { faviconUrl: faviconUrl ?? existing.faviconUrl } : {}),
+      };
+      this.history = [
+        updated,
+        ...this.history.slice(0, existingIdx),
+        ...this.history.slice(existingIdx + 1),
+      ];
+      return;
+    }
+    const entry: CommandHistoryEntry = {
+      url,
+      title: cleanTitle,
+      ...(faviconUrl ? { faviconUrl } : {}),
+    };
+    this.history = [entry, ...this.history].slice(0, MainWindow.MAX_COMMAND_HISTORY);
+  }
 
   private loadChromeUi(): void {
     const wc = this.chromeView.webContents;
@@ -464,6 +714,7 @@ export class MainWindow {
     }
     // The controller emits the new layout, which is presented once, unanimated.
     this.runInstantLayout(() => this.controller.setWindowSize({ width, height }));
+    this.commandBar.syncBounds();
     this.overlay.syncBounds();
   }
 
@@ -485,6 +736,8 @@ export class MainWindow {
 
   private sendState(snapshot: WorkspaceSnapshot): void {
     this.header.send(snapshot);
+    this.floatingChrome.send(snapshot);
+    this.commandBar.syncWorkspace(snapshot, this.history);
     const wc = this.chromeView.webContents;
     if (wc.isDestroyed()) return;
     try {
@@ -554,6 +807,14 @@ export class MainWindow {
     return this.header.isFocused();
   }
 
+  isFloatingChromeSender(sender: WebContents): boolean {
+    return this.floatingChrome.isSender(sender);
+  }
+
+  isFloatingChromeFocused(): boolean {
+    return this.floatingChrome.isFocused();
+  }
+
   /** The snapshot the renderers and the native views currently show. */
   getPresentedSnapshot(): WorkspaceSnapshot {
     if (!this.presented) this.refresh(false);
@@ -562,7 +823,8 @@ export class MainWindow {
 
   /**
    * Runs a layout change that must track the pointer 1:1 (window resize,
-   * gutter drag, sidebar resize): the result is presented at once, not eased.
+   * gutter drag, sidebar resize, floating pane move/resize): the result is
+   * presented at once, not eased.
    */
   runInstantLayout(action: () => void): void {
     this.instantDepth += 1;
@@ -576,13 +838,17 @@ export class MainWindow {
 
   /**
    * Presents the controller's current state. When the pane layout changed in
-   * one step and `animate` is set, pane rects ease from where they are shown
-   * now to the new layout.
+   * one step (split, close, float, dock, drop, tab bar toggle) and `animate`
+   * is set, tiled and floating pane rects ease in lockstep from where they are
+   * shown now to the new layout.
    */
   private refresh(animate: boolean): void {
     if (this.disposed) return;
     const target = this.controller.getSnapshot();
-    const signature = JSON.stringify(target.panes.map((pane) => [pane.id, pane.rect]));
+    const signature = JSON.stringify({
+      panes: target.panes.map((pane) => [pane.id, pane.rect]),
+      floating: (target.floatingPanes ?? []).map((pane) => [pane.id, pane.rect]),
+    });
     if (signature !== this.layoutSignature) {
       const first = this.layoutSignature === null;
       this.layoutSignature = signature;
@@ -601,6 +867,18 @@ export class MainWindow {
     let moves = false;
     for (const pane of target.panes) {
       const start = previous.get(pane.id) ?? this.entryRectFor(pane.rect, target.panes, previous);
+      from.set(pane.id, start);
+      if (
+        start.x !== pane.rect.x ||
+        start.y !== pane.rect.y ||
+        start.width !== pane.rect.width ||
+        start.height !== pane.rect.height
+      ) {
+        moves = true;
+      }
+    }
+    for (const pane of target.floatingPanes ?? []) {
+      const start = previous.get(pane.id) ?? pane.rect;
       from.set(pane.id, start);
       if (
         start.x !== pane.rect.x ||
@@ -678,7 +956,7 @@ export class MainWindow {
 
   /**
    * Builds the snapshot to show for the controller state `target` and applies
-   * it to the native views and the renderers in the same step.
+   * it to the native views and the renderers in the same lockstep pass.
    */
   private present(target: WorkspaceSnapshot): void {
     const animation = this.layoutAnimation;
@@ -690,6 +968,7 @@ export class MainWindow {
     }
     const autoHide = this.isPaneHeaderAutoHide();
     const rects = new Map<string, Rect>();
+
     const panes = target.panes.map((pane): PaneSnapshot => {
       const start = animation ? animation.from.get(pane.id) : undefined;
       const rect = start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
@@ -714,18 +993,53 @@ export class MainWindow {
       }
       return next;
     });
+
+    const floatingPanes = [...(target.floatingPanes ?? [])]
+      .sort((a, b) => a.zIndex - b.zIndex)
+      .map((pane): FloatingPaneSnapshot => {
+        const start = animation ? animation.from.get(pane.id) : undefined;
+        const rect =
+          start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
+        rects.set(pane.id, rect);
+        const headerHeight = Math.min(pane.headerRect.height, rect.height);
+        const next: FloatingPaneSnapshot = {
+          ...pane,
+          rect,
+          headerRect: { x: rect.x, y: rect.y, width: rect.width, height: headerHeight },
+          contentRect: {
+            x: rect.x,
+            y: rect.y + headerHeight,
+            width: rect.width,
+            height: Math.max(0, rect.height - headerHeight),
+          },
+        };
+        const pageBackground = this.paneViews.getPageBackground(pane.id);
+        if (pageBackground) next.pageBackground = pageBackground;
+        return next;
+      });
+
     this.presentedRects = rects;
 
-    const floatingHeader = this.header.layout(panes, this.dragActive);
+    const floatingOccluders = floatingPanes.map((pane) => pane.rect);
+    const floatingHeader = this.header.layout(
+      panes,
+      this.dragActive,
+      floatingOccluders,
+      this.commandBar.isOpen(),
+    );
     const snapshot: WorkspaceSnapshot = {
       ...target,
       panes,
+      floatingPanes,
       paneHeaderAutoHide: autoHide,
       floatingHeader,
       dragActive: this.dragActive,
+      commandBarOpen: this.commandBar.isOpen(),
     };
-    // A newly attached page view lands above the titlebar view; put it back on top.
-    if (this.syncPanes(snapshot)) this.header.raise();
+
+    this.floatingChrome.sync(floatingPanes);
+    this.syncPanes(snapshot);
+    this.reconcileViewStack(snapshot);
     this.presented = snapshot;
     this.sendState(snapshot);
   }
@@ -737,9 +1051,76 @@ export class MainWindow {
     });
   }
 
+  /**
+   * Enforces deterministic bottom-to-top WebContentsView stacking inside
+   * `window.contentView`:
+   *   1. chromeView (base shell)
+   *   2. tiled pane WebContentsViews
+   *   3. auto-hide tiled pane titlebar view (if mounted)
+   *   4. for each floating pane in ascending zIndex order:
+   *        a. floating chrome/rim WebContentsView
+   *        b. floating pane live WebContentsView
+   *   5. top-layer Command Bar WebContentsView (if mounted)
+   *
+   * Only re-raises views from the first mismatched index onward so steady-state
+   * frames perform zero native view churn.
+   */
+  private reconcileViewStack(snapshot: WorkspaceSnapshot): void {
+    if (this.disposed || this.window.isDestroyed()) return;
+
+    const desired: WebContentsView[] = [this.chromeView];
+    for (const pane of snapshot.panes) {
+      const view = this.paneViews.getView(pane.id);
+      if (view) desired.push(view);
+    }
+    const headerView = this.header.getView();
+    if (headerView) desired.push(headerView);
+
+    const sortedFloating = [...(snapshot.floatingPanes ?? [])].sort((a, b) => a.zIndex - b.zIndex);
+    for (const fp of sortedFloating) {
+      const chrome = this.floatingChrome.getView(fp.id);
+      if (chrome) desired.push(chrome);
+      const web = this.paneViews.getView(fp.id);
+      if (web) desired.push(web);
+    }
+
+    if (this.commandBar.isMounted()) {
+      const cmdView = this.commandBar.getView();
+      if (cmdView) desired.push(cmdView);
+    }
+
+    const contentView = this.window.contentView;
+    const current = contentView.children;
+    let mismatch = -1;
+    const limit = Math.min(current.length, desired.length);
+    for (let i = 0; i < limit; i += 1) {
+      if (current[i] !== desired[i]) {
+        mismatch = i;
+        break;
+      }
+    }
+    if (mismatch === -1 && current.length !== desired.length) {
+      mismatch = limit;
+    }
+    if (mismatch === -1) return;
+
+    for (let i = mismatch; i < desired.length; i += 1) {
+      const view = desired[i];
+      if (!view) continue;
+      try {
+        contentView.addChildView(view);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private handleDragChange(state: DragOverlaySnapshot | null): void {
     if (this.disposed) return;
     const active = state !== null && state.active;
+    if (active && this.commandBar.isOpen()) {
+      this.commandBar.close({ immediate: true, restoreFocus: false });
+    }
     if (!active) {
       this.overlay.update(null);
     }
@@ -788,8 +1169,53 @@ export class MainWindow {
     }
   }
 
-  private attachDragKeyboardHandler(wc: WebContents): void {
+  /**
+   * Intercepts global shell shortcuts (`⌘K` Command Bar, `⌘⇧F` float/dock,
+   * `Esc` dismiss) and live drag modifier keys (`Shift` swap, `Alt`/`⌥` float
+   * detach, `Esc` cancel) across every WebContents in the window, including
+   * focused third-party web pages.
+   */
+  private attachGlobalKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
+      const mod = input.meta || input.control;
+
+      // ⌘K: toggle Command Bar from anywhere (even inside web pane inputs).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        input.key.toLowerCase() === 'k'
+      ) {
+        event.preventDefault();
+        this.toggleCommandBar();
+        return;
+      }
+
+      // ⌘⇧F: float active tiled pane or dock active floating pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        input.key.toLowerCase() === 'f'
+      ) {
+        event.preventDefault();
+        this.toggleFloatActivePane();
+        return;
+      }
+
+      // Esc dismisses the Command Bar if open.
+      if (
+        input.type === 'keyDown' &&
+        (input.key === 'Escape' || input.key === 'Esc') &&
+        this.commandBar.isOpen()
+      ) {
+        event.preventDefault();
+        this.closeCommandBar();
+        return;
+      }
+
       const drag = this.controller.getDragState();
       if (!drag || !drag.active) return;
 
@@ -800,10 +1226,27 @@ export class MainWindow {
       }
 
       if (input.key === 'Shift') {
-        if (input.type === 'keyDown' && !drag.shiftPressed) {
-          this.controller.updatePaneDrag(drag.pointer.x, drag.pointer.y, true);
-        } else if (input.type === 'keyUp' && drag.shiftPressed) {
-          this.controller.updatePaneDrag(drag.pointer.x, drag.pointer.y, Boolean(input.shift));
+        const nextShift = input.type === 'keyDown' ? true : Boolean(input.shift);
+        if (nextShift !== drag.shiftPressed) {
+          this.controller.updatePaneDrag(
+            drag.pointer.x,
+            drag.pointer.y,
+            nextShift,
+            Boolean(drag.altPressed),
+          );
+        }
+        return;
+      }
+
+      if (input.key === 'Alt') {
+        const nextAlt = input.type === 'keyDown' ? true : Boolean(input.alt);
+        if (nextAlt !== Boolean(drag.altPressed)) {
+          this.controller.updatePaneDrag(
+            drag.pointer.x,
+            drag.pointer.y,
+            drag.shiftPressed,
+            nextAlt,
+          );
         }
       }
     });
@@ -827,8 +1270,10 @@ export class MainWindow {
     } catch {
       // ignore
     }
+    this.commandBar.dispose();
     this.overlay.destroy();
     this.header.dispose();
+    this.floatingChrome.disposeAll();
     this.paneViews.disposeAll();
     const wc = this.chromeView.webContents;
     if (!wc.isDestroyed()) {
@@ -862,7 +1307,11 @@ function shellHandler<Args extends unknown[], Result>(
   return (event, ...args) => {
     const win = activeMainWindow;
     if (!win) throw new Error('Tilde main window is not open');
-    if (event.sender !== win.chromeView.webContents && !win.isPaneHeaderSender(event.sender)) {
+    if (
+      event.sender !== win.chromeView.webContents &&
+      !win.isPaneHeaderSender(event.sender) &&
+      !win.isFloatingChromeSender(event.sender)
+    ) {
       throw new Error('Rejected shell IPC from untrusted sender');
     }
     return handler(win, ...args);
@@ -872,6 +1321,29 @@ function shellHandler<Args extends unknown[], Result>(
 export function registerShellIpcHandlers(): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
+
+  const sanitizeOptionalDockDirection = (value: unknown): DockDirection | undefined =>
+    value === 'left' || value === 'right' || value === 'top' || value === 'bottom'
+      ? value
+      : undefined;
+
+  const sanitizeOptionalRect = (value: unknown): Rect | undefined => {
+    if (!value || typeof value !== 'object') return undefined;
+    const record = value as Partial<Rect>;
+    if (
+      typeof record.x !== 'number' ||
+      typeof record.y !== 'number' ||
+      typeof record.width !== 'number' ||
+      typeof record.height !== 'number' ||
+      !Number.isFinite(record.x) ||
+      !Number.isFinite(record.y) ||
+      !Number.isFinite(record.width) ||
+      !Number.isFinite(record.height)
+    ) {
+      return undefined;
+    }
+    return { x: record.x, y: record.y, width: record.width, height: record.height };
+  };
 
   const S = IPC_CHANNELS.shell;
 
@@ -938,8 +1410,10 @@ export function registerShellIpcHandlers(): void {
     shellHandler((win, paneId: unknown) => {
       const id = asString(paneId);
       win.controller.focusPane(id);
-      // A click in the floating titlebar must keep keyboard focus there.
-      if (!win.isPaneHeaderFocused()) win.paneViews.focusPaneView(id);
+      // A click in the floating titlebar or floating chrome must keep keyboard focus there.
+      if (!win.isPaneHeaderFocused() && !win.isFloatingChromeFocused()) {
+        win.paneViews.focusPaneView(id);
+      }
     }),
   );
 
@@ -1012,13 +1486,22 @@ export function registerShellIpcHandlers(): void {
 
   ipcMain.handle(
     S.updatePaneDrag,
-    shellHandler((win, pointerX: unknown, pointerY: unknown, shiftPressed?: unknown) => {
-      win.controller.updatePaneDrag(
-        asFiniteNumber(pointerX, 0),
-        asFiniteNumber(pointerY, 0),
-        shiftPressed === true,
-      );
-    }),
+    shellHandler(
+      (
+        win,
+        pointerX: unknown,
+        pointerY: unknown,
+        shiftPressed?: unknown,
+        altPressed?: unknown,
+      ) => {
+        win.controller.updatePaneDrag(
+          asFiniteNumber(pointerX, 0),
+          asFiniteNumber(pointerY, 0),
+          shiftPressed === true,
+          altPressed === true,
+        );
+      },
+    ),
   );
 
   ipcMain.handle(
@@ -1049,6 +1532,80 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  ipcMain.handle(
+    S.floatPane,
+    shellHandler((win, paneId: unknown, rect?: unknown) => {
+      win.controller.floatPane(asString(paneId), sanitizeOptionalRect(rect));
+    }),
+  );
+
+  ipcMain.handle(
+    S.dockFloatingPane,
+    shellHandler((win, paneId: unknown, targetPaneId?: unknown, direction?: unknown) => {
+      win.controller.dockFloatingPane(
+        asString(paneId),
+        asOptionalString(targetPaneId),
+        sanitizeOptionalDockDirection(direction),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.moveFloatingPane,
+    shellHandler((win, paneId: unknown, x: unknown, y: unknown) => {
+      win.runInstantLayout(() => {
+        win.controller.moveFloatingPane(
+          asString(paneId),
+          asFiniteNumber(x, 0),
+          asFiniteNumber(y, 0),
+        );
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    S.resizeFloatingPane,
+    shellHandler((win, paneId: unknown, rect: unknown) => {
+      const sanitized = sanitizeOptionalRect(rect);
+      if (!sanitized) return;
+      win.runInstantLayout(() => {
+        win.controller.resizeFloatingPane(asString(paneId), sanitized);
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    S.focusFloatingPane,
+    shellHandler((win, paneId: unknown) => {
+      const id = asString(paneId);
+      win.controller.focusFloatingPane(id);
+      if (!win.isFloatingChromeFocused()) {
+        win.paneViews.focusPaneView(id);
+      }
+    }),
+  );
+
+  ipcMain.handle(
+    S.setFloatingPaneAlwaysOnTop,
+    shellHandler((win, paneId: unknown, alwaysOnTop: unknown) => {
+      win.controller.setFloatingPaneAlwaysOnTop(asString(paneId), alwaysOnTop === true);
+    }),
+  );
+
+  ipcMain.handle(
+    S.openCommandBar,
+    shellHandler((win, initialQuery?: unknown) => {
+      win.openCommandBar(asOptionalString(initialQuery));
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeCommandBar,
+    shellHandler((win) => {
+      win.closeCommandBar();
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     const win = activeMainWindow;
     if (!win) return null;
@@ -1061,7 +1618,13 @@ export function registerShellIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.overlay.updatePaneDrag,
-    (event, pointerX: unknown, pointerY: unknown, shiftPressed?: unknown) => {
+    (
+      event,
+      pointerX: unknown,
+      pointerY: unknown,
+      shiftPressed?: unknown,
+      altPressed?: unknown,
+    ) => {
       const win = activeMainWindow;
       if (!win) return;
       const overlayWin = win.overlay.getWindow();
@@ -1073,6 +1636,7 @@ export function registerShellIpcHandlers(): void {
         asFiniteNumber(pointerX, 0),
         asFiniteNumber(pointerY, 0),
         shiftPressed === true,
+        altPressed === true,
       );
     },
   );
@@ -1086,6 +1650,35 @@ export function registerShellIpcHandlers(): void {
     }
     if (!win.controller.getDragState()?.active) return;
     win.controller.endPaneDrag(commit === true);
+  });
+
+  // Command Bar (`⌘K`) IPC handlers.
+  ipcMain.handle(IPC_CHANNELS.command.getState, (event) => {
+    const win = activeMainWindow;
+    if (!win) throw new Error('Tilde main window is not open');
+    if (!win.isCommandBarSender(event.sender)) {
+      throw new Error('Rejected command bar IPC from untrusted sender');
+    }
+    return win.getCommandBarSnapshot();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.command.close, (event) => {
+    const win = activeMainWindow;
+    if (!win) return;
+    if (!win.isCommandBarSender(event.sender)) {
+      throw new Error('Rejected command bar IPC from untrusted sender');
+    }
+    win.closeCommandBar();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.command.execute, (event, request: unknown) => {
+    const win = activeMainWindow;
+    if (!win) return;
+    if (!win.isCommandBarSender(event.sender)) {
+      throw new Error('Rejected command bar IPC from untrusted sender');
+    }
+    if (!request || typeof request !== 'object') return;
+    win.executeCommand(request as CommandExecutionRequest);
   });
 }
 
@@ -1125,6 +1718,12 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
       label: 'File',
       submenu: [
         { label: 'New Tab', accelerator: 'CommandOrControl+T', click: withWindow((win) => win.createTab()) },
+        {
+          label: 'Command Bar',
+          accelerator: 'CommandOrControl+K',
+          click: withWindow((win) => win.toggleCommandBar()),
+        },
+        { type: 'separator' },
         {
           label: 'Close Pane or Tab',
           accelerator: 'CommandOrControl+W',
@@ -1172,6 +1771,11 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
           label: 'Split Down',
           accelerator: 'CommandOrControl+Shift+D',
           click: withWindow((win) => win.splitActivePane('bottom')),
+        },
+        {
+          label: 'Float / Dock Active Pane',
+          accelerator: 'CommandOrControl+Shift+F',
+          click: withWindow((win) => win.toggleFloatActivePane()),
         },
         { type: 'separator' },
         {
