@@ -346,7 +346,7 @@ test('source reflow label falls back to Pane when a title is missing', () => {
     first: leaf('a'),
     second: leaf('b'),
   };
-  const result = solve(root, 'a', { x: 100, y: 100 });
+  const result = solve(root, 'a', { x: 900, y: 100 });
   assert.equal(result.hoveredPaneId, 'b');
   assert.equal(result.sourceReflowLabel, 'Pane reflows to 1424 × 884');
 });
@@ -423,9 +423,9 @@ test('applyDrop pane splits remove the dragged leaf, reflow siblings and split t
     first: leaf('a'),
     second: leaf('b'),
   };
-  const drop = (kind: DropZoneKind): ActiveDrop => ({
+  const drop = (kind: DropZoneKind, targetPaneId = 'b'): ActiveDrop => ({
     kind,
-    targetPaneId: 'b',
+    targetPaneId,
     previewRect: { x: 0, y: 0, width: 1, height: 1 },
     label: 'test',
   });
@@ -471,7 +471,7 @@ test('applyDrop pane splits remove the dragged leaf, reflow siblings and split t
       second: leaf('c'),
     },
   };
-  const moved = applyDrop(nested, 'a', drop('pane-right'));
+  const moved = applyDrop(nested, 'a', drop('pane-right', 'c'));
   assert.deepEqual(moved, {
     type: 'split',
     direction: 'vertical',
