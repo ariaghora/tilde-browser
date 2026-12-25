@@ -51,18 +51,26 @@ const POPUP_MEASURE_SCRIPT = `(() => {
   const body = document.body;
   if (!docEl) return null;
   const bodyRect = body ? body.getBoundingClientRect() : null;
-  const docRect = docEl.getBoundingClientRect();
+  let maxRight = 0;
+  let maxBottom = 0;
+  if (body) {
+    for (const child of Array.from(body.children)) {
+      const r = child.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0) {
+        maxRight = Math.max(maxRight, r.right);
+        maxBottom = Math.max(maxBottom, r.bottom);
+      }
+    }
+  }
   const width = Math.ceil(Math.max(
+    bodyRect && bodyRect.width > 0 ? bodyRect.width : 0,
     body ? body.scrollWidth : 0,
-    bodyRect ? bodyRect.width : 0,
-    docEl.scrollWidth || 0,
-    docRect.width || 0
+    maxRight
   ));
   const height = Math.ceil(Math.max(
+    bodyRect && bodyRect.height > 0 ? bodyRect.height : 0,
     body ? body.scrollHeight : 0,
-    bodyRect ? bodyRect.height : 0,
-    docEl.scrollHeight || 0,
-    docRect.height || 0
+    maxBottom
   ));
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return null;
@@ -411,7 +419,7 @@ export class ExtensionPopupHost {
     const workArea = this.getWorkAreaFor(electron, anchorScreenRect);
     const initialBounds = computeExtensionPopupBounds({
       anchorScreenRect,
-      popupSize: { width: POPUP_DEFAULT_WIDTH, height: POPUP_DEFAULT_HEIGHT },
+      popupSize: { width: POPUP_MIN_WIDTH, height: POPUP_MIN_HEIGHT },
       workArea,
     });
 

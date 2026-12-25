@@ -503,7 +503,10 @@ export class PaneViewManager {
 
     try {
       targetWc.setDevToolsWebContents(devToolsWc);
-      targetWc.openDevTools();
+      // In Electron, `setDevToolsWebContents` requires `mode: 'detach'` so
+      // DevTools renders into the custom `devToolsWc` instead of trying to
+      // dock inside a BrowserWindow. No separate OS window is opened.
+      targetWc.openDevTools({ mode: 'detach', activate: true });
       if (inspectPoint) {
         this.scheduleInspectElement(targetWc, inspectPoint.x, inspectPoint.y);
       }
@@ -567,7 +570,7 @@ export class PaneViewManager {
 
     const targetWc = this.getWebContents(targetPaneId);
     const wasOpen = Boolean(session || targetWc?.isDevToolsOpened());
-    if (targetWc && targetWc.isDevToolsOpened()) {
+    if (targetWc && wasOpen) {
       this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
     }
 
@@ -662,7 +665,7 @@ export class PaneViewManager {
   private closeTargetWebContentsDevTools(targetPaneId: string, targetWc: WebContents): void {
     this.closingDevToolsTargets.add(targetPaneId);
     try {
-      if (!targetWc.isDestroyed() && targetWc.isDevToolsOpened()) {
+      if (!targetWc.isDestroyed()) {
         targetWc.closeDevTools();
       }
     } catch (error) {
@@ -696,7 +699,7 @@ export class PaneViewManager {
     this.targetByCompanion.delete(companionPaneId);
     this.devToolsByTarget.delete(targetPaneId);
     const targetWc = this.getWebContents(targetPaneId);
-    if (targetWc && targetWc.isDevToolsOpened()) {
+    if (targetWc) {
       this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
     }
     this.callbacks.onDevToolsStateChange?.(targetPaneId, false, null);
@@ -710,7 +713,7 @@ export class PaneViewManager {
       this.targetByCompanion.delete(session.companionPaneId);
     }
     const targetWc = this.getWebContents(targetPaneId);
-    if (targetWc && targetWc.isDevToolsOpened()) {
+    if (targetWc) {
       this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
     }
     if (session.companionPaneId && openPaneIds.has(session.companionPaneId)) {
