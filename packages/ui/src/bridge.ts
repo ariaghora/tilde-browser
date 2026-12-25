@@ -68,7 +68,10 @@ export function tagDocumentRuntime(): 'electron' | 'browser' {
   return runtime;
 }
 
-export function invoke(promise: Promise<void>): void {
+export function invoke(promise: Promise<void> | undefined): void {
+  if (!promise) {
+    return;
+  }
   promise.catch((error) => {
     console.error('[tilde] bridge call failed', error);
   });

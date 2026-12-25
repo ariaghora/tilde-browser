@@ -51,6 +51,28 @@ export function formatDimensions(rect: { width: number; height: number }): strin
   return `${width} × ${height}`;
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const decimals = unitIndex === 0 ? 0 : value >= 100 ? 0 : 1;
+  return `${value.toFixed(decimals)} ${units[unitIndex]}`;
+}
+
+export function formatZoomPercent(zoomLevel: number): string {
+  if (!Number.isFinite(zoomLevel) || zoomLevel <= 0) {
+    return '100%';
+  }
+  return `${Math.round(zoomLevel * 100)}%`;
+}
+
 /**
  * Normalises an address-bar input into a URL plus a display title. Full URLs
  * are kept, bare hostnames get `https://`, and everything else becomes a web

@@ -1,22 +1,28 @@
 import type {
+  BookmarkEntry,
   CommandBarSnapshot,
   CommandExecutionRequest,
   CommandHistoryEntry,
   DockTargetOption,
+  DownloadItemSnapshot,
   DragOverlaySnapshot,
   DropZoneKind,
+  FindInPageSnapshot,
   FloatingPaneSnapshot,
   GutterSnapshot,
   PaneSnapshot,
   Rect,
   SplitDirection,
   TabBarMode,
+  TabGroupSummary,
   TabSummary,
   TildeCommandBridge,
   TildeOverlayBridge,
   TildeShellBridge,
+  UrlSuggestion,
   WorkspaceSnapshot,
 } from './bridge-types';
+import { fuzzyMatch, looksLikeNavigableUrl } from './command/fuzzy';
 import {
   clamp,
   displayTitle,
@@ -42,6 +48,7 @@ interface MockPaneState {
   isLoading: boolean;
   isAudible: boolean;
   isMuted: boolean;
+  zoomLevel: number;
   history: string[];
   historyIndex: number;
 }
@@ -88,6 +95,11 @@ interface MockStore {
   commandBarInitialQuery: string;
   commandBarCommandsOnly: boolean;
   history: CommandHistoryEntry[];
+  bookmarks: BookmarkEntry[];
+  downloads: DownloadItemSnapshot[];
+  tabGroups: TabGroupSummary[];
+  findInPage: FindInPageSnapshot | null;
+  findFocusCounter: number;
 }
 
 interface Geometry {
@@ -119,7 +131,7 @@ function makePane(
   id: string,
   url: string,
   title: string,
-  options: { isAudible?: boolean } = {},
+  options: { isAudible?: boolean; zoomLevel?: number } = {},
 ): MockPaneState {
   return {
     id,
@@ -128,6 +140,7 @@ function makePane(
     isLoading: false,
     isAudible: options.isAudible ?? false,
     isMuted: false,
+    zoomLevel: options.zoomLevel ?? 1,
     history: [url],
     historyIndex: 0,
   };
@@ -281,6 +294,62 @@ function createInitialStore(): MockStore {
     },
   ];
 
+  const bookmarks: BookmarkEntry[] = [
+    {
+      id: 'bm-nssplitview',
+      url: 'https://developer.apple.com/documentation/appkit/nssplitview',
+      title: 'NSSplitView — Apple Developer Documentation',
+      folder: 'Reference',
+      createdAt: Date.now() - 86_400_000 * 6,
+    },
+    {
+      id: 'bm-tiling',
+      url: 'https://thequietreturn.example/field-notes',
+      title: 'The Quiet Return of Tiling',
+      folder: 'Reading',
+      createdAt: Date.now() - 86_400_000 * 3,
+    },
+    {
+      id: 'bm-tilde-repo',
+      url: 'https://github.com/tilde/browser',
+      title: 'tilde/browser — Tiling workspace browser',
+      folder: 'Work',
+      createdAt: Date.now() - 86_400_000 * 1,
+    },
+  ];
+
+  const downloads: DownloadItemSnapshot[] = [
+    {
+      id: 'dl-symbols',
+      filename: 'chromium-symbols-132.0-arm64.tar.zst',
+      url: 'https://releases.tilde.example/symbols/chromium-symbols-132.0-arm64.tar.zst',
+      savePath: '/Users/demo/Downloads/chromium-symbols-132.0-arm64.tar.zst',
+      receivedBytes: 27_400_000,
+      totalBytes: 68_500_000,
+      state: 'in_progress',
+      startedAt: Date.now() - 12_000,
+      speedBytesPerSec: 2_450_000,
+      canResume: true,
+    },
+    {
+      id: 'dl-tilde-dmg',
+      filename: 'Tilde-0.4.0-arm64.dmg',
+      url: 'https://releases.tilde.example/Tilde-0.4.0-arm64.dmg',
+      savePath: '/Users/demo/Downloads/Tilde-0.4.0-arm64.dmg',
+      receivedBytes: 64_200_000,
+      totalBytes: 64_200_000,
+      state: 'completed',
+      startedAt: Date.now() - 320_000,
+      completedAt: Date.now() - 285_000,
+    },
+  ];
+
+  const tabGroups: TabGroupSummary[] = [
+    { id: 'group-work', name: 'Work', collapsed: false },
+    { id: 'group-reading', name: 'Reading', collapsed: false },
+    { id: 'group-media', name: 'Media', collapsed: false },
+  ];
+
   return {
     tabBarMode: 'top',
     sidebarWidth: 216,
@@ -297,6 +366,11 @@ function createInitialStore(): MockStore {
     commandBarInitialQuery: '',
     commandBarCommandsOnly: false,
     history,
+    bookmarks,
+    downloads,
+    tabGroups,
+    findInPage: null,
+    findFocusCounter: 0,
   };
 }
 
@@ -487,6 +561,7 @@ function layoutTab(
   geometry: Geometry,
   tabBarMode: TabBarMode,
   activePaneId: string,
+  bookmarkedUrls: Set<string>,
 ): LayoutResult {
   const panes: PaneSnapshot[] = [];
   const gutters: GutterSnapshot[] = [];
@@ -510,6 +585,8 @@ function layoutTab(
         isAudible: pane.isAudible,
         isMuted: pane.isMuted,
         isActive: pane.id === activePaneId,
+        isBookmarked: bookmarkedUrls.has(pane.url),
+        zoomLevel: pane.zoomLevel,
         rect: { ...rect },
         headerRect,
         contentRect: {
@@ -588,19 +665,31 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
   ensureActivePane(store);
   const geometry = computeGeometry(store);
   const activeTab = getActiveTab(store);
-  const layout = layoutTab(activeTab, geometry, store.tabBarMode, store.activePaneId);
+  const bookmarkedUrls = new Set(store.bookmarks.map((entry) => entry.url));
+  const layout = layoutTab(
+    activeTab,
+    geometry,
+    store.tabBarMode,
+    store.activePaneId,
+    bookmarkedUrls,
+  );
   const tabs: TabSummary[] = store.tabs.map((tab) => {
     const panes = collectPanes(tab.root);
     const tabFloating = store.floatingPanes.filter((entry) => entry.tabId === tab.id);
+    const allTabPanes = [...panes, ...tabFloating.map((entry) => entry.pane)];
+    const audiblePanes = allTabPanes.filter((pane) => pane.isAudible);
+    const mutedPanes = allTabPanes.filter((pane) => pane.isMuted);
     return {
       id: tab.id,
       title: tab.title,
       group: tab.group,
       paneCount: panes.length + tabFloating.length,
       isActive: tab.id === activeTab.id,
-      isAudible:
-        panes.some((pane) => pane.isAudible) ||
-        tabFloating.some((entry) => entry.pane.isAudible),
+      isAudible: audiblePanes.length > 0,
+      isMuted:
+        audiblePanes.length > 0
+          ? audiblePanes.every((pane) => pane.isMuted)
+          : mutedPanes.length > 0,
     };
   });
 
@@ -624,6 +713,8 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
         isAudible: entry.pane.isAudible,
         isMuted: entry.pane.isMuted,
         isActive: entry.pane.id === store.activePaneId,
+        isBookmarked: bookmarkedUrls.has(entry.pane.url),
+        zoomLevel: entry.pane.zoomLevel,
         rect,
         headerRect,
         contentRect: {
@@ -658,6 +749,11 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     urlFocusRequestId: store.urlFocusRequestId,
     paneHeaderAutoHide: store.paneHeaderAutoHide,
     commandBarOpen: store.commandBarOpen,
+    findInPage: store.findInPage ? { ...store.findInPage } : null,
+    downloads: store.downloads.map((item) => ({ ...item })),
+    bookmarks: store.bookmarks.map((entry) => ({ ...entry })),
+    history: store.history.map((entry) => ({ ...entry })),
+    tabGroups: store.tabGroups.map((group) => ({ ...group })),
   };
 }
 
@@ -1276,6 +1372,178 @@ function deriveTitleForUrl(url: string): string {
   return normalizeAddressInput(url).title;
 }
 
+function mockCorpusForPane(pane: MockPaneState): string {
+  const lower = pane.url.toLowerCase();
+  if (lower.includes('developer.apple.com') || lower.includes('/documentation/')) {
+    return [
+      pane.title,
+      pane.url,
+      'VIEW MANAGEMENT NSView NSStackView NSSplitView NSSplitViewController NSSplitViewItem NSTabView NSScrollView',
+      'AppKit View Management NSSplitView MainActor class NSSplitView NSView let split NSSplitView isVertical true dividerStyle thin addArrangedSubview paneView',
+    ].join(' ');
+  }
+  if (lower.includes('github.com') && lower.includes('/pull')) {
+    return [
+      pane.title,
+      pane.url,
+      'Add n-ary split tree with floating layer #412 6 commits into main from split-tree All checks passed',
+      'indirect enum SplitNode case split Axis SplitNode ratio CGFloat weights floating PaneID frame CGRect case pane',
+    ].join(' ');
+  }
+  if (lower.includes('quietreturn')) {
+    return [
+      pane.title,
+      pane.url,
+      'ESSAY 9 MIN READ The Quiet Return of the Tiling Window Field notes on layout focus and the cost of chrome',
+      'For a decade the browser grew a taller and taller forehead tabs toolbars bookmark strips Tiling flips the bargain The page takes the pixels and structure moves into the gaps between panes where a gutter says as much as a title bar ever did What makes it livable is direct manipulation you should see where a pane will land before you let go',
+    ].join(' ');
+  }
+  if (lower.includes('nightharbor')) {
+    return `${pane.title} ${pane.url} Night Harbor S1 E4 Low Tide 18:42 47:10 Protected stream video`;
+  }
+  return `${pane.title} ${pane.url}`;
+}
+
+function countMockFindMatches(pane: MockPaneState, query: string, matchCase: boolean): number {
+  const needle = query.trim();
+  if (!needle) {
+    return 0;
+  }
+  const haystack = mockCorpusForPane(pane);
+  const source = matchCase ? haystack : haystack.toLowerCase();
+  const target = matchCase ? needle : needle.toLowerCase();
+  let count = 0;
+  let index = 0;
+  while (index <= source.length - target.length) {
+    const found = source.indexOf(target, index);
+    if (found === -1) {
+      break;
+    }
+    count += 1;
+    index = found + Math.max(1, target.length);
+  }
+  return count;
+}
+
+function buildMockUrlSuggestions(
+  store: MockStore,
+  query: string,
+  activePaneId?: string,
+): UrlSuggestion[] {
+  const trimmed = query.trim();
+  const results: UrlSuggestion[] = [];
+  const seenUrls = new Set<string>();
+  const scoreOf = (title: string, url: string, boost: number): number | null => {
+    if (!trimmed) {
+      return boost;
+    }
+    const t = fuzzyMatch(trimmed, title);
+    const u = fuzzyMatch(trimmed, url);
+    const best = Math.max(t ? t.score + 12 : -Infinity, u ? u.score : -Infinity);
+    return Number.isFinite(best) ? best + boost : null;
+  };
+
+  if (trimmed && looksLikeNavigableUrl(trimmed)) {
+    const normalized = normalizeAddressInput(trimmed);
+    seenUrls.add(normalized.url.toLowerCase());
+    results.push({
+      id: `url:${normalized.url}`,
+      kind: 'url',
+      title: normalized.url,
+      url: normalized.url,
+      badge: 'Go',
+      score: 1000,
+    });
+  }
+
+  for (const tab of store.tabs) {
+    const panes = collectPanes(tab.root);
+    for (const pane of panes) {
+      if (pane.id === activePaneId) {
+        continue;
+      }
+      const score = scoreOf(pane.title, pane.url, 40);
+      if (score === null) {
+        continue;
+      }
+      const key = pane.url.toLowerCase();
+      if (seenUrls.has(key)) {
+        continue;
+      }
+      seenUrls.add(key);
+      results.push({
+        id: `pane:${pane.id}`,
+        kind: tab.id === store.activeTabId ? 'pane' : 'tab',
+        title: pane.title || deriveTitleForUrl(pane.url),
+        url: pane.url,
+        badge: tab.id === store.activeTabId ? 'Open pane' : `Tab · ${tab.title}`,
+        paneId: pane.id,
+        tabId: tab.id,
+        score,
+      });
+    }
+  }
+
+  for (const bookmark of store.bookmarks) {
+    const key = bookmark.url.toLowerCase();
+    if (seenUrls.has(key)) {
+      continue;
+    }
+    const score = scoreOf(bookmark.title, bookmark.url, 32);
+    if (score === null) {
+      continue;
+    }
+    seenUrls.add(key);
+    results.push({
+      id: `bm:${bookmark.id}`,
+      kind: 'bookmark',
+      title: bookmark.title,
+      url: bookmark.url,
+      faviconUrl: bookmark.faviconUrl,
+      badge: 'Bookmark',
+      score,
+    });
+  }
+
+  for (const entry of store.history) {
+    const key = entry.url.toLowerCase();
+    if (seenUrls.has(key)) {
+      continue;
+    }
+    const score = scoreOf(entry.title, entry.url, 18);
+    if (score === null) {
+      continue;
+    }
+    seenUrls.add(key);
+    results.push({
+      id: `hist:${entry.url}`,
+      kind: 'history',
+      title: entry.title,
+      url: entry.url,
+      faviconUrl: entry.faviconUrl,
+      badge: 'History',
+      score,
+    });
+  }
+
+  results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  const top = results.slice(0, 7);
+
+  if (trimmed) {
+    const searchUrl = `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+    top.push({
+      id: `search:${trimmed}`,
+      kind: 'search',
+      title: `Search the web for “${trimmed}”`,
+      url: searchUrl,
+      badge: 'Search',
+      score: -10,
+    });
+  }
+
+  return top;
+}
+
 function closeTabInternal(store: MockStore, tabId: string): void {
   const index = store.tabs.findIndex((tab) => tab.id === tabId);
   if (index === -1) {
@@ -1406,6 +1674,27 @@ export function createMockShellBridge(): TildeShellBridge {
   const { store, shellListeners: listeners, emit, publishDrag } = runtime;
 
   if (typeof window !== 'undefined') {
+    // Advance mock active downloads smoothly so progress pill & bar animate live.
+    window.setInterval(() => {
+      let changed = false;
+      for (const item of store.downloads) {
+        if (item.state !== 'in_progress') {
+          continue;
+        }
+        const step = Math.max(180_000, Math.round((item.speedBytesPerSec ?? 2_000_000) * 0.5));
+        item.receivedBytes = Math.min(item.totalBytes, item.receivedBytes + step);
+        if (item.totalBytes > 0 && item.receivedBytes >= item.totalBytes) {
+          item.state = 'completed';
+          item.completedAt = Date.now();
+          item.speedBytesPerSec = undefined;
+        }
+        changed = true;
+      }
+      if (changed) {
+        emit();
+      }
+    }, 500);
+
     window.addEventListener('resize', emit);
     window.addEventListener('focus', () => {
       store.windowFocused = true;
@@ -1432,6 +1721,61 @@ export function createMockShellBridge(): TildeShellBridge {
         store.urlFocusCounter += 1;
         store.urlFocusRequestId = store.urlFocusCounter;
         emit();
+        return;
+      }
+      if (mod && !event.altKey && !event.shiftKey && key === 'f') {
+        event.preventDefault();
+        const activeId = store.activePaneId;
+        if (activeId) {
+          store.findFocusCounter += 1;
+          const existing =
+            store.findInPage && store.findInPage.paneId === activeId ? store.findInPage : null;
+          store.findInPage = {
+            paneId: activeId,
+            open: true,
+            query: existing?.query ?? '',
+            activeMatchOrdinal: existing?.activeMatchOrdinal ?? 0,
+            totalMatches: existing?.totalMatches ?? 0,
+            matchCase: existing?.matchCase ?? false,
+            focusRequestId: store.findFocusCounter,
+          };
+          emit();
+        }
+        return;
+      }
+      if (mod && !event.altKey && (event.key === '=' || event.key === '+')) {
+        event.preventDefault();
+        const location = findPaneLocation(store, store.activePaneId);
+        if (location) {
+          location.pane.zoomLevel = clamp(
+            Math.round((location.pane.zoomLevel + 0.1) * 100) / 100,
+            0.5,
+            2.5,
+          );
+          emit();
+        }
+        return;
+      }
+      if (mod && !event.altKey && event.key === '-') {
+        event.preventDefault();
+        const location = findPaneLocation(store, store.activePaneId);
+        if (location) {
+          location.pane.zoomLevel = clamp(
+            Math.round((location.pane.zoomLevel - 0.1) * 100) / 100,
+            0.5,
+            2.5,
+          );
+          emit();
+        }
+        return;
+      }
+      if (mod && !event.altKey && event.key === '0') {
+        event.preventDefault();
+        const location = findPaneLocation(store, store.activePaneId);
+        if (location && location.pane.zoomLevel !== 1) {
+          location.pane.zoomLevel = 1;
+          emit();
+        }
         return;
       }
       if (mod && !event.shiftKey && event.key === '/') {
@@ -1803,6 +2147,279 @@ export function createMockShellBridge(): TildeShellBridge {
         applyMockDrop(store, draggedId, current.activeDrop);
       }
       publishDrag(null);
+      emit();
+    },
+
+    async openFindInPage(paneId) {
+      const targetId = paneId ?? store.activePaneId;
+      if (!targetId) {
+        return;
+      }
+      store.findFocusCounter += 1;
+      const existing =
+        store.findInPage && store.findInPage.paneId === targetId ? store.findInPage : null;
+      store.findInPage = {
+        paneId: targetId,
+        open: true,
+        query: existing?.query ?? '',
+        activeMatchOrdinal: existing?.activeMatchOrdinal ?? 0,
+        totalMatches: existing?.totalMatches ?? 0,
+        matchCase: existing?.matchCase ?? false,
+        focusRequestId: store.findFocusCounter,
+      };
+      emit();
+    },
+
+    async findInPage(paneId, query, options) {
+      const location = findPaneLocation(store, paneId);
+      const matchCase = options?.matchCase ?? store.findInPage?.matchCase ?? false;
+      const totalMatches = location
+        ? countMockFindMatches(location.pane, query, matchCase)
+        : 0;
+      const prev =
+        store.findInPage && store.findInPage.paneId === paneId ? store.findInPage : null;
+      let activeMatchOrdinal = 0;
+      if (totalMatches > 0) {
+        if (options?.findNext && prev && prev.query === query && prev.totalMatches === totalMatches) {
+          const delta = options.forward === false ? -1 : 1;
+          activeMatchOrdinal =
+            ((prev.activeMatchOrdinal - 1 + delta + totalMatches) % totalMatches) + 1;
+        } else {
+          activeMatchOrdinal = 1;
+        }
+      }
+      store.findInPage = {
+        paneId,
+        open: true,
+        query,
+        activeMatchOrdinal,
+        totalMatches,
+        matchCase,
+        focusRequestId: prev?.focusRequestId,
+      };
+      emit();
+    },
+
+    async stopFindInPage(paneId) {
+      if (store.findInPage && (!paneId || store.findInPage.paneId === paneId)) {
+        store.findInPage = null;
+        emit();
+      }
+    },
+
+    async queryUrlSuggestions(query, paneId) {
+      return buildMockUrlSuggestions(store, query, paneId ?? store.activePaneId);
+    },
+
+    async toggleBookmark(paneId) {
+      const location = findPaneLocation(store, paneId);
+      if (!location || !location.pane.url || location.pane.url === 'about:blank') {
+        return;
+      }
+      const { pane } = location;
+      const existingIndex = store.bookmarks.findIndex((entry) => entry.url === pane.url);
+      if (existingIndex !== -1) {
+        store.bookmarks.splice(existingIndex, 1);
+      } else {
+        store.bookmarks.unshift({
+          id: nextId('bm'),
+          url: pane.url,
+          title: displayTitle(pane),
+          createdAt: Date.now(),
+        });
+      }
+      emit();
+    },
+
+    async setPaneZoom(paneId, zoomLevel) {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      location.pane.zoomLevel = clamp(Math.round(zoomLevel * 100) / 100, 0.5, 2.5);
+      emit();
+    },
+
+    async resetPaneZoom(paneId) {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      location.pane.zoomLevel = 1;
+      emit();
+    },
+
+    async togglePaneMute(paneId) {
+      const location = findPaneLocation(store, paneId);
+      if (!location) {
+        return;
+      }
+      location.pane.isMuted = !location.pane.isMuted;
+      emit();
+    },
+
+    async toggleTabMute(tabId) {
+      const tab = store.tabs.find((candidate) => candidate.id === tabId);
+      if (!tab) {
+        return;
+      }
+      const tabPanes = [
+        ...collectPanes(tab.root),
+        ...store.floatingPanes
+          .filter((entry) => entry.tabId === tab.id)
+          .map((entry) => entry.pane),
+      ];
+      const targets = tabPanes.filter((pane) => pane.isAudible || pane.isMuted);
+      const nextMuted = !targets.every((pane) => pane.isMuted);
+      for (const pane of targets.length > 0 ? targets : tabPanes) {
+        pane.isMuted = nextMuted;
+      }
+      emit();
+    },
+
+    async pauseDownload(downloadId) {
+      const item = store.downloads.find((entry) => entry.id === downloadId);
+      if (!item || item.state !== 'in_progress') {
+        return;
+      }
+      item.state = 'paused';
+      item.speedBytesPerSec = undefined;
+      emit();
+    },
+
+    async resumeDownload(downloadId) {
+      const item = store.downloads.find((entry) => entry.id === downloadId);
+      if (!item || item.state !== 'paused') {
+        return;
+      }
+      item.state = 'in_progress';
+      item.speedBytesPerSec = 2_450_000;
+      emit();
+    },
+
+    async cancelDownload(downloadId) {
+      const item = store.downloads.find((entry) => entry.id === downloadId);
+      if (!item) {
+        return;
+      }
+      item.state = 'cancelled';
+      item.speedBytesPerSec = undefined;
+      emit();
+    },
+
+    async openDownload(downloadId) {
+      const item = store.downloads.find((entry) => entry.id === downloadId);
+      if (item) {
+        console.info('[tilde mock] open download:', item.filename);
+      }
+    },
+
+    async revealDownload(downloadId) {
+      const item = store.downloads.find((entry) => entry.id === downloadId);
+      if (item) {
+        console.info('[tilde mock] reveal in Finder:', item.savePath ?? item.filename);
+      }
+    },
+
+    async clearCompletedDownloads() {
+      store.downloads = store.downloads.filter(
+        (item) => item.state === 'in_progress' || item.state === 'paused',
+      );
+      emit();
+    },
+
+    async removeDownload(downloadId) {
+      store.downloads = store.downloads.filter((item) => item.id !== downloadId);
+      emit();
+    },
+
+    async createTabGroup(name) {
+      const trimmed = name.trim();
+      if (!trimmed) {
+        return;
+      }
+      const exists = store.tabGroups.some(
+        (group) => group.name.toLowerCase() === trimmed.toLowerCase(),
+      );
+      if (!exists) {
+        store.tabGroups.push({
+          id: nextId('group'),
+          name: trimmed,
+          collapsed: false,
+        });
+        emit();
+      }
+    },
+
+    async renameTabGroup(oldName, newName) {
+      const from = oldName.trim();
+      const to = newName.trim();
+      if (!from || !to || from === to) {
+        return;
+      }
+      const group = store.tabGroups.find(
+        (candidate) => candidate.name.toLowerCase() === from.toLowerCase(),
+      );
+      if (group) {
+        group.name = to;
+      } else {
+        store.tabGroups.push({ id: nextId('group'), name: to, collapsed: false });
+      }
+      for (const tab of store.tabs) {
+        if (tab.group.toLowerCase() === from.toLowerCase()) {
+          tab.group = to;
+        }
+      }
+      emit();
+    },
+
+    async toggleTabGroupCollapsed(groupName, collapsed) {
+      const key = groupName.trim().toLowerCase();
+      let group = store.tabGroups.find((candidate) => candidate.name.toLowerCase() === key);
+      if (!group) {
+        group = { id: nextId('group'), name: groupName.trim(), collapsed: false };
+        store.tabGroups.push(group);
+      }
+      group.collapsed = collapsed ?? !group.collapsed;
+      emit();
+    },
+
+    async deleteTabGroup(groupName) {
+      const key = groupName.trim().toLowerCase();
+      store.tabGroups = store.tabGroups.filter(
+        (candidate) => candidate.name.toLowerCase() !== key,
+      );
+      for (const tab of store.tabs) {
+        if (tab.group.toLowerCase() === key) {
+          tab.group = '';
+        }
+      }
+      emit();
+    },
+
+    async moveTabToGroup(tabId, groupName, beforeTabId) {
+      const fromIndex = store.tabs.findIndex((tab) => tab.id === tabId);
+      if (fromIndex === -1) {
+        return;
+      }
+      const [moved] = store.tabs.splice(fromIndex, 1);
+      const trimmedGroup = groupName.trim();
+      moved.group = trimmedGroup;
+      if (
+        trimmedGroup &&
+        !store.tabGroups.some((g) => g.name.toLowerCase() === trimmedGroup.toLowerCase())
+      ) {
+        store.tabGroups.push({ id: nextId('group'), name: trimmedGroup, collapsed: false });
+      }
+      if (beforeTabId) {
+        const targetIndex = store.tabs.findIndex((tab) => tab.id === beforeTabId);
+        if (targetIndex !== -1) {
+          store.tabs.splice(targetIndex, 0, moved);
+          emit();
+          return;
+        }
+      }
+      store.tabs.push(moved);
       emit();
     },
   };
