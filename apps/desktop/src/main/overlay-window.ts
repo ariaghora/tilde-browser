@@ -35,6 +35,9 @@ export const OVERLAY_HTML = `<!doctype html>
   .ghost { position: absolute; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 8px; background: rgba(28, 29, 33, 0.92); border: 1px solid rgba(122, 162, 255, 0.75); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font-size: 12px; font-weight: 500; white-space: nowrap; }
   .ghost .dot { width: 8px; height: 8px; border-radius: 50%; background: #7aa2ff; flex: none; }
   .ghost .reflow { color: #a0a2ab; font-weight: 400; margin-left: 4px; }
+  .link-pill { position: absolute; display: flex; align-items: center; gap: 8px; max-width: 320px; height: 32px; padding: 0 10px 0 12px; border-radius: 999px; background: rgba(24, 26, 32, 0.88); border: 1px solid rgba(255, 255, 255, 0.24); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 12px 32px rgba(0, 0, 0, 0.48); backdrop-filter: blur(20px) saturate(1.6); font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .link-pill .title { overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
+  .link-pill .badge { padding: 2px 8px; border-radius: 999px; background: rgba(122, 162, 255, 0.24); border: 1px solid rgba(122, 162, 255, 0.55); color: #dce7ff; font-size: 11px; font-weight: 600; flex: none; }
   .preview { position: absolute; border-radius: 12px; border: 1.5px solid #7aa2ff; background: rgba(122, 162, 255, 0.2); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), 0 0 24px rgba(122, 162, 255, 0.28), 0 2px 12px rgba(0, 0, 0, 0.24); }
   .remainder { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.32); background: rgba(8, 9, 11, 0.36); box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.28); }
   .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 8px; background: rgba(10, 16, 32, 0.9); border: 1px solid rgba(122, 162, 255, 0.55); font-size: 11px; font-weight: 600; color: #ededf0; white-space: nowrap; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45); }
@@ -53,6 +56,7 @@ export const OVERLAY_HTML = `<!doctype html>
   <div id="remainder" class="remainder" style="display:none"></div>
   <div id="preview" class="preview" style="display:none"><div id="label" class="label"></div></div>
   <div id="ghost" class="ghost" style="display:none"><span class="dot"></span><span id="ghost-title"></span><span id="ghost-reflow" class="reflow"></span></div>
+  <div id="link-pill" class="link-pill" style="display:none"><span id="link-pill-title" class="title"></span><span id="link-pill-badge" class="badge"></span></div>
   <div id="modifier-hints" class="hints"><span class="key key-shift">⇧</span>Swap · <span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel</div>
 </div>
 <script>
@@ -61,6 +65,9 @@ export const OVERLAY_HTML = `<!doctype html>
   var ghost = document.getElementById('ghost');
   var ghostTitle = document.getElementById('ghost-title');
   var ghostReflow = document.getElementById('ghost-reflow');
+  var linkPill = document.getElementById('link-pill');
+  var linkPillTitle = document.getElementById('link-pill-title');
+  var linkPillBadge = document.getElementById('link-pill-badge');
   var preview = document.getElementById('preview');
   var remainder = document.getElementById('remainder');
   var label = document.getElementById('label');
@@ -80,10 +87,26 @@ export const OVERLAY_HTML = `<!doctype html>
     while (hints.firstChild) hints.removeChild(hints.firstChild);
   }
 
+  function actionBadgeFor(drop) {
+    if (!drop) return '';
+    switch (drop.kind) {
+      case 'pane-left': case 'edge-left': return 'Split left';
+      case 'pane-right': case 'edge-right': return 'Split right';
+      case 'pane-top': case 'edge-top': return 'Split top';
+      case 'pane-bottom': case 'edge-bottom': return 'Split bottom';
+      case 'pane-navigate': return 'Open here';
+      case 'float-detach': return 'Float pane';
+      case 'tab-bar': return 'New tab';
+      default: return drop.label || '';
+    }
+  }
+
   function render(state) {
     var wasActive = Boolean(currentState && currentState.active);
     var isActive = Boolean(state && state.active);
-    if (isActive && (!wasActive || (currentState && currentState.draggedPaneId !== state.draggedPaneId))) {
+    var prevKey = currentState ? (currentState.dragKind || 'pane') + ':' + (currentState.draggedPaneId || '') + ':' + (currentState.draggedUrl || '') : '';
+    var nextKey = state ? (state.dragKind || 'pane') + ':' + (state.draggedPaneId || '') + ':' + (state.draggedUrl || '') : '';
+    if (isActive && (!wasActive || prevKey !== nextKey)) {
       finished = false;
     }
     currentState = state;
@@ -92,15 +115,19 @@ export const OVERLAY_HTML = `<!doctype html>
       root.className = '';
       source.style.display = 'none';
       ghost.style.display = 'none';
+      linkPill.style.display = 'none';
       preview.style.display = 'none';
       remainder.style.display = 'none';
       modifierHints.style.display = 'none';
       return;
     }
+    var isLink = state.dragKind === 'link';
     root.className = 'is-active';
-    if (state.sourceRect) {
+    if (!isLink && state.sourceRect && state.sourceRect.width > 0) {
       source.style.display = 'block';
       rectStyle(source, state.sourceRect);
+    } else {
+      source.style.display = 'none';
     }
 
     (state.targets || []).forEach(function (target) {
@@ -127,47 +154,114 @@ export const OVERLAY_HTML = `<!doctype html>
       remainder.style.display = 'none';
     }
 
-    ghost.style.display = 'flex';
-    ghostTitle.textContent = state.draggedTitle || 'Pane';
-    ghostReflow.textContent = state.sourceReflowLabel || '';
-    var gw = ghost.offsetWidth || 160;
-    var gh = ghost.offsetHeight || 32;
-    var gx = Math.min(window.innerWidth - gw - 8, Math.max(8, state.pointer.x + 18));
-    var gy = Math.min(window.innerHeight - gh - 8, Math.max(8, state.pointer.y + 18));
-    ghost.style.left = gx + 'px';
-    ghost.style.top = gy + 'px';
+    if (isLink) {
+      ghost.style.display = 'none';
+      linkPill.style.display = 'flex';
+      linkPillTitle.textContent = state.draggedTitle || 'Link';
+      var badge = actionBadgeFor(drop);
+      linkPillBadge.textContent = badge;
+      linkPillBadge.style.display = badge ? 'inline-flex' : 'none';
+      var pw = linkPill.offsetWidth || 180;
+      var ph = linkPill.offsetHeight || 32;
+      var px = Math.min(window.innerWidth - pw - 8, Math.max(8, state.pointer.x + 18));
+      var py = Math.min(window.innerHeight - ph - 8, Math.max(8, state.pointer.y + 18));
+      linkPill.style.left = px + 'px';
+      linkPill.style.top = py + 'px';
+      modifierHints.innerHTML = '<span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel';
+    } else {
+      linkPill.style.display = 'none';
+      ghost.style.display = 'flex';
+      ghostTitle.textContent = state.draggedTitle || 'Pane';
+      ghostReflow.textContent = state.sourceReflowLabel || '';
+      var gw = ghost.offsetWidth || 160;
+      var gh = ghost.offsetHeight || 32;
+      var gx = Math.min(window.innerWidth - gw - 8, Math.max(8, state.pointer.x + 18));
+      var gy = Math.min(window.innerHeight - gh - 8, Math.max(8, state.pointer.y + 18));
+      ghost.style.left = gx + 'px';
+      ghost.style.top = gy + 'px';
+      modifierHints.innerHTML = '<span class="key key-shift">⇧</span>Swap · <span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel';
+    }
     modifierHints.style.display = 'flex';
     modifierHints.className = 'hints' + (state.shiftPressed ? ' is-shift' : '') + (state.altPressed ? ' is-alt' : '');
   }
 
   window.addEventListener('pointermove', function (e) {
-    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    if (!currentState || !currentState.active || currentState.dragKind === 'link' || finished || !window.tildeOverlay) return;
     window.tildeOverlay.updatePaneDrag(e.clientX, e.clientY, e.shiftKey, e.altKey).catch(function () {});
   });
   window.addEventListener('pointerup', function () {
-    if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
+    if (!currentState || !currentState.active || currentState.dragKind === 'link' || finished || !window.tildeOverlay) return;
     finished = true;
     window.tildeOverlay.endPaneDrag(true).catch(function () {});
   });
   window.addEventListener('pointercancel', function () {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
     finished = true;
-    window.tildeOverlay.endPaneDrag(false).catch(function () {});
+    if (currentState.dragKind === 'link') {
+      window.tildeOverlay.endLinkDrag(false).catch(function () {});
+    } else {
+      window.tildeOverlay.endPaneDrag(false).catch(function () {});
+    }
+  });
+  window.addEventListener('dragenter', function (e) {
+    if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'link';
+    window.tildeOverlay.updateLinkDrag(e.clientX, e.clientY, e.altKey).catch(function () {});
+  });
+  window.addEventListener('dragover', function (e) {
+    if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'link';
+    window.tildeOverlay.updateLinkDrag(e.clientX, e.clientY, e.altKey).catch(function () {});
+  });
+  window.addEventListener('dragleave', function (e) {
+    if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    if (e.relatedTarget === null || e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+      finished = true;
+      window.tildeOverlay.endLinkDrag(false).catch(function () {});
+    }
+  });
+  window.addEventListener('drop', function (e) {
+    if (!currentState || !currentState.active || currentState.dragKind !== 'link' || finished || !window.tildeOverlay) return;
+    e.preventDefault();
+    finished = true;
+    var uriList = e.dataTransfer ? e.dataTransfer.getData('text/uri-list') : '';
+    var plainText = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+    window.tildeOverlay.endLinkDrag(true, {
+      uriList: uriList,
+      plainText: plainText,
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      altPressed: e.altKey
+    }).catch(function () {});
   });
   window.addEventListener('keydown', function (e) {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       finished = true;
-      window.tildeOverlay.endPaneDrag(false).catch(function () {});
+      if (currentState.dragKind === 'link') {
+        window.tildeOverlay.endLinkDrag(false).catch(function () {});
+      } else {
+        window.tildeOverlay.endPaneDrag(false).catch(function () {});
+      }
     } else if (e.key === 'Shift' || e.key === 'Alt') {
-      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
+      if (currentState.dragKind === 'link') {
+        window.tildeOverlay.updateLinkDrag(currentState.pointer.x, currentState.pointer.y, e.altKey).catch(function () {});
+      } else {
+        window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
+      }
     }
   }, true);
   window.addEventListener('keyup', function (e) {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
     if (e.key === 'Shift' || e.key === 'Alt') {
-      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
+      if (currentState.dragKind === 'link') {
+        window.tildeOverlay.updateLinkDrag(currentState.pointer.x, currentState.pointer.y, e.altKey).catch(function () {});
+      } else {
+        window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
+      }
     }
   }, true);
   window.addEventListener('contextmenu', function (e) {

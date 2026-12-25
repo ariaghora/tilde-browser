@@ -23,11 +23,15 @@ export type DropZoneKind =
   | 'pane-top'
   | 'pane-bottom'
   | 'pane-swap'
+  | 'pane-navigate'
   | 'edge-left'
   | 'edge-right'
   | 'edge-top'
   | 'edge-bottom'
-  | 'float-detach';
+  | 'float-detach'
+  | 'tab-bar';
+
+export type DragKind = 'pane' | 'link';
 
 export interface Point {
   x: number;
@@ -233,9 +237,15 @@ export interface DragActiveDrop {
 
 export interface DragOverlaySnapshot {
   active: boolean;
+  /** Distinguishes pane-header drags from link/URL drags. Absent or `'pane'` means pane drag. */
+  dragKind?: DragKind;
   draggedPaneId: string;
   draggedTitle: string;
   draggedFaviconUrl?: string;
+  /** Normalized `http:` / `https:` URL when `dragKind === 'link'` (empty during protected external dragover). */
+  draggedUrl?: string;
+  /** Source pane id for in-app link drags, or `null` for external drags from another app. */
+  sourcePaneId?: string | null;
   sourceRect: Rect;
   sourceReflowLabel: string;
   pointer: Point;
@@ -243,7 +253,28 @@ export interface DragOverlaySnapshot {
   targets: DockTargetOption[];
   activeDrop: DragActiveDrop | null;
   shiftPressed: boolean;
-  /** True while Option (⌥) is held to detach the dragged pane into a floating island. */
+  /** True while Option (⌥) is held to detach the dragged pane or float a dropped link. */
+  altPressed?: boolean;
+}
+
+export interface LinkDragStartPayload {
+  url?: string;
+  uriList?: string;
+  plainText?: string;
+  title?: string;
+  pointerX: number;
+  pointerY: number;
+  altPressed?: boolean;
+  isExternal?: boolean;
+}
+
+export interface LinkDropPayload {
+  url?: string;
+  uriList?: string;
+  plainText?: string;
+  title?: string;
+  pointerX?: number;
+  pointerY?: number;
   altPressed?: boolean;
 }
 
@@ -302,6 +333,7 @@ export interface TildeShellBridge {
     altPressed?: boolean,
   ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+  startLinkDrag(payload: LinkDragStartPayload): Promise<void>;
   togglePaneHeaderAutoHide(): Promise<void>;
   setPaneHeaderAutoHide(enabled: boolean): Promise<void>;
   /** Keeps the floating titlebar open while `hold` is true (URL field being edited). */
@@ -360,6 +392,8 @@ export interface TildeOverlayBridge {
     altPressed?: boolean,
   ): Promise<void>;
   endPaneDrag(commit: boolean): Promise<void>;
+  updateLinkDrag(pointerX: number, pointerY: number, altPressed?: boolean): Promise<void>;
+  endLinkDrag(commit: boolean, payload?: LinkDropPayload): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeCommand` in the transparent command bar overlay. */
@@ -394,6 +428,7 @@ export const IPC_CHANNELS = {
     startPaneDrag: 'tilde:start-pane-drag',
     updatePaneDrag: 'tilde:update-pane-drag',
     endPaneDrag: 'tilde:end-pane-drag',
+    startLinkDrag: 'tilde:start-link-drag',
     togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
     setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
     holdPaneHeader: 'tilde:hold-pane-header',
@@ -434,6 +469,8 @@ export const IPC_CHANNELS = {
     dragStateChanged: 'tilde:overlay-state',
     updatePaneDrag: 'tilde:overlay-update-pane-drag',
     endPaneDrag: 'tilde:overlay-end-pane-drag',
+    updateLinkDrag: 'tilde:overlay-update-link-drag',
+    endLinkDrag: 'tilde:overlay-end-link-drag',
   },
   command: {
     getState: 'tilde:command-get-state',
@@ -442,5 +479,12 @@ export const IPC_CHANNELS = {
     execute: 'tilde:command-execute',
     queryUrlSuggestions: 'tilde:command-query-url-suggestions',
     toggleBookmark: 'tilde:command-toggle-bookmark',
+  },
+  pane: {
+    linkDragStart: 'tilde:pane-link-drag-start',
+    linkDragMove: 'tilde:pane-link-drag-move',
+    linkDragEnd: 'tilde:pane-link-drag-end',
+    externalDragEnter: 'tilde:pane-external-drag-enter',
+    linkClick: 'tilde:pane-link-click',
   },
 } as const;

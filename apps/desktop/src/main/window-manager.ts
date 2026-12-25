@@ -20,9 +20,15 @@
  * between hidden / top / side.
  */
 
-import { app, BaseWindow, ipcMain, Menu, WebContentsView } from 'electron';
+import { app, BaseWindow, ipcMain, Menu, screen, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions, WebContents } from 'electron';
-import { getTrafficLightPosition, TRAFFIC_LIGHT_DIAMETER } from '@tilde/tiling-core';
+import {
+  getTrafficLightPosition,
+  linkTitleFallback,
+  sanitizeHttpUrl,
+  shouldActivateLinkDragOverlay,
+  TRAFFIC_LIGHT_DIAMETER,
+} from '@tilde/tiling-core';
 import {
   IPC_CHANNELS,
   type CommandBarSnapshot,
@@ -32,6 +38,8 @@ import {
   type DockTargetOption,
   type DragOverlaySnapshot,
   type FloatingPaneSnapshot,
+  type LinkDragStartPayload,
+  type LinkDropPayload,
   type PaneSnapshot,
   type Point,
   type Rect,
@@ -59,6 +67,7 @@ export interface MainWindowOptions {
   preloadPath: string;
   overlayPreloadPath: string;
   commandPreloadPath?: string;
+  panePreloadPath?: string;
   userAgent: string;
   /** Set to false for smoke checks / headless runs. Default true. */
   show?: boolean;
@@ -178,6 +187,15 @@ export class MainWindow {
   private showFallbackTimer: NodeJS.Timeout | null = null;
   private trafficLightWarned = false;
   private history: CommandHistoryEntry[] = [];
+  private armedLinkDrag: {
+    sourcePaneId: string;
+    url: string;
+    title: string;
+    altPressed: boolean;
+    lastPointer: Point;
+    initialScreenCursor: Point | null;
+  } | null = null;
+  private linkDragPollTimer: NodeJS.Timeout | null = null;
 
   constructor(options: MainWindowOptions) {
     this.controller = options.controller;
@@ -236,9 +254,12 @@ export class MainWindow {
     this.window.contentView.addChildView(this.chromeView);
 
     // 2. Pane views (both tiled and floating), stacked above the chrome view.
+    const panePreloadPath =
+      options.panePreloadPath ?? path.join(path.dirname(options.preloadPath), 'pane-preload.js');
     this.paneViews = new PaneViewManager({
       contentView: this.window.contentView,
       userAgent: options.userAgent,
+      panePreloadPath,
       callbacks: {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
@@ -355,6 +376,7 @@ export class MainWindow {
       if (this.commandBar.isOpen()) {
         this.commandBar.close({ immediate: true, restoreFocus: false });
       }
+      this.clearArmedLinkDrag();
       if (this.controller.getDragState()?.active) {
         this.controller.cancelPaneDrag();
       }
@@ -476,7 +498,240 @@ export class MainWindow {
   }
 
   cancelActiveDrag(): void {
+    this.clearArmedLinkDrag();
     this.controller.cancelPaneDrag();
+  }
+
+  // --------------------------------------------------- link drag & click flow
+
+  private getTabBarRect(snapshot: WorkspaceSnapshot): Rect | null {
+    if (snapshot.tabBarMode === 'top' && snapshot.topBarRect.width > 0 && snapshot.topBarRect.height > 0) {
+      return snapshot.topBarRect;
+    }
+    if (snapshot.tabBarMode === 'side' && snapshot.sidebarRect.width > 0 && snapshot.sidebarRect.height > 0) {
+      return snapshot.sidebarRect;
+    }
+    return null;
+  }
+
+  private paneClientToWindowPoint(paneId: string, clientX: number, clientY: number): Point {
+    const applied = this.paneViews.getAppliedBounds(paneId);
+    if (applied) {
+      return { x: Math.round(applied.x + clientX), y: Math.round(applied.y + clientY) };
+    }
+    const snap = this.controller.getSnapshot();
+    const pane =
+      snap.panes.find((p) => p.id === paneId) ??
+      (snap.floatingPanes ?? []).find((p) => p.id === paneId);
+    if (pane) {
+      return {
+        x: Math.round(pane.contentRect.x + clientX),
+        y: Math.round(pane.contentRect.y + clientY),
+      };
+    }
+    return { x: Math.round(clientX), y: Math.round(clientY) };
+  }
+
+  private clearArmedLinkDrag(): void {
+    this.armedLinkDrag = null;
+    if (this.linkDragPollTimer) {
+      clearInterval(this.linkDragPollTimer);
+      this.linkDragPollTimer = null;
+    }
+  }
+
+  private startLinkDragPolling(): void {
+    if (this.linkDragPollTimer) return;
+    this.linkDragPollTimer = setInterval(() => {
+      if (this.disposed || !this.armedLinkDrag || this.window.isDestroyed()) {
+        this.clearArmedLinkDrag();
+        return;
+      }
+      let cursor: Point;
+      try {
+        cursor = screen.getCursorScreenPoint();
+      } catch {
+        return;
+      }
+      const initial = this.armedLinkDrag.initialScreenCursor;
+      if (initial && cursor.x === initial.x && cursor.y === initial.y) {
+        return;
+      }
+      this.armedLinkDrag.initialScreenCursor = null;
+      const bounds = this.window.getContentBounds();
+      const pointer: Point = {
+        x: Math.round(cursor.x - bounds.x),
+        y: Math.round(cursor.y - bounds.y),
+      };
+      this.armedLinkDrag.lastPointer = pointer;
+      this.maybeActivateArmedLinkDrag(pointer, this.armedLinkDrag.altPressed);
+    }, 24);
+    if (typeof this.linkDragPollTimer.unref === 'function') {
+      this.linkDragPollTimer.unref();
+    }
+  }
+
+  private maybeActivateArmedLinkDrag(pointer: Point, altPressed: boolean): boolean {
+    const armed = this.armedLinkDrag;
+    if (!armed) return false;
+    const snapshot = this.controller.getSnapshot();
+    const sourcePane =
+      snapshot.panes.find((pane) => pane.id === armed.sourcePaneId) ??
+      (snapshot.floatingPanes ?? []).find((pane) => pane.id === armed.sourcePaneId) ??
+      null;
+    const shouldWake = shouldActivateLinkDragOverlay({
+      pointer,
+      sourcePaneRect: sourcePane ? sourcePane.rect : null,
+      tabBarRect: this.getTabBarRect(snapshot),
+      workspaceRect: snapshot.workspaceRect,
+      altPressed,
+    });
+    if (!shouldWake) return false;
+
+    this.clearArmedLinkDrag();
+    this.controller.beginLinkDrag({
+      url: armed.url,
+      title: armed.title,
+      sourcePaneId: armed.sourcePaneId,
+      isExternal: false,
+      pointerX: pointer.x,
+      pointerY: pointer.y,
+      altPressed,
+    });
+    return true;
+  }
+
+  handlePaneLinkDragStart(
+    paneId: string,
+    payload: { url?: unknown; title?: unknown; clientX?: unknown; clientY?: unknown; altKey?: unknown },
+  ): void {
+    if (this.disposed) return;
+    const url = sanitizeHttpUrl(payload.url);
+    if (!url) return;
+    const title = linkTitleFallback(url, asOptionalString(payload.title));
+    const pointer = this.paneClientToWindowPoint(
+      paneId,
+      asFiniteNumber(payload.clientX, 0),
+      asFiniteNumber(payload.clientY, 0),
+    );
+    const altPressed = payload.altKey === true;
+    let initialScreenCursor: Point | null = null;
+    try {
+      initialScreenCursor = screen.getCursorScreenPoint();
+    } catch {
+      initialScreenCursor = null;
+    }
+    this.clearArmedLinkDrag();
+    this.armedLinkDrag = {
+      sourcePaneId: paneId,
+      url,
+      title,
+      altPressed,
+      lastPointer: pointer,
+      initialScreenCursor,
+    };
+    if (!this.maybeActivateArmedLinkDrag(pointer, altPressed)) {
+      this.startLinkDragPolling();
+    }
+  }
+
+  handlePaneLinkDragMove(
+    paneId: string,
+    payload: { clientX?: unknown; clientY?: unknown; altKey?: unknown },
+  ): void {
+    if (this.disposed) return;
+    const pointer = this.paneClientToWindowPoint(
+      paneId,
+      asFiniteNumber(payload.clientX, 0),
+      asFiniteNumber(payload.clientY, 0),
+    );
+    const altPressed = payload.altKey === true;
+    const activeDrag = this.controller.getDragState();
+    if (activeDrag?.active && activeDrag.dragKind === 'link') {
+      this.controller.updateLinkDrag(pointer.x, pointer.y, altPressed);
+      return;
+    }
+    if (!this.armedLinkDrag || this.armedLinkDrag.sourcePaneId !== paneId) return;
+    this.armedLinkDrag.lastPointer = pointer;
+    this.armedLinkDrag.altPressed = altPressed;
+    this.maybeActivateArmedLinkDrag(pointer, altPressed);
+  }
+
+  handlePaneLinkDragEnd(paneId: string): void {
+    if (this.armedLinkDrag && this.armedLinkDrag.sourcePaneId === paneId) {
+      this.clearArmedLinkDrag();
+    }
+    const activeDrag = this.controller.getDragState();
+    if (activeDrag?.active && activeDrag.dragKind === 'link' && activeDrag.sourcePaneId === paneId) {
+      this.controller.cancelLinkDrag();
+    }
+  }
+
+  handlePaneExternalDragEnter(
+    paneId: string,
+    payload: { clientX?: unknown; clientY?: unknown; altKey?: unknown },
+  ): void {
+    if (this.disposed) return;
+    const pointer = this.paneClientToWindowPoint(
+      paneId,
+      asFiniteNumber(payload.clientX, 0),
+      asFiniteNumber(payload.clientY, 0),
+    );
+    const altPressed = payload.altKey === true;
+    const activeDrag = this.controller.getDragState();
+    if (activeDrag?.active && activeDrag.dragKind === 'link') {
+      this.controller.updateLinkDrag(pointer.x, pointer.y, altPressed);
+      return;
+    }
+    this.clearArmedLinkDrag();
+    this.controller.beginLinkDrag({
+      isExternal: true,
+      sourcePaneId: null,
+      pointerX: pointer.x,
+      pointerY: pointer.y,
+      altPressed,
+    });
+  }
+
+  handlePaneLinkClick(
+    paneId: string,
+    payload: { url?: unknown; title?: unknown; mode?: unknown },
+  ): void {
+    if (this.disposed) return;
+    const url = sanitizeHttpUrl(payload.url);
+    if (!url) return;
+    const title = linkTitleFallback(url, asOptionalString(payload.title));
+    if (payload.mode === 'floating') {
+      const newPaneId = this.controller.createFloatingPane(url, undefined, title);
+      if (newPaneId) this.paneViews.focusPaneView(newPaneId);
+      return;
+    }
+    const newPaneId = this.controller.splitPane(paneId, 'right', url);
+    if (newPaneId) {
+      this.controller.updatePaneMetadata(newPaneId, { title });
+      this.paneViews.focusPaneView(newPaneId);
+    }
+  }
+
+  handleShellStartLinkDrag(payload: LinkDragStartPayload): void {
+    if (this.disposed) return;
+    const activeDrag = this.controller.getDragState();
+    if (activeDrag?.active && activeDrag.dragKind === 'link') {
+      this.controller.updateLinkDrag(payload.pointerX, payload.pointerY, payload.altPressed);
+      return;
+    }
+    this.clearArmedLinkDrag();
+    this.controller.beginLinkDrag({
+      url: payload.url,
+      uriList: payload.uriList,
+      plainText: payload.plainText,
+      title: payload.title,
+      sourcePaneId: null,
+      isExternal: payload.isExternal !== false,
+      pointerX: payload.pointerX,
+      pointerY: payload.pointerY,
+      altPressed: payload.altPressed === true,
+    });
   }
 
   // -------------------------------------------------------------- command bar
@@ -1216,12 +1471,39 @@ export class MainWindow {
         return;
       }
 
+      // Armed in-app link drag: Esc cancels, Alt immediately wakes overlay anywhere.
+      if (this.armedLinkDrag) {
+        if (input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc')) {
+          event.preventDefault();
+          this.clearArmedLinkDrag();
+          return;
+        }
+        if (input.key === 'Alt') {
+          const nextAlt = input.type === 'keyDown' ? true : Boolean(input.alt);
+          this.armedLinkDrag.altPressed = nextAlt;
+          if (nextAlt) {
+            this.maybeActivateArmedLinkDrag(this.armedLinkDrag.lastPointer, true);
+          }
+          return;
+        }
+      }
+
       const drag = this.controller.getDragState();
       if (!drag || !drag.active) return;
 
       if (input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc')) {
         event.preventDefault();
         this.controller.cancelPaneDrag();
+        return;
+      }
+
+      if (drag.dragKind === 'link') {
+        if (input.key === 'Alt') {
+          const nextAlt = input.type === 'keyDown' ? true : Boolean(input.alt);
+          if (nextAlt !== Boolean(drag.altPressed)) {
+            this.controller.updateLinkDrag(drag.pointer.x, drag.pointer.y, nextAlt);
+          }
+        }
         return;
       }
 
@@ -1255,6 +1537,7 @@ export class MainWindow {
   private dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearArmedLinkDrag();
     if (this.showFallbackTimer) {
       clearTimeout(this.showFallbackTimer);
       this.showFallbackTimer = null;
@@ -1512,6 +1795,24 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    S.startLinkDrag,
+    shellHandler((win, rawPayload?: unknown) => {
+      if (!rawPayload || typeof rawPayload !== 'object') return;
+      const record = rawPayload as Record<string, unknown>;
+      win.handleShellStartLinkDrag({
+        url: asOptionalString(record.url),
+        uriList: asOptionalString(record.uriList),
+        plainText: asOptionalString(record.plainText),
+        title: asOptionalString(record.title),
+        pointerX: asFiniteNumber(record.pointerX, 0),
+        pointerY: asFiniteNumber(record.pointerY, 0),
+        altPressed: record.altPressed === true,
+        isExternal: record.isExternal !== false,
+      });
+    }),
+  );
+
+  ipcMain.handle(
     S.togglePaneHeaderAutoHide,
     shellHandler((win) => {
       win.togglePaneHeaderAutoHide();
@@ -1650,6 +1951,94 @@ export function registerShellIpcHandlers(): void {
     }
     if (!win.controller.getDragState()?.active) return;
     win.controller.endPaneDrag(commit === true);
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlay.updateLinkDrag,
+    (event, pointerX: unknown, pointerY: unknown, altPressed?: unknown) => {
+      const win = activeMainWindow;
+      if (!win) return;
+      const overlayWin = win.overlay.getWindow();
+      if (!overlayWin || event.sender !== overlayWin.webContents) {
+        throw new Error('Rejected overlay IPC from untrusted sender');
+      }
+      const drag = win.controller.getDragState();
+      if (!drag?.active || drag.dragKind !== 'link') return;
+      win.controller.updateLinkDrag(
+        asFiniteNumber(pointerX, 0),
+        asFiniteNumber(pointerY, 0),
+        altPressed === true,
+      );
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlay.endLinkDrag,
+    (event, commit?: unknown, rawPayload?: unknown) => {
+      const win = activeMainWindow;
+      if (!win) return;
+      const overlayWin = win.overlay.getWindow();
+      if (!overlayWin || event.sender !== overlayWin.webContents) {
+        throw new Error('Rejected overlay IPC from untrusted sender');
+      }
+      const drag = win.controller.getDragState();
+      if (!drag?.active || drag.dragKind !== 'link') return;
+      let payload: LinkDropPayload | undefined;
+      if (rawPayload && typeof rawPayload === 'object') {
+        const record = rawPayload as Record<string, unknown>;
+        payload = {
+          url: asOptionalString(record.url),
+          uriList: asOptionalString(record.uriList),
+          plainText: asOptionalString(record.plainText),
+          title: asOptionalString(record.title),
+          pointerX:
+            typeof record.pointerX === 'number' && Number.isFinite(record.pointerX)
+              ? record.pointerX
+              : undefined,
+          pointerY:
+            typeof record.pointerY === 'number' && Number.isFinite(record.pointerY)
+              ? record.pointerY
+              : undefined,
+          altPressed: typeof record.altPressed === 'boolean' ? record.altPressed : undefined,
+        };
+      }
+      win.controller.endLinkDrag(commit === true, payload);
+    },
+  );
+
+  // Live web pane link drag & ⌥-click IPC listeners (strictly validated against registered pane WebContents).
+  const P = IPC_CHANNELS.pane;
+  const paneListener = (
+    channel: string,
+    handler: (win: MainWindow, paneId: string, payload: Record<string, unknown>) => void,
+  ): void => {
+    ipcMain.on(channel, (event, rawPayload?: unknown) => {
+      const win = activeMainWindow;
+      if (!win) return;
+      const paneId = win.paneViews.getPaneIdForWebContents(event.sender);
+      if (!paneId) return;
+      const payload =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      handler(win, paneId, payload);
+    });
+  };
+
+  paneListener(P.linkDragStart, (win, paneId, payload) => {
+    win.handlePaneLinkDragStart(paneId, payload);
+  });
+  paneListener(P.linkDragMove, (win, paneId, payload) => {
+    win.handlePaneLinkDragMove(paneId, payload);
+  });
+  paneListener(P.linkDragEnd, (win, paneId) => {
+    win.handlePaneLinkDragEnd(paneId);
+  });
+  paneListener(P.externalDragEnter, (win, paneId, payload) => {
+    win.handlePaneExternalDragEnter(paneId, payload);
+  });
+  paneListener(P.linkClick, (win, paneId, payload) => {
+    win.handlePaneLinkClick(paneId, payload);
   });
 
   // Command Bar (`⌘K`) IPC handlers.

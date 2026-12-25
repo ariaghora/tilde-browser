@@ -18,6 +18,8 @@ import {
   DragOverlaySnapshot,
   DropZoneKind,
   GutterSnapshot,
+  LinkDragStartPayload,
+  LinkDropPayload,
   PaneSnapshot,
   Point,
   Rect,
@@ -150,7 +152,7 @@ export interface WorkspaceController {
   resizeFloatingPane(paneId: string, rect: Rect): void;
   focusFloatingPane(paneId: string): void;
   setFloatingPaneAlwaysOnTop(paneId: string, alwaysOnTop: boolean): void;
-  createFloatingPane(url?: string, rect?: Rect): string | null;
+  createFloatingPane(url?: string, rect?: Rect, title?: string): string | null;
   setCommandBarOpen(open: boolean): void;
 
   beginPaneDrag(paneId: string, pointerX: number, pointerY: number): DragOverlaySnapshot | null;
@@ -163,6 +165,17 @@ export interface WorkspaceController {
   endPaneDrag(commit: boolean): boolean;
   cancelPaneDrag(): void;
   getDragState(): DragOverlaySnapshot | null;
+
+  beginLinkDrag(
+    input: LinkDragStartPayload & { sourcePaneId?: string | null },
+  ): DragOverlaySnapshot | null;
+  updateLinkDrag(
+    pointerX: number,
+    pointerY: number,
+    altPressed?: boolean,
+  ): DragOverlaySnapshot | null;
+  endLinkDrag(commit: boolean, payload?: LinkDropPayload): boolean;
+  cancelLinkDrag(): void;
 }
 
 interface PaneState {
@@ -662,7 +675,7 @@ class FallbackWorkspaceController implements WorkspaceController {
   setFloatingPaneAlwaysOnTop(_paneId: string, _alwaysOnTop: boolean): void {
       // Handled by TilingCoreWorkspaceController.
     }
-  createFloatingPane(_url?: string, _rect?: Rect): string | null {
+  createFloatingPane(_url?: string, _rect?: Rect, _title?: string): string | null {
       return null;
     }
   setCommandBarOpen(_open: boolean): void {
@@ -1194,6 +1207,28 @@ class FallbackWorkspaceController implements WorkspaceController {
     }
     this.emitDrag();
     return changed;
+  }
+
+  beginLinkDrag(
+    _input: LinkDragStartPayload & { sourcePaneId?: string | null },
+  ): DragOverlaySnapshot | null {
+    return null;
+  }
+
+  updateLinkDrag(
+    _pointerX: number,
+    _pointerY: number,
+    _altPressed?: boolean,
+  ): DragOverlaySnapshot | null {
+    return null;
+  }
+
+  endLinkDrag(_commit: boolean, _payload?: LinkDropPayload): boolean {
+    return false;
+  }
+
+  cancelLinkDrag(): void {
+    this.cancelPaneDrag();
   }
 
   private applyDrop(session: DragSession, drop: DragActiveDrop): boolean {

@@ -5,6 +5,8 @@ import {
   WorkspaceEngine,
   applyDrop,
   collectLeafIds,
+  parseDroppedLinkUrl,
+  sanitizeHttpUrl,
   type ActiveDrop as CoreActiveDrop,
   type DragOverlaySnapshot as CoreDragOverlaySnapshot,
   type PaneMetaPatch,
@@ -15,6 +17,8 @@ import {
 import type {
   DockDirection,
   DragOverlaySnapshot,
+  LinkDragStartPayload,
+  LinkDropPayload,
   Point,
   Rect,
   SplitDirection,
@@ -28,13 +32,25 @@ import type {
 } from './engine-adapter';
 import { hostnameOf, normalizeAddressInput } from './url';
 
-interface DragSessionState {
-  draggedPaneId: string;
-  pointerX: number;
-  pointerY: number;
-  shiftPressed: boolean;
-  altPressed: boolean;
-}
+type DragSessionState =
+  | {
+      kind: 'pane';
+      draggedPaneId: string;
+      pointerX: number;
+      pointerY: number;
+      shiftPressed: boolean;
+      altPressed: boolean;
+    }
+  | {
+      kind: 'link';
+      url: string;
+      title?: string;
+      sourcePaneId: string | null;
+      isExternal: boolean;
+      pointerX: number;
+      pointerY: number;
+      altPressed: boolean;
+    };
 
 function toContractSnapshot(snapshot: CoreWorkspaceSnapshot): WorkspaceSnapshot {
   return snapshot as WorkspaceSnapshot;
@@ -476,24 +492,17 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.apply(WorkspaceEngine.setFloatingPaneAlwaysOnTop(this.state, paneId, alwaysOnTop));
   }
 
-  createFloatingPane(url?: string, rect?: Rect): string | null {
+  createFloatingPane(url?: string, rect?: Rect, title?: string): string | null {
     const normalizedUrl = url?.trim() ? normalizeAddressInput(url) : 'about:blank';
-    const anchorPaneId =
-      this.state.activePaneId ||
-      Object.keys(this.state.panes)[0] ||
-      '';
-    if (!anchorPaneId) return null;
-
     const beforePanes = new Set(Object.keys(this.state.panes));
-    let next = WorkspaceEngine.splitPane(this.state, anchorPaneId, 'horizontal', normalizedUrl);
+    const next = WorkspaceEngine.createFloatingPaneWithUrl(this.state, normalizedUrl, {
+      title: title?.trim() || paneTitleForUrl(normalizedUrl),
+      rect,
+      windowSize: this.windowSize,
+    });
     if (next === this.state) return null;
     const newPaneId = Object.keys(next.panes).find((id) => !beforePanes.has(id)) ?? null;
     if (!newPaneId) return null;
-
-    next = WorkspaceEngine.updatePaneMeta(next, newPaneId, {
-      title: paneTitleForUrl(normalizedUrl),
-    });
-    next = WorkspaceEngine.floatPane(next, newPaneId, rect, this.windowSize);
     this.apply(next);
     return newPaneId;
   }
@@ -511,6 +520,18 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   private buildDragSnapshot(): DragOverlaySnapshot | null {
     const session = this.dragSession;
     if (!session) return null;
+    if (session.kind === 'link') {
+      return toContractDragSnapshot(
+        WorkspaceEngine.computeLinkDragOverlaySnapshot(this.state, this.windowSize, this.windowFocused, {
+          url: session.url,
+          title: session.title,
+          sourcePaneId: session.sourcePaneId,
+          isExternal: session.isExternal,
+          pointer: { x: session.pointerX, y: session.pointerY },
+          altPressed: session.altPressed,
+        }),
+      );
+    }
     return toContractDragSnapshot(
       WorkspaceEngine.computeDragOverlaySnapshot(this.state, this.windowSize, this.windowFocused, {
         draggedPaneId: session.draggedPaneId,
@@ -535,6 +556,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       this.emit();
     }
     this.dragSession = {
+      kind: 'pane',
       draggedPaneId: paneId,
       pointerX: point.x,
       pointerY: point.y,
@@ -552,7 +574,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     shiftPressed?: boolean,
     altPressed?: boolean,
   ): DragOverlaySnapshot | null {
-    if (!this.dragSession) return null;
+    if (!this.dragSession || this.dragSession.kind !== 'pane') return null;
     const point: Point =
       typeof pointerX === 'number'
         ? { x: pointerX, y: typeof pointerY === 'number' ? pointerY : 0 }
@@ -579,11 +601,14 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   endPaneDrag(commit: boolean): boolean {
     if (!this.dragSession && !this.dragSnapshot) return false;
     const session = this.dragSession;
+    if (session?.kind === 'link') {
+      return this.endLinkDrag(commit);
+    }
     const drop = this.dragSnapshot?.activeDrop ?? null;
     this.dragSession = null;
     this.dragSnapshot = null;
     let changed = false;
-    if (commit && session && drop) {
+    if (commit && session && session.kind === 'pane' && drop) {
       changed = this.commitDrop(session.draggedPaneId, drop as CoreActiveDrop);
     }
     if (changed) this.emit();
@@ -593,6 +618,120 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   cancelPaneDrag(): void {
     this.endPaneDrag(false);
+  }
+
+  beginLinkDrag(
+    input: LinkDragStartPayload & { sourcePaneId?: string | null },
+  ): DragOverlaySnapshot | null {
+    const hasRawUrl =
+      Boolean(input.url && input.url.trim()) ||
+      Boolean(input.uriList && input.uriList.trim()) ||
+      Boolean(input.plainText && input.plainText.trim());
+    const parsedUrl = hasRawUrl
+      ? parseDroppedLinkUrl({
+          url: input.url,
+          uriList: input.uriList,
+          plainText: input.plainText,
+        })
+      : null;
+    // Reject any explicitly provided unsafe/malformed URL immediately.
+    if (hasRawUrl && !parsedUrl) return null;
+    const isExternal = input.isExternal === true;
+    if (!parsedUrl && !isExternal) return null;
+
+    this.dragSession = {
+      kind: 'link',
+      url: parsedUrl ?? '',
+      title: input.title?.trim() || undefined,
+      sourcePaneId: input.sourcePaneId ?? null,
+      isExternal,
+      pointerX: Number.isFinite(input.pointerX) ? input.pointerX : 0,
+      pointerY: Number.isFinite(input.pointerY) ? input.pointerY : 0,
+      altPressed: input.altPressed === true,
+    };
+    this.dragSnapshot = this.buildDragSnapshot();
+    if (!this.dragSnapshot) {
+      this.dragSession = null;
+      return null;
+    }
+    this.emitDrag();
+    return this.dragSnapshot;
+  }
+
+  updateLinkDrag(
+    pointerX: number,
+    pointerY: number,
+    altPressed?: boolean,
+  ): DragOverlaySnapshot | null {
+    if (!this.dragSession || this.dragSession.kind !== 'link') return null;
+    this.dragSession.pointerX = Number.isFinite(pointerX) ? pointerX : this.dragSession.pointerX;
+    this.dragSession.pointerY = Number.isFinite(pointerY) ? pointerY : this.dragSession.pointerY;
+    if (altPressed !== undefined) {
+      this.dragSession.altPressed = altPressed === true;
+    }
+    this.dragSnapshot = this.buildDragSnapshot();
+    this.emitDrag();
+    return this.dragSnapshot;
+  }
+
+  endLinkDrag(commit: boolean, payload?: LinkDropPayload): boolean {
+    if (!this.dragSession && !this.dragSnapshot) return false;
+    const session = this.dragSession;
+    if (session && session.kind === 'link' && payload) {
+      if (typeof payload.pointerX === 'number' && Number.isFinite(payload.pointerX)) {
+        session.pointerX = payload.pointerX;
+      }
+      if (typeof payload.pointerY === 'number' && Number.isFinite(payload.pointerY)) {
+        session.pointerY = payload.pointerY;
+      }
+      if (typeof payload.altPressed === 'boolean') {
+        session.altPressed = payload.altPressed;
+      }
+      this.dragSnapshot = this.buildDragSnapshot();
+    }
+    const drop = this.dragSnapshot?.activeDrop ?? null;
+    this.dragSession = null;
+    this.dragSnapshot = null;
+
+    let changed = false;
+    if (commit && session && session.kind === 'link' && drop) {
+      const hasDropPayloadUrl = Boolean(
+        (payload?.url && payload.url.trim()) ||
+          (payload?.uriList && payload.uriList.trim()) ||
+          (payload?.plainText && payload.plainText.trim()),
+      );
+      const payloadUrl = hasDropPayloadUrl
+        ? parseDroppedLinkUrl({
+            url: payload?.url,
+            uriList: payload?.uriList,
+            plainText: payload?.plainText,
+          })
+        : null;
+      const finalUrl = hasDropPayloadUrl ? payloadUrl : sanitizeHttpUrl(session.url);
+      if (finalUrl) {
+        const next = WorkspaceEngine.applyWorkspaceLinkDrop(
+          this.state,
+          finalUrl,
+          drop as CoreActiveDrop,
+          {
+            title: payload?.title?.trim() || session.title,
+            windowSize: this.windowSize,
+          },
+        );
+        if (next !== this.state) {
+          this.state = next;
+          this.onStatePersist?.(this.state);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.emit();
+    this.emitDrag();
+    return changed;
+  }
+
+  cancelLinkDrag(): void {
+    this.endLinkDrag(false);
   }
 
   private commitDrop(draggedPaneId: string, drop: CoreActiveDrop): boolean {

@@ -39,6 +39,10 @@ function commandPreloadPath(): string {
   return path.join(__dirname, '../preload/command-preload.js');
 }
 
+function panePreloadPath(): string {
+  return path.join(__dirname, '../preload/pane-preload.js');
+}
+
 function applyDockIcon(): void {
   if (process.platform !== 'darwin') return;
   try {
@@ -68,6 +72,7 @@ function createMainWindow(): MainWindow {
     preloadPath: shellPreloadPath(),
     overlayPreloadPath: overlayPreloadPath(),
     commandPreloadPath: commandPreloadPath(),
+    panePreloadPath: panePreloadPath(),
     userAgent: getDrmStatus().userAgent,
     show: true,
   });
@@ -94,6 +99,7 @@ async function bootstrap(): Promise<void> {
       preloadPath: shellPreloadPath(),
       overlayPreloadPath: overlayPreloadPath(),
       commandPreloadPath: commandPreloadPath(),
+      panePreloadPath: panePreloadPath(),
     });
     app.exit(ok ? 0 : 1);
     return;

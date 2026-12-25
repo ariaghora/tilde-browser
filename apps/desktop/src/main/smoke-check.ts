@@ -27,6 +27,7 @@ export interface SmokeCheckOptions {
   preloadPath: string;
   overlayPreloadPath: string;
   commandPreloadPath?: string;
+  panePreloadPath?: string;
 }
 
 interface EmeResult {

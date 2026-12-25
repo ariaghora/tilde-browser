@@ -9,6 +9,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   DockDirection,
+  LinkDragStartPayload,
   Rect,
   TabBarMode,
   TildeShellBridge,
@@ -37,6 +38,7 @@ const CH = {
   startPaneDrag: 'tilde:start-pane-drag',
   updatePaneDrag: 'tilde:update-pane-drag',
   endPaneDrag: 'tilde:end-pane-drag',
+  startLinkDrag: 'tilde:start-link-drag',
   togglePaneHeaderAutoHide: 'tilde:toggle-pane-header-auto-hide',
   setPaneHeaderAutoHide: 'tilde:set-pane-header-auto-hide',
   holdPaneHeader: 'tilde:hold-pane-header',
@@ -171,6 +173,10 @@ const bridge: TildeShellBridge = {
 
   endPaneDrag(commit: boolean): Promise<void> {
     return invokeVoid(CH.endPaneDrag, commit === true);
+  },
+
+  startLinkDrag(payload: LinkDragStartPayload): Promise<void> {
+    return invokeVoid(CH.startLinkDrag, payload);
   },
 
   togglePaneHeaderAutoHide(): Promise<void> {

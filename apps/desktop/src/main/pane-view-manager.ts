@@ -40,6 +40,7 @@ export interface PaneViewCallbacks {
 export interface PaneViewManagerOptions {
   contentView: ContentView;
   userAgent: string;
+  panePreloadPath?: string;
   callbacks: PaneViewCallbacks;
   log?: (message: string) => void;
 }
@@ -119,6 +120,7 @@ export function paneViewBoundsFor(pane: { rect: Rect; contentRect: Rect }): Rect
 export class PaneViewManager {
   private readonly contentView: ContentView;
   private readonly userAgent: string;
+  private readonly panePreloadPath?: string;
   private readonly callbacks: PaneViewCallbacks;
   private readonly log: (message: string) => void;
   private readonly records = new Map<string, PaneViewRecord>();
@@ -132,6 +134,7 @@ export class PaneViewManager {
   constructor(options: PaneViewManagerOptions) {
     this.contentView = options.contentView;
     this.userAgent = options.userAgent;
+    this.panePreloadPath = options.panePreloadPath;
     this.callbacks = options.callbacks;
     this.log = options.log ?? ((message) => console.log(`[tilde:panes] ${message}`));
   }
@@ -169,6 +172,14 @@ export class PaneViewManager {
     if (!record) return null;
     const wc = record.view.webContents;
     return wc.isDestroyed() ? null : wc;
+  }
+
+  /** Resolves the owning pane id for a pane WebContents, or null if untrusted/unknown. */
+  getPaneIdForWebContents(wc: WebContents): string | null {
+    for (const [paneId, record] of this.records.entries()) {
+      if (record.view.webContents === wc) return paneId;
+    }
+    return null;
   }
 
   focusPaneView(paneId: string): void {
@@ -285,6 +296,7 @@ export class PaneViewManager {
 
     const view = new WebContentsView({
       webPreferences: {
+        ...(this.panePreloadPath ? { preload: this.panePreloadPath } : {}),
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
