@@ -91,9 +91,11 @@ export class FloatingHeaderController {
   private windowActive = false;
   private hold = false;
   private dragActive = false;
+  private suppressed = false;
   private disposed = false;
   private mounted = false;
   private panes: PaneSnapshot[] = [];
+  private occluders: readonly Rect[] = [];
   private current: { paneId: string; visible: boolean } | null = null;
   private candidate: { paneId: string; since: number } | null = null;
   private appliedBounds: Rect | null = null;
@@ -148,6 +150,10 @@ export class FloatingHeaderController {
       : wc.loadFile(uiDist as string, { hash: 'pane-header' });
     load.catch((error: unknown) => this.log(`floating titlebar load failed: ${String(error)}`));
     this.view = view;
+  }
+
+  getView(): WebContentsView | null {
+    return this.mounted ? this.view : null;
   }
 
   getWebContents(): WebContents | null {
@@ -259,12 +265,23 @@ export class FloatingHeaderController {
    * Places the titlebar view for the panes about to be presented and returns
    * what the renderers need to know about it.
    */
-  layout(panes: PaneSnapshot[], dragActive: boolean): FloatingHeaderSnapshot | null {
+  layout(
+    panes: PaneSnapshot[],
+    dragActive: boolean,
+    occluders: readonly Rect[] = [],
+    suppressed = false,
+  ): FloatingHeaderSnapshot | null {
     this.panes = panes;
     this.dragActive = dragActive;
+    this.occluders = occluders;
+    this.suppressed = suppressed;
     const view = this.view;
     const current = this.current;
-    if (!view || !this.enabled || !current) {
+    if (!view || !this.enabled || !current || (suppressed && !dragActive)) {
+      if (suppressed && !dragActive && this.current) {
+        this.clearDetachTimer();
+        this.current = null;
+      }
       this.unmount();
       return null;
     }
@@ -366,20 +383,28 @@ export class FloatingHeaderController {
     }
   }
 
+  private isOccluded(point: Point): boolean {
+    for (const rect of this.occluders) {
+      if (contains(rect, point)) return true;
+    }
+    return false;
+  }
+
   private tick(): void {
     if (!this.enabled || !this.view || this.disposed) return;
-    if (this.dragActive) {
+    if (this.dragActive || this.suppressed) {
       this.candidate = null;
       return;
     }
     const now = Date.now();
     const cursor = this.cursorInContent();
+    const occluded = cursor ? this.isOccluded(cursor) : false;
     const current = this.current;
 
     if (current) {
       const pane = this.panes.find((candidate) => candidate.id === current.paneId);
       let inside = false;
-      if (pane && cursor) {
+      if (pane && cursor && !occluded) {
         const rect = floatingHeaderBoundsFor(pane);
         inside = contains(
           {
@@ -406,7 +431,7 @@ export class FloatingHeaderController {
       return;
     }
 
-    if (this.dragActive || !cursor) {
+    if (this.dragActive || !cursor || occluded) {
       this.candidate = null;
       return;
     }

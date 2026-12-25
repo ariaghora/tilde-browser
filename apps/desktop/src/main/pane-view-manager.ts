@@ -157,6 +157,13 @@ export class PaneViewManager {
     return this.records.get(paneId)?.mounted === true;
   }
 
+  /** Returns the mounted WebContentsView for a pane, or null if not mounted. */
+  getView(paneId: string): WebContentsView | null {
+    const record = this.records.get(paneId);
+    if (!record || !record.mounted) return null;
+    return record.view;
+  }
+
   getWebContents(paneId: string): WebContents | null {
     const record = this.records.get(paneId);
     if (!record) return null;
@@ -219,9 +226,9 @@ export class PaneViewManager {
   }
 
   /**
-   * Reconcile mounted WebContentsViews with the active tab snapshot. Returns
-   * true when a view was newly attached, which puts it above every view
-   * attached before it.
+   * Reconcile mounted WebContentsViews with both tiled and floating panes of
+   * the active workspace snapshot. Returns true when any view was newly
+   * attached.
    */
   sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): boolean {
     for (const [paneId, record] of [...this.records.entries()]) {
@@ -235,7 +242,12 @@ export class PaneViewManager {
 
     let attached = false;
     const activeIds = new Set<string>();
-    for (const pane of snapshot.panes) {
+    const orderedPanes = [
+      ...snapshot.panes,
+      ...[...(snapshot.floatingPanes ?? [])].sort((a, b) => a.zIndex - b.zIndex),
+    ];
+
+    for (const pane of orderedPanes) {
       activeIds.add(pane.id);
       const record = this.ensureRecord(pane.id, pane.url);
       if (pane.url && pane.url !== record.requestedUrl) {

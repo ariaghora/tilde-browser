@@ -37,6 +37,10 @@ import {
 import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engine-adapter';
 import { OverlayWindowController } from './overlay-window';
 import { FloatingHeaderController } from './floating-header';
+import * as path from 'node:path';
+import { FloatingPaneChromeManager } from './floating-pane-chrome';
+import { CommandBarController } from './command-bar-window';
+import { isWebUrl, normalizeAddressInput, searchUrl } from './url';
 import { PaneViewManager } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';

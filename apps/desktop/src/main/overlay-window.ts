@@ -42,6 +42,7 @@ export const OVERLAY_HTML = `<!doctype html>
   .edge-hint.active { background: rgba(122, 162, 255, 0.28); border-color: #7aa2ff; }
   .hints { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); display: none; align-items: center; gap: 10px; height: 34px; padding: 0 14px; border-radius: 12px; background: rgba(22, 23, 27, 0.92); border: 1px solid rgba(255, 255, 255, 0.22); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); font-size: 11px; color: #ededf0; white-space: nowrap; }
   .hints.is-shift .key-shift { background: #7aa2ff; color: #0a1020; }
+  .hints.is-alt .key-alt { background: #7aa2ff; color: #0a1020; }
   .key { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 4px; background: #24262c; font-family: ui-monospace, Menlo, monospace; font-size: 11px; margin-right: 4px; }
 </style>
 </head>
@@ -52,7 +53,7 @@ export const OVERLAY_HTML = `<!doctype html>
   <div id="remainder" class="remainder" style="display:none"></div>
   <div id="preview" class="preview" style="display:none"><div id="label" class="label"></div></div>
   <div id="ghost" class="ghost" style="display:none"><span class="dot"></span><span id="ghost-title"></span><span id="ghost-reflow" class="reflow"></span></div>
-  <div id="modifier-hints" class="hints"><span class="key key-shift">⇧</span>Swap · <span class="key">esc</span>Cancel</div>
+  <div id="modifier-hints" class="hints"><span class="key key-shift">⇧</span>Swap · <span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel</div>
 </div>
 <script>
   var root = document.getElementById('root');
@@ -136,12 +137,12 @@ export const OVERLAY_HTML = `<!doctype html>
     ghost.style.left = gx + 'px';
     ghost.style.top = gy + 'px';
     modifierHints.style.display = 'flex';
-    modifierHints.className = 'hints' + (state.shiftPressed ? ' is-shift' : '');
+    modifierHints.className = 'hints' + (state.shiftPressed ? ' is-shift' : '') + (state.altPressed ? ' is-alt' : '');
   }
 
   window.addEventListener('pointermove', function (e) {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
-    window.tildeOverlay.updatePaneDrag(e.clientX, e.clientY, e.shiftKey).catch(function () {});
+    window.tildeOverlay.updatePaneDrag(e.clientX, e.clientY, e.shiftKey, e.altKey).catch(function () {});
   });
   window.addEventListener('pointerup', function () {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
@@ -159,14 +160,14 @@ export const OVERLAY_HTML = `<!doctype html>
       e.preventDefault();
       finished = true;
       window.tildeOverlay.endPaneDrag(false).catch(function () {});
-    } else if (e.key === 'Shift' && !currentState.shiftPressed) {
-      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, true).catch(function () {});
+    } else if (e.key === 'Shift' || e.key === 'Alt') {
+      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
     }
   }, true);
   window.addEventListener('keyup', function (e) {
     if (!currentState || !currentState.active || finished || !window.tildeOverlay) return;
-    if (e.key === 'Shift' && currentState.shiftPressed) {
-      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey).catch(function () {});
+    if (e.key === 'Shift' || e.key === 'Alt') {
+      window.tildeOverlay.updatePaneDrag(currentState.pointer.x, currentState.pointer.y, e.shiftKey, e.altKey).catch(function () {});
     }
   }, true);
   window.addEventListener('contextmenu', function (e) {
@@ -294,11 +295,24 @@ export class OverlayWindowController {
     });
 
     this.overlayWindow = win;
-    const builtOverlay = resolveUiEntryPath('overlay.html');
-    const loadPromise = builtOverlay
-      ? win.loadFile(builtOverlay)
-      : win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`);
-    if (builtOverlay) {
+    const devUrl = process.env.TILDE_UI_URL?.trim();
+    let devOverlayUrl: string | null = null;
+    if (devUrl) {
+      try {
+        devOverlayUrl = new URL('overlay.html', devUrl.endsWith('/') ? devUrl : `${devUrl}/`).toString();
+      } catch {
+        devOverlayUrl = null;
+      }
+    }
+    const builtOverlay = devOverlayUrl ? null : resolveUiEntryPath('overlay.html');
+    const loadPromise = devOverlayUrl
+      ? win.loadURL(devOverlayUrl)
+      : builtOverlay
+        ? win.loadFile(builtOverlay)
+        : win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`);
+    if (devOverlayUrl) {
+      this.log(`loading overlay UI from dev URL: ${devOverlayUrl}`);
+    } else if (builtOverlay) {
       this.log(`loading built overlay UI: ${builtOverlay}`);
     }
     if (loadPromise && typeof loadPromise.catch === 'function') {
@@ -330,6 +344,7 @@ export class OverlayWindowController {
       this.syncBoundsTo(win);
       try {
         win.showInactive();
+        (win as unknown as { moveTop?: () => void }).moveTop?.();
       } catch (error) {
         this.log(`showInactive failed: ${String(error)}`);
       }
