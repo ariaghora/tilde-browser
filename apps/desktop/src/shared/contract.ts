@@ -29,9 +29,24 @@ export type DropZoneKind =
   | 'edge-top'
   | 'edge-bottom'
   | 'float-detach'
-  | 'tab-bar';
+  | 'tab-bar'
+  | 'window-detach';
 
 export type DragKind = 'pane' | 'link';
+
+export type SwipeGestureDirection = 'back' | 'forward';
+
+export type SwipeGesturePhase = 'active' | 'committing' | 'cancelling';
+
+export interface SwipeGestureSnapshot {
+  paneId: string;
+  direction: SwipeGestureDirection;
+  /** Normalized swipe progress toward the commit threshold (0..1.25). */
+  progress: number;
+  /** True once progress crossed 1.0 and releasing will trigger navigation. */
+  ready: boolean;
+  phase: SwipeGesturePhase;
+}
 
 export interface Point {
   x: number;
@@ -249,6 +264,10 @@ export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
   windowFocused: boolean;
+  /** Stable numeric Electron window identifier for multi-window drag/routing. */
+  windowId?: number;
+  /** True while the native macOS window is in full-screen mode (traffic lights live in the auto-hiding menu bar). */
+  isFullScreen?: boolean;
   windowSize: { width: number; height: number };
   workspaceRect: Rect;
   topBarRect: Rect;
@@ -482,6 +501,27 @@ export interface TildeShellBridge {
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   closeDevTools?(paneId: string): Promise<void>;
+  /** Multi-window lifecycle and cross-window tab/pane drag & detach. */
+  newWindow?(): Promise<void>;
+  closeWindow?(): Promise<void>;
+  startTabDrag?(tabId: string): Promise<void>;
+  endTabDrag?(
+    tabId: string,
+    screenX: number,
+    screenY: number,
+    droppedOutside?: boolean,
+  ): Promise<void>;
+  acceptCrossWindowTabDrop?(
+    sourceWindowId: number,
+    tabId: string,
+    groupName?: string,
+    beforeTabId?: string,
+  ): Promise<void>;
+  detachTabToNewWindow?(tabId: string, screenX?: number, screenY?: number): Promise<void>;
+  detachPaneToNewWindow?(paneId: string, screenX?: number, screenY?: number): Promise<void>;
+  /** Two-finger trackpad back/forward swipe indicator state (used by the edge-chevron overlay view). */
+  getSwipeGestureState?(): Promise<SwipeGestureSnapshot | null>;
+  onSwipeGestureChange?(listener: (state: SwipeGestureSnapshot | null) => void): () => void;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -582,6 +622,15 @@ export const IPC_CHANNELS = {
     openDevTools: 'tilde:open-devtools',
     toggleDevTools: 'tilde:toggle-devtools',
     closeDevTools: 'tilde:close-devtools',
+    newWindow: 'tilde:new-window',
+    closeWindow: 'tilde:close-window',
+    startTabDrag: 'tilde:start-tab-drag',
+    endTabDrag: 'tilde:end-tab-drag',
+    acceptCrossWindowTabDrop: 'tilde:accept-cross-window-tab-drop',
+    detachTabToNewWindow: 'tilde:detach-tab-to-new-window',
+    detachPaneToNewWindow: 'tilde:detach-pane-to-new-window',
+    getSwipeGestureState: 'tilde:get-swipe-gesture-state',
+    swipeGestureChanged: 'tilde:swipe-gesture-changed',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
@@ -607,5 +656,8 @@ export const IPC_CHANNELS = {
     linkDragOverlayActive: 'tilde:pane-link-drag-overlay-active',
     externalDragEnter: 'tilde:pane-external-drag-enter',
     linkClick: 'tilde:pane-link-click',
+    navState: 'tilde:pane-nav-state',
+    scrollTouchPhase: 'tilde:pane-scroll-touch-phase',
+    swipeGesture: 'tilde:pane-swipe-gesture',
   },
 } as const;

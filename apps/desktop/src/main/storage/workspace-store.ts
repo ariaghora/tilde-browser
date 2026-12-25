@@ -93,10 +93,17 @@ export interface PersistedWorkspacePayload extends PersistedWorkspaceExtras {
   nextGroupSeq?: number;
 }
 
+export interface PersistedWindowStateInput {
+  state: WorkspaceState;
+  extras?: PersistedWorkspaceExtras;
+}
+
 export interface PersistedWorkspaceFile {
   version: typeof WORKSPACE_SCHEMA_VERSION;
   savedAt: number;
   workspace: PersistedWorkspacePayload;
+  /** Multi-window array; index 0 mirrors `workspace` for backwards compatibility with v1 readers. */
+  windows?: PersistedWorkspacePayload[];
 }
 
 export interface RestoredWorkspaceResult extends PersistedWorkspaceExtras {
@@ -544,7 +551,7 @@ export class WorkspaceStore {
   private readonly log?: (message: string) => void;
   private readonly unbindBeforeQuit: () => void;
 
-  private pendingPayload: PersistedWorkspacePayload | null = null;
+  private pendingPayloads: PersistedWorkspacePayload[] | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -576,14 +583,25 @@ export class WorkspaceStore {
   /**
    * Loads and validates `<userData>/workspace.json`.
    * Returns `null` when the file is absent or corrupt (quarantining corrupt files).
+   * For multi-window files, returns the primary (first) window state.
    */
   load(): RestoredWorkspaceResult | null {
+    const windows = this.loadWindows();
+    return windows.length > 0 ? windows[0]! : null;
+  }
+
+  /**
+   * Loads and validates all persisted window states from `<userData>/workspace.json`.
+   * Supports both multi-window arrays (`windows: [...]`) and legacy single-window v1 files.
+   * Returns an empty array when absent or corrupt (quarantining corrupt files).
+   */
+  loadWindows(): RestoredWorkspaceResult[] {
     const readResult = readJsonFileSync<unknown>(this.filePath, {
       quarantineCorrupt: this.quarantineCorrupt,
       log: this.log,
     });
     if (!readResult.ok) {
-      return null;
+      return [];
     }
 
     const parsed = readResult.data;
@@ -596,7 +614,33 @@ export class WorkspaceStore {
       if (this.quarantineCorrupt) {
         quarantineCorruptFileSync(this.filePath, this.log);
       }
-      return null;
+      return [];
+    }
+
+    const restoredList: RestoredWorkspaceResult[] = [];
+    if (Array.isArray(parsed.windows) && parsed.windows.length > 0) {
+      for (const rawWindow of parsed.windows) {
+        const restored = deserializeWorkspacePayload(rawWindow);
+        if (restored) {
+          restoredList.push({
+            ...restored,
+            savedAt: parsed.savedAt,
+          });
+        }
+      }
+      if (restoredList.length > 0) {
+        return restoredList;
+      }
+      // Fall back to `parsed.workspace` only if `windows` had no valid entries.
+      const fallback = deserializeWorkspacePayload(parsed.workspace);
+      if (fallback) {
+        return [{ ...fallback, savedAt: parsed.savedAt }];
+      }
+      this.log?.(`[tilde:storage] invalid workspace payload in ${this.filePath}`);
+      if (this.quarantineCorrupt) {
+        quarantineCorruptFileSync(this.filePath, this.log);
+      }
+      return [];
     }
 
     const restored = deserializeWorkspacePayload(parsed.workspace);
@@ -605,13 +649,10 @@ export class WorkspaceStore {
       if (this.quarantineCorrupt) {
         quarantineCorruptFileSync(this.filePath, this.log);
       }
-      return null;
+      return [];
     }
 
-    return {
-      ...restored,
-      savedAt: parsed.savedAt,
-    };
+    return [{ ...restored, savedAt: parsed.savedAt }];
   }
 
   /**
@@ -626,8 +667,24 @@ export class WorkspaceStore {
    * Schedules a debounced atomic save of an already-serialized payload.
    */
   savePayload(payload: PersistedWorkspacePayload): void {
-    if (this.disposed) return;
-    this.pendingPayload = payload;
+    this.saveWindowPayloads([payload], false);
+  }
+
+  /**
+   * Schedules a debounced atomic save of multiple window states.
+   */
+  saveWindows(entries: readonly PersistedWindowStateInput[]): void {
+    if (entries.length === 0) return;
+    const payloads = entries.map((entry) => serializeWorkspaceState(entry.state, entry.extras));
+    this.saveWindowPayloads(payloads, true);
+  }
+
+  /**
+   * Schedules a debounced atomic save of serialized window payloads.
+   */
+  saveWindowPayloads(payloads: readonly PersistedWorkspacePayload[], _multiWindow = true): void {
+    if (this.disposed || payloads.length === 0) return;
+    this.pendingPayloads = [...payloads];
     this.clearTimer();
 
     if (this.debounceMs === 0) {
@@ -654,8 +711,27 @@ export class WorkspaceStore {
    */
   savePayloadNow(payload: PersistedWorkspacePayload): boolean {
     this.clearTimer();
-    this.pendingPayload = null;
-    return this.writePayloadSync(payload);
+    this.pendingPayloads = null;
+    return this.writePayloadsSync([payload]);
+  }
+
+  /**
+   * Immediately writes an array of window states atomically to disk.
+   */
+  saveWindowsNow(entries: readonly PersistedWindowStateInput[]): boolean {
+    if (entries.length === 0) return false;
+    const payloads = entries.map((entry) => serializeWorkspaceState(entry.state, entry.extras));
+    return this.saveWindowPayloadsNow(payloads);
+  }
+
+  /**
+   * Immediately writes serialized window payloads atomically to disk.
+   */
+  saveWindowPayloadsNow(payloads: readonly PersistedWorkspacePayload[]): boolean {
+    if (payloads.length === 0) return false;
+    this.clearTimer();
+    this.pendingPayloads = null;
+    return this.writePayloadsSync(payloads);
   }
 
   /**
@@ -664,16 +740,16 @@ export class WorkspaceStore {
    */
   flush(): boolean {
     this.clearTimer();
-    const payload = this.pendingPayload;
-    if (!payload) {
+    const payloads = this.pendingPayloads;
+    if (!payloads || payloads.length === 0) {
       return false;
     }
-    this.pendingPayload = null;
-    return this.writePayloadSync(payload);
+    this.pendingPayloads = null;
+    return this.writePayloadsSync(payloads);
   }
 
   hasPendingSave(): boolean {
-    return this.pendingPayload !== null;
+    return this.pendingPayloads !== null;
   }
 
   /**
@@ -686,7 +762,7 @@ export class WorkspaceStore {
       this.flush();
     } else {
       this.clearTimer();
-      this.pendingPayload = null;
+      this.pendingPayloads = null;
     }
     this.disposed = true;
     this.unbindBeforeQuit();
@@ -699,11 +775,14 @@ export class WorkspaceStore {
     }
   }
 
-  private writePayloadSync(payload: PersistedWorkspacePayload): boolean {
+  private writePayloadsSync(payloads: readonly PersistedWorkspacePayload[]): boolean {
+    const primary = payloads[0];
+    if (!primary) return false;
     const file: PersistedWorkspaceFile = {
       version: WORKSPACE_SCHEMA_VERSION,
       savedAt: this.now(),
-      workspace: payload,
+      workspace: primary,
+      ...(payloads.length > 1 ? { windows: [...payloads] } : {}),
     };
     try {
       writeJsonAtomicSync(this.filePath, file, { pretty: true });

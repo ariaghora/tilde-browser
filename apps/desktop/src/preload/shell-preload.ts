@@ -16,6 +16,7 @@ import type {
   LinkDropPayload,
   Rect,
   TabBarMode,
+  SwipeGestureSnapshot,
   TildeShellBridge,
   UrlSuggestion,
   WorkspaceSnapshot,
@@ -93,6 +94,15 @@ const CH = {
   openDevTools: 'tilde:open-devtools',
   toggleDevTools: 'tilde:toggle-devtools',
   closeDevTools: 'tilde:close-devtools',
+  newWindow: 'tilde:new-window',
+  closeWindow: 'tilde:close-window',
+  startTabDrag: 'tilde:start-tab-drag',
+  endTabDrag: 'tilde:end-tab-drag',
+  acceptCrossWindowTabDrop: 'tilde:accept-cross-window-tab-drop',
+  detachTabToNewWindow: 'tilde:detach-tab-to-new-window',
+  detachPaneToNewWindow: 'tilde:detach-pane-to-new-window',
+  getSwipeGestureState: 'tilde:get-swipe-gesture-state',
+  swipeGestureChanged: 'tilde:swipe-gesture-changed',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -431,6 +441,58 @@ const bridge: TildeShellBridge = {
 
   closeDevTools(paneId: string): Promise<void> {
     return invokeVoid(CH.closeDevTools, paneId);
+  },
+
+  newWindow(): Promise<void> {
+    return invokeVoid(CH.newWindow);
+  },
+
+  closeWindow(): Promise<void> {
+    return invokeVoid(CH.closeWindow);
+  },
+
+  startTabDrag(tabId: string): Promise<void> {
+    return invokeVoid(CH.startTabDrag, tabId);
+  },
+
+  endTabDrag(
+    tabId: string,
+    screenX: number,
+    screenY: number,
+    droppedOutside?: boolean,
+  ): Promise<void> {
+    return invokeVoid(CH.endTabDrag, tabId, screenX, screenY, droppedOutside === true);
+  },
+
+  acceptCrossWindowTabDrop(
+    sourceWindowId: number,
+    tabId: string,
+    groupName?: string,
+    beforeTabId?: string,
+  ): Promise<void> {
+    return invokeVoid(CH.acceptCrossWindowTabDrop, sourceWindowId, tabId, groupName, beforeTabId);
+  },
+
+  detachTabToNewWindow(tabId: string, screenX?: number, screenY?: number): Promise<void> {
+    return invokeVoid(CH.detachTabToNewWindow, tabId, screenX, screenY);
+  },
+
+  detachPaneToNewWindow(paneId: string, screenX?: number, screenY?: number): Promise<void> {
+    return invokeVoid(CH.detachPaneToNewWindow, paneId, screenX, screenY);
+  },
+
+  getSwipeGestureState(): Promise<SwipeGestureSnapshot | null> {
+    return ipcRenderer.invoke(CH.getSwipeGestureState) as Promise<SwipeGestureSnapshot | null>;
+  },
+
+  onSwipeGestureChange(listener: (state: SwipeGestureSnapshot | null) => void): () => void {
+    const handler = (_event: IpcRendererEvent, state: SwipeGestureSnapshot | null): void => {
+      listener(state);
+    };
+    ipcRenderer.on(CH.swipeGestureChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(CH.swipeGestureChanged, handler);
+    };
   },
 };
 
