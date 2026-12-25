@@ -9,6 +9,7 @@
 import { app, nativeImage, nativeTheme } from 'electron';
 import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
+import { applyEarlyBrowserIdentity } from './browser-identity';
 import { getDrmStatus, initDrm } from './drm';
 import type { WorkspaceController } from './engine-adapter';
 import { createExtensionManager, type ExtensionManager } from './extensions';
@@ -33,6 +34,9 @@ import {
 const SMOKE_CHECK = process.argv.includes('--smoke-check');
 
 app.setName('Tilde');
+// Apply reduced Chrome User-Agent fallback and Chromium flags before app.whenReady()
+// so every subsequent WebContentsView and OAuth popup inherits a consistent identity.
+applyEarlyBrowserIdentity({ log: (message) => console.log(`[tilde:identity] ${message}`) });
 
 let controller: WorkspaceController | null = null;
 let mainWindow: MainWindow | null = null;

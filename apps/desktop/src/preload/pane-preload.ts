@@ -134,11 +134,15 @@ function isInEdgeMargin(clientX: number, clientY: number): boolean {
   );
 }
 
-let activeLocalLinkDrag = false;
-let overlayActive = false;
-let canceledByEscape = false;
-let lastMoveSentAt = 0;
-let lastExternalSentAt = 0;
+// Pane views enable `nodeIntegrationInSubFrames` so the session-level browser
+// identity preload aligns subframes too. Keep Tilde's link-drag and option-click
+// listeners strictly scoped to the top-level frame so iframe coordinates never collide.
+if (window === window.top) {
+  let activeLocalLinkDrag = false;
+  let overlayActive = false;
+  let canceledByEscape = false;
+  let lastMoveSentAt = 0;
+  let lastExternalSentAt = 0;
 
 // Main notifies mounted panes when Tilde's docking overlay is awake so that if
 // macOS AppKit keeps routing a mid-drag NSDraggingSession to a pane view instead
@@ -328,3 +332,4 @@ const handleExternalDrag = (event: DragEvent): void => {
 
 window.addEventListener('dragenter', handleExternalDrag, false);
 window.addEventListener('dragover', handleExternalDrag, false);
+}

@@ -10,6 +10,11 @@
 
 import { app, session, type Session } from 'electron';
 import * as os from 'node:os';
+import {
+  buildBrowserIdentityProfile,
+  buildReducedChromeUserAgent,
+  configureBrowserIdentitySession,
+} from './browser-identity';
 
 interface EcsComponents {
   whenReady(): Promise<void>;
@@ -58,16 +63,7 @@ function defaultLog(message: string): void {
  * Electron/... tokens and app names are stripped.
  */
 export function buildStandardChromeUserAgent(): string {
-  const chromeVersion = process.versions.chrome || '138.0.0.0';
-  let platformToken: string;
-  if (process.platform === 'darwin') {
-    platformToken = 'Macintosh; Intel Mac OS X 10_15_7';
-  } else if (process.platform === 'win32') {
-    platformToken = 'Windows NT 10.0; Win64; x64';
-  } else {
-    platformToken = 'X11; Linux x86_64';
-  }
-  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
+  return buildReducedChromeUserAgent();
 }
 
 function createBaseStatus(): DrmStatus {
@@ -166,14 +162,15 @@ export function summarizeComponentsStatus(rawStatus: unknown): DrmStatus['widevi
 }
 
 function applyUserAgent(userAgent: string, log: (message: string) => void): void {
+  const profile = buildBrowserIdentityProfile();
   try {
-    app.userAgentFallback = userAgent;
+    app.userAgentFallback = userAgent || profile.userAgent;
   } catch (error) {
     log(`could not set app.userAgentFallback: ${String(error)}`);
   }
   try {
     if (session.defaultSession) {
-      session.defaultSession.setUserAgent(userAgent);
+      configureBrowserIdentitySession(session.defaultSession, { profile, log });
     }
   } catch (error) {
     log(`could not set defaultSession user agent: ${String(error)}`);
@@ -185,10 +182,10 @@ function applyUserAgent(userAgent: string, log: (message: string) => void): void
  * persistent pane partition used by WebContentsView panes).
  */
 export function configureDrmSession(options: DrmSessionOptions = {}): void {
-  const ua = currentStatus.userAgent || buildStandardChromeUserAgent();
+  const profile = buildBrowserIdentityProfile();
   const target = options.targetSession ?? session.fromPartition('persist:tilde');
   try {
-    target.setUserAgent(ua);
+    configureBrowserIdentitySession(target, { profile, log: defaultLog });
   } catch (error) {
     defaultLog(`could not set session user agent: ${String(error)}`);
   }

@@ -735,6 +735,7 @@ export class PaneViewManager {
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
+        ...(!isDevToolsHost ? { nodeIntegrationInSubFrames: true } : {}),
         // castLabs ECS: keep the legacy plugin/CDM path enabled for Widevine.
         ...(!isDevToolsHost ? { plugins: true } : {}),
         spellcheck: true,
@@ -770,13 +771,6 @@ export class PaneViewManager {
     this.borderRadiusChecked = true;
 
     const wc = view.webContents;
-    if (!isDevToolsHost) {
-      try {
-        wc.setUserAgent(this.userAgent);
-      } catch (error) {
-        this.log(`could not set pane user agent: ${String(error)}`);
-      }
-    }
     if (!isDevToolsHost && initialMuted) {
       try {
         wc.setAudioMuted(true);
@@ -857,6 +851,7 @@ export class PaneViewManager {
               contextIsolation: true,
               sandbox: true,
               nodeIntegration: false,
+              nodeIntegrationInSubFrames: true,
             },
           },
         };
