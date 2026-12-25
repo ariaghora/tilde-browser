@@ -20,21 +20,305 @@
  * those corners read as square.
  */
 
-import { WebContentsView } from 'electron';
-import type { BaseWindow, WebContents } from 'electron';
-import type { Rect, WorkspaceSnapshot } from '../shared/contract';
+import { clipboard, Menu, WebContentsView } from 'electron';
+import type {
+  BaseWindow,
+  ContextMenuParams,
+  MenuItemConstructorOptions,
+  WebContents,
+} from 'electron';
+import type { DockDirection, Rect, WorkspaceSnapshot } from '../shared/contract';
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
 import { hostnameOf, isWebUrl } from './url';
 
 type ContentView = BaseWindow['contentView'];
 
+/** Standard browser zoom factors (1.0 = 100%). */
+export const ZOOM_FACTORS: readonly number[] = [
+  0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
+
+export const MIN_ZOOM_FACTOR = ZOOM_FACTORS[0]!;
+export const MAX_ZOOM_FACTOR = ZOOM_FACTORS[ZOOM_FACTORS.length - 1]!;
+
+export function clampZoomFactor(factor: number): number {
+  if (!Number.isFinite(factor) || factor <= 0) return 1.0;
+  const clamped = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, factor));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function stepZoomFactor(current: number, direction: 'in' | 'out'): number {
+  const normalized = clampZoomFactor(current);
+  if (direction === 'in') {
+    for (const step of ZOOM_FACTORS) {
+      if (step > normalized + 0.005) return step;
+    }
+    return MAX_ZOOM_FACTOR;
+  }
+  for (let i = ZOOM_FACTORS.length - 1; i >= 0; i -= 1) {
+    const step = ZOOM_FACTORS[i]!;
+    if (step < normalized - 0.005) return step;
+  }
+  return MIN_ZOOM_FACTOR;
+}
+
+/** Converts a linear zoom factor (1.0 = 100%) to Chromium's logarithmic zoom level (`1.2 ^ level = factor`). */
+export function zoomFactorToLevel(factor: number): number {
+  const clamped = clampZoomFactor(factor);
+  if (Math.abs(clamped - 1.0) < 0.001) return 0;
+  return Math.log(clamped) / Math.log(1.2);
+}
+
+export type LinkOpenDefaultMode = 'split' | 'tab';
+
+export type WindowOpenDecision =
+  | { kind: 'block' }
+  | { kind: 'allow-popup'; width: number; height: number }
+  | { kind: 'route'; target: 'split' | 'tab'; url: string };
+
+const OAUTH_HOST_PATTERNS = [
+  /^accounts\.google\.com$/i,
+  /^appleid\.apple\.com$/i,
+  /^login\.microsoftonline\.com$/i,
+  /^login\.live\.com$/i,
+  /(?:^|\.)auth0\.com$/i,
+  /(?:^|\.)okta\.com$/i,
+  /^id\.atlassian\.com$/i,
+];
+
+const OAUTH_PATH_PATTERN = /\/(?:oauth2?|authorize|auth\/|login\/oauth|openid|sso|saml|signin)/i;
+
+function parsePopupFeatures(features: string | undefined): {
+  width?: number;
+  height?: number;
+  isPopupFlag: boolean;
+} {
+  if (!features) return { isPopupFlag: false };
+  let width: number | undefined;
+  let height: number | undefined;
+  let isPopupFlag = false;
+  for (const part of features.split(',')) {
+    const [rawKey, rawVal] = part.split('=').map((s) => s.trim().toLowerCase());
+    if (!rawKey) continue;
+    if (rawKey === 'width' || rawKey === 'innerwidth') {
+      const parsed = Number(rawVal);
+      if (Number.isFinite(parsed) && parsed > 0) width = parsed;
+    } else if (rawKey === 'height' || rawKey === 'innerheight') {
+      const parsed = Number(rawVal);
+      if (Number.isFinite(parsed) && parsed > 0) height = parsed;
+    } else if (
+      (rawKey === 'popup' || rawKey === 'dialog' || rawKey === 'menubar' || rawKey === 'toolbar') &&
+      (rawVal === undefined || rawVal === 'yes' || rawVal === '1' || rawVal === 'true' || rawVal === 'no' || rawVal === '0')
+    ) {
+      if (rawKey === 'popup' || rawKey === 'dialog') {
+        if (rawVal !== 'no' && rawVal !== '0') isPopupFlag = true;
+      } else if (rawVal === 'no' || rawVal === '0') {
+        isPopupFlag = true;
+      }
+    }
+  }
+  return { width, height, isPopupFlag };
+}
+
+function isLikelyAuthPopupUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (OAUTH_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname))) return true;
+    return OAUTH_PATH_PATTERN.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Classifies an Electron `setWindowOpenHandler` request:
+ * - Non-web / unsafe URLs are blocked.
+ * - True OAuth / small modal auth popups (`width`/`height` <= 900 or popup features) are allowed
+ *   so `window.opener` auth flows work natively.
+ * - `background-tab` (`⌘`-click) opens in a new tab.
+ * - Regular `target="_blank"` links route into an adjacent split pane (or new tab if user default is `'tab'`).
+ */
+export function classifyWindowOpenAction(
+  details: { url?: string; disposition?: string; features?: string },
+  options: { defaultMode?: LinkOpenDefaultMode } = {},
+): WindowOpenDecision {
+  const targetUrl = typeof details.url === 'string' ? details.url.trim() : '';
+  if (!targetUrl || (!isWebUrl(targetUrl) && !targetUrl.startsWith('about:'))) {
+    return { kind: 'block' };
+  }
+
+  const parsedFeatures = parsePopupFeatures(details.features);
+  const hasSmallModalBounds =
+    parsedFeatures.width !== undefined &&
+    parsedFeatures.height !== undefined &&
+    parsedFeatures.width <= 900 &&
+    parsedFeatures.height <= 900;
+  const looksLikeModalPopup =
+    hasSmallModalBounds ||
+    (parsedFeatures.isPopupFlag && (details.disposition === 'new-window' || isLikelyAuthPopupUrl(targetUrl))) ||
+    (details.disposition === 'new-window' && isLikelyAuthPopupUrl(targetUrl));
+
+  if (looksLikeModalPopup && !targetUrl.startsWith('about:')) {
+    return {
+      kind: 'allow-popup',
+      width: Math.max(360, Math.min(900, Math.round(parsedFeatures.width ?? 520))),
+      height: Math.max(420, Math.min(900, Math.round(parsedFeatures.height ?? 680))),
+    };
+  }
+
+  // `⌘`-click in Chromium/Electron emits `background-tab`.
+  if (details.disposition === 'background-tab') {
+    return { kind: 'route', target: 'tab', url: targetUrl };
+  }
+
+  const defaultMode: LinkOpenDefaultMode =
+    options.defaultMode ??
+    (process.env.TILDE_LINK_OPEN_MODE === 'tab' ? 'tab' : 'split');
+
+  return { kind: 'route', target: defaultMode, url: targetUrl };
+}
+
+export interface PaneContextMenuActions {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  openLinkInSplitRight(url: string): void;
+  openLinkInSplitBelow(url: string): void;
+  openLinkInNewTab(url: string): void;
+  copyText(text: string): void;
+  saveImage(srcUrl: string): void;
+  copyImageAt(x: number, y: number): void;
+  goBack(): void;
+  goForward(): void;
+  reload(): void;
+  inspectElement(x: number, y: number): void;
+}
+
+export function buildPaneContextMenuTemplate(
+  params: Pick<
+    ContextMenuParams,
+    'linkURL' | 'mediaType' | 'srcURL' | 'isEditable' | 'selectionText' | 'x' | 'y'
+  >,
+  actions: PaneContextMenuActions,
+): MenuItemConstructorOptions[] {
+  const items: MenuItemConstructorOptions[] = [];
+
+  if (params.linkURL && (isWebUrl(params.linkURL) || params.linkURL.startsWith('mailto:'))) {
+    const linkUrl = params.linkURL;
+    if (isWebUrl(linkUrl)) {
+      items.push(
+        {
+          label: 'Open Link in Split Right',
+          click: () => actions.openLinkInSplitRight(linkUrl),
+        },
+        {
+          label: 'Open Link in Split Below',
+          click: () => actions.openLinkInSplitBelow(linkUrl),
+        },
+        {
+          label: 'Open Link in New Tab',
+          click: () => actions.openLinkInNewTab(linkUrl),
+        },
+      );
+    }
+    items.push(
+      {
+        label: 'Copy Link',
+        click: () => actions.copyText(linkUrl),
+      },
+      { type: 'separator' },
+    );
+  }
+
+  if (params.mediaType === 'image' && params.srcURL) {
+    const srcUrl = params.srcURL;
+    items.push(
+      {
+        label: 'Save Image',
+        click: () => actions.saveImage(srcUrl),
+      },
+      {
+        label: 'Copy Image',
+        click: () => actions.copyImageAt(params.x, params.y),
+      },
+      {
+        label: 'Copy Image Address',
+        click: () => actions.copyText(srcUrl),
+      },
+      { type: 'separator' },
+    );
+  }
+
+  if (params.isEditable) {
+    items.push(
+      { role: 'cut' },
+      { role: 'copy' },
+      { role: 'paste' },
+      { role: 'selectAll' },
+      { type: 'separator' },
+    );
+  } else if (params.selectionText && params.selectionText.trim().length > 0) {
+    items.push({ role: 'copy' }, { type: 'separator' });
+  }
+
+  items.push(
+    { label: 'Back', enabled: actions.canGoBack, click: () => actions.goBack() },
+    { label: 'Forward', enabled: actions.canGoForward, click: () => actions.goForward() },
+    { label: 'Reload', click: () => actions.reload() },
+    { type: 'separator' },
+    {
+      label: 'Inspect Element',
+      click: () => actions.inspectElement(params.x, params.y),
+    },
+  );
+
+  return items;
+}
+
+function safeWebContentsUrl(wc: WebContents): string {
+  try {
+    return wc.getURL() || '';
+  } catch {
+    return '';
+  }
+}
+
+function safeWebContentsTitle(wc: WebContents): string {
+  try {
+    return wc.getTitle() || '';
+  } catch {
+    return '';
+  }
+}
+
+export interface PaneNavigationEvent {
+  paneId: string;
+  type: 'navigate' | 'title' | 'favicon';
+  url: string;
+  title?: string;
+  faviconUrl?: string;
+}
+
+export interface PaneFoundInPageResult {
+  requestId: number;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+}
+
 export interface PaneViewCallbacks {
   onMetadata(paneId: string, patch: PaneMetadataPatch): void;
   onRequestNewTab(url: string): void;
+  onRequestSplit?(paneId: string, direction: DockDirection, url: string): void;
   onFocus(paneId: string): void;
   onWebContentsCreated?(paneId: string, webContents: WebContents): void;
   /** The sampled background colour of a pane's page changed. */
   onPageBackground?(paneId: string): void;
+  /** Navigation, title, or favicon event for persistent browsing history. */
+  onNavigationEvent?(event: PaneNavigationEvent): void;
+  /** Chromium `found-in-page` result update for active Find in Page sessions. */
+  onFoundInPage?(paneId: string, result: PaneFoundInPageResult): void;
+  /** Per-pane zoom factor changed (1.0 = 100%). */
+  onZoomChange?(paneId: string, zoomFactor: number): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -65,6 +349,7 @@ interface PaneViewRecord {
   appliedBounds: Rect | null;
   mounted: boolean;
   pageBackground: string | null;
+  zoomFactor: number;
 }
 
 /** Reads the colour a page paints behind its content. Runs in the page. */
@@ -124,6 +409,7 @@ export class PaneViewManager {
   private readonly callbacks: PaneViewCallbacks;
   private readonly log: (message: string) => void;
   private readonly records = new Map<string, PaneViewRecord>();
+  private readonly hostWindow?: BaseWindow;
 
   private borderRadiusSupported = false;
   private borderRadiusApplied = false;
@@ -131,11 +417,12 @@ export class PaneViewManager {
   private borderRadiusChecked = false;
   private setVisibleSupported = false;
 
-  constructor(options: PaneViewManagerOptions) {
+  constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
     this.userAgent = options.userAgent;
     this.panePreloadPath = options.panePreloadPath;
     this.callbacks = options.callbacks;
+    this.hostWindow = options.window;
     this.log = options.log ?? ((message) => console.log(`[tilde:panes] ${message}`));
   }
 
@@ -236,6 +523,101 @@ export class PaneViewManager {
     }
   }
 
+  // --------------------------------------------------- find, zoom, audio mute
+
+  findInPage(
+    paneId: string,
+    query: string,
+    options: { forward?: boolean; findNext?: boolean; matchCase?: boolean } = {},
+  ): number | null {
+    const wc = this.getWebContents(paneId);
+    if (!wc) return null;
+    const trimmed = query;
+    if (!trimmed) {
+      this.stopFindInPage(paneId, true);
+      return null;
+    }
+    try {
+      return wc.findInPage(trimmed, {
+        forward: options.forward !== false,
+        findNext: options.findNext === true,
+        matchCase: options.matchCase === true,
+      });
+    } catch (error) {
+      this.log(`findInPage failed for pane ${paneId}: ${String(error)}`);
+      return null;
+    }
+  }
+
+  stopFindInPage(paneId: string, clearSelection = true): void {
+    const wc = this.getWebContents(paneId);
+    if (!wc) return;
+    try {
+      wc.stopFindInPage(clearSelection ? 'clearSelection' : 'keepSelection');
+    } catch (error) {
+      this.log(`stopFindInPage failed for pane ${paneId}: ${String(error)}`);
+    }
+  }
+
+  getZoomFactor(paneId: string): number {
+    return this.records.get(paneId)?.zoomFactor ?? 1.0;
+  }
+
+  setZoomFactor(paneId: string, factor: number): number {
+    const clamped = clampZoomFactor(factor);
+    const record = this.records.get(paneId);
+    if (record) {
+      record.zoomFactor = clamped;
+      const wc = record.view.webContents;
+      if (!wc.isDestroyed()) {
+        try {
+          wc.setZoomLevel(zoomFactorToLevel(clamped));
+        } catch (error) {
+          this.log(`setZoomLevel failed for pane ${paneId}: ${String(error)}`);
+        }
+      }
+    }
+    this.callbacks.onZoomChange?.(paneId, clamped);
+    return clamped;
+  }
+
+  zoomIn(paneId: string): number {
+    return this.setZoomFactor(paneId, stepZoomFactor(this.getZoomFactor(paneId), 'in'));
+  }
+
+  zoomOut(paneId: string): number {
+    return this.setZoomFactor(paneId, stepZoomFactor(this.getZoomFactor(paneId), 'out'));
+  }
+
+  resetZoom(paneId: string): number {
+    return this.setZoomFactor(paneId, 1.0);
+  }
+
+  setAudioMuted(paneId: string, muted: boolean): boolean {
+    const wc = this.getWebContents(paneId);
+    if (!wc) {
+      this.callbacks.onMetadata(paneId, { isMuted: muted });
+      return muted;
+    }
+    try {
+      wc.setAudioMuted(muted);
+    } catch (error) {
+      this.log(`setAudioMuted failed for pane ${paneId}: ${String(error)}`);
+    }
+    const actualMuted = this.isMuted(wc);
+    this.callbacks.onMetadata(paneId, {
+      isMuted: actualMuted,
+      isAudible: this.isAudible(wc),
+    });
+    return actualMuted;
+  }
+
+  toggleAudioMuted(paneId: string): boolean {
+    const wc = this.getWebContents(paneId);
+    const currentlyMuted = wc ? this.isMuted(wc) : false;
+    return this.setAudioMuted(paneId, !currentlyMuted);
+  }
+
   /**
    * Reconcile mounted WebContentsViews with both tiled and floating panes of
    * the active workspace snapshot. Returns true when any view was newly
@@ -260,7 +642,7 @@ export class PaneViewManager {
 
     for (const pane of orderedPanes) {
       activeIds.add(pane.id);
-      const record = this.ensureRecord(pane.id, pane.url);
+      const record = this.ensureRecord(pane.id, pane.url, pane.isMuted);
       if (pane.url && pane.url !== record.requestedUrl) {
         this.loadUrl(record, pane.url);
       }
@@ -290,7 +672,7 @@ export class PaneViewManager {
 
   // ---------------------------------------------------------------- internals
 
-  private ensureRecord(paneId: string, initialUrl: string): PaneViewRecord {
+  private ensureRecord(paneId: string, initialUrl: string, initialMuted = false): PaneViewRecord {
     const existing = this.records.get(paneId);
     if (existing) return existing;
 
@@ -340,6 +722,13 @@ export class PaneViewManager {
     } catch (error) {
       this.log(`could not set pane user agent: ${String(error)}`);
     }
+    if (initialMuted) {
+      try {
+        wc.setAudioMuted(true);
+      } catch {
+        // ignore
+      }
+    }
 
     const record: PaneViewRecord = {
       paneId,
@@ -348,6 +737,7 @@ export class PaneViewManager {
       appliedBounds: null,
       mounted: false,
       pageBackground: null,
+      zoomFactor: 1.0,
     };
     this.records.set(paneId, record);
     this.attachWebContentsEvents(record);
@@ -386,37 +776,112 @@ export class PaneViewManager {
     const paneId = record.paneId;
 
     wc.setWindowOpenHandler((details) => {
-      const targetUrl = details.url;
-      if (targetUrl && (isWebUrl(targetUrl) || targetUrl.startsWith('about:'))) {
-        this.callbacks.onRequestNewTab(targetUrl);
-      } else if (targetUrl) {
-        this.log(`blocked popup for non-web URL: ${targetUrl}`);
+      const decision = classifyWindowOpenAction({
+        url: details.url,
+        disposition: details.disposition,
+        features: details.features,
+      });
+      if (decision.kind === 'allow-popup') {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: decision.width,
+            height: decision.height,
+            autoHideMenuBar: true,
+            webPreferences: {
+              contextIsolation: true,
+              sandbox: true,
+              nodeIntegration: false,
+            },
+          },
+        };
       }
-      // Never create uncontrolled Electron windows; new-tab links become panes/tabs.
+      if (decision.kind === 'route') {
+        if (decision.target === 'split' && this.callbacks.onRequestSplit) {
+          this.callbacks.onRequestSplit(paneId, 'right', decision.url);
+        } else {
+          this.callbacks.onRequestNewTab(decision.url);
+        }
+      } else if (details.url) {
+        this.log(`blocked popup for non-web URL: ${details.url}`);
+      }
       return { action: 'deny' };
+    });
+
+    wc.on('context-menu', (_event, params) => {
+      this.showContextMenu(record, params);
     });
 
     wc.on('did-navigate', (_event, url) => {
       record.requestedUrl = url;
       this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
+      const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      this.callbacks.onNavigationEvent?.({
+        paneId,
+        type: 'navigate',
+        url,
+        title: currentTitle,
+      });
+      if (Math.abs(record.zoomFactor - 1.0) > 0.005) {
+        try {
+          wc.setZoomLevel(zoomFactorToLevel(record.zoomFactor));
+        } catch {
+          // ignore
+        }
+      }
     });
 
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (!isMainFrame) return;
       record.requestedUrl = url;
       this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
+      const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      this.callbacks.onNavigationEvent?.({
+        paneId,
+        type: 'navigate',
+        url,
+        title: currentTitle,
+      });
     });
 
     wc.on('page-title-updated', (_event, title) => {
-      const fallback = hostnameOf(wc.getURL()) || 'New Tab';
-      this.callbacks.onMetadata(paneId, { title: title.trim() ? title : fallback });
+      const currentUrl = safeWebContentsUrl(wc);
+      const fallback = hostnameOf(currentUrl) || 'New Tab';
+      const cleanTitle = title.trim() ? title : fallback;
+      this.callbacks.onMetadata(paneId, { title: cleanTitle });
+      if (currentUrl) {
+        this.callbacks.onNavigationEvent?.({
+          paneId,
+          type: 'title',
+          url: currentUrl,
+          title: cleanTitle,
+        });
+      }
     });
 
     wc.on('page-favicon-updated', (_event, favicons) => {
       const faviconUrl = favicons.find((icon) => typeof icon === 'string' && icon.length > 0);
       if (faviconUrl) {
         this.callbacks.onMetadata(paneId, { faviconUrl });
+        const currentUrl = safeWebContentsUrl(wc);
+        if (currentUrl) {
+          this.callbacks.onNavigationEvent?.({
+            paneId,
+            type: 'favicon',
+            url: currentUrl,
+            faviconUrl,
+          });
+        }
       }
+    });
+
+    wc.on('found-in-page', (_event, result) => {
+      this.callbacks.onFoundInPage?.(paneId, {
+        requestId: result.requestId,
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+        finalUpdate: result.finalUpdate,
+      });
     });
 
     wc.on('did-start-loading', () => {
@@ -434,12 +899,28 @@ export class PaneViewManager {
     });
 
     wc.on('media-started-playing', () => {
-      this.callbacks.onMetadata(paneId, { isAudible: this.isAudible(wc) });
+      this.callbacks.onMetadata(paneId, {
+        isAudible: this.isAudible(wc),
+        isMuted: this.isMuted(wc),
+      });
     });
 
     wc.on('media-paused', () => {
-      this.callbacks.onMetadata(paneId, { isAudible: this.isAudible(wc) });
+      this.callbacks.onMetadata(paneId, {
+        isAudible: this.isAudible(wc),
+        isMuted: this.isMuted(wc),
+      });
     });
+
+    (wc as unknown as { on(event: string, listener: () => void): void }).on(
+      'audio-state-changed',
+      () => {
+        this.callbacks.onMetadata(paneId, {
+          isAudible: this.isAudible(wc),
+          isMuted: this.isMuted(wc),
+        });
+      },
+    );
 
     wc.on('focus', () => {
       this.callbacks.onFocus(paneId);
@@ -448,6 +929,72 @@ export class PaneViewManager {
     wc.on('render-process-gone', (_event, details) => {
       this.log(`pane ${paneId} renderer gone: ${details.reason} (exitCode ${details.exitCode})`);
     });
+  }
+
+  private showContextMenu(record: PaneViewRecord, params: ContextMenuParams): void {
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return;
+    const paneId = record.paneId;
+    const nav = this.navigationPatch(record);
+    const template = buildPaneContextMenuTemplate(params, {
+      canGoBack: Boolean(nav.canGoBack),
+      canGoForward: Boolean(nav.canGoForward),
+      openLinkInSplitRight: (url) => {
+        if (this.callbacks.onRequestSplit) {
+          this.callbacks.onRequestSplit(paneId, 'right', url);
+        } else {
+          this.callbacks.onRequestNewTab(url);
+        }
+      },
+      openLinkInSplitBelow: (url) => {
+        if (this.callbacks.onRequestSplit) {
+          this.callbacks.onRequestSplit(paneId, 'bottom', url);
+        } else {
+          this.callbacks.onRequestNewTab(url);
+        }
+      },
+      openLinkInNewTab: (url) => this.callbacks.onRequestNewTab(url),
+      copyText: (text) => clipboard.writeText(text),
+      saveImage: (srcUrl) => {
+        try {
+          wc.downloadURL(srcUrl);
+        } catch (error) {
+          this.log(`save image failed for ${srcUrl}: ${String(error)}`);
+        }
+      },
+      copyImageAt: (x, y) => {
+        try {
+          wc.copyImageAt(x, y);
+        } catch {
+          // ignore
+        }
+      },
+      goBack: () => this.goBack(paneId),
+      goForward: () => this.goForward(paneId),
+      reload: () => this.reload(paneId),
+      inspectElement: (x, y) => {
+        try {
+          wc.inspectElement(x, y);
+        } catch (error) {
+          this.log(`inspectElement failed for pane ${paneId}: ${String(error)}`);
+        }
+      },
+    });
+
+    try {
+      const menu = Menu.buildFromTemplate(template);
+      if (this.hostWindow && !this.hostWindow.isDestroyed()) {
+        try {
+          menu.popup({ window: this.hostWindow });
+          return;
+        } catch {
+          // Fall through to default popup target.
+        }
+      }
+      menu.popup();
+    } catch (error) {
+      this.log(`context menu popup failed: ${String(error)}`);
+    }
   }
 
   private navigationPatch(record: PaneViewRecord): PaneMetadataPatch {
