@@ -12,8 +12,9 @@ import type * as WorkspaceStoreModule from '../src/main/storage/workspace-store'
 const require = createRequire(import.meta.url);
 const atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
 const workspaceMod = require('../dist/main/storage/workspace-store.js') as typeof WorkspaceStoreModule;
+const storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
 
-const { resolveDataDir, writeJsonAtomicSync, TILDE_DATA_DIR_ENV } = atomicFs;
+const { resolveDataDir, writeFileAtomicSync, writeJsonAtomicSync, TILDE_DATA_DIR_ENV } = atomicFs;
 const {
   WorkspaceStore,
   WORKSPACE_FILE_NAME,
@@ -356,6 +357,35 @@ test('WorkspaceStore falls back to null and quarantines corrupt or structurally 
     assert.equal(deserializeWorkspacePayload(colliding), null);
 
     store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeFileAtomicSync cleans up sibling temp file when rename fails and barrel re-exports APIs', () => {
+  const dir = makeTempDir();
+  try {
+    // Target path is an existing directory -> fs.renameSync throws EISDIR/EPERM.
+    const blockerDir = path.join(dir, 'occupied');
+    fs.mkdirSync(blockerDir);
+
+    assert.throws(() => writeFileAtomicSync(blockerDir, '{"ok":true}'));
+
+    // No stray .tmp files left behind after failed atomic write.
+    const leftover = fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'));
+    assert.deepEqual(leftover, []);
+
+    // Storage barrel exposes all primary constructors and helpers.
+    for (const key of [
+      'WorkspaceStore',
+      'createWorkspaceStore',
+      'BrowsingStore',
+      'createBrowsingStore',
+      'resolveDataDir',
+      'writeJsonAtomicSync',
+    ]) {
+      assert.equal(typeof storageBarrel[key], 'function', `expected barrel export: ${key}`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

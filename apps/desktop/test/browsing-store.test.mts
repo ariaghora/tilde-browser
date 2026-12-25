@@ -155,6 +155,15 @@ test('BrowsingStore tracks history, enforces cap, debounces writes, and flushes 
     const afterDelete = new BrowsingStore({ dataDir: dir, autoBindBeforeQuit: false });
     assert.equal(afterDelete.getHistoryCount(), 2);
 
+    // clearHistory({ since }) removes only entries visited at or after `since`.
+    const newestTs = afterDelete.getHistory()[0]!.lastVisitedAt;
+    const clearedCount = afterDelete.clearHistory({ since: newestTs });
+    assert.equal(clearedCount, 1);
+    assert.equal(afterDelete.getHistoryCount(), 1);
+
+    const afterPartialClear = new BrowsingStore({ dataDir: dir, autoBindBeforeQuit: false });
+    assert.equal(afterPartialClear.getHistoryCount(), 1);
+
     // Verify debounce timer auto-writes too.
     now += 1000;
     store.recordVisit({ url: 'https://site-5.example', title: 'Site 5' });
@@ -164,6 +173,7 @@ test('BrowsingStore tracks history, enforces cap, debounces writes, and flushes 
     store.dispose();
     reloaded.dispose();
     afterDelete.dispose();
+    afterPartialClear.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -412,6 +422,38 @@ test('frecency scoring and querySuggestions rank open targets, bookmarks, and hi
     const emptyResults = store.querySuggestions('', openTargets, 3, { now });
     assert.equal(emptyResults.length, 3);
     assert.equal(emptyResults[0]!.kind, 'open-pane');
+
+    // limit=0 returns empty array; fuzzy subsequence matches and returns sorted highlight indices.
+    assert.deepEqual(store.querySuggestions('git', openTargets, 0, { now }), []);
+    const fuzzyHits = store.querySuggestions('elrep', openTargets, 5, { now });
+    assert.ok(fuzzyHits.some((item) => item.url === 'https://github.com/electron/electron'));
+    const fuzzyGh = fuzzyHits.find((item) => item.url === 'https://github.com/electron/electron')!;
+    assert.ok(fuzzyGh.titleMatchIndices.length === 5);
+    for (let i = 1; i < fuzzyGh.titleMatchIndices.length; i += 1) {
+      assert.ok(fuzzyGh.titleMatchIndices[i]! > fuzzyGh.titleMatchIndices[i - 1]!);
+    }
+
+    // Open-tab targets rank inactive switch targets above currently active target at equal match.
+    const tabTargets = [
+      {
+        kind: 'open-tab' as const,
+        tabId: 'tab-active',
+        url: 'https://alpha.example.org/workspace',
+        title: 'Alpha Workspace',
+        isActive: true,
+      },
+      {
+        kind: 'open-tab' as const,
+        tabId: 'tab-other',
+        url: 'https://alpha-docs.example.org/workspace',
+        title: 'Alpha Workspace',
+        isActive: false,
+      },
+    ];
+    const tabSwitchHits = store.querySuggestions('alpha workspace', tabTargets, 5, { now });
+    assert.equal(tabSwitchHits.length, 2);
+    assert.equal(tabSwitchHits[0]!.tabId, 'tab-other');
+    assert.equal(tabSwitchHits[1]!.tabId, 'tab-active');
 
     // Performance check on 5,000 history entries.
     for (let i = 0; i < 4_995; i += 1) {
