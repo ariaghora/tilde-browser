@@ -7,11 +7,12 @@
  */
 
 import { app, nativeImage } from 'electron';
-import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { getDrmStatus, initDrm } from './drm';
-import { createFallbackWorkspaceController, type WorkspaceController } from './engine-adapter';
+import type { WorkspaceController } from './engine-adapter';
+import { resolveDockIconPath } from './paths';
 import { runSmokeCheck } from './smoke-check';
+import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import {
   buildApplicationMenu,
   MainWindow,
@@ -37,8 +38,8 @@ function overlayPreloadPath(): string {
 function applyDockIcon(): void {
   if (process.platform !== 'darwin') return;
   try {
-    const iconPath = path.resolve(app.getAppPath(), 'assets/icons/icon-512.png');
-    if (!existsSync(iconPath)) return;
+    const iconPath = resolveDockIconPath();
+    if (!iconPath) return;
     const image = nativeImage.createFromPath(iconPath);
     if (image.isEmpty()) return;
     const dock = (app as unknown as { dock?: { setIcon?: (icon: unknown) => void } }).dock;
@@ -50,8 +51,7 @@ function applyDockIcon(): void {
 
 function ensureController(): WorkspaceController {
   if (!controller) {
-    // Integration pass: replace this factory with the @tilde/tiling-core adapter.
-    controller = createFallbackWorkspaceController({
+    controller = createTilingCoreWorkspaceController({
       initialUrl: process.env.TILDE_HOME_URL || undefined,
     });
   }
