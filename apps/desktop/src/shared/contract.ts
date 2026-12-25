@@ -167,6 +167,53 @@ export interface DownloadItemSnapshot {
   canResume?: boolean;
 }
 
+export type ExtensionSource = 'unpacked' | 'crx';
+
+export interface ExtensionSnapshot {
+  /** Chromium extension ID (runtime ID when loaded, or derived/persisted ID when disabled). */
+  id: string;
+  /** Extension display name from manifest.json (with _locales __MSG_*__ resolution). */
+  name: string;
+  /** Extension version string from manifest.json. */
+  version: string;
+  /** Short extension description from manifest.json. */
+  description: string;
+  /** Manifest format version (2 or 3). */
+  manifestVersion?: number;
+  /** Resolved `data:image/...;base64,...` icon URL from manifest icons, if present. */
+  iconDataUrl?: string;
+  /** Relative popup page path declared in MV3 `action.default_popup` or MV2 `browser_action.default_popup`. */
+  defaultPopup?: string;
+  /** Full `chrome-extension://<id>/<defaultPopup>` URL when `defaultPopup` is declared. */
+  popupUrl?: string;
+  /** Action tooltip title (`action.default_title` / `browser_action.default_title`). */
+  actionTitle?: string;
+  /** Relative options page path declared in `options_ui.page` or `options_page`. */
+  optionsPage?: string;
+  /** Full `chrome-extension://<id>/<optionsPage>` URL when `optionsPage` is declared. */
+  optionsUrl?: string;
+  /** True when enabled in Tilde's extension registry. */
+  enabled: boolean;
+  /** True when pinned to the browser chrome toolbar. */
+  pinned: boolean;
+  /** True when currently loaded in the active Chromium browsing session. */
+  loaded?: boolean;
+  /** Resolved directory path of the unpacked (or extracted `.crx`) extension. */
+  path: string;
+  /** How this extension was registered (`unpacked` folder or extracted `crx` package). */
+  source?: ExtensionSource;
+  /** Base `chrome-extension://<id>/` URL when loaded. */
+  url?: string;
+  /** Last load or validation error message if loading failed. */
+  error?: string;
+}
+
+export interface ExtensionLoadResult {
+  canceled?: boolean;
+  extension?: ExtensionSnapshot;
+  error?: string;
+}
+
 export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
@@ -208,6 +255,8 @@ export interface WorkspaceSnapshot {
   tabGroups?: TabGroupSummary[];
   /** True when at least one closed tab or pane can be reopened with ⇧⌘T. */
   canReopenClosed?: boolean;
+  /** Registered Chrome extensions (enabled and disabled) in Tilde's registry. */
+  extensions?: ExtensionSnapshot[];
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -380,6 +429,14 @@ export interface TildeShellBridge {
   deleteTabGroup?(groupName: string): Promise<void>;
   moveTabToGroup?(tabId: string, groupName: string, beforeTabId?: string): Promise<void>;
   reorderTabGroups?(orderedIds: string[]): Promise<void>;
+  /** Chrome extension registry and lifecycle actions. */
+  listExtensions?(): Promise<ExtensionSnapshot[]>;
+  pickAndLoadExtension?(): Promise<ExtensionLoadResult>;
+  loadExtension?(targetPath: string): Promise<ExtensionLoadResult>;
+  toggleExtensionEnabled?(extensionId: string, enabled?: boolean): Promise<ExtensionSnapshot | null>;
+  toggleExtensionPinned?(extensionId: string, pinned?: boolean): Promise<ExtensionSnapshot | null>;
+  reloadExtension?(extensionId: string): Promise<ExtensionSnapshot | null>;
+  removeExtension?(extensionId: string): Promise<boolean>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -465,6 +522,13 @@ export const IPC_CHANNELS = {
     deleteTabGroup: 'tilde:delete-tab-group',
     moveTabToGroup: 'tilde:move-tab-to-group',
     reorderTabGroups: 'tilde:reorder-tab-groups',
+    listExtensions: 'tilde:list-extensions',
+    pickAndLoadExtension: 'tilde:pick-and-load-extension',
+    loadExtension: 'tilde:load-extension',
+    toggleExtensionEnabled: 'tilde:toggle-extension-enabled',
+    toggleExtensionPinned: 'tilde:toggle-extension-pinned',
+    reloadExtension: 'tilde:reload-extension',
+    removeExtension: 'tilde:remove-extension',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',

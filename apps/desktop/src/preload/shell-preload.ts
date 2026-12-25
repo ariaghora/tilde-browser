@@ -9,6 +9,8 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   DockDirection,
+  ExtensionLoadResult,
+  ExtensionSnapshot,
   LinkDragStartPayload,
   LinkDropPayload,
   Rect,
@@ -75,6 +77,13 @@ const CH = {
   deleteTabGroup: 'tilde:delete-tab-group',
   moveTabToGroup: 'tilde:move-tab-to-group',
   reorderTabGroups: 'tilde:reorder-tab-groups',
+  listExtensions: 'tilde:list-extensions',
+  pickAndLoadExtension: 'tilde:pick-and-load-extension',
+  loadExtension: 'tilde:load-extension',
+  toggleExtensionEnabled: 'tilde:toggle-extension-enabled',
+  toggleExtensionPinned: 'tilde:toggle-extension-pinned',
+  reloadExtension: 'tilde:reload-extension',
+  removeExtension: 'tilde:remove-extension',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -327,6 +336,37 @@ const bridge: TildeShellBridge = {
 
   reorderTabGroups(orderedIds: string[]): Promise<void> {
     return invokeVoid(CH.reorderTabGroups, orderedIds);
+  },
+
+  listExtensions(): Promise<ExtensionSnapshot[]> {
+    return ipcRenderer.invoke(CH.listExtensions) as Promise<ExtensionSnapshot[]>;
+  },
+
+  pickAndLoadExtension(): Promise<ExtensionLoadResult> {
+    return ipcRenderer.invoke(CH.pickAndLoadExtension) as Promise<ExtensionLoadResult>;
+  },
+
+  loadExtension(targetPath: string): Promise<ExtensionLoadResult> {
+    return ipcRenderer.invoke(CH.loadExtension, targetPath) as Promise<ExtensionLoadResult>;
+  },
+
+  toggleExtensionEnabled(
+    extensionId: string,
+    enabled?: boolean,
+  ): Promise<ExtensionSnapshot | null> {
+    return ipcRenderer.invoke(CH.toggleExtensionEnabled, extensionId, enabled) as Promise<ExtensionSnapshot | null>;
+  },
+
+  toggleExtensionPinned(extensionId: string, pinned?: boolean): Promise<ExtensionSnapshot | null> {
+    return ipcRenderer.invoke(CH.toggleExtensionPinned, extensionId, pinned) as Promise<ExtensionSnapshot | null>;
+  },
+
+  reloadExtension(extensionId: string): Promise<ExtensionSnapshot | null> {
+    return ipcRenderer.invoke(CH.reloadExtension, extensionId) as Promise<ExtensionSnapshot | null>;
+  },
+
+  removeExtension(extensionId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.removeExtension, extensionId) as Promise<boolean>;
   },
 };
 
