@@ -24,6 +24,7 @@ import {
   type Rect,
   type WorkspaceSnapshot,
 } from '../shared/contract';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import { resolveUiEntryPath } from './paths';
 import {
   attachRendererDiagnostics,
@@ -135,6 +136,7 @@ export class CommandBarController {
 
     this.view = new WebContentsView({
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: options.preloadPath,
         contextIsolation: true,
         sandbox: true,

@@ -39,6 +39,8 @@ import {
   type DockTargetOption,
   type DownloadItemSnapshot,
   type DragOverlaySnapshot,
+  type ExtensionLoadResult,
+  type ExtensionSnapshot,
   type FindInPageSnapshot,
   type FloatingPaneSnapshot,
   type LinkDragStartPayload,
@@ -58,6 +60,7 @@ import { FloatingPaneChromeManager } from './floating-pane-chrome';
 import { CommandBarController } from './command-bar-window';
 import { FindBarController } from './find-bar-window';
 import { DownloadManager } from './download-manager';
+import { SHELL_SESSION_PARTITION, type ExtensionManager } from './extensions';
 import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl } from './url';
 import { PaneViewManager } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
@@ -82,6 +85,8 @@ export interface MainWindowOptions {
   animateLayout?: boolean;
   /** Optional persistent browsing store (history, bookmarks, frecency suggestions). */
   browsingStore?: BrowsingStore;
+  /** Optional Chrome extension registry & loader (shared across windows). */
+  extensionManager?: ExtensionManager;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
   /** Called whenever window bounds change (drives debounced workspace persistence). */
@@ -198,6 +203,7 @@ export class MainWindow {
   private readonly shouldShow: boolean;
   private unsubscribeState: () => void = () => undefined;
   private unsubscribeDrag: () => void = () => undefined;
+  private unsubscribeExtensions: () => void = () => undefined;
   private dragActive = false;
   private disposed = false;
   private shown = false;
@@ -205,11 +211,13 @@ export class MainWindow {
   private trafficLightWarned = false;
   private history: CommandHistoryEntry[] = [];
   private readonly browsingStore?: BrowsingStore;
+  private readonly extensionManager?: ExtensionManager;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
   private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
   private findState: FindInPageSnapshot | null = null;
   private findFocusCounter = 0;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
+  private extensionSnapshots: ExtensionSnapshot[] = [];
   private armedLinkDrag: {
     sourcePaneId: string;
     url: string;
@@ -230,6 +238,7 @@ export class MainWindow {
     this.shouldShow = options.show !== false;
     this.animateLayout = options.animateLayout !== false;
     this.browsingStore = options.browsingStore;
+    this.extensionManager = options.extensionManager;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
     this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
     this.paneHeaderAutoHide = this.controller.isPaneHeaderAutoHide();
@@ -259,6 +268,7 @@ export class MainWindow {
     // 1. Chrome UI view fills the whole window content area.
     this.chromeView = new WebContentsView({
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: options.preloadPath,
         contextIsolation: true,
         sandbox: true,
@@ -417,6 +427,14 @@ export class MainWindow {
       log: options.log,
     });
     this.downloadSnapshots = this.downloads.getSnapshots();
+
+    if (this.extensionManager) {
+      this.extensionSnapshots = this.extensionManager.listExtensions();
+      this.unsubscribeExtensions = this.extensionManager.subscribe((extensions) => {
+        this.extensionSnapshots = extensions;
+        this.refresh(false);
+      });
+    }
 
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
     this.attachGlobalKeyboardHandler(this.chromeView.webContents);
@@ -1661,6 +1679,55 @@ export class MainWindow {
     return this.floatingChrome.isFocused();
   }
 
+  listExtensions(): ExtensionSnapshot[] {
+    return this.extensionManager ? this.extensionManager.listExtensions() : [];
+  }
+
+  async pickAndLoadExtension(): Promise<ExtensionLoadResult> {
+    if (!this.extensionManager) {
+      return { canceled: false, error: 'Extension manager is not initialized' };
+    }
+    return this.extensionManager.pickAndLoadExtension(this.window);
+  }
+
+  async loadExtension(targetPath: string): Promise<ExtensionLoadResult> {
+    if (!this.extensionManager) {
+      return { canceled: false, error: 'Extension manager is not initialized' };
+    }
+    try {
+      const extension = await this.extensionManager.loadExtension(targetPath);
+      return { canceled: false, extension };
+    } catch (error) {
+      return {
+        canceled: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async toggleExtensionEnabled(
+    extensionId: string,
+    enabled?: boolean,
+  ): Promise<ExtensionSnapshot | null> {
+    if (!this.extensionManager) return null;
+    return this.extensionManager.toggleEnabled(extensionId, enabled);
+  }
+
+  toggleExtensionPinned(extensionId: string, pinned?: boolean): ExtensionSnapshot | null {
+    if (!this.extensionManager) return null;
+    return this.extensionManager.togglePinned(extensionId, pinned);
+  }
+
+  async reloadExtension(extensionId: string): Promise<ExtensionSnapshot | null> {
+    if (!this.extensionManager) return null;
+    return this.extensionManager.reloadExtension(extensionId);
+  }
+
+  removeExtension(extensionId: string): boolean {
+    if (!this.extensionManager) return false;
+    return this.extensionManager.removeExtension(extensionId);
+  }
+
   /** The snapshot the renderers and the native views currently show. */
   getPresentedSnapshot(): WorkspaceSnapshot {
     if (!this.presented) this.refresh(false);
@@ -1900,6 +1967,7 @@ export class MainWindow {
       downloads: this.downloadSnapshots,
       bookmarks: this.getBookmarks(),
       history: this.getRecentHistory(),
+      extensions: this.extensionSnapshots,
     };
 
     this.floatingChrome.sync(floatingPanes);
@@ -2259,6 +2327,11 @@ export class MainWindow {
     }
     try {
       this.unsubscribeDrag();
+    } catch {
+      // ignore
+    }
+    try {
+      this.unsubscribeExtensions();
     } catch {
       // ignore
     }
@@ -2821,6 +2894,56 @@ export function registerShellIpcHandlers(): void {
         orderedIds.filter((item): item is string => typeof item === 'string'),
       );
     }),
+  );
+
+  // Chrome extension registry & lifecycle IPC handlers.
+  ipcMain.handle(
+    S.listExtensions,
+    shellHandler((win) => win.listExtensions()),
+  );
+
+  ipcMain.handle(
+    S.pickAndLoadExtension,
+    shellHandler(async (win) => win.pickAndLoadExtension()),
+  );
+
+  ipcMain.handle(
+    S.loadExtension,
+    shellHandler(async (win, targetPath: unknown) => win.loadExtension(asString(targetPath))),
+  );
+
+  ipcMain.handle(
+    S.toggleExtensionEnabled,
+    shellHandler(async (win, extensionId: unknown, enabled?: unknown) =>
+      win.toggleExtensionEnabled(
+        asString(extensionId),
+        typeof enabled === 'boolean' ? enabled : undefined,
+      ),
+    ),
+  );
+
+  ipcMain.handle(
+    S.toggleExtensionPinned,
+    shellHandler((win, extensionId: unknown, pinned?: unknown) =>
+      win.toggleExtensionPinned(
+        asString(extensionId),
+        typeof pinned === 'boolean' ? pinned : undefined,
+      ),
+    ),
+  );
+
+  ipcMain.handle(
+    S.reloadExtension,
+    shellHandler(async (win, extensionId: unknown) =>
+      win.reloadExtension(asString(extensionId)),
+    ),
+  );
+
+  ipcMain.handle(
+    S.removeExtension,
+    shellHandler((win, extensionId: unknown) =>
+      win.removeExtension(asString(extensionId)),
+    ),
   );
 
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {

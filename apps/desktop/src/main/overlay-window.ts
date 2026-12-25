@@ -14,6 +14,7 @@
 import { BrowserWindow } from 'electron';
 import type { BaseWindow, WebContents } from 'electron';
 import { IPC_CHANNELS, type DragOverlaySnapshot } from '../shared/contract';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import { resolveUiEntryPath } from './paths';
 import {
   attachRendererDiagnostics,
@@ -376,6 +377,7 @@ export class OverlayWindowController {
       backgroundColor: '#00000000',
       roundedCorners: false,
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: this.preloadPath,
         contextIsolation: true,
         sandbox: true,

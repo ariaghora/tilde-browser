@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { getDrmStatus, initDrm } from './drm';
 import type { WorkspaceController } from './engine-adapter';
+import { createExtensionManager, type ExtensionManager } from './extensions';
 import { resolveDockIconPath } from './paths';
 import { runSmokeCheck } from './smoke-check';
 import {
@@ -37,6 +38,7 @@ let controller: WorkspaceController | null = null;
 let mainWindow: MainWindow | null = null;
 let workspaceStore: WorkspaceStore | null = null;
 let browsingStore: BrowsingStore | null = null;
+let extensionManager: ExtensionManager | null = null;
 let restoredWorkspace: RestoredWorkspaceResult | null = null;
 let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
 let quitFlushed = false;
@@ -154,6 +156,7 @@ function createMainWindow(): MainWindow {
     panePreloadPath: panePreloadPath(),
     userAgent: getDrmStatus().userAgent,
     browsingStore: browsing,
+    extensionManager: extensionManager ?? undefined,
     initialWindowBounds: latestWorkspaceExtras.windowBounds,
     onWindowBoundsChange: (bounds) => {
       latestWorkspaceExtras = { ...latestWorkspaceExtras, windowBounds: bounds };
@@ -194,6 +197,19 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
+  // Load persisted Chrome extensions into the persistent browsing session after
+  // Widevine CDM initialization so DRM and extension runtimes coexist cleanly.
+  extensionManager = createExtensionManager({
+    getParentWindow: () =>
+      mainWindow && !mainWindow.window.isDestroyed() ? mainWindow.window : null,
+    log: (message) => console.log(`[tilde:extensions] ${message}`),
+  });
+  try {
+    await extensionManager.initialize();
+  } catch (error) {
+    console.error('[tilde:extensions] failed initializing extension registry:', error);
+  }
+
   applyDockIcon();
   registerShellIpcHandlers();
   createMainWindow();
@@ -222,6 +238,7 @@ async function bootstrap(): Promise<void> {
 
   app.on('will-quit', () => {
     flushPersistenceOnQuit();
+    extensionManager?.dispose();
   });
 }
 

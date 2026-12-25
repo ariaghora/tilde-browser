@@ -19,6 +19,7 @@ import {
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { findBarBoundsFor } from './browsing-helpers';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import { resolveUiEntryPath } from './paths';
 export { findBarBoundsFor };
 
@@ -102,6 +103,7 @@ export class FindBarController {
 
     this.view = new WebContentsView({
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: options.preloadPath,
         contextIsolation: true,
         sandbox: true,

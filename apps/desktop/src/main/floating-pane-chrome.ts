@@ -20,6 +20,7 @@ import {
   type Rect,
   type WorkspaceSnapshot,
 } from '../shared/contract';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import { resolveUiEntryPath } from './paths';
 
 /** Outward padding around a floating island's rect for resize strips and rim shadow. */
@@ -176,6 +177,7 @@ export class FloatingPaneChromeManager {
 
     const view = new WebContentsView({
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: this.preloadPath,
         contextIsolation: true,
         sandbox: true,

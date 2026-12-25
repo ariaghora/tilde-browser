@@ -869,20 +869,24 @@ export class ExtensionManager {
       version: entry.version,
       description: entry.description,
       ...(entry.manifestVersion !== undefined ? { manifestVersion: entry.manifestVersion } : {}),
-      ...(entry.iconDataUrl ? { iconDataUrl: entry.iconDataUrl } : {}),
+      ...(entry.iconDataUrl
+        ? { iconDataUrl: entry.iconDataUrl, iconUrl: entry.iconDataUrl }
+        : {}),
       ...(entry.defaultPopup
         ? {
             defaultPopup: entry.defaultPopup,
             popupUrl: resolveExtensionPageUrl(baseUrl, entry.defaultPopup),
+            hasPopup: true,
           }
-        : {}),
+        : { hasPopup: false }),
       ...(entry.actionTitle ? { actionTitle: entry.actionTitle } : {}),
       ...(entry.optionsPage
         ? {
             optionsPage: entry.optionsPage,
             optionsUrl: resolveExtensionPageUrl(baseUrl, entry.optionsPage),
+            hasOptionsPage: true,
           }
-        : {}),
+        : { hasOptionsPage: false }),
       enabled: entry.enabled,
       pinned: entry.pinned,
       loaded: entry.loaded,

@@ -182,14 +182,20 @@ export interface ExtensionSnapshot {
   manifestVersion?: number;
   /** Resolved `data:image/...;base64,...` icon URL from manifest icons, if present. */
   iconDataUrl?: string;
+  /** Alias of `iconDataUrl` for UI toolbar consumers. */
+  iconUrl?: string;
   /** Relative popup page path declared in MV3 `action.default_popup` or MV2 `browser_action.default_popup`. */
   defaultPopup?: string;
   /** Full `chrome-extension://<id>/<defaultPopup>` URL when `defaultPopup` is declared. */
   popupUrl?: string;
+  /** True when the extension declares a browser action popup. */
+  hasPopup?: boolean;
   /** Action tooltip title (`action.default_title` / `browser_action.default_title`). */
   actionTitle?: string;
   /** Relative options page path declared in `options_ui.page` or `options_page`. */
   optionsPage?: string;
+  /** True when the extension declares an options page. */
+  hasOptionsPage?: boolean;
   /** Full `chrome-extension://<id>/<optionsPage>` URL when `optionsPage` is declared. */
   optionsUrl?: string;
   /** True when enabled in Tilde's extension registry. */
@@ -433,8 +439,11 @@ export interface TildeShellBridge {
   listExtensions?(): Promise<ExtensionSnapshot[]>;
   pickAndLoadExtension?(): Promise<ExtensionLoadResult>;
   loadExtension?(targetPath: string): Promise<ExtensionLoadResult>;
+  installUnpackedExtension?(directoryPath?: string): Promise<ExtensionSnapshot | null>;
   toggleExtensionEnabled?(extensionId: string, enabled?: boolean): Promise<ExtensionSnapshot | null>;
+  setExtensionEnabled?(extensionId: string, enabled: boolean): Promise<ExtensionSnapshot | null>;
   toggleExtensionPinned?(extensionId: string, pinned?: boolean): Promise<ExtensionSnapshot | null>;
+  setExtensionPinned?(extensionId: string, pinned: boolean): Promise<ExtensionSnapshot | null>;
   reloadExtension?(extensionId: string): Promise<ExtensionSnapshot | null>;
   removeExtension?(extensionId: string): Promise<boolean>;
 }

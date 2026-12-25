@@ -350,6 +350,15 @@ const bridge: TildeShellBridge = {
     return ipcRenderer.invoke(CH.loadExtension, targetPath) as Promise<ExtensionLoadResult>;
   },
 
+  async installUnpackedExtension(directoryPath?: string): Promise<ExtensionSnapshot | null> {
+    const result = (await (directoryPath
+      ? ipcRenderer.invoke(CH.loadExtension, directoryPath)
+      : ipcRenderer.invoke(CH.pickAndLoadExtension))) as ExtensionLoadResult;
+    if (result?.canceled) return null;
+    if (result?.error && !result.extension) throw new Error(result.error);
+    return result?.extension ?? null;
+  },
+
   toggleExtensionEnabled(
     extensionId: string,
     enabled?: boolean,
@@ -357,8 +366,22 @@ const bridge: TildeShellBridge = {
     return ipcRenderer.invoke(CH.toggleExtensionEnabled, extensionId, enabled) as Promise<ExtensionSnapshot | null>;
   },
 
+  setExtensionEnabled(
+    extensionId: string,
+    enabled: boolean,
+  ): Promise<ExtensionSnapshot | null> {
+    return ipcRenderer.invoke(CH.toggleExtensionEnabled, extensionId, enabled === true) as Promise<ExtensionSnapshot | null>;
+  },
+
   toggleExtensionPinned(extensionId: string, pinned?: boolean): Promise<ExtensionSnapshot | null> {
     return ipcRenderer.invoke(CH.toggleExtensionPinned, extensionId, pinned) as Promise<ExtensionSnapshot | null>;
+  },
+
+  setExtensionPinned(
+    extensionId: string,
+    pinned: boolean,
+  ): Promise<ExtensionSnapshot | null> {
+    return ipcRenderer.invoke(CH.toggleExtensionPinned, extensionId, pinned === true) as Promise<ExtensionSnapshot | null>;
   },
 
   reloadExtension(extensionId: string): Promise<ExtensionSnapshot | null> {

@@ -22,6 +22,7 @@ import {
   type Rect,
   type WorkspaceSnapshot,
 } from '../shared/contract';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import { PANE_VIEW_RADIUS, PANE_VIEW_RIM_INSET } from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 
@@ -120,6 +121,7 @@ export class FloatingHeaderController {
 
     const view = new WebContentsView({
       webPreferences: {
+        partition: SHELL_SESSION_PARTITION,
         preload: options.preloadPath,
         contextIsolation: true,
         sandbox: true,
