@@ -123,7 +123,7 @@ export function App() {
           <Gutter key={gutter.splitPath} gutter={gutter} bridge={bridge} />
         ))}
       </div>
-      {floatingPanes.length > 0 ? (
+      {mockMode && floatingPanes.length > 0 ? (
         <div className="floating-layer">
           {floatingPanes.map((pane) => (
             <FloatingPaneIsland

@@ -24,6 +24,8 @@ export interface FloatingPaneIslandProps {
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
   mockMode: boolean;
+  /** True when hosted inside a dedicated per-floating-pane Electron WebContentsView. */
+  chromeSurface?: boolean;
 }
 
 type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
@@ -49,10 +51,12 @@ export function FloatingPaneIsland({
   onStartUrlEdit,
   onStopUrlEdit,
   mockMode,
+  chromeSurface = false,
 }: FloatingPaneIslandProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const suppressClickRef = useRef(false);
   const cleanupRef = useRef<(() => void) | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [draft, setDraft] = useState(pane.url);
   const [isMoving, setIsMoving] = useState(false);
   const [resizingDir, setResizingDir] = useState<ResizeDirection | null>(null);
@@ -69,20 +73,39 @@ export function FloatingPaneIsland({
     }
   }, [editingUrl, pane.url]);
 
+  const cancelScheduledFrame = (): void => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
+      cancelScheduledFrame();
       if (cleanupRef.current) {
         cleanupRef.current();
         cleanupRef.current = null;
       }
-      document.body.classList.remove('is-moving-floating', 'is-resizing-floating');
+      document.body.classList.remove(
+        'is-moving-floating',
+        'is-resizing-floating',
+        'is-dragging-pane',
+      );
     };
   }, []);
 
   const clearListeners = (): void => {
+    cancelScheduledFrame();
     if (cleanupRef.current) {
       cleanupRef.current();
       cleanupRef.current = null;
+    }
+  };
+
+  const focusThisFloatingPane = (): void => {
+    if (!pane.isActive) {
+      invoke(bridge.focusFloatingPane(pane.id));
     }
   };
 
@@ -111,6 +134,96 @@ export function FloatingPaneIsland({
     }
   };
 
+  /**
+   * Starts a docking drag session for this floating pane so the user can drop
+   * it into any tiled split zone, swap target, or workspace edge via the drag
+   * overlay.
+   */
+  const beginDockingDrag = (
+    pointerId: number,
+    captureEl: HTMLElement,
+    initialClientX: number,
+    initialClientY: number,
+  ): void => {
+    clearListeners();
+    setIsMoving(false);
+    document.body.classList.remove('is-moving-floating');
+    document.body.classList.add('is-dragging-pane');
+
+    let finished = false;
+    let lastX = initialClientX;
+    let lastY = initialClientY;
+
+    invoke(bridge.startPaneDrag(pane.id, initialClientX, initialClientY));
+
+    const finishDockDrag = (commit: boolean): void => {
+      if (finished) return;
+      finished = true;
+      document.body.classList.remove('is-dragging-pane');
+      clearListeners();
+      if (captureEl.hasPointerCapture?.(pointerId)) {
+        try {
+          captureEl.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore if already released.
+        }
+      }
+      invoke(bridge.endPaneDrag(commit));
+    };
+
+    const handleMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId || finished) return;
+      lastX = moveEvent.clientX;
+      lastY = moveEvent.clientY;
+      invoke(
+        bridge.updatePaneDrag(
+          moveEvent.clientX,
+          moveEvent.clientY,
+          moveEvent.shiftKey,
+          moveEvent.altKey,
+        ),
+      );
+    };
+
+    const handleUp = (upEvent: PointerEvent): void => {
+      if (upEvent.pointerId === pointerId) {
+        finishDockDrag(true);
+      }
+    };
+
+    const handleCancel = (cancelEvent: PointerEvent): void => {
+      if (cancelEvent.pointerId === pointerId) {
+        finishDockDrag(false);
+      }
+    };
+
+    const handleKey = (keyEvent: KeyboardEvent): void => {
+      if (finished) return;
+      if (keyEvent.type === 'keydown' && keyEvent.key === 'Escape') {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finishDockDrag(false);
+        return;
+      }
+      if (keyEvent.key === 'Shift' || keyEvent.key === 'Alt') {
+        invoke(bridge.updatePaneDrag(lastX, lastY, keyEvent.shiftKey, keyEvent.altKey));
+      }
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleCancel);
+    window.addEventListener('keydown', handleKey, true);
+    window.addEventListener('keyup', handleKey, true);
+    cleanupRef.current = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleCancel);
+      window.removeEventListener('keydown', handleKey, true);
+      window.removeEventListener('keyup', handleKey, true);
+    };
+  };
+
   const handleHeaderPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0 || editingUrl) {
       return;
@@ -121,18 +234,17 @@ export function FloatingPaneIsland({
     }
     event.stopPropagation();
     suppressClickRef.current = false;
-    if (!pane.isActive) {
-      invoke(bridge.focusPane(pane.id));
-    }
+    focusThisFloatingPane();
 
     clearListeners();
 
     const pointerId = event.pointerId;
-    const startClientX = event.clientX;
-    const startClientY = event.clientY;
+    const startScreenX = event.screenX;
+    const startScreenY = event.screenY;
     const startX = pane.rect.x;
     const startY = pane.rect.y;
     let moved = false;
+    let pendingPos: { x: number; y: number } | null = null;
 
     const headerEl = event.currentTarget;
     try {
@@ -141,13 +253,26 @@ export function FloatingPaneIsland({
       // Best-effort capture; window listeners handle movement.
     }
 
+    const flushPendingMove = (): void => {
+      rafRef.current = null;
+      if (!pendingPos) return;
+      const { x, y } = pendingPos;
+      pendingPos = null;
+      invoke(bridge.moveFloatingPane(pane.id, x, y));
+    };
+
     const handleMove = (moveEvent: PointerEvent): void => {
       if (moveEvent.pointerId !== pointerId) {
         return;
       }
-      const dx = moveEvent.clientX - startClientX;
-      const dy = moveEvent.clientY - startClientY;
+      const dx = moveEvent.screenX - startScreenX;
+      const dy = moveEvent.screenY - startScreenY;
       if (!moved && Math.hypot(dx, dy) <= 3) {
+        return;
+      }
+      if (moveEvent.shiftKey) {
+        suppressClickRef.current = true;
+        beginDockingDrag(pointerId, headerEl, moveEvent.clientX, moveEvent.clientY);
         return;
       }
       if (!moved) {
@@ -156,10 +281,19 @@ export function FloatingPaneIsland({
         setIsMoving(true);
         document.body.classList.add('is-moving-floating');
       }
-      invoke(bridge.moveFloatingPane(pane.id, Math.round(startX + dx), Math.round(startY + dy)));
+      pendingPos = { x: Math.round(startX + dx), y: Math.round(startY + dy) };
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(flushPendingMove);
+      }
     };
 
     const finishMove = (): void => {
+      cancelScheduledFrame();
+      if (pendingPos) {
+        const { x, y } = pendingPos;
+        pendingPos = null;
+        invoke(bridge.moveFloatingPane(pane.id, x, y));
+      }
       setIsMoving(false);
       document.body.classList.remove('is-moving-floating');
       clearListeners();
@@ -190,6 +324,61 @@ export function FloatingPaneIsland({
     };
   };
 
+  const handleDockButtonPointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.stopPropagation();
+    focusThisFloatingPane();
+    clearListeners();
+
+    const pointerId = event.pointerId;
+    const startScreenX = event.screenX;
+    const startScreenY = event.screenY;
+    const buttonEl = event.currentTarget;
+    let startedDrag = false;
+
+    try {
+      buttonEl.setPointerCapture(pointerId);
+    } catch {
+      // Best-effort capture.
+    }
+
+    const handleMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId || startedDrag) return;
+      const dx = moveEvent.screenX - startScreenX;
+      const dy = moveEvent.screenY - startScreenY;
+      if (Math.hypot(dx, dy) > 4) {
+        startedDrag = true;
+        beginDockingDrag(pointerId, buttonEl, moveEvent.clientX, moveEvent.clientY);
+      }
+    };
+
+    const handleUp = (upEvent: PointerEvent): void => {
+      if (upEvent.pointerId !== pointerId) return;
+      clearListeners();
+      if (buttonEl.hasPointerCapture?.(pointerId)) {
+        try {
+          buttonEl.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore.
+        }
+      }
+      if (!startedDrag) {
+        invoke(bridge.dockFloatingPane(pane.id));
+      }
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    cleanupRef.current = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+    };
+  };
+
   const handleResizePointerDown =
     (dir: ResizeDirection) =>
     (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -198,17 +387,16 @@ export function FloatingPaneIsland({
       }
       event.preventDefault();
       event.stopPropagation();
-      if (!pane.isActive) {
-        invoke(bridge.focusPane(pane.id));
-      }
+      focusThisFloatingPane();
 
       clearListeners();
 
       const pointerId = event.pointerId;
-      const startClientX = event.clientX;
-      const startClientY = event.clientY;
+      const startScreenX = event.screenX;
+      const startScreenY = event.screenY;
       const startRect: Rect = { ...pane.rect };
       const handleEl = event.currentTarget;
+      let pendingRect: Rect | null = null;
 
       setResizingDir(dir);
       document.body.classList.add('is-resizing-floating');
@@ -218,12 +406,20 @@ export function FloatingPaneIsland({
         // Best-effort capture; window listeners handle movement.
       }
 
+      const flushPendingResize = (): void => {
+        rafRef.current = null;
+        if (!pendingRect) return;
+        const next = pendingRect;
+        pendingRect = null;
+        invoke(bridge.resizeFloatingPane(pane.id, next));
+      };
+
       const handleMove = (moveEvent: PointerEvent): void => {
         if (moveEvent.pointerId !== pointerId) {
           return;
         }
-        const dx = moveEvent.clientX - startClientX;
-        const dy = moveEvent.clientY - startClientY;
+        const dx = moveEvent.screenX - startScreenX;
+        const dy = moveEvent.screenY - startScreenY;
 
         let nextX = startRect.x;
         let nextY = startRect.y;
@@ -249,17 +445,24 @@ export function FloatingPaneIsland({
           nextHeight = startRect.height - clampedDy;
         }
 
-        invoke(
-          bridge.resizeFloatingPane(pane.id, {
-            x: Math.round(nextX),
-            y: Math.round(nextY),
-            width: Math.round(nextWidth),
-            height: Math.round(nextHeight),
-          }),
-        );
+        pendingRect = {
+          x: Math.round(nextX),
+          y: Math.round(nextY),
+          width: Math.round(nextWidth),
+          height: Math.round(nextHeight),
+        };
+        if (rafRef.current === null) {
+          rafRef.current = window.requestAnimationFrame(flushPendingResize);
+        }
       };
 
       const finishResize = (): void => {
+        cancelScheduledFrame();
+        if (pendingRect) {
+          const next = pendingRect;
+          pendingRect = null;
+          invoke(bridge.resizeFloatingPane(pane.id, next));
+        }
         setResizingDir(null);
         document.body.classList.remove('is-resizing-floating');
         clearListeners();
@@ -297,19 +500,21 @@ export function FloatingPaneIsland({
 
   return (
     <section
-      className={`floating-pane${pane.isActive ? ' is-active' : ''}${pane.alwaysOnTop ? ' is-pinned' : ''}${isMoving ? ' is-moving' : ''}${resizingDir ? ' is-resizing' : ''}`}
-      style={{
-        left: pane.rect.x,
-        top: pane.rect.y,
-        width: pane.rect.width,
-        height: pane.rect.height,
-        zIndex: 40 + pane.zIndex,
-      }}
+      className={`floating-pane${chromeSurface ? ' is-chrome-surface' : ''}${pane.isActive ? ' is-active' : ''}${pane.alwaysOnTop ? ' is-pinned' : ''}${isMoving ? ' is-moving' : ''}${resizingDir ? ' is-resizing' : ''}`}
+      style={
+        chromeSurface
+          ? undefined
+          : {
+              left: pane.rect.x,
+              top: pane.rect.y,
+              width: pane.rect.width,
+              height: pane.rect.height,
+              zIndex: 40 + pane.zIndex,
+            }
+      }
       aria-label={`${title} floating pane`}
       onPointerDown={() => {
-        if (!pane.isActive) {
-          invoke(bridge.focusPane(pane.id));
-        }
+        focusThisFloatingPane();
       }}
     >
       <div
@@ -399,9 +604,15 @@ export function FloatingPaneIsland({
             <button
               type="button"
               className="pane-action"
-              title="Dock back into grid (⌘⇧F)"
+              title="Dock into grid (click, or drag to pick split zone)"
               aria-label="Dock back into grid"
-              onClick={() => invoke(bridge.dockFloatingPane(pane.id))}
+              onPointerDown={handleDockButtonPointerDown}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  invoke(bridge.dockFloatingPane(pane.id));
+                }
+              }}
             >
               <PanelBottomCloseIcon size={14} />
             </button>

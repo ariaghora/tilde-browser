@@ -1196,6 +1196,90 @@ body.is-dragging-pane * {
   opacity: 1;
 }
 
+/* Dedicated per-floating-pane Electron chrome WebContentsView (`index.html#floating-pane=<id>`).
+   The view is outset by 6px on every side so outward-reaching resize handles stay
+   completely uncovered by the inner web WebContentsView. */
+:root[data-surface='floating-pane'],
+:root[data-surface='floating-pane'] body,
+:root[data-surface='floating-pane'] #root {
+  background: transparent;
+  overflow: hidden;
+}
+
+.floating-chrome-root {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.floating-pane.is-chrome-surface {
+  left: 6px;
+  top: 6px;
+  right: 6px;
+  bottom: 6px;
+  overflow: visible;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.floating-pane.is-chrome-surface .floating-pane__header {
+  border-top-left-radius: var(--radius-island);
+  border-top-right-radius: var(--radius-island);
+}
+
+.floating-pane.is-chrome-surface .floating-pane__content {
+  border-bottom-left-radius: var(--radius-island);
+  border-bottom-right-radius: var(--radius-island);
+}
+
+.floating-pane.is-chrome-surface .floating-resize--n {
+  top: -6px;
+  height: 9px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--s {
+  bottom: -6px;
+  height: 8px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--e {
+  right: -6px;
+  width: 8px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--w {
+  left: -6px;
+  width: 8px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--nw {
+  top: -6px;
+  left: -6px;
+  width: 14px;
+  height: 14px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--ne {
+  top: -6px;
+  right: -6px;
+  width: 14px;
+  height: 14px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--sw {
+  bottom: -6px;
+  left: -6px;
+  width: 14px;
+  height: 14px;
+}
+
+.floating-pane.is-chrome-surface .floating-resize--se {
+  bottom: -6px;
+  right: -6px;
+  width: 16px;
+  height: 16px;
+}
+
 body.is-moving-floating,
 body.is-moving-floating * {
   cursor: grabbing !important;
