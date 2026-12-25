@@ -9,18 +9,27 @@
 
 import { app, BaseWindow, nativeImage, WebContentsView } from 'electron';
 import type { WebContents } from 'electron';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
-import { createFallbackWorkspaceController } from './engine-adapter';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import { paneViewBoundsFor } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
+import { attachRendererDiagnostics, createRendererDiagnostics } from './renderer-diagnostics';
+import {
+  createBrowsingStore,
+  createWorkspaceStore,
+  type BrowsingStore,
+  type PersistedWorkspaceExtras,
+  type WorkspaceStore,
+} from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
-import type { CommandBarSnapshot, DragOverlaySnapshot, WorkspaceSnapshot } from '../shared/contract';
+import type { CommandBarSnapshot, DragOverlaySnapshot, UrlSuggestion, WorkspaceSnapshot } from '../shared/contract';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -141,6 +150,51 @@ async function waitForPaneWebContents(
   return null;
 }
 
+function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string }> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url ?? '/').split('?', 1)[0];
+      let title = 'Tilde Smoke Page';
+      let body = '<h1>Tilde Smoke</h1>';
+      if (urlPath === '/alpha') {
+        title = 'Alpha Research Hub';
+        body =
+          '<h1>Alpha Research Hub</h1>' +
+          '<p>tilde alpha needle alpha needle alpha needle</p>' +
+          '<a id="blank-link" href="/popup-split" target="_blank">Open Blank Split</a>';
+      } else if (urlPath === '/beta') {
+        title = 'Beta Design Spec';
+        body = '<h1>Beta Design Spec</h1><p>beta content</p>';
+      } else if (urlPath === '/alpha-note') {
+        title = 'Alpha Plain Note';
+        body = '<h1>Alpha Plain Note</h1><p>unbookmarked history entry</p>';
+      } else if (urlPath === '/popup-split') {
+        title = 'Popup Routed Split';
+        body = '<h1>Popup Routed Split</h1><p>Opened via target=_blank</p>';
+      } else if (urlPath === '/reopen-tab') {
+        title = 'Reopenable Tab';
+        body = '<h1>Reopenable Tab</h1>';
+      } else if (urlPath === '/float-note') {
+        title = 'Floating Note';
+        body = '<h1>Floating Note</h1>';
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`,
+      );
+    });
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo | null;
+      if (!addr || typeof addr.port !== 'number') {
+        reject(new Error('Failed to bind local smoke HTTP server'));
+        return;
+      }
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
 export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean> {
   const log = (message: string): void => {
     console.log(`[tilde:smoke] ${message}`);
@@ -150,6 +204,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   const liveComponentsStatus = readLiveComponentsStatus();
 
   let mainWindow: MainWindow | null = null;
+  let reloadedWindow: MainWindow | null = null;
+  let workspaceStore: WorkspaceStore | null = null;
+  let browsingStore: BrowsingStore | null = null;
+  let reloadedWorkspaceStore: WorkspaceStore | null = null;
+  let reloadedBrowsingStore: BrowsingStore | null = null;
+  let localServer: http.Server | null = null;
   let baseWindowCreated = false;
   let webContentsViewCreated = false;
   let chromeBridgeExposed = false;
@@ -215,6 +275,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let linkPanePreloadIsolated = false;
   let slice2Report: Record<string, unknown> = {};
   let linkDragReport: Record<string, unknown> = {};
+  let track2IsolatedDataDir = false;
+  let track2HistoryRecorded = false;
+  let track2BookmarkToggle = false;
+  let track2AutocompleteRanking = false;
+  let track2PageZoom = false;
+  let track2AudioMuteToggle = false;
+  let track2FindInPageLifecycle = false;
+  let track2PopupRouting = false;
+  let track2ReopenLastClosed = false;
+  let track2WorkspaceSaveAndReload = false;
+  let track2Report: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -234,6 +305,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     pageCrashes: [],
     loadFailures: [],
   };
+  let findBarDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let reloadedShellDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let primaryDiagnosticsCaptured = false;
 
   let paneCapabilities: {
     borderRadiusSupported: boolean;
@@ -258,8 +340,28 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let gpuFeatureStatus: Record<string, unknown> | null = null;
 
   const tempHtml = path.join(tmpdir(), `tilde-smoke-${process.pid}.html`);
+  const tempDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-data-'));
+  const previousTildeDataDir = process.env.TILDE_DATA_DIR;
+  const findBarDiag = createRendererDiagnostics();
+  let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
 
   try {
+    process.env.TILDE_DATA_DIR = tempDataDir;
+    workspaceStore = createWorkspaceStore({
+      debounceMs: 25,
+      autoBindBeforeQuit: false,
+      log,
+    });
+    browsingStore = createBrowsingStore({
+      historySaveDebounceMs: 25,
+      autoBindBeforeQuit: false,
+      log,
+    });
+    const resolvedTempDataDir = path.resolve(tempDataDir);
+    track2IsolatedDataDir =
+      workspaceStore.dataDir === resolvedTempDataDir &&
+      browsingStore.dataDir === resolvedTempDataDir;
+
     builtShellPath = resolveUiEntryPath('index.html');
     builtOverlayPath = resolveUiEntryPath('overlay.html');
     builtCommandPath = resolveUiEntryPath('command.html');
@@ -280,7 +382,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       notes.push(`Dock icon could not be loaded (candidate: ${String(dockIconPath)}).`);
     }
 
-    const controller = createTilingCoreWorkspaceController({ initialUrl: 'about:blank' });
+    const controller = createTilingCoreWorkspaceController({
+      initialUrl: 'about:blank',
+      onStatePersist: (state) => {
+        workspaceStore?.save(state, latestWorkspaceExtras);
+      },
+    });
     controllerKind = controller.kind;
     controllerKindTilingCore = controller.kind === '@tilde/tiling-core';
     // Keep smoke deterministic: avoid external network loads in the initial panes.
@@ -295,12 +402,22 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       commandPreloadPath: options.commandPreloadPath,
       panePreloadPath: options.panePreloadPath,
       userAgent: drm.userAgent,
+      browsingStore,
+      onPaneHeaderAutoHideChange: (enabled) => {
+        latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
+        const state = controller.getWorkspaceState?.();
+        if (state) workspaceStore?.save(state, latestWorkspaceExtras);
+      },
       show: false,
       animateLayout: false,
       log,
     });
     setActiveMainWindow(mainWindow);
     registerShellIpcHandlers();
+    const initialFindWc = mainWindow.findBar.getWebContents();
+    if (initialFindWc) {
+      attachRendererDiagnostics(initialFindWc, 'find-bar', findBarDiag);
+    }
     glassBackend = mainWindow.glassBackend;
 
     const win = mainWindow.window;
@@ -1430,28 +1547,440 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       panePreloadIsolated: linkPanePreloadIsolated,
     };
 
-    try {
-      gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
-    } catch {
-      gpuFeatureStatus = null;
+    // -------------------------------------------------------------------------
+    // Track 2: Daily-driver browsing core & persistence verification
+    // (history, bookmarks, autocomplete ranking, zoom, mute, find-in-page,
+    // popup routing, reopenLastClosed, and workspace save + fresh reload)
+    // -------------------------------------------------------------------------
+    const startedServer = await startSmokeHttpServer();
+    localServer = startedServer.server;
+    const { baseUrl } = startedServer;
+    const alphaUrl = `${baseUrl}/alpha`;
+    const betaUrl = `${baseUrl}/beta`;
+    const alphaNoteUrl = `${baseUrl}/alpha-note`;
+    const popupSplitUrl = `${baseUrl}/popup-split`;
+    const reopenTabUrl = `${baseUrl}/reopen-tab`;
+    const floatNoteUrl = `${baseUrl}/float-note`;
+
+    const track2StartSnap = await getShellState();
+    const paneA = track2StartSnap.panes[0];
+    let paneB: WorkspaceSnapshot['panes'][number] | undefined = track2StartSnap.panes[1];
+    if (paneA && !paneB) {
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.splitPane(${JSON.stringify(paneA.id)}, 'right', 'about:blank')`,
+      );
+      const splitSnap = await getShellState();
+      paneB = splitSnap.panes.find((p) => p.id !== paneA.id);
     }
 
-    await delay(200);
-    const overlayWinNow = mainWindow.overlay.getWindow();
-    overlayCreated = overlayWinNow !== null && !overlayWinNow.isDestroyed();
-    if (overlayWinNow && overlayCreated) {
-      overlayIgnoreMouseEventsAvailable =
-        typeof (overlayWinNow as unknown as { setIgnoreMouseEvents?: unknown }).setIgnoreMouseEvents ===
-        'function';
-      const overlayBounds = overlayWinNow.getBounds();
-      overlayWidth = overlayBounds.width;
-      overlayHeight = overlayBounds.height;
-      notes.push(
-        `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, click-through at rest and input shield while dragging); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
+    if (paneA && paneB) {
+      const navigateAndWait = async (
+        paneId: string,
+        url: string,
+        expectedTitle?: string,
+      ): Promise<WebContents | null> => {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(paneId)}, ${JSON.stringify(url)})`,
+        );
+        const wc = await waitForPaneWebContents(mainWindow!, paneId, 4000);
+        if (!wc) return null;
+        await waitFor(
+          () =>
+            !wc.isLoading() &&
+            wc.getURL() === url &&
+            (!expectedTitle || wc.getTitle() === expectedTitle),
+          8000,
+          50,
+        );
+        await delay(50);
+        return wc;
+      };
+
+      // 1. History recording (real HTTP navigations)
+      const paneAWc = await navigateAndWait(paneA.id, alphaUrl, 'Alpha Research Hub');
+      await navigateAndWait(paneB.id, alphaNoteUrl, 'Alpha Plain Note');
+      const paneBWc = await navigateAndWait(paneB.id, betaUrl, 'Beta Design Spec');
+
+      const historySettled = await waitForAsync(async () => {
+        const alphaEntry = browsingStore?.getHistoryEntry(alphaUrl);
+        const betaEntry = browsingStore?.getHistoryEntry(betaUrl);
+        const noteEntry = browsingStore?.getHistoryEntry(alphaNoteUrl);
+        const snap = await getShellState();
+        return Boolean(
+          alphaEntry?.title === 'Alpha Research Hub' &&
+            betaEntry?.title === 'Beta Design Spec' &&
+            noteEntry?.title === 'Alpha Plain Note' &&
+            snap.history?.some((h) => h.url === alphaUrl) &&
+            snap.history?.some((h) => h.url === betaUrl),
+        );
+      }, 4000, 50);
+      track2HistoryRecorded = Boolean(paneAWc && paneBWc && historySettled);
+
+      // 2. Bookmark toggling via shell & command bridges
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.toggleBookmark(${JSON.stringify(paneA.id)})`,
       );
-    }
-  } finally {
-    if (mainWindow) {
+      const afterBmOn = await getShellState();
+      const bmOnOk = Boolean(
+        browsingStore.isBookmarked(alphaUrl) &&
+          afterBmOn.panes.find((p) => p.id === paneA.id)?.isBookmarked === true &&
+          afterBmOn.bookmarks?.some((b) => b.url === alphaUrl),
+      );
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.toggleBookmark(${JSON.stringify(paneA.id)})`,
+      );
+      const afterBmOff = await getShellState();
+      const bmOffOk = Boolean(
+        !browsingStore.isBookmarked(alphaUrl) &&
+          afterBmOff.panes.find((p) => p.id === paneA.id)?.isBookmarked !== true &&
+          !afterBmOff.bookmarks?.some((b) => b.url === alphaUrl),
+      );
+      let bmCommandOnOk = false;
+      if (commandWc) {
+        await evaluate<void>(
+          commandWc,
+          `window.tildeCommand.toggleBookmark(${JSON.stringify(paneA.id)})`,
+        );
+        const afterCmdBmOn = await getShellState();
+        bmCommandOnOk = Boolean(
+          browsingStore.isBookmarked(alphaUrl) &&
+            afterCmdBmOn.panes.find((p) => p.id === paneA.id)?.isBookmarked === true &&
+            afterCmdBmOn.bookmarks?.some((b) => b.url === alphaUrl),
+        );
+      }
+      track2BookmarkToggle = bmOnOk && bmOffOk && bmCommandOnOk;
+
+      // 3. Autocomplete ranking (bookmark > plain history, open pane boost, direct URL, search fallback)
+      const alphaSuggestions = await evaluate<UrlSuggestion[]>(
+        chromeWc,
+        `window.tilde.queryUrlSuggestions('Alpha', ${JSON.stringify(paneA.id)})`,
+      );
+      const bmIdx = alphaSuggestions.findIndex(
+        (s) => s.kind === 'bookmark' && s.url === alphaUrl,
+      );
+      const histIdx = alphaSuggestions.findIndex(
+        (s) => s.kind === 'history' && s.url === alphaNoteUrl,
+      );
+      const searchFallback =
+        alphaSuggestions.length > 0 &&
+        alphaSuggestions[alphaSuggestions.length - 1]?.kind === 'search';
+      const betaSuggestions = commandWc
+        ? await evaluate<UrlSuggestion[]>(
+            commandWc,
+            "window.tildeCommand.queryUrlSuggestions('Beta')",
+          )
+        : [];
+      const openPaneTop =
+        betaSuggestions[0]?.kind === 'pane' && betaSuggestions[0]?.url === betaUrl;
+      const directUrlSuggestions = await evaluate<UrlSuggestion[]>(
+        chromeWc,
+        "window.tilde.queryUrlSuggestions('example.com')",
+      );
+      const directUrlTop =
+        directUrlSuggestions[0]?.kind === 'url' &&
+        directUrlSuggestions[0]?.url === 'https://example.com';
+      track2AutocompleteRanking = Boolean(
+        bmIdx !== -1 &&
+          histIdx !== -1 &&
+          bmIdx < histIdx &&
+          searchFallback &&
+          openPaneTop &&
+          directUrlTop,
+      );
+
+      // 4. Page zoom (setPaneZoom + resetPaneZoom)
+      if (paneAWc) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.setPaneZoom(${JSON.stringify(paneA.id)}, 1.5)`,
+        );
+        const zoomedSnap = await getShellState();
+        const zoomedPane = zoomedSnap.panes.find((p) => p.id === paneA.id);
+        const zoomedFactor = mainWindow.paneViews.getZoomFactor(paneA.id);
+        const wcZoomFactor = paneAWc.getZoomFactor();
+        const zoomedOk =
+          Math.abs((zoomedPane?.zoomLevel ?? 1) - 1.5) < 0.02 &&
+          Math.abs(zoomedFactor - 1.5) < 0.02 &&
+          Math.abs(wcZoomFactor - 1.5) < 0.05;
+
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.resetPaneZoom(${JSON.stringify(paneA.id)})`,
+        );
+        const resetSnap = await getShellState();
+        const resetPane = resetSnap.panes.find((p) => p.id === paneA.id);
+        const resetOk =
+          Math.abs((resetPane?.zoomLevel ?? 1) - 1.0) < 0.02 &&
+          Math.abs(mainWindow.paneViews.getZoomFactor(paneA.id) - 1.0) < 0.02 &&
+          Math.abs(paneAWc.getZoomFactor() - 1.0) < 0.05;
+        track2PageZoom = zoomedOk && resetOk;
+      }
+
+      // 5. Audio mute toggle (pane mute + tab mute)
+      if (paneAWc) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.togglePaneMute(${JSON.stringify(paneA.id)})`,
+        );
+        const mutedSnap = await getShellState();
+        const paneMutedOk = Boolean(
+          mutedSnap.panes.find((p) => p.id === paneA.id)?.isMuted === true &&
+            paneAWc.isAudioMuted() === true,
+        );
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.togglePaneMute(${JSON.stringify(paneA.id)})`,
+        );
+        const unmutedSnap = await getShellState();
+        const paneUnmutedOk = Boolean(
+          unmutedSnap.panes.find((p) => p.id === paneA.id)?.isMuted === false &&
+            paneAWc.isAudioMuted() === false,
+        );
+        const activeTabId = unmutedSnap.activeTabId;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.toggleTabMute(${JSON.stringify(activeTabId)})`,
+        );
+        const tabMutedSnap = await getShellState();
+        const tabMutedOk = Boolean(
+          tabMutedSnap.tabs.find((t) => t.id === activeTabId)?.isMuted === true &&
+            tabMutedSnap.panes.every((p) => p.isMuted === true),
+        );
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.toggleTabMute(${JSON.stringify(activeTabId)})`,
+        );
+        const tabUnmutedSnap = await getShellState();
+        const tabUnmutedOk = Boolean(
+          tabUnmutedSnap.tabs.find((t) => t.id === activeTabId)?.isMuted !== true &&
+            tabUnmutedSnap.panes.every((p) => p.isMuted === false),
+        );
+        track2AudioMuteToggle = paneMutedOk && paneUnmutedOk && tabMutedOk && tabUnmutedOk;
+      }
+
+      // 6. Find-in-Page lifecycle (open, match count, step next, stop + unmount)
+      if (paneAWc) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.openFindInPage(${JSON.stringify(paneA.id)})`,
+        );
+        const findOpenSnap = await getShellState();
+        const findView = mainWindow.findBar.getView();
+        const findWc = mainWindow.findBar.getWebContents();
+        const childrenWithFind = win.contentView.children;
+        const findMountedAbove = Boolean(
+          mainWindow.findBar.isMounted() &&
+            findView &&
+            childrenWithFind[childrenWithFind.length - 1] === findView &&
+            findOpenSnap.findInPage?.open === true &&
+            findOpenSnap.findInPage.paneId === paneA.id,
+        );
+        const findUiRendered = findWc
+          ? await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  findWc,
+                  "Boolean(document.querySelector('.find-bar') && document.querySelector('.find-bar__input'))",
+                ),
+              3000,
+              50,
+            )
+          : false;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.findInPage(${JSON.stringify(paneA.id)}, 'needle', { forward: true, findNext: false })`,
+        );
+        const foundMatches = await waitForAsync(async () => {
+          const snap = await getShellState();
+          return Boolean(
+            snap.findInPage?.open &&
+              snap.findInPage.totalMatches === 3 &&
+              snap.findInPage.activeMatchOrdinal >= 1,
+          );
+        }, 3000, 50);
+        const ordinalBeforeNext = (await getShellState()).findInPage?.activeMatchOrdinal ?? 0;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.findInPage(${JSON.stringify(paneA.id)}, 'needle', { forward: true, findNext: true })`,
+        );
+        const steppedNext = await waitForAsync(async () => {
+          const snap = await getShellState();
+          return Boolean(
+            snap.findInPage?.open &&
+              snap.findInPage.totalMatches === 3 &&
+              snap.findInPage.activeMatchOrdinal !== ordinalBeforeNext &&
+              snap.findInPage.activeMatchOrdinal >= 1,
+          );
+        }, 3000, 50);
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.stopFindInPage(${JSON.stringify(paneA.id)}, true)`,
+        );
+        await delay(50);
+        const afterFindClose = await getShellState();
+        const findClosedClean = Boolean(
+          !mainWindow.findBar.isMounted() &&
+            afterFindClose.findInPage == null &&
+            (!findView || !win.contentView.children.includes(findView)),
+        );
+        track2FindInPageLifecycle =
+          findMountedAbove && findUiRendered && foundMatches && steppedNext && findClosedClean;
+      }
+
+      // 7. Popup routing (real target="_blank" click -> split pane; unsafe javascript: blocked)
+      let popupPaneId: string | null = null;
+      if (paneAWc) {
+        const windowsBeforePopup = BaseWindow.getAllWindows().length;
+        const panesBeforePopup = (await getShellState()).panes.length;
+        await evaluate<void>(paneAWc, "window.open('javascript:alert(1)', '_blank')");
+        await delay(80);
+        const blockedUnsafePopup =
+          (await getShellState()).panes.length === panesBeforePopup &&
+          BaseWindow.getAllWindows().length === windowsBeforePopup;
+
+        await evaluate<void>(paneAWc, "document.getElementById('blank-link')?.click()");
+        const popupRouted = await waitForAsync(
+          async () => (await getShellState()).panes.some((p) => p.url === popupSplitUrl),
+          4000,
+          50,
+        );
+        const afterPopupSnap = await getShellState();
+        const popupPane = afterPopupSnap.panes.find((p) => p.url === popupSplitUrl);
+        popupPaneId = popupPane?.id ?? null;
+        const noLeakedWindows = BaseWindow.getAllWindows().length === windowsBeforePopup;
+        track2PopupRouting = Boolean(
+          blockedUnsafePopup &&
+            popupRouted &&
+            popupPane &&
+            afterPopupSnap.panes.length === panesBeforePopup + 1 &&
+            noLeakedWindows,
+        );
+      }
+
+      // 8. Close pane & close tab + reopenLastClosed (⇧⌘T)
+      let reopenPaneOk = false;
+      if (popupPaneId) {
+        const countBeforeClosePane = (await getShellState()).panes.length;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.closePane(${JSON.stringify(popupPaneId)})`,
+        );
+        const afterClosePane = await getShellState();
+        const closedPaneOk =
+          afterClosePane.panes.length === countBeforeClosePane - 1 &&
+          !afterClosePane.panes.some((p) => p.url === popupSplitUrl) &&
+          afterClosePane.canReopenClosed === true;
+        await evaluate<void>(chromeWc, 'window.tilde.reopenLastClosed()');
+        const afterReopenPane = await getShellState();
+        const reopenedPane = afterReopenPane.panes.find((p) => p.url === popupSplitUrl);
+        reopenPaneOk = Boolean(
+          closedPaneOk &&
+            reopenedPane &&
+            afterReopenPane.panes.length === countBeforeClosePane &&
+            mainWindow.paneViews.isMounted(reopenedPane.id),
+        );
+      }
+
+      const tabsBeforeReopenTab = (await getShellState()).tabs.length;
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.createTab(${JSON.stringify({ url: reopenTabUrl, group: 'WORK' })})`,
+      );
+      const afterCreateReopenTab = await getShellState();
+      const reopenTabId = afterCreateReopenTab.activeTabId;
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.closeTab(${JSON.stringify(reopenTabId)})`,
+      );
+      const afterCloseTab = await getShellState();
+      const closedTabOk =
+        afterCloseTab.tabs.length === tabsBeforeReopenTab &&
+        !afterCloseTab.tabs.some((t) => t.id === reopenTabId);
+      await evaluate<void>(chromeWc, 'window.tilde.reopenLastClosed()');
+      const afterReopenTab = await getShellState();
+      const reopenTabOk = Boolean(
+        closedTabOk &&
+          afterReopenTab.tabs.length === tabsBeforeReopenTab + 1 &&
+          afterReopenTab.panes.some((p) => p.url === reopenTabUrl),
+      );
+      track2ReopenLastClosed = reopenPaneOk && reopenTabOk;
+
+      // 9. Workspace save + fresh controller/window reload restores full state
+      // Switch back to the primary split tab, adjust split ratio, configure custom collapsed group,
+      // add a floating pane, set tab-bar mode to 'side' + custom sidebar width, and pin headers.
+      const snapForPersistPrep = await getShellState();
+      const primaryTab =
+        snapForPersistPrep.tabs.find((t) => t.id !== snapForPersistPrep.activeTabId) ??
+        snapForPersistPrep.tabs[0];
+      if (primaryTab) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.selectTab(${JSON.stringify(primaryTab.id)})`,
+        );
+      }
+      await evaluate<void>(chromeWc, "window.tilde.createTabGroup('Research')");
+      await evaluate<void>(chromeWc, "window.tilde.renameTabGroup('Research', 'Track2 Group')");
+      await evaluate<void>(
+        chromeWc,
+        "window.tilde.toggleTabGroupCollapsed('Track2 Group', true)",
+      );
+      const snapBeforeGroupMove = await getShellState();
+      const secondTabForGroup = snapBeforeGroupMove.tabs.find(
+        (t) => t.id !== snapBeforeGroupMove.activeTabId,
+      );
+      if (secondTabForGroup) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.moveTabToGroup(${JSON.stringify(secondTabForGroup.id)}, 'Track2 Group')`,
+        );
+      }
+
+      // Create a floating pane with deterministic URL and geometry
+      const snapForFloat = await getShellState();
+      const floatCandidate =
+        snapForFloat.panes.find((p) => p.url === popupSplitUrl) ??
+        snapForFloat.panes[snapForFloat.panes.length - 1];
+      if (floatCandidate && snapForFloat.panes.length >= 2) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(floatCandidate.id)}, ${JSON.stringify(floatNoteUrl)})`,
+        );
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.floatPane(${JSON.stringify(floatCandidate.id)}, ${JSON.stringify({ x: 220, y: 160, width: 460, height: 320 })})`,
+        );
+      }
+
+      // Resize the remaining tiled split gutter so ratio is non-default
+      const snapForRatio = await getShellState();
+      if (snapForRatio.gutters[0]) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.resizeGutter(${JSON.stringify(snapForRatio.gutters[0].splitPath)}, 64)`,
+        );
+      }
+
+      // Set side tab bar + custom sidebar width + pinned pane headers (auto-hide = false)
+      await evaluate<void>(chromeWc, "window.tilde.setTabBarMode('side')");
+      await evaluate<void>(chromeWc, 'window.tilde.resizeSidebar(268)');
+      await evaluate<void>(chromeWc, 'window.tilde.setPaneHeaderAutoHide(false)');
+      await delay(60);
+
+      const savedSnap = await getShellState();
+      const savedState = controller.getWorkspaceState?.();
+      if (savedState) {
+        workspaceStore.saveNow(savedState, {
+          paneHeaderAutoHide: mainWindow.isPaneHeaderAutoHide(),
+          windowBounds: mainWindow.getWindowBounds(),
+        });
+      }
+      browsingStore.flush();
+
+      // Capture first-window diagnostics before tearing it down for reload
       shellDiagnostics = {
         consoleErrors: [...mainWindow.diagnostics.consoleErrors],
         pageCrashes: [...mainWindow.diagnostics.pageCrashes],
@@ -1467,13 +1996,270 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         pageCrashes: [...mainWindow.commandBar.diagnostics.pageCrashes],
         loadFailures: [...mainWindow.commandBar.diagnostics.loadFailures],
       };
+      findBarDiagnostics = {
+        consoleErrors: [...findBarDiag.consoleErrors],
+        pageCrashes: [...findBarDiag.pageCrashes],
+        loadFailures: [...findBarDiag.loadFailures],
+      };
+      primaryDiagnosticsCaptured = true;
+
+      // Capture overlay metrics before destroying the first window
+      const overlayWinBeforeReload = mainWindow.overlay.getWindow();
+      overlayCreated = overlayWinBeforeReload !== null && !overlayWinBeforeReload.isDestroyed();
+      if (overlayWinBeforeReload && overlayCreated) {
+        overlayIgnoreMouseEventsAvailable =
+          typeof (overlayWinBeforeReload as unknown as { setIgnoreMouseEvents?: unknown })
+            .setIgnoreMouseEvents === 'function';
+        const overlayBounds = overlayWinBeforeReload.getBounds();
+        overlayWidth = overlayBounds.width;
+        overlayHeight = overlayBounds.height;
+        notes.push(
+          `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, click-through at rest and input shield while dragging); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
+        );
+      }
+
+      // Tear down first window and stores cleanly
+      setActiveMainWindow(null);
+      if (!mainWindow.window.isDestroyed()) {
+        mainWindow.window.destroy();
+      }
+      mainWindow = null;
+      workspaceStore.dispose();
+      workspaceStore = null;
+      browsingStore.dispose();
+      browsingStore = null;
+      await delay(80);
+
+      // Boot fresh stores, controller, and MainWindow from isolated TILDE_DATA_DIR
+      reloadedWorkspaceStore = createWorkspaceStore({
+        debounceMs: 25,
+        autoBindBeforeQuit: false,
+        log,
+      });
+      reloadedBrowsingStore = createBrowsingStore({
+        historySaveDebounceMs: 25,
+        autoBindBeforeQuit: false,
+        log,
+      });
+      const restoredWorkspace = reloadedWorkspaceStore.load();
+      if (restoredWorkspace) {
+        const reloadedController = createTilingCoreWorkspaceController({
+          initialState: restoredWorkspace.state,
+        });
+        reloadedWindow = new MainWindow({
+          controller: reloadedController,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          browsingStore: reloadedBrowsingStore,
+          initialWindowBounds: restoredWorkspace.windowBounds,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+        setActiveMainWindow(reloadedWindow);
+        await withTimeout(reloadedWindow.chromeReady, 8000, undefined);
+        const reloadedChromeWc = reloadedWindow.chromeView.webContents;
+        await waitForAsync(
+          async () => (await evaluate<string>(reloadedChromeWc, 'typeof window.tilde')) === 'object',
+          6000,
+          100,
+        );
+        await delay(100);
+
+        const reloadedSnap = await evaluate<WorkspaceSnapshot>(
+          reloadedChromeWc,
+          'window.tilde.getState()',
+        );
+
+        const tabsRestored =
+          reloadedSnap.tabs.length === savedSnap.tabs.length &&
+          reloadedSnap.activeTabId === savedSnap.activeTabId &&
+          savedSnap.tabs.every((savedTab) =>
+            reloadedSnap.tabs.some(
+              (candidate) =>
+                candidate.id === savedTab.id && candidate.group === savedTab.group,
+            ),
+          );
+        const ratiosRestored =
+          reloadedSnap.gutters.length === savedSnap.gutters.length &&
+          savedSnap.gutters.length > 0 &&
+          savedSnap.gutters.every((savedGutter) => {
+            const match = reloadedSnap.gutters.find(
+              (g) => g.splitPath === savedGutter.splitPath,
+            );
+            return match !== undefined && Math.abs(match.ratio - savedGutter.ratio) < 0.001;
+          });
+        const groupsRestored = Boolean(
+          reloadedSnap.tabGroups?.some(
+            (g) => g.name === 'Track2 Group' && g.collapsed === true,
+          ) &&
+            (!secondTabForGroup ||
+              reloadedSnap.tabs.some(
+                (t) => t.id === secondTabForGroup.id && t.group === 'Track2 Group',
+              )),
+        );
+        const savedFp = savedSnap.floatingPanes[0];
+        const reloadedFp = savedFp
+          ? reloadedSnap.floatingPanes.find((fp) => fp.id === savedFp.id)
+          : undefined;
+        const floatingRestored = Boolean(
+          savedFp &&
+            reloadedFp &&
+            reloadedSnap.floatingPanes.length === savedSnap.floatingPanes.length &&
+            reloadedFp.url === savedFp.url &&
+            reloadedFp.rect.x === savedFp.rect.x &&
+            reloadedFp.rect.y === savedFp.rect.y &&
+            reloadedFp.rect.width === savedFp.rect.width &&
+            reloadedFp.rect.height === savedFp.rect.height &&
+            reloadedWindow.paneViews.isMounted(reloadedFp.id) &&
+            reloadedWindow.floatingChrome.getView(reloadedFp.id) !== null,
+        );
+        const tabBarRestored =
+          reloadedSnap.tabBarMode === 'side' && reloadedSnap.sidebarWidth === 268;
+        const headerAutoHideRestored =
+          reloadedSnap.paneHeaderAutoHide === false &&
+          reloadedSnap.panes.length > 0 &&
+          reloadedSnap.panes.every((pane) => {
+            const applied = reloadedWindow?.paneViews.getAppliedBounds(pane.id) ?? null;
+            return (
+              applied !== null &&
+              applied.y === pane.rect.y + pane.headerRect.height
+            );
+          });
+        const browsingPersisted =
+          reloadedBrowsingStore.isBookmarked(alphaUrl) &&
+          reloadedBrowsingStore.getHistoryEntry(alphaUrl)?.title === 'Alpha Research Hub' &&
+          reloadedBrowsingStore.getHistoryEntry(betaUrl)?.title === 'Beta Design Spec' &&
+          Boolean(reloadedSnap.bookmarks?.some((b) => b.url === alphaUrl)) &&
+          Boolean(reloadedSnap.history?.some((h) => h.url === alphaUrl));
+
+        track2WorkspaceSaveAndReload =
+          tabsRestored &&
+          ratiosRestored &&
+          groupsRestored &&
+          floatingRestored &&
+          tabBarRestored &&
+          headerAutoHideRestored &&
+          browsingPersisted;
+
+        track2Report = {
+          isolatedDataDir: track2IsolatedDataDir,
+          historyRecorded: track2HistoryRecorded,
+          bookmarkToggle: track2BookmarkToggle,
+          autocompleteRanking: track2AutocompleteRanking,
+          pageZoom: track2PageZoom,
+          audioMuteToggle: track2AudioMuteToggle,
+          findInPageLifecycle: track2FindInPageLifecycle,
+          popupRouting: track2PopupRouting,
+          reopenLastClosed: track2ReopenLastClosed,
+          workspaceSaveAndReload: {
+            ok: track2WorkspaceSaveAndReload,
+            tabsRestored,
+            ratiosRestored,
+            groupsRestored,
+            floatingRestored,
+            tabBarRestored,
+            headerAutoHideRestored,
+            browsingPersisted,
+          },
+        };
+      }
+    } else {
+      notes.push('Track 2 smoke checks required at least 2 tiled panes.');
+    }
+
+    try {
+      gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
+    } catch {
+      gpuFeatureStatus = null;
+    }
+
+    await delay(200);
+    if (!overlayCreated && mainWindow) {
+      const overlayWinNow = mainWindow.overlay.getWindow();
+      overlayCreated = overlayWinNow !== null && !overlayWinNow.isDestroyed();
+      if (overlayWinNow && overlayCreated) {
+        overlayIgnoreMouseEventsAvailable =
+          typeof (overlayWinNow as unknown as { setIgnoreMouseEvents?: unknown })
+            .setIgnoreMouseEvents === 'function';
+        const overlayBounds = overlayWinNow.getBounds();
+        overlayWidth = overlayBounds.width;
+        overlayHeight = overlayBounds.height;
+        notes.push(
+          `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, click-through at rest and input shield while dragging); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
+        );
+      }
+    }
+  } finally {
+    if (!primaryDiagnosticsCaptured && mainWindow) {
+      shellDiagnostics = {
+        consoleErrors: [...mainWindow.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.diagnostics.loadFailures],
+      };
+      overlayDiagnostics = {
+        consoleErrors: [...mainWindow.overlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.overlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.overlay.diagnostics.loadFailures],
+      };
+      commandDiagnostics = {
+        consoleErrors: [...mainWindow.commandBar.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.commandBar.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.commandBar.diagnostics.loadFailures],
+      };
+      findBarDiagnostics = {
+        consoleErrors: [...findBarDiag.consoleErrors],
+        pageCrashes: [...findBarDiag.pageCrashes],
+        loadFailures: [...findBarDiag.loadFailures],
+      };
+    }
+    if (reloadedWindow) {
+      reloadedShellDiagnostics = {
+        consoleErrors: [...reloadedWindow.diagnostics.consoleErrors],
+        pageCrashes: [...reloadedWindow.diagnostics.pageCrashes],
+        loadFailures: [...reloadedWindow.diagnostics.loadFailures],
+      };
     }
     setActiveMainWindow(null);
+    try {
+      if (reloadedWindow) {
+        const windowToDestroy = reloadedWindow.window;
+        if (!windowToDestroy.isDestroyed()) windowToDestroy.destroy();
+      }
+    } catch {
+      // ignore
+    }
     try {
       if (mainWindow) {
         const windowToDestroy = mainWindow.window;
         if (!windowToDestroy.isDestroyed()) windowToDestroy.destroy();
       }
+    } catch {
+      // ignore
+    }
+    try {
+      workspaceStore?.dispose();
+      browsingStore?.dispose();
+      reloadedWorkspaceStore?.dispose();
+      reloadedBrowsingStore?.dispose();
+    } catch {
+      // ignore
+    }
+    try {
+      localServer?.close();
+    } catch {
+      // ignore
+    }
+    if (previousTildeDataDir === undefined) {
+      delete process.env.TILDE_DATA_DIR;
+    } else {
+      process.env.TILDE_DATA_DIR = previousTildeDataDir;
+    }
+    try {
+      rmSync(tempDataDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
@@ -1492,13 +2278,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     chromeConsoleClean: shellDiagnostics.consoleErrors.length === 0,
     overlayConsoleClean: overlayDiagnostics.consoleErrors.length === 0,
     commandConsoleClean: commandDiagnostics.consoleErrors.length === 0,
+    findBarConsoleClean: findBarDiagnostics.consoleErrors.length === 0,
+    reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
+    findBarNoPageCrash: findBarDiagnostics.pageCrashes.length === 0,
+    reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
-      commandDiagnostics.loadFailures.length === 0,
+      commandDiagnostics.loadFailures.length === 0 &&
+      findBarDiagnostics.loadFailures.length === 0 &&
+      reloadedShellDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
     commandBridgeExposed,
@@ -1534,6 +2326,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     linkDragUnsafeUrlsRejected,
     linkOptionClickSplitsAndFloats,
     linkPanePreloadIsolated,
+    track2IsolatedDataDir,
+    track2HistoryRecorded,
+    track2BookmarkToggle,
+    track2AutocompleteRanking,
+    track2PageZoom,
+    track2AudioMuteToggle,
+    track2FindInPageLifecycle,
+    track2PopupRouting,
+    track2ReopenLastClosed,
+    track2WorkspaceSaveAndReload,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -1596,6 +2398,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       shell: shellDiagnostics,
       overlay: overlayDiagnostics,
       command: commandDiagnostics,
+      findBar: findBarDiagnostics,
+      reloadedShell: reloadedShellDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -1610,6 +2414,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     },
     slice2: slice2Report,
     linkDrag: linkDragReport,
+    track2: track2Report,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
