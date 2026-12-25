@@ -328,6 +328,7 @@ export class OverlayWindowController {
   private clickThrough = true;
   private destroyed = false;
   private hostFullScreen = false;
+  private appliedSpaceFullScreen = false;
 
   constructor(
     mainWindow: BaseWindow,
@@ -394,7 +395,7 @@ export class OverlayWindowController {
     // Click-through at rest; disabled while a drag is active so the overlay
     // shields underlying mounted pane WebContentsViews from hover/pointer hit-testing.
     this.setClickThrough(win, true);
-    applyMacSpacesBehavior(win, this.isHostFullScreen(), 'overlay');
+    this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
 
     this.syncBoundsTo(win);
 
@@ -473,7 +474,7 @@ export class OverlayWindowController {
     const win = this.ensureWindow();
     this.pendingState = state;
     this.setClickThrough(win, false);
-    applyMacSpacesBehavior(win, this.isHostFullScreen(), 'overlay');
+    this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
     if (!win.isVisible()) {
       this.syncBoundsTo(win);
       try {
@@ -514,7 +515,7 @@ export class OverlayWindowController {
     this.hostFullScreen = isFullScreen;
     const win = this.overlayWindow;
     if (win && !win.isDestroyed()) {
-      applyMacSpacesBehavior(win, isFullScreen, 'overlay');
+      this.syncWindowSpaceBehaviorIfNeeded(win, isFullScreen);
     }
   }
 
@@ -543,6 +544,14 @@ export class OverlayWindowController {
     } catch {
       return this.hostFullScreen;
     }
+  }
+
+  private syncWindowSpaceBehaviorIfNeeded(win: BrowserWindow, isFullScreen: boolean): void {
+    // Only mutate NSWindow collectionBehavior / level when entering full-screen
+    // or restoring after exiting full-screen; avoid redundant AppKit calls in normal windowed mode.
+    if (!isFullScreen && !this.appliedSpaceFullScreen) return;
+    applyMacSpacesBehavior(win, isFullScreen, 'overlay');
+    this.appliedSpaceFullScreen = isFullScreen;
   }
 
   private setClickThrough(win: BrowserWindow, clickThrough: boolean): void {

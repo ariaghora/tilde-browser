@@ -464,7 +464,9 @@ export class ExtensionPopupHost {
         return this.hostFullScreen;
       }
     })();
-    applyMacSpacesBehavior(popupWin, isFullScreen, 'popup');
+    if (isFullScreen) {
+      applyMacSpacesBehavior(popupWin, true, 'popup');
+    }
     this.popupWindow = popupWin;
     const openedAt = Date.now();
     this.state = {
