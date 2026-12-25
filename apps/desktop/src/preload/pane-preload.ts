@@ -103,17 +103,15 @@ function resolveLinkDropEffect(
   altKey: boolean,
 ): 'copy' | 'link' | 'move' {
   const allowed = dt?.effectAllowed ?? 'all';
+  const unrestricted =
+    !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'none';
   const allowsCopy =
-    !allowed ||
-    allowed === 'all' ||
-    allowed === 'uninitialized' ||
+    unrestricted ||
     allowed === 'copy' ||
     allowed === 'copyLink' ||
     allowed === 'copyMove';
   const allowsLink =
-    !allowed ||
-    allowed === 'all' ||
-    allowed === 'uninitialized' ||
+    unrestricted ||
     allowed === 'link' ||
     allowed === 'copyLink' ||
     allowed === 'linkMove';

@@ -270,6 +270,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let linkDragCenterNavigatesPane = false;
   let linkDragAltFloatCreatesFloatingPane = false;
   let linkDragAltDomDropAndRace = false;
+  let linkDragAltDomDetails: Record<string, unknown> = {};
   let linkDragTabBarOpensNewTab = false;
   let linkDragUnsafeUrlsRejected = false;
   let linkOptionClickSplitsAndFloats = false;
@@ -1487,6 +1488,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             afterAltDom.panes.length === beforeAltDom.panes.length &&
             escCanceledCleanly,
         );
+        linkDragAltDomDetails = {
+          altOverlayAwake,
+          domDragOverRes,
+          altDomFloatCreated,
+          altDomViewsMounted,
+          tiledCountPreserved: afterAltDom.panes.length === beforeAltDom.panes.length,
+          escCanceledCleanly,
+        };
 
         // 5. Tab bar drop opens URL in a new tab
         const modeBeforeTabDrop = (await getShellState()).tabBarMode;
@@ -1731,6 +1740,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               fallbackFloatPane &&
               mainWindow.overlay.isClickThrough() === true,
           );
+          linkDragAltDomDetails = {
+            ...linkDragAltDomDetails,
+            paneFallbackRes,
+            paneFallbackCreated,
+            paneFallbackClickThroughRestored: mainWindow.overlay.isClickThrough() === true,
+          };
           if (fallbackFloatPane) {
             await evaluate<void>(
               chromeWc,
@@ -1756,6 +1771,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       centerNavigatesPane: linkDragCenterNavigatesPane,
       altFloatCreatesFloatingPane: linkDragAltFloatCreatesFloatingPane,
       altDomDropAndRace: linkDragAltDomDropAndRace,
+      altDomDetails: linkDragAltDomDetails,
       tabBarOpensNewTab: linkDragTabBarOpensNewTab,
       unsafeUrlsRejected: linkDragUnsafeUrlsRejected,
       optionClickSplitsAndFloats: linkOptionClickSplitsAndFloats,

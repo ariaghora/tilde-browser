@@ -86,8 +86,9 @@ export const OVERLAY_HTML = `<!doctype html>
 
   function resolveLinkDropEffect(dt, altKey) {
     var allowed = dt && dt.effectAllowed ? dt.effectAllowed : 'all';
-    var allowsCopy = !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'copy' || allowed === 'copyLink' || allowed === 'copyMove';
-    var allowsLink = !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'link' || allowed === 'copyLink' || allowed === 'linkMove';
+    var unrestricted = !allowed || allowed === 'all' || allowed === 'uninitialized' || allowed === 'none';
+    var allowsCopy = unrestricted || allowed === 'copy' || allowed === 'copyLink' || allowed === 'copyMove';
+    var allowsLink = unrestricted || allowed === 'link' || allowed === 'copyLink' || allowed === 'linkMove';
     if (altKey && allowsCopy) return 'copy';
     if (allowsLink) return 'link';
     if (allowsCopy) return 'copy';
