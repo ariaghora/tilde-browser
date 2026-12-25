@@ -532,6 +532,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       let overlayEvents: Array<DragOverlaySnapshot | null> = [];
       if (overlayWc) {
         try {
+          overlayReactRendered = await waitForAsync(
+            async () => evaluate<boolean>(overlayWc, "Boolean(document.querySelector('.overlay-root'))"),
+            2000,
+            50,
+          );
+          // Re-apply the synthetic pointer right before reading state so a live
+          // host cursor over the overlay window cannot overwrite targetX/targetY.
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.updatePaneDrag(${targetX}, ${targetY}, false)`,
+          );
           overlayState = await evaluate<DragOverlaySnapshot | null>(
             overlayWc,
             'window.tildeOverlay.getDragState()',
@@ -539,11 +550,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           overlayEvents = await evaluate<Array<DragOverlaySnapshot | null>>(
             overlayWc,
             'window.__tildeOverlayEvents || []',
-          );
-          overlayReactRendered = await waitForAsync(
-            async () => evaluate<boolean>(overlayWc, "Boolean(document.querySelector('.overlay-root'))"),
-            2000,
-            50,
           );
         } catch (error) {
           notes.push(`overlay drag state check failed: ${String(error)}`);
@@ -595,7 +601,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         chromeWc,
         `window.tilde.updatePaneDrag(${targetX}, ${targetY}, false)`,
       );
-      await delay(80);
       await evaluate<void>(chromeWc, 'window.tilde.endPaneDrag(true)');
       const afterCommit = await getShellState();
       const draggedAfter = afterCommit.panes.find((pane) => pane.id === draggedPane.id);
