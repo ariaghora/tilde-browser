@@ -4,19 +4,52 @@
   "private": true,
   "type": "module",
   "description": "Pure TypeScript tiling layout engine, workspace state, docking geometry and design tokens for Tilde.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./types": "./src/types.ts",
-    "./tokens": "./src/tokens.ts",
-    "./layout": "./src/layout.ts",
-    "./docking": "./src/docking.ts",
-    "./workspace": "./src/workspace.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "require": "./dist/types.js",
+      "import": "./dist/types.js",
+      "default": "./dist/types.js"
+    },
+    "./tokens": {
+      "types": "./dist/tokens.d.ts",
+      "require": "./dist/tokens.js",
+      "import": "./dist/tokens.js",
+      "default": "./dist/tokens.js"
+    },
+    "./layout": {
+      "types": "./dist/layout.d.ts",
+      "require": "./dist/layout.js",
+      "import": "./dist/layout.js",
+      "default": "./dist/layout.js"
+    },
+    "./docking": {
+      "types": "./dist/docking.d.ts",
+      "require": "./dist/docking.js",
+      "import": "./dist/docking.js",
+      "default": "./dist/docking.js"
+    },
+    "./workspace": {
+      "types": "./dist/workspace.d.ts",
+      "require": "./dist/workspace.js",
+      "import": "./dist/workspace.js",
+      "default": "./dist/workspace.js"
+    }
   },
-  "types": "./src/index.ts",
-  "files": ["src", "test"],
+  "files": ["src", "test", "dist"],
+  "sideEffects": false,
   "scripts": {
+    "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "node scripts/build.mjs --check"
   },
   "engines": { "node": ">=24" }
 }

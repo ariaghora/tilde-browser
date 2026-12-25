@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "verbatimModuleSyntax": false,
+    "erasableSyntaxOnly": true,
+    "declaration": true,
+    "sourceMap": false,
+    "noEmit": false,
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}

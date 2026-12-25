@@ -93,32 +93,32 @@ export function createInitialWorkspace(): WorkspaceState {
   );
   const article = makePane(
     'pane-article',
-    'https://tilde.browser/reading/the-quiet-return-of-the-tiling-window',
+    'https://en.wikipedia.org/wiki/Tiling_window_manager',
     'The Quiet Return of the Tiling Window',
   );
   const video = makePane(
     'pane-video',
-    'https://tilde.browser/media/night-harbor-s1-e4',
+    'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
     'Night Harbor · S1:E4',
   );
   const pr = makePane(
     'pane-pr',
-    'https://github.com/tilde-browser/tilde/pull/412',
+    'https://github.com/electron/electron/pulls',
     'Add n-ary split tree with floating layer',
   );
   const reading = makePane(
     'pane-reading',
-    'https://tilde.browser/reading/the-quiet-return-of-the-tiling-window',
+    'https://en.wikipedia.org/wiki/Tiling_window_manager',
     'The Quiet Return of the Tiling Window',
   );
   const dockingNotes = makePane(
     'pane-docking',
-    'https://tilde.browser/notes/docking-notes',
+    'https://developer.mozilla.org/en-US/docs/Web/API/Pointer_events',
     'Docking notes',
   );
   const radio = makePane(
     'pane-radio',
-    'https://tilde.browser/media/lofi-radio',
+    'https://somafm.com/groovesalad/',
     'Lo-fi radio',
     { isAudible: true },
   );
