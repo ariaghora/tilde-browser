@@ -7,15 +7,16 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, nativeImage, WebContentsView } from 'electron';
+import { app, BaseWindow, nativeImage, session, WebContentsView } from 'electron';
 import type { WebContents } from 'electron';
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
+import { createExtensionManager, type ExtensionManager } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import { paneViewBoundsFor } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
@@ -29,7 +30,14 @@ import {
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
-import type { CommandBarSnapshot, DragOverlaySnapshot, UrlSuggestion, WorkspaceSnapshot } from '../shared/contract';
+import type {
+  CommandBarSnapshot,
+  DragOverlaySnapshot,
+  ExtensionLoadResult,
+  ExtensionSnapshot,
+  UrlSuggestion,
+  WorkspaceSnapshot,
+} from '../shared/contract';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -207,6 +215,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let reloadedWindow: MainWindow | null = null;
   let workspaceStore: WorkspaceStore | null = null;
   let browsingStore: BrowsingStore | null = null;
+  let extensionManager: ExtensionManager | null = null;
   let reloadedWorkspaceStore: WorkspaceStore | null = null;
   let reloadedBrowsingStore: BrowsingStore | null = null;
   let localServer: http.Server | null = null;
@@ -288,6 +297,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track2ReopenLastClosed = false;
   let track2WorkspaceSaveAndReload = false;
   let track2Report: Record<string, unknown> = {};
+  let track3ExtensionLoadAndMetadata = false;
+  let track3ContentScriptAndIsolation = false;
+  let track3ExtensionPopupLifecycle = false;
+  let track3ExtensionUnload = false;
+  let track3CompanionDevToolsToggle = false;
+  let track3CompanionDevToolsCleanup = false;
+  let track3DetachedDevToolsToggle = false;
+  let track3Report: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -308,6 +325,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     loadFailures: [],
   };
   let findBarDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let extensionPopupDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -361,6 +383,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       autoBindBeforeQuit: false,
       log,
     });
+    extensionManager = createExtensionManager({
+      dataDir: tempDataDir,
+      log,
+    });
+    await extensionManager.initialize();
     const resolvedTempDataDir = path.resolve(tempDataDir);
     track2IsolatedDataDir =
       workspaceStore.dataDir === resolvedTempDataDir &&
@@ -407,6 +434,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       panePreloadPath: options.panePreloadPath,
       userAgent: drm.userAgent,
       browsingStore,
+      extensionManager,
       onPaneHeaderAutoHideChange: (enabled) => {
         latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
         const state = controller.getWorkspaceState?.();
@@ -2178,6 +2206,359 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           `window.tilde.selectTab(${JSON.stringify(primaryTab.id)})`,
         );
       }
+
+      // -----------------------------------------------------------------------
+      // Track 3: MV3 extension lifecycle, popup host, active-pane tracking, &
+      // pane-aware DevTools (companion split + detached + bidirectional cleanup)
+      // -----------------------------------------------------------------------
+      {
+        const sampleExtDir = path.resolve(__dirname, '../../test/fixtures/sample-mv3-ext');
+        const sampleExtExists = existsSync(path.join(sampleExtDir, 'manifest.json'));
+        let loadedExtId: string | null = null;
+        let loadedExtMeta: ExtensionSnapshot | null = null;
+        let popupMeasuredBounds: { width: number; height: number } | null = null;
+        let popupTargetPaneId: string | null = null;
+        let contentScriptInjected = false;
+        let shellViewIsolated = false;
+        let companionCloseCleanedDevTools = false;
+        let inspectedCloseCleanedCompanion = false;
+
+        if (sampleExtExists) {
+          // 3.1 Load unpacked MV3 fixture via shell IPC and verify manifest metadata.
+          const loadRes = await evaluate<ExtensionLoadResult>(
+            chromeWc,
+            `window.tilde.loadExtension(${JSON.stringify(sampleExtDir)})`,
+          );
+          loadedExtMeta = loadRes?.extension ?? null;
+          loadedExtId = loadedExtMeta?.id ?? null;
+          const snapWithExt = await getShellState();
+          const listedExt = snapWithExt.extensions?.find((item) => item.id === loadedExtId);
+          track3ExtensionLoadAndMetadata = Boolean(
+            !loadRes?.error &&
+              loadedExtMeta &&
+              loadedExtId &&
+              loadedExtMeta.enabled === true &&
+              loadedExtMeta.loaded === true &&
+              loadedExtMeta.manifestVersion === 3 &&
+              loadedExtMeta.name === 'Tilde Sample MV3 Extension' &&
+              loadedExtMeta.version === '1.2.3' &&
+              loadedExtMeta.defaultPopup === 'popup.html' &&
+              loadedExtMeta.hasPopup === true &&
+              loadedExtMeta.actionTitle === 'Tilde Sample Action' &&
+              loadedExtMeta.optionsPage === 'options.html' &&
+              loadedExtMeta.hasOptionsPage === true &&
+              Boolean(loadedExtMeta.popupUrl?.startsWith(`chrome-extension://${loadedExtId}/`)) &&
+              listedExt?.name === 'Tilde Sample MV3 Extension',
+          );
+
+          // 3.2 Verify MV3 content script injects into a local HTTP browsing pane
+          //     and does NOT inject into the isolated shell chrome view.
+          const snapForExtPane = await getShellState();
+          const extTestPane = snapForExtPane.panes[0];
+          if (extTestPane && loadedExtId) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.focusPane(${JSON.stringify(extTestPane.id)})`,
+            );
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(extTestPane.id)}, ${JSON.stringify(alphaUrl)})`,
+            );
+            const extPaneWc = await waitForPaneWebContents(mainWindow, extTestPane.id, 6000);
+            if (extPaneWc) {
+              try {
+                extPaneWc.reload();
+              } catch {
+                // ignore
+              }
+              contentScriptInjected = await waitForAsync(async () => {
+                try {
+                  const res = await evaluate<{ injected: string | null; version: string | null }>(
+                    extPaneWc,
+                    '({ injected: document.documentElement.dataset.tildeSampleExtInjected || null, version: document.documentElement.dataset.tildeSampleExtVersion || null })',
+                  );
+                  return res.injected === '1' && res.version === '1.2.3';
+                } catch {
+                  return false;
+                }
+              }, 6000, 100);
+            }
+            shellViewIsolated = await evaluate<boolean>(
+              chromeWc,
+              'document.documentElement.dataset.tildeSampleExtInjected === undefined',
+            );
+            track3ContentScriptAndIsolation = contentScriptInjected && shellViewIsolated;
+
+            // 3.3 Open extension action popup anchored to toolbar rect, verify
+            //     chrome-extension:// popup load, auto-size, active pane targeting,
+            //     and clean dismissal.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.openExtensionPopup(${JSON.stringify(loadedExtId)}, ${JSON.stringify({ x: 1120, y: 10, width: 28, height: 28 })})`,
+            );
+            const popupReady = await waitForAsync(async () => {
+              const popupWc = mainWindow?.extensionPopup.getWebContents();
+              if (!popupWc || popupWc.isDestroyed()) return false;
+              try {
+                const state = await evaluate<{ ready: string | null; version: string | null }>(
+                  popupWc,
+                  '({ ready: document.documentElement.dataset.tildeExtPopupReady || null, version: document.documentElement.dataset.tildeExtPopupVersion || null })',
+                );
+                return state.ready === '1' && state.version === '1.2.3';
+              } catch {
+                return false;
+              }
+            }, 6000, 100);
+            await delay(120);
+            const popupState = mainWindow.extensionPopup.getState();
+            popupMeasuredBounds = popupState
+              ? { width: popupState.bounds.width, height: popupState.bounds.height }
+              : null;
+            popupTargetPaneId = popupState?.targetPaneId ?? null;
+
+            const autoSizedOk = Boolean(
+              popupState &&
+                popupState.bounds.width >= 300 &&
+                popupState.bounds.width <= 360 &&
+                popupState.bounds.height >= 200 &&
+                popupState.bounds.height <= 260,
+            );
+            await evaluate<void>(chromeWc, 'window.tilde.closeExtensionPopup()');
+            const popupClosed = await waitFor(
+              () => mainWindow?.extensionPopup.isOpen() === false,
+              3000,
+              50,
+            );
+            track3ExtensionPopupLifecycle = Boolean(
+              popupReady &&
+                popupState?.extensionId === loadedExtId &&
+                popupState?.targetPaneId === extTestPane.id &&
+                autoSizedOk &&
+                popupClosed,
+            );
+          }
+
+          // 3.4 Toggle disable -> re-enable -> remove/unload extension cleanly.
+          if (loadedExtId) {
+            const disabled = await evaluate<ExtensionSnapshot | null>(
+              chromeWc,
+              `window.tilde.setExtensionEnabled(${JSON.stringify(loadedExtId)}, false)`,
+            );
+            const reenabled = await evaluate<ExtensionSnapshot | null>(
+              chromeWc,
+              `window.tilde.setExtensionEnabled(${JSON.stringify(loadedExtId)}, true)`,
+            );
+            const removed = await evaluate<boolean>(
+              chromeWc,
+              `window.tilde.removeExtension(${JSON.stringify(loadedExtId)})`,
+            );
+            const remaining = await evaluate<ExtensionSnapshot[]>(
+              chromeWc,
+              'window.tilde.listExtensions()',
+            );
+            const runtimeStillLoaded = Boolean(
+              session.defaultSession.extensions?.getExtension?.(loadedExtId),
+            );
+            track3ExtensionUnload = Boolean(
+              disabled &&
+                disabled.enabled === false &&
+                disabled.loaded === false &&
+                reenabled &&
+                reenabled.enabled === true &&
+                reenabled.loaded === true &&
+                removed === true &&
+                !remaining.some((item) => item.id === loadedExtId) &&
+                !runtimeStillLoaded,
+            );
+          }
+        }
+
+        // 3.5 Pane-aware DevTools: companion split toggle, linked close cleanup,
+        //     and detached DevTools toggle.
+        const dtBaseSnap = await getShellState();
+        const dtTargetPane = dtBaseSnap.panes[0];
+        if (dtTargetPane) {
+          const basePaneCount = dtBaseSnap.panes.length;
+          const dtTargetWc = await waitForPaneWebContents(mainWindow, dtTargetPane.id, 6000);
+          if (dtTargetWc) {
+            // Open companion-split DevTools via shell IPC.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.toggleDevTools(${JSON.stringify(dtTargetPane.id)}, 'companion-split')`,
+            );
+            const companionOpened = await waitFor(
+              () =>
+                dtTargetWc.isDevToolsOpened() &&
+                Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id)),
+              6000,
+              80,
+            );
+            const companionId = mainWindow.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+            const snapOpen = await getShellState();
+            const targetSnapOpen = snapOpen.panes.find((p) => p.id === dtTargetPane.id);
+            const companionSnap = companionId
+              ? snapOpen.panes.find((p) => p.id === companionId)
+              : undefined;
+
+            // Toggle OFF using the companion pane ID (mirrors pressing ⌥⌘I inside DevTools).
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.toggleDevTools(${JSON.stringify(companionId ?? dtTargetPane.id)}, 'companion-split')`,
+            );
+            const companionToggledOff = await waitFor(
+              () =>
+                !dtTargetWc.isDevToolsOpened() &&
+                mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id) === null,
+              5000,
+              80,
+            );
+            const snapClosed = await getShellState();
+            const targetSnapClosed = snapClosed.panes.find((p) => p.id === dtTargetPane.id);
+
+            track3CompanionDevToolsToggle = Boolean(
+              companionOpened &&
+                companionId &&
+                snapOpen.panes.length === basePaneCount + 1 &&
+                targetSnapOpen?.devToolsOpen === true &&
+                targetSnapOpen?.devToolsMode === 'companion-split' &&
+                companionSnap?.isDevToolsPane === true &&
+                companionSnap.title.startsWith('DevTools —') &&
+                mainWindow.paneViews.getInspectedPaneIdForCompanion(companionId) === null &&
+                companionToggledOff &&
+                snapClosed.panes.length === basePaneCount &&
+                targetSnapClosed?.devToolsOpen === false,
+            );
+
+            // Linked cleanup A: closing the companion pane closes DevTools cleanly.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.openDevTools(${JSON.stringify(dtTargetPane.id)}, 'companion-split')`,
+            );
+            await waitFor(
+              () =>
+                dtTargetWc.isDevToolsOpened() &&
+                Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id)),
+              5000,
+              80,
+            );
+            const companionId2 = mainWindow.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+            if (companionId2) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.closePane(${JSON.stringify(companionId2)})`,
+              );
+              companionCloseCleanedDevTools = await waitFor(
+                () =>
+                  !dtTargetWc.isDevToolsOpened() &&
+                  mainWindow?.paneViews.getDevToolsState(dtTargetPane.id).open === false &&
+                  (mainWindow?.getPresentedSnapshot().panes.length ?? 0) === basePaneCount,
+                5000,
+                80,
+              );
+            }
+
+            // Linked cleanup B: closing an inspected pane cleans up its companion DevTools pane.
+            const beforeTempIds = new Set((await getShellState()).panes.map((p) => p.id));
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.splitPane(${JSON.stringify(dtTargetPane.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+            );
+            await delay(100);
+            const tempInspected = (await getShellState()).panes.find(
+              (p) => !beforeTempIds.has(p.id),
+            );
+            if (tempInspected) {
+              const tempWc = await waitForPaneWebContents(mainWindow, tempInspected.id, 6000);
+              if (tempWc) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.openDevTools(${JSON.stringify(tempInspected.id)}, 'companion-split')`,
+                );
+                const tempCompanionOpened = await waitFor(
+                  () =>
+                    tempWc.isDevToolsOpened() &&
+                    Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(tempInspected.id)),
+                  5000,
+                  80,
+                );
+                const tempCompanionId = mainWindow.paneViews.getDevToolsCompanionPaneId(
+                  tempInspected.id,
+                );
+                if (tempCompanionOpened && tempCompanionId) {
+                  await evaluate<void>(
+                    chromeWc,
+                    `window.tilde.closePane(${JSON.stringify(tempInspected.id)})`,
+                  );
+                  inspectedCloseCleanedCompanion = await waitFor(
+                    () => {
+                      const currentPanes = mainWindow?.getPresentedSnapshot().panes ?? [];
+                      return (
+                        currentPanes.length === basePaneCount &&
+                        !currentPanes.some((p) => p.id === tempInspected.id) &&
+                        !currentPanes.some((p) => p.id === tempCompanionId)
+                      );
+                    },
+                    5000,
+                    80,
+                  );
+                }
+              }
+            }
+            track3CompanionDevToolsCleanup =
+              companionCloseCleanedDevTools && inspectedCloseCleanedCompanion;
+
+            // Detached DevTools open & close cleanly.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.openDevTools(${JSON.stringify(dtTargetPane.id)}, 'detached')`,
+            );
+            const detachedOpened = await waitFor(
+              () =>
+                dtTargetWc.isDevToolsOpened() &&
+                mainWindow?.paneViews.getDevToolsState(dtTargetPane.id).mode === 'detached',
+              5000,
+              80,
+            );
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closeDevTools(${JSON.stringify(dtTargetPane.id)})`,
+            );
+            const detachedClosed = await waitFor(
+              () =>
+                !dtTargetWc.isDevToolsOpened() &&
+                mainWindow?.paneViews.getDevToolsState(dtTargetPane.id).open === false,
+              5000,
+              80,
+            );
+            track3DetachedDevToolsToggle = detachedOpened && detachedClosed;
+          }
+        }
+
+        track3Report = {
+          sampleExtExists,
+          loadedExtId,
+          extensionLoadAndMetadata: track3ExtensionLoadAndMetadata,
+          contentScriptAndIsolation: {
+            ok: track3ContentScriptAndIsolation,
+            contentScriptInjected,
+            shellViewIsolated,
+          },
+          extensionPopupLifecycle: {
+            ok: track3ExtensionPopupLifecycle,
+            bounds: popupMeasuredBounds,
+            targetPaneId: popupTargetPaneId,
+          },
+          extensionUnload: track3ExtensionUnload,
+          companionDevToolsToggle: track3CompanionDevToolsToggle,
+          companionDevToolsCleanup: {
+            ok: track3CompanionDevToolsCleanup,
+            companionCloseCleanedDevTools,
+            inspectedCloseCleanedCompanion,
+          },
+          detachedDevToolsToggle: track3DetachedDevToolsToggle,
+        };
+      }
+
       await evaluate<void>(chromeWc, "window.tilde.createTabGroup('Research')");
       await evaluate<void>(chromeWc, "window.tilde.renameTabGroup('Research', 'Track2 Group')");
       await evaluate<void>(
@@ -2256,6 +2637,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         consoleErrors: [...findBarDiag.consoleErrors],
         pageCrashes: [...findBarDiag.pageCrashes],
         loadFailures: [...findBarDiag.loadFailures],
+      };
+      extensionPopupDiagnostics = {
+        consoleErrors: [...mainWindow.extensionPopup.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.extensionPopup.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.extensionPopup.diagnostics.loadFailures],
       };
       primaryDiagnosticsCaptured = true;
 
@@ -2471,6 +2857,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         pageCrashes: [...findBarDiag.pageCrashes],
         loadFailures: [...findBarDiag.loadFailures],
       };
+      extensionPopupDiagnostics = {
+        consoleErrors: [...mainWindow.extensionPopup.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.extensionPopup.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.extensionPopup.diagnostics.loadFailures],
+      };
     }
     if (reloadedWindow) {
       reloadedShellDiagnostics = {
@@ -2500,6 +2891,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     try {
       workspaceStore?.dispose();
       browsingStore?.dispose();
+      extensionManager?.dispose();
       reloadedWorkspaceStore?.dispose();
       reloadedBrowsingStore?.dispose();
     } catch {
@@ -2536,17 +2928,20 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     overlayConsoleClean: overlayDiagnostics.consoleErrors.length === 0,
     commandConsoleClean: commandDiagnostics.consoleErrors.length === 0,
     findBarConsoleClean: findBarDiagnostics.consoleErrors.length === 0,
+    extensionPopupConsoleClean: extensionPopupDiagnostics.consoleErrors.length === 0,
     reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
     findBarNoPageCrash: findBarDiagnostics.pageCrashes.length === 0,
+    extensionPopupNoPageCrash: extensionPopupDiagnostics.pageCrashes.length === 0,
     reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
       commandDiagnostics.loadFailures.length === 0 &&
       findBarDiagnostics.loadFailures.length === 0 &&
+      extensionPopupDiagnostics.loadFailures.length === 0 &&
       reloadedShellDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
@@ -2594,6 +2989,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track2PopupRouting,
     track2ReopenLastClosed,
     track2WorkspaceSaveAndReload,
+    track3ExtensionLoadAndMetadata,
+    track3ContentScriptAndIsolation,
+    track3ExtensionPopupLifecycle,
+    track3ExtensionUnload,
+    track3CompanionDevToolsToggle,
+    track3CompanionDevToolsCleanup,
+    track3DetachedDevToolsToggle,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -2657,6 +3059,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       overlay: overlayDiagnostics,
       command: commandDiagnostics,
       findBar: findBarDiagnostics,
+      extensionPopup: extensionPopupDiagnostics,
       reloadedShell: reloadedShellDiagnostics,
     },
     shellIpc: {
@@ -2673,6 +3076,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     slice2: slice2Report,
     linkDrag: linkDragReport,
     track2: track2Report,
+    track3: track3Report,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
