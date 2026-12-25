@@ -16,8 +16,10 @@ import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
 import {
   ArrowUpRightIcon,
+  Code2Icon,
   Columns2Icon,
   CommandIcon,
+  ExternalLinkIcon,
   GlobeIcon,
   HistoryIcon,
   LayersIcon,
@@ -371,6 +373,22 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         keywords: 'refresh page reload',
         shortcut: '⌘R',
         icon: <ReloadIcon size={16} />,
+      },
+      {
+        actionId: 'devtools-companion-split',
+        title:
+          activePane?.devToolsOpen && activePane.devToolsMode === 'companion-split'
+            ? 'Close Companion Split DevTools'
+            : 'Inspect in Companion Split',
+        keywords: 'devtools inspector inspect element companion split console debug dom',
+        shortcut: '⌥⌘I',
+        icon: <Code2Icon size={16} />,
+      },
+      {
+        actionId: 'devtools-detached',
+        title: 'Open Detached DevTools',
+        keywords: 'devtools inspector detached window separate console debug',
+        icon: <ExternalLinkIcon size={16} />,
       },
       {
         actionId: 'toggle-bookmark',

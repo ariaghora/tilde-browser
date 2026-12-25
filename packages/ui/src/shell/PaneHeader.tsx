@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
+  CSSProperties,
   KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import type {
+  DevToolsMode,
   PaneSnapshot,
   TildeShellBridge,
   UrlSuggestion,
@@ -13,9 +17,12 @@ import { invoke } from '../bridge';
 import { compactDomain, displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  Code2Icon,
   Columns2Icon,
+  ExternalLinkIcon,
   LockIcon,
   PictureInPicture2Icon,
   PinIcon,
@@ -27,6 +34,7 @@ import {
   VolumeXIcon,
   XIcon,
 } from '../shared/icons';
+import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import {
   UrlAutocompletePopover,
   useUrlSuggestions,
@@ -70,12 +78,17 @@ export function PaneHeader({
   const headerRef = useRef<HTMLDivElement | null>(null);
   const urlFieldRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const devToolsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const devToolsMenuNodeRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
   const [draft, setDraft] = useState(pane.url);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isDragging, setIsDragging] = useState(false);
+  const [devToolsMenuOpen, setDevToolsMenuOpen] = useState(false);
+  const [devToolsMenuStyle, setDevToolsMenuStyle] = useState<CSSProperties | null>(null);
+  const [devToolsLensRef, devToolsLens] = useLiquidGlassLens();
 
   const suggestions = useUrlSuggestions({
     open: editingUrl,
@@ -105,6 +118,122 @@ export function PaneHeader({
       setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
     }
   }, [selectedSuggestionIndex, suggestions.length]);
+
+  useEffect(() => {
+    if (editingUrl) {
+      setDevToolsMenuOpen(false);
+    }
+  }, [editingUrl, pane.id]);
+
+  useLayoutEffect(() => {
+    if (!devToolsMenuOpen) {
+      setDevToolsMenuStyle(null);
+      return;
+    }
+    const updateMenuPosition = (): void => {
+      const trigger = devToolsTriggerRef.current;
+      if (!trigger) {
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const viewportWidth = window.innerWidth || 1200;
+      const viewportHeight = window.innerHeight || 800;
+      const width = Math.min(248, viewportWidth - 16);
+      const estimatedHeight = pane.devToolsOpen ? 124 : 88;
+      const left = Math.max(8, Math.min(rect.right - width, viewportWidth - width - 8));
+      const spaceBelow = viewportHeight - rect.bottom - 8;
+      if (spaceBelow < estimatedHeight && rect.top > estimatedHeight + 12) {
+        setDevToolsMenuStyle({
+          position: 'fixed',
+          left: Math.round(left),
+          bottom: Math.round(Math.max(8, viewportHeight - rect.top + 6)),
+          width: Math.round(width),
+        });
+      } else {
+        setDevToolsMenuStyle({
+          position: 'fixed',
+          left: Math.round(left),
+          top: Math.round(rect.bottom + 6),
+          width: Math.round(width),
+        });
+      }
+    };
+    updateMenuPosition();
+    window.addEventListener('resize', updateMenuPosition);
+    return () => {
+      window.removeEventListener('resize', updateMenuPosition);
+    };
+  }, [devToolsMenuOpen, pane.devToolsOpen]);
+
+  useEffect(() => {
+    if (!devToolsMenuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (!target) {
+        return;
+      }
+      if (
+        devToolsTriggerRef.current?.contains(target) ||
+        devToolsMenuNodeRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setDevToolsMenuOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDevToolsMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [devToolsMenuOpen]);
+
+  const launchDevTools = (mode: DevToolsMode): void => {
+    setDevToolsMenuOpen(false);
+    if (mode === 'companion-split') {
+      invoke(
+        bridge.toggleDevTools
+          ? bridge.toggleDevTools(pane.id, 'companion-split')
+          : bridge.openDevTools?.(pane.id, 'companion-split'),
+      );
+      return;
+    }
+    invoke(
+      bridge.openDevTools
+        ? bridge.openDevTools(pane.id, 'detached')
+        : bridge.toggleDevTools?.(pane.id, 'detached'),
+    );
+  };
+
+  const handleDevToolsButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    const compactSurface =
+      typeof window !== 'undefined' &&
+      document.documentElement.dataset.surface === 'pane-header' &&
+      (window.innerHeight || 0) < 120;
+    if (event.altKey) {
+      launchDevTools('detached');
+      return;
+    }
+    if (compactSurface) {
+      launchDevTools('companion-split');
+      return;
+    }
+    setDevToolsMenuOpen((prev) => !prev);
+  };
+
+  const setDevToolsMenuNode = (node: HTMLDivElement | null): void => {
+    devToolsMenuNodeRef.current = node;
+    devToolsLensRef(node);
+  };
 
   const removeWindowListeners = (): void => {
     if (cleanupRef.current) {
@@ -508,7 +637,7 @@ export function PaneHeader({
       )}
 
       {!editingUrl ? (
-        <div className="pane-actions" data-no-drag>
+        <div className={`pane-actions${devToolsMenuOpen ? ' is-menu-open' : ''}`} data-no-drag>
           <button
             type="button"
             className={`pane-action pane-action--star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
@@ -559,6 +688,23 @@ export function PaneHeader({
             <ReloadIcon />
           </button>
           <button
+            ref={devToolsTriggerRef}
+            type="button"
+            className={`pane-action pane-action--devtools${pane.devToolsOpen || devToolsMenuOpen ? ' is-on' : ''}`}
+            title={
+              pane.devToolsOpen
+                ? `DevTools (${pane.devToolsMode === 'detached' ? 'Detached' : 'Companion Split'}) · ⌥⌘I`
+                : 'DevTools — Inspect in Companion Split (⌥⌘I) or Detached'
+            }
+            aria-label="DevTools"
+            aria-expanded={devToolsMenuOpen}
+            aria-haspopup="menu"
+            aria-pressed={Boolean(pane.devToolsOpen)}
+            onClick={handleDevToolsButtonClick}
+          >
+            <Code2Icon size={14} />
+          </button>
+          <button
             type="button"
             className="pane-action"
             title="Split right (⌘D)"
@@ -598,6 +744,72 @@ export function PaneHeader({
       ) : null}
 
       {pane.isLoading ? <div className="pane-loading-bar" aria-hidden="true" /> : null}
+
+      {devToolsMenuOpen && devToolsMenuStyle && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              ref={setDevToolsMenuNode}
+              className={`devtools-popover${devToolsLens ? ' has-lens' : ''}`}
+              style={{
+                ...devToolsMenuStyle,
+                ...(devToolsLens
+                  ? ({ '--lens': `url(#${devToolsLens.filterId})` } as CSSProperties)
+                  : undefined),
+              }}
+              role="menu"
+              aria-label="DevTools options"
+              data-no-drag
+              onPointerMove={trackGlassPointer}
+            >
+              {devToolsLens ? <LiquidGlassLensFilter lens={devToolsLens} /> : null}
+              <div className="devtools-popover__list">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? ' is-active' : ''}`}
+                  onClick={() => launchDevTools('companion-split')}
+                >
+                  <Columns2Icon size={13} className="devtools-popover__icon" />
+                  <span className="devtools-popover__label">Inspect in Companion Split</span>
+                  {pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? (
+                    <CheckIcon size={12} className="devtools-popover__check" />
+                  ) : null}
+                  <kbd className="devtools-popover__kbd">⌥⌘I</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'detached' ? ' is-active' : ''}`}
+                  onClick={() => launchDevTools('detached')}
+                >
+                  <ExternalLinkIcon size={13} className="devtools-popover__icon" />
+                  <span className="devtools-popover__label">Detached DevTools</span>
+                  {pane.devToolsOpen && pane.devToolsMode === 'detached' ? (
+                    <CheckIcon size={12} className="devtools-popover__check" />
+                  ) : null}
+                </button>
+                {pane.devToolsOpen ? (
+                  <>
+                    <div className="devtools-popover__divider" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="devtools-popover__item devtools-popover__item--danger"
+                      onClick={() => {
+                        setDevToolsMenuOpen(false);
+                        invoke(bridge.closeDevTools?.(pane.id));
+                      }}
+                    >
+                      <XIcon size={13} className="devtools-popover__icon" />
+                      <span className="devtools-popover__label">Close DevTools</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
