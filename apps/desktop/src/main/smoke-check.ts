@@ -15,11 +15,12 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createFallbackWorkspaceController } from './engine-adapter';
+import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import { paneViewBoundsFor } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
-import type { DragOverlaySnapshot, WorkspaceSnapshot } from '../shared/contract';
+import type { CommandBarSnapshot, DragOverlaySnapshot, WorkspaceSnapshot } from '../shared/contract';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -164,16 +165,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let controllerKindTilingCore = false;
   let builtShellPath: string | null = null;
   let builtOverlayPath: string | null = null;
+  let builtCommandPath: string | null = null;
   let shellExpectedUrl = '';
   let overlayExpectedUrl = '';
+  let commandExpectedUrl = '';
   let shellActualUrl = '';
   let overlayActualUrl = '';
+  let commandActualUrl = '';
   let shellTitle = '';
   let overlayTitle = '';
+  let commandTitle = '';
   let builtShellUiLoaded = false;
   let builtOverlayUiLoaded = false;
+  let builtCommandUiLoaded = false;
   let shellReactRendered = false;
   let overlayReactRendered = false;
+  let commandBridgeExposed = false;
+  let commandReactRendered = false;
   let shellIpc: Record<string, unknown> = {};
   let ipcGetState = false;
   let ipcToggleTabBar = false;
@@ -185,6 +193,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let ipcDragCommitMutates = false;
   let paneViewsMountedDuringDrag = false;
   let overlayInputShieldToggles = false;
+  let ipcFloatPaneUpdatesAndCollapses = false;
+  let floatingPaneZOrderAboveTiled = false;
+  let ipcMoveFloatingPane = false;
+  let ipcResizeFloatingPane = false;
+  let ipcFocusFloatingPanePromotesZOrder = false;
+  let ipcDockFloatingPaneSettles = false;
+  let commandBarOpensAboveAllViews = false;
+  let commandBarQueryAndExecuteAction = false;
+  let commandBarPaneJump = false;
+  let commandBarCloseLeavesZeroStrayOverlays = false;
+  let slice2Report: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -195,6 +214,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     loadFailures: [],
   };
   let overlayDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let commandDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -227,8 +251,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   try {
     builtShellPath = resolveUiEntryPath('index.html');
     builtOverlayPath = resolveUiEntryPath('overlay.html');
+    builtCommandPath = resolveUiEntryPath('command.html');
     if (builtShellPath) shellExpectedUrl = pathToFileURL(builtShellPath).href;
     if (builtOverlayPath) overlayExpectedUrl = pathToFileURL(builtOverlayPath).href;
+    if (builtCommandPath) commandExpectedUrl = pathToFileURL(builtCommandPath).href;
 
     const iconCandidate = resolveDockIconPath();
     dockIconPath = iconCandidate;
@@ -572,6 +598,380 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       notes.push('Drag smoke check could not pick a dragged/target pane pair.');
     }
 
+    // -------------------------------------------------------------------------
+    // Slice 2: Floating Panes (float, split collapse, bounds/z-order, move,
+    // resize, focus z-order promotion, and dock-back)
+    // -------------------------------------------------------------------------
+    const rectMatches = (
+      a: { x: number; y: number; width: number; height: number } | null,
+      b: { x: number; y: number; width: number; height: number },
+    ): boolean =>
+      a !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+    const stateBeforeFloat = await getShellState();
+    const floatTargetPane =
+      stateBeforeFloat.panes.find((pane) => pane.id === stateBeforeFloat.activePaneId) ??
+      stateBeforeFloat.panes[0];
+
+    if (floatTargetPane && stateBeforeFloat.panes.length >= 2) {
+      const tiledCountBefore = stateBeforeFloat.panes.length;
+      const gutterCountBefore = stateBeforeFloat.gutters.length;
+      const originalPaneView = mainWindow.paneViews.getView(floatTargetPane.id);
+      const originalPaneWcId = mainWindow.paneViews.getWebContents(floatTargetPane.id)?.id ?? null;
+
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.floatPane(${JSON.stringify(floatTargetPane.id)})`,
+      );
+      const afterFloat = await getShellState();
+      const floated = afterFloat.floatingPanes.find((pane) => pane.id === floatTargetPane.id);
+      const floatedView = mainWindow.paneViews.getView(floatTargetPane.id);
+      const floatedWcId = mainWindow.paneViews.getWebContents(floatTargetPane.id)?.id ?? null;
+      const floatedAppliedBounds = mainWindow.paneViews.getAppliedBounds(floatTargetPane.id);
+      const floatingChromeView = mainWindow.floatingChrome.getView(floatTargetPane.id);
+
+      const remainingTiledBoundsValid =
+        afterFloat.panes.length === tiledCountBefore - 1 &&
+        afterFloat.gutters.length === gutterCountBefore - 1 &&
+        !afterFloat.panes.some((pane) => pane.id === floatTargetPane.id) &&
+        afterFloat.panes.every((pane) => {
+          const applied = mainWindow?.paneViews.getAppliedBounds(pane.id) ?? null;
+          return (
+            pane.rect.width > 0 &&
+            pane.rect.height > 0 &&
+            rectMatches(applied, paneViewBoundsFor(pane))
+          );
+        });
+
+      ipcFloatPaneUpdatesAndCollapses = Boolean(
+        floated &&
+          floated.isFloating === true &&
+          afterFloat.floatingPanes.length === 1 &&
+          afterFloat.activePaneId === floatTargetPane.id &&
+          remainingTiledBoundsValid &&
+          originalPaneView !== null &&
+          floatedView === originalPaneView &&
+          originalPaneWcId !== null &&
+          floatedWcId === originalPaneWcId &&
+          mainWindow.paneViews.isMounted(floatTargetPane.id) &&
+          rectMatches(floatedAppliedBounds, paneViewBoundsFor(floated)) &&
+          floatingChromeView !== null &&
+          rectMatches(floatingChromeView.getBounds(), floatingChromeBoundsFor(floated.rect)),
+      );
+
+      const childrenAfterFloat = win.contentView.children;
+      const chromeIdx = childrenAfterFloat.indexOf(mainWindow.chromeView);
+      const tiledIndices = afterFloat.panes.map((pane) => {
+        const view = mainWindow?.paneViews.getView(pane.id) ?? null;
+        return view ? childrenAfterFloat.indexOf(view) : -1;
+      });
+      const maxTiledIdx = tiledIndices.length > 0 ? Math.max(...tiledIndices) : -1;
+      const floatChromeIdx = floatingChromeView
+        ? childrenAfterFloat.indexOf(floatingChromeView)
+        : -1;
+      const floatWebIdx = floatedView ? childrenAfterFloat.indexOf(floatedView) : -1;
+      floatingPaneZOrderAboveTiled = Boolean(
+        chromeIdx === 0 &&
+          tiledIndices.every((idx) => idx > chromeIdx) &&
+          floatChromeIdx > maxTiledIdx &&
+          floatWebIdx > floatChromeIdx,
+      );
+
+      if (floated) {
+        // Move floating pane
+        const targetMoveX = floated.rect.x > 160 ? floated.rect.x - 60 : floated.rect.x + 60;
+        const targetMoveY = floated.rect.y > 140 ? floated.rect.y - 40 : floated.rect.y + 40;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.moveFloatingPane(${JSON.stringify(floatTargetPane.id)}, ${targetMoveX}, ${targetMoveY})`,
+        );
+        const afterMove = await getShellState();
+        const movedFp = afterMove.floatingPanes.find((pane) => pane.id === floatTargetPane.id);
+        ipcMoveFloatingPane = Boolean(
+          movedFp &&
+            movedFp.rect.x === targetMoveX &&
+            movedFp.rect.y === targetMoveY &&
+            movedFp.rect.width === floated.rect.width &&
+            movedFp.rect.height === floated.rect.height &&
+            rectMatches(
+              mainWindow.paneViews.getAppliedBounds(floatTargetPane.id),
+              paneViewBoundsFor(movedFp),
+            ),
+        );
+
+        // Resize floating pane
+        const baseForResize = movedFp ?? floated;
+        const targetWidth =
+          baseForResize.rect.width >= 520
+            ? baseForResize.rect.width - 80
+            : baseForResize.rect.width + 80;
+        const targetHeight =
+          baseForResize.rect.height >= 360
+            ? baseForResize.rect.height - 60
+            : baseForResize.rect.height + 60;
+        const resizeRect = {
+          x: baseForResize.rect.x,
+          y: baseForResize.rect.y,
+          width: targetWidth,
+          height: targetHeight,
+        };
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.resizeFloatingPane(${JSON.stringify(floatTargetPane.id)}, ${JSON.stringify(resizeRect)})`,
+        );
+        const afterResizeFp = await getShellState();
+        const resizedFp = afterResizeFp.floatingPanes.find(
+          (pane) => pane.id === floatTargetPane.id,
+        );
+        ipcResizeFloatingPane = Boolean(
+          resizedFp &&
+            resizedFp.rect.width === targetWidth &&
+            resizedFp.rect.height === targetHeight &&
+            rectMatches(
+              mainWindow.paneViews.getAppliedBounds(floatTargetPane.id),
+              paneViewBoundsFor(resizedFp),
+            ),
+        );
+
+        // Float a second pane, then focus the first floating pane and verify z-order promotion
+        const secondFloatCandidate = afterResizeFp.panes[0];
+        if (secondFloatCandidate) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.floatPane(${JSON.stringify(secondFloatCandidate.id)})`,
+          );
+          const afterSecondFloat = await getShellState();
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusFloatingPane(${JSON.stringify(floatTargetPane.id)})`,
+          );
+          const afterFocusFp = await getShellState();
+          const fp1 = afterFocusFp.floatingPanes.find((pane) => pane.id === floatTargetPane.id);
+          const fp2 = afterFocusFp.floatingPanes.find(
+            (pane) => pane.id === secondFloatCandidate.id,
+          );
+          const focusChildren = win.contentView.children;
+          const fp1Chrome = mainWindow.floatingChrome.getView(floatTargetPane.id);
+          const fp1Web = mainWindow.paneViews.getView(floatTargetPane.id);
+          const fp2Chrome = mainWindow.floatingChrome.getView(secondFloatCandidate.id);
+          const fp2Web = mainWindow.paneViews.getView(secondFloatCandidate.id);
+          const maxTiledNow = Math.max(
+            ...afterFocusFp.panes.map((pane) => {
+              const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+              return v ? focusChildren.indexOf(v) : -1;
+            }),
+          );
+          const fp2ChromeIdx = fp2Chrome ? focusChildren.indexOf(fp2Chrome) : -1;
+          const fp2WebIdx = fp2Web ? focusChildren.indexOf(fp2Web) : -1;
+          const fp1ChromeIdx = fp1Chrome ? focusChildren.indexOf(fp1Chrome) : -1;
+          const fp1WebIdx = fp1Web ? focusChildren.indexOf(fp1Web) : -1;
+
+          ipcFocusFloatingPanePromotesZOrder = Boolean(
+            afterSecondFloat.floatingPanes.length === 2 &&
+              afterSecondFloat.activePaneId === secondFloatCandidate.id &&
+              afterFocusFp.activePaneId === floatTargetPane.id &&
+              fp1 &&
+              fp2 &&
+              fp1.isActive === true &&
+              fp1.zIndex > fp2.zIndex &&
+              fp2ChromeIdx > maxTiledNow &&
+              fp2WebIdx > fp2ChromeIdx &&
+              fp1ChromeIdx > fp2WebIdx &&
+              fp1WebIdx > fp1ChromeIdx,
+          );
+
+          // Dock both floating panes back into the split tree
+          const dockTarget = afterFocusFp.panes[0];
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.dockFloatingPane(${JSON.stringify(floatTargetPane.id)}, ${JSON.stringify(dockTarget?.id)}, 'right')`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.dockFloatingPane(${JSON.stringify(secondFloatCandidate.id)})`,
+          );
+          const afterDock = await getShellState();
+          const dockedPrimary = afterDock.panes.find((pane) => pane.id === floatTargetPane.id);
+          const dockedSecondary = afterDock.panes.find(
+            (pane) => pane.id === secondFloatCandidate.id,
+          );
+          ipcDockFloatingPaneSettles = Boolean(
+            afterDock.floatingPanes.length === 0 &&
+              afterDock.panes.length === tiledCountBefore &&
+              afterDock.gutters.length === gutterCountBefore &&
+              dockedPrimary &&
+              dockedSecondary &&
+              mainWindow.floatingChrome.getView(floatTargetPane.id) === null &&
+              mainWindow.floatingChrome.getView(secondFloatCandidate.id) === null &&
+              mainWindow.paneViews.getView(floatTargetPane.id) === originalPaneView &&
+              rectMatches(
+                mainWindow.paneViews.getAppliedBounds(floatTargetPane.id),
+                paneViewBoundsFor(dockedPrimary),
+              ) &&
+              win.contentView.children.length === 1 + afterDock.panes.length,
+          );
+        }
+      }
+    } else {
+      notes.push('Floating pane smoke check required at least 2 tiled panes.');
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 2: Command Bar (⌘K) — load, open on top, query & execute action,
+    // pane jump, and close leaving zero stray visible overlay views
+    // -------------------------------------------------------------------------
+    await withTimeout(mainWindow.commandBar.waitForReady(), 8000, undefined);
+    const commandWc = mainWindow.commandBar.getWebContents();
+    const commandView = mainWindow.commandBar.getView();
+    if (commandWc && commandView) {
+      await waitForAsync(
+        async () => (await evaluate<string>(commandWc, 'typeof window.tildeCommand')) === 'object',
+        4000,
+        100,
+      );
+      commandActualUrl = commandWc.getURL();
+      try {
+        commandTitle = commandWc.getTitle();
+      } catch {
+        commandTitle = '';
+      }
+      builtCommandUiLoaded = Boolean(commandExpectedUrl && commandActualUrl === commandExpectedUrl);
+      try {
+        commandBridgeExposed =
+          (await evaluate<boolean>(
+            commandWc,
+            "typeof window.tildeCommand === 'object' && typeof window.tildeCommand.getState === 'function' && typeof window.tildeCommand.execute === 'function' && typeof window.tildeCommand.close === 'function'",
+          )) === true;
+      } catch (error) {
+        notes.push(`command bar bridge check failed: ${String(error)}`);
+      }
+
+      const closedInitially =
+        !mainWindow.commandBar.isOpen() &&
+        !mainWindow.commandBar.isMounted() &&
+        !win.contentView.children.includes(commandView);
+
+      // 1. Open Command Bar with a workspace command query and execute it via the UI
+      await evaluate<void>(chromeWc, "window.tilde.openCommandBar('> Hide tab bar')");
+      const afterCmdOpen = await getShellState();
+      const cmdChildrenOpen = win.contentView.children;
+      commandBarOpensAboveAllViews = Boolean(
+        closedInitially &&
+          mainWindow.commandBar.isOpen() &&
+          mainWindow.commandBar.isMounted() &&
+          afterCmdOpen.commandBarOpen === true &&
+          cmdChildrenOpen[cmdChildrenOpen.length - 1] === commandView,
+      );
+
+      commandReactRendered = await waitForAsync(
+        async () =>
+          evaluate<boolean>(
+            commandWc,
+            "Boolean(document.querySelector('.cmd-dialog') && document.querySelector('.cmd-input') && document.getElementById('action-toggle-tab-bar'))",
+          ),
+        3000,
+        50,
+      );
+      const cmdStateOpen = await evaluate<CommandBarSnapshot>(
+        commandWc,
+        'window.tildeCommand.getState()',
+      );
+      const clickedAction = await evaluate<boolean>(
+        commandWc,
+        "(() => { const el = document.getElementById('action-toggle-tab-bar'); if (!el) return false; el.click(); return true; })()",
+      );
+      await delay(60);
+      const afterCmdAction = await getShellState();
+      commandBarQueryAndExecuteAction = Boolean(
+        cmdStateOpen?.open === true &&
+          clickedAction &&
+          afterCmdAction.tabBarMode === 'hidden' &&
+          !mainWindow.commandBar.isOpen() &&
+          !mainWindow.commandBar.isMounted() &&
+          !win.contentView.children.includes(commandView),
+      );
+      // Restore tab bar back to top mode
+      await evaluate<void>(chromeWc, 'window.tilde.toggleTabBar()');
+
+      // 2. Open Command Bar and execute a pane jump to an inactive pane
+      const beforeJump = await getShellState();
+      const jumpTarget = beforeJump.panes.find((pane) => pane.id !== beforeJump.activePaneId);
+      if (jumpTarget) {
+        await evaluate<void>(chromeWc, 'window.tilde.openCommandBar()');
+        const paneItemReady = await waitForAsync(
+          async () =>
+            evaluate<boolean>(
+              commandWc,
+              `Boolean(document.getElementById(${JSON.stringify(`pane-${jumpTarget.id}`)}))`,
+            ),
+          3000,
+          50,
+        );
+        const clickedJump = paneItemReady
+          ? await evaluate<boolean>(
+              commandWc,
+              `(() => { const el = document.getElementById(${JSON.stringify(`pane-${jumpTarget.id}`)}); if (!el) return false; el.click(); return true; })()`,
+            )
+          : false;
+        await delay(60);
+        const afterJump = await getShellState();
+        commandBarPaneJump = Boolean(
+          clickedJump &&
+            afterJump.activePaneId === jumpTarget.id &&
+            !mainWindow.commandBar.isOpen() &&
+            !mainWindow.commandBar.isMounted(),
+        );
+      }
+
+      // 3. Open and dismiss via renderer close(), then verify zero stray visible overlay views
+      await evaluate<void>(chromeWc, 'window.tilde.openCommandBar()');
+      await delay(50);
+      const reopened = mainWindow.commandBar.isOpen() && mainWindow.commandBar.isMounted();
+      await evaluate<void>(commandWc, 'window.tildeCommand.close()');
+      const detached = await waitFor(
+        () =>
+          !mainWindow!.commandBar.isOpen() &&
+          !mainWindow!.commandBar.isMounted() &&
+          !win.contentView.children.includes(commandView),
+        1200,
+        30,
+      );
+      const afterCmdClose = await getShellState();
+      const finalChildren = win.contentView.children;
+      commandBarCloseLeavesZeroStrayOverlays = Boolean(
+        reopened &&
+          detached &&
+          afterCmdClose.commandBarOpen !== true &&
+          afterCmdClose.floatingPanes.length === 0 &&
+          mainWindow.overlay.isClickThrough() === true &&
+          mainWindow.controller.getDragState() === null &&
+          finalChildren.length === 1 + afterCmdClose.panes.length &&
+          finalChildren[0] === mainWindow.chromeView &&
+          !finalChildren.includes(commandView),
+      );
+
+      slice2Report = {
+        floatingPane: {
+          floatedAndCollapsed: ipcFloatPaneUpdatesAndCollapses,
+          zOrderAboveTiled: floatingPaneZOrderAboveTiled,
+          moved: ipcMoveFloatingPane,
+          resized: ipcResizeFloatingPane,
+          focusPromotesZOrder: ipcFocusFloatingPanePromotesZOrder,
+          dockedAndSettled: ipcDockFloatingPaneSettles,
+        },
+        commandBar: {
+          opensAboveAllViews: commandBarOpensAboveAllViews,
+          queryAndExecuteAction: commandBarQueryAndExecuteAction,
+          paneJump: commandBarPaneJump,
+          closeLeavesZeroStrayOverlays: commandBarCloseLeavesZeroStrayOverlays,
+          finalChildViewCount: finalChildren.length,
+          expectedChildViewCount: 1 + afterCmdClose.panes.length,
+        },
+      };
+    } else {
+      notes.push('Command Bar WebContentsView was not available.');
+    }
+
     // Widevine EME capability from a file:// page (secure context).
     try {
       writeFileSync(
@@ -636,6 +1036,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         pageCrashes: [...mainWindow.overlay.diagnostics.pageCrashes],
         loadFailures: [...mainWindow.overlay.diagnostics.loadFailures],
       };
+      commandDiagnostics = {
+        consoleErrors: [...mainWindow.commandBar.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.commandBar.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.commandBar.diagnostics.loadFailures],
+      };
     }
     setActiveMainWindow(null);
     try {
@@ -657,16 +1062,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     controllerKindTilingCore,
     builtShellUiLoaded,
     builtOverlayUiLoaded,
+    builtCommandUiLoaded,
     chromeConsoleClean: shellDiagnostics.consoleErrors.length === 0,
     overlayConsoleClean: overlayDiagnostics.consoleErrors.length === 0,
+    commandConsoleClean: commandDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
+    commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
-      shellDiagnostics.loadFailures.length === 0 && overlayDiagnostics.loadFailures.length === 0,
+      shellDiagnostics.loadFailures.length === 0 &&
+      overlayDiagnostics.loadFailures.length === 0 &&
+      commandDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
+    commandBridgeExposed,
     shellReactRendered,
     overlayReactRendered,
+    commandReactRendered,
     ipcGetState,
     ipcToggleTabBar,
     ipcToggleTabBarOrientation,
@@ -677,6 +1089,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     ipcDragCommitMutates,
     paneViewsMountedDuringDrag,
     overlayInputShieldToggles,
+    ipcFloatPaneUpdatesAndCollapses,
+    floatingPaneZOrderAboveTiled,
+    ipcMoveFloatingPane,
+    ipcResizeFloatingPane,
+    ipcFocusFloatingPanePromotesZOrder,
+    ipcDockFloatingPaneSettles,
+    commandBarOpensAboveAllViews,
+    commandBarQueryAndExecuteAction,
+    commandBarPaneJump,
+    commandBarCloseLeavesZeroStrayOverlays,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -726,10 +1148,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         loadedBuilt: builtOverlayUiLoaded,
         reactRendered: overlayReactRendered,
       },
+      command: {
+        expectedPath: builtCommandPath,
+        expectedUrl: commandExpectedUrl,
+        actualUrl: commandActualUrl,
+        title: commandTitle,
+        loadedBuilt: builtCommandUiLoaded,
+        reactRendered: commandReactRendered,
+      },
     },
     rendererDiagnostics: {
       shell: shellDiagnostics,
       overlay: overlayDiagnostics,
+      command: commandDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -742,6 +1173,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       dragCommitMutates: ipcDragCommitMutates,
       ...shellIpc,
     },
+    slice2: slice2Report,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
