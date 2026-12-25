@@ -848,8 +848,8 @@ export class ExtensionManager {
   }
 
   private cleanupExtractedDirectory(extPath: string): void {
-    const resolvedRoot = path.resolve(this.extractedRootDir);
-    const resolvedExt = path.resolve(extPath);
+    const resolvedRoot = canonicalizePath(this.extractedRootDir);
+    const resolvedExt = canonicalizePath(extPath);
     const rel = path.relative(resolvedRoot, resolvedExt);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       return;
