@@ -67,6 +67,7 @@ function createMainWindow(): MainWindow {
     controller: ensureController(),
     preloadPath: shellPreloadPath(),
     overlayPreloadPath: overlayPreloadPath(),
+    commandPreloadPath: commandPreloadPath(),
     userAgent: getDrmStatus().userAgent,
     show: true,
   });
@@ -92,6 +93,7 @@ async function bootstrap(): Promise<void> {
       drmStatus,
       preloadPath: shellPreloadPath(),
       overlayPreloadPath: overlayPreloadPath(),
+      commandPreloadPath: commandPreloadPath(),
     });
     app.exit(ok ? 0 : 1);
     return;
