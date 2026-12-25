@@ -26,7 +26,13 @@ import type {
   ContextMenuParams,
   WebContents,
 } from 'electron';
-import { IPC_CHANNELS, type DockDirection, type Rect, type WorkspaceSnapshot } from '../shared/contract';
+import {
+  IPC_CHANNELS,
+  type DevToolsMode,
+  type DockDirection,
+  type Rect,
+  type WorkspaceSnapshot,
+} from '../shared/contract';
 import {
   buildPaneContextMenuTemplate,
   clampZoomFactor,
@@ -58,6 +64,16 @@ export {
 };
 
 type ContentView = BaseWindow['contentView'];
+
+export const DEVTOOLS_PANE_URL_PREFIX = 'devtools://pane/';
+
+export function makeDevToolsPaneUrl(targetPaneId: string): string {
+  return `${DEVTOOLS_PANE_URL_PREFIX}${encodeURIComponent(targetPaneId)}`;
+}
+
+export function isDevToolsPaneUrl(url: string | undefined): boolean {
+  return typeof url === 'string' && url.startsWith(DEVTOOLS_PANE_URL_PREFIX);
+}
 
 function safeWebContentsUrl(wc: WebContents): string {
   try {
@@ -104,6 +120,12 @@ export interface PaneViewCallbacks {
   onFoundInPage?(paneId: string, result: PaneFoundInPageResult): void;
   /** Per-pane zoom factor changed (1.0 = 100%). */
   onZoomChange?(paneId: string, zoomFactor: number): void;
+  /** Context-menu "Inspect Element" requested for `paneId` at `(x, y)`. */
+  onInspectElement?(paneId: string, x: number, y: number): void;
+  /** DevTools open state changed for `paneId` (companion-split or detached). */
+  onDevToolsStateChange?(paneId: string, open: boolean, mode: DevToolsMode | null): void;
+  /** Requests closing a companion DevTools pane when its target pane or DevTools closes. */
+  onRequestClosePane?(paneId: string): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -127,6 +149,18 @@ export interface PaneViewCapabilities {
   viewCount: number;
 }
 
+export interface PaneDevToolsState {
+  open: boolean;
+  mode: DevToolsMode | null;
+  companionPaneId?: string;
+}
+
+interface DevToolsSessionRecord {
+  targetPaneId: string;
+  mode: DevToolsMode;
+  companionPaneId?: string;
+}
+
 interface PaneViewRecord {
   paneId: string;
   view: WebContentsView;
@@ -135,6 +169,7 @@ interface PaneViewRecord {
   mounted: boolean;
   pageBackground: string | null;
   zoomFactor: number;
+  isDevToolsHost: boolean;
 }
 
 /** Reads the colour a page paints behind its content. Runs in the page. */
@@ -194,6 +229,9 @@ export class PaneViewManager {
   private readonly callbacks: PaneViewCallbacks;
   private readonly log: (message: string) => void;
   private readonly records = new Map<string, PaneViewRecord>();
+  private readonly devToolsByTarget = new Map<string, DevToolsSessionRecord>();
+  private readonly targetByCompanion = new Map<string, string>();
+  private readonly closingDevToolsTargets = new Set<string>();
   private readonly hostWindow?: BaseWindow;
 
   private borderRadiusSupported = false;
@@ -417,6 +455,150 @@ export class PaneViewManager {
     return this.setAudioMuted(paneId, !currentlyMuted);
   }
 
+  isDevToolsCompanionPane(paneId: string): boolean {
+    return this.targetByCompanion.has(paneId) || this.records.get(paneId)?.isDevToolsHost === true;
+  }
+
+  getInspectedPaneIdForCompanion(companionPaneId: string): string | null {
+    return this.targetByCompanion.get(companionPaneId) ?? null;
+  }
+
+  getDevToolsCompanionPaneId(targetPaneId: string): string | null {
+    return this.devToolsByTarget.get(targetPaneId)?.companionPaneId ?? null;
+  }
+
+  getDevToolsState(paneId: string): PaneDevToolsState {
+    const session = this.devToolsByTarget.get(paneId);
+    if (!session) return { open: false, mode: null };
+    return {
+      open: true,
+      mode: session.mode,
+      ...(session.companionPaneId ? { companionPaneId: session.companionPaneId } : {}),
+    };
+  }
+
+  /**
+   * Attaches DevTools for `targetPaneId` into the companion split pane's
+   * `WebContentsView` via `setDevToolsWebContents` + `openDevTools`.
+   */
+  attachCompanionDevTools(
+    targetPaneId: string,
+    companionPaneId: string,
+    inspectPoint?: { x: number; y: number },
+  ): boolean {
+    const targetWc = this.getWebContents(targetPaneId);
+    const devToolsWc = this.getWebContents(companionPaneId);
+    if (!targetWc || !devToolsWc) return false;
+
+    if (targetWc.isDevToolsOpened()) {
+      this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
+    }
+
+    this.devToolsByTarget.set(targetPaneId, {
+      targetPaneId,
+      mode: 'companion-split',
+      companionPaneId,
+    });
+    this.targetByCompanion.set(companionPaneId, targetPaneId);
+
+    try {
+      targetWc.setDevToolsWebContents(devToolsWc);
+      targetWc.openDevTools();
+      if (inspectPoint) {
+        this.scheduleInspectElement(targetWc, inspectPoint.x, inspectPoint.y);
+      }
+      this.callbacks.onDevToolsStateChange?.(targetPaneId, true, 'companion-split');
+      return true;
+    } catch (error) {
+      this.log(`attachCompanionDevTools failed (${targetPaneId} -> ${companionPaneId}): ${String(error)}`);
+      this.devToolsByTarget.delete(targetPaneId);
+      this.targetByCompanion.delete(companionPaneId);
+      return false;
+    }
+  }
+
+  /** Opens standard detached DevTools for `targetPaneId`. */
+  openDetachedDevTools(
+    targetPaneId: string,
+    inspectPoint?: { x: number; y: number },
+  ): boolean {
+    const targetWc = this.getWebContents(targetPaneId);
+    if (!targetWc) return false;
+
+    const existing = this.devToolsByTarget.get(targetPaneId);
+    if (existing?.companionPaneId) {
+      this.targetByCompanion.delete(existing.companionPaneId);
+    }
+    if (existing?.mode === 'companion-split' && targetWc.isDevToolsOpened()) {
+      this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
+    }
+
+    this.devToolsByTarget.set(targetPaneId, {
+      targetPaneId,
+      mode: 'detached',
+    });
+
+    try {
+      targetWc.openDevTools({ mode: 'detach', activate: true });
+      if (inspectPoint) {
+        this.scheduleInspectElement(targetWc, inspectPoint.x, inspectPoint.y);
+      }
+      this.callbacks.onDevToolsStateChange?.(targetPaneId, true, 'detached');
+      return true;
+    } catch (error) {
+      this.log(`openDetachedDevTools failed for pane ${targetPaneId}: ${String(error)}`);
+      this.devToolsByTarget.delete(targetPaneId);
+      return false;
+    }
+  }
+
+  /**
+   * Closes DevTools for `paneId` (accepting either the inspected pane ID or
+   * its companion DevTools pane ID). Returns the linked companion pane ID, if
+   * any, so the window manager can remove it from the tiling tree.
+   */
+  closeDevTools(paneId: string): { closed: boolean; targetPaneId: string; companionPaneId?: string } {
+    const targetPaneId = this.targetByCompanion.get(paneId) ?? paneId;
+    const session = this.devToolsByTarget.get(targetPaneId);
+    this.devToolsByTarget.delete(targetPaneId);
+    if (session?.companionPaneId) {
+      this.targetByCompanion.delete(session.companionPaneId);
+    }
+
+    const targetWc = this.getWebContents(targetPaneId);
+    const wasOpen = Boolean(session || targetWc?.isDevToolsOpened());
+    if (targetWc && targetWc.isDevToolsOpened()) {
+      this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
+    }
+
+    if (wasOpen) {
+      this.callbacks.onDevToolsStateChange?.(targetPaneId, false, null);
+    }
+
+    return {
+      closed: wasOpen,
+      targetPaneId,
+      ...(session?.companionPaneId ? { companionPaneId: session.companionPaneId } : {}),
+    };
+  }
+
+  /** Inspects the DOM element at `(x, y)` inside `targetPaneId` when DevTools is attached. */
+  inspectElementAt(targetPaneId: string, x: number, y: number): void {
+    const targetWc = this.getWebContents(targetPaneId);
+    if (!targetWc) return;
+    this.scheduleInspectElement(targetWc, x, y);
+  }
+
+  /** Closes every open DevTools session cleanly (used during window disposal). */
+  closeAllDevTools(): void {
+    for (const targetPaneId of [...this.devToolsByTarget.keys()]) {
+      this.closeDevTools(targetPaneId);
+    }
+    this.devToolsByTarget.clear();
+    this.targetByCompanion.clear();
+    this.closingDevToolsTargets.clear();
+  }
+
   /**
    * Reconcile mounted WebContentsViews with both tiled and floating panes of
    * the active workspace snapshot. Returns true when any view was newly
@@ -425,6 +607,11 @@ export class PaneViewManager {
   sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): boolean {
     for (const [paneId, record] of [...this.records.entries()]) {
       if (!options.openPaneIds.has(paneId)) {
+        if (this.targetByCompanion.has(paneId)) {
+          this.handleCompanionPaneClosed(paneId);
+        } else if (this.devToolsByTarget.has(paneId)) {
+          this.handleInspectedPaneClosed(paneId, options.openPaneIds);
+        }
         this.disposeRecord(record);
         this.records.delete(paneId);
       }
@@ -442,7 +629,7 @@ export class PaneViewManager {
     for (const pane of orderedPanes) {
       activeIds.add(pane.id);
       const record = this.ensureRecord(pane.id, pane.url, pane.isMuted);
-      if (pane.url && pane.url !== record.requestedUrl) {
+      if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
         this.loadUrl(record, pane.url);
       }
       this.applyBounds(record, pane);
@@ -463,6 +650,7 @@ export class PaneViewManager {
   }
 
   disposeAll(): void {
+    this.closeAllDevTools();
     for (const record of [...this.records.values()]) {
       this.disposeRecord(record);
     }
@@ -471,18 +659,81 @@ export class PaneViewManager {
 
   // ---------------------------------------------------------------- internals
 
+  private closeTargetWebContentsDevTools(targetPaneId: string, targetWc: WebContents): void {
+    this.closingDevToolsTargets.add(targetPaneId);
+    try {
+      if (!targetWc.isDestroyed() && targetWc.isDevToolsOpened()) {
+        targetWc.closeDevTools();
+      }
+    } catch (error) {
+      this.log(`closeDevTools failed for pane ${targetPaneId}: ${String(error)}`);
+    } finally {
+      this.closingDevToolsTargets.delete(targetPaneId);
+    }
+  }
+
+  private scheduleInspectElement(targetWc: WebContents, x: number, y: number): void {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const run = (): void => {
+      if (targetWc.isDestroyed()) return;
+      try {
+        targetWc.inspectElement(rx, ry);
+      } catch {
+        // ignore
+      }
+    };
+    if (targetWc.isDevToolsOpened()) {
+      run();
+    } else {
+      targetWc.once('devtools-opened', run);
+    }
+  }
+
+  private handleCompanionPaneClosed(companionPaneId: string): void {
+    const targetPaneId = this.targetByCompanion.get(companionPaneId);
+    if (!targetPaneId) return;
+    this.targetByCompanion.delete(companionPaneId);
+    this.devToolsByTarget.delete(targetPaneId);
+    const targetWc = this.getWebContents(targetPaneId);
+    if (targetWc && targetWc.isDevToolsOpened()) {
+      this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
+    }
+    this.callbacks.onDevToolsStateChange?.(targetPaneId, false, null);
+  }
+
+  private handleInspectedPaneClosed(targetPaneId: string, openPaneIds: Set<string>): void {
+    const session = this.devToolsByTarget.get(targetPaneId);
+    if (!session) return;
+    this.devToolsByTarget.delete(targetPaneId);
+    if (session.companionPaneId) {
+      this.targetByCompanion.delete(session.companionPaneId);
+    }
+    const targetWc = this.getWebContents(targetPaneId);
+    if (targetWc && targetWc.isDevToolsOpened()) {
+      this.closeTargetWebContentsDevTools(targetPaneId, targetWc);
+    }
+    if (session.companionPaneId && openPaneIds.has(session.companionPaneId)) {
+      const companionId = session.companionPaneId;
+      queueMicrotask(() => {
+        this.callbacks.onRequestClosePane?.(companionId);
+      });
+    }
+  }
+
   private ensureRecord(paneId: string, initialUrl: string, initialMuted = false): PaneViewRecord {
     const existing = this.records.get(paneId);
     if (existing) return existing;
 
+    const isDevToolsHost = isDevToolsPaneUrl(initialUrl);
     const view = new WebContentsView({
       webPreferences: {
-        ...(this.panePreloadPath ? { preload: this.panePreloadPath } : {}),
+        ...(!isDevToolsHost && this.panePreloadPath ? { preload: this.panePreloadPath } : {}),
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
         // castLabs ECS: keep the legacy plugin/CDM path enabled for Widevine.
-        plugins: true,
+        ...(!isDevToolsHost ? { plugins: true } : {}),
         spellcheck: true,
         backgroundThrottling: false,
       },
@@ -490,7 +741,7 @@ export class PaneViewManager {
 
     const guarded = view as unknown as GuardedView;
     try {
-      guarded.setBackgroundColor?.('#101114');
+      guarded.setBackgroundColor?.(isDevToolsHost ? '#1e1f22' : '#101114');
     } catch {
       // optional on this Electron version
     }
@@ -516,12 +767,14 @@ export class PaneViewManager {
     this.borderRadiusChecked = true;
 
     const wc = view.webContents;
-    try {
-      wc.setUserAgent(this.userAgent);
-    } catch (error) {
-      this.log(`could not set pane user agent: ${String(error)}`);
+    if (!isDevToolsHost) {
+      try {
+        wc.setUserAgent(this.userAgent);
+      } catch (error) {
+        this.log(`could not set pane user agent: ${String(error)}`);
+      }
     }
-    if (initialMuted) {
+    if (!isDevToolsHost && initialMuted) {
       try {
         wc.setAudioMuted(true);
       } catch {
@@ -537,14 +790,24 @@ export class PaneViewManager {
       mounted: false,
       pageBackground: null,
       zoomFactor: 1.0,
+      isDevToolsHost,
     };
     this.records.set(paneId, record);
-    this.attachWebContentsEvents(record);
-    this.watchPageBackground(record);
+    if (isDevToolsHost) {
+      wc.on('focus', () => {
+        this.callbacks.onFocus(paneId);
+      });
+      wc.on('render-process-gone', (_event, details) => {
+        this.log(`devtools pane ${paneId} renderer gone: ${details.reason} (exitCode ${details.exitCode})`);
+      });
+    } else {
+      this.attachWebContentsEvents(record);
+      this.watchPageBackground(record);
+    }
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
     // Load immediately if the controller URL is already known.
-    if (initialUrl) {
+    if (!isDevToolsHost && initialUrl) {
       this.loadUrl(record, initialUrl);
     }
     return record;
@@ -725,6 +988,29 @@ export class PaneViewManager {
       this.callbacks.onFocus(paneId);
     });
 
+    wc.on('devtools-opened', () => {
+      const existing = this.devToolsByTarget.get(paneId);
+      const mode: DevToolsMode = existing?.mode ?? 'detached';
+      if (!existing) {
+        this.devToolsByTarget.set(paneId, { targetPaneId: paneId, mode });
+      }
+      this.callbacks.onDevToolsStateChange?.(paneId, true, mode);
+    });
+
+    wc.on('devtools-closed', () => {
+      if (this.closingDevToolsTargets.has(paneId)) return;
+      const session = this.devToolsByTarget.get(paneId);
+      this.devToolsByTarget.delete(paneId);
+      if (session?.companionPaneId) {
+        const companionId = session.companionPaneId;
+        this.targetByCompanion.delete(companionId);
+        queueMicrotask(() => {
+          this.callbacks.onRequestClosePane?.(companionId);
+        });
+      }
+      this.callbacks.onDevToolsStateChange?.(paneId, false, null);
+    });
+
     wc.on('render-process-gone', (_event, details) => {
       this.log(`pane ${paneId} renderer gone: ${details.reason} (exitCode ${details.exitCode})`);
     });
@@ -772,6 +1058,10 @@ export class PaneViewManager {
       goForward: () => this.goForward(paneId),
       reload: () => this.reload(paneId),
       inspectElement: (x, y) => {
+        if (this.callbacks.onInspectElement) {
+          this.callbacks.onInspectElement(paneId, x, y);
+          return;
+        }
         try {
           wc.inspectElement(x, y);
         } catch (error) {
