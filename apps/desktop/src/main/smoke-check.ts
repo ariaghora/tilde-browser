@@ -157,6 +157,45 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let mainContentHeight = 0;
   let overlayWidth = 0;
   let overlayHeight = 0;
+
+  let controllerKind = '';
+  let controllerKindTilingCore = false;
+  let builtShellPath: string | null = null;
+  let builtOverlayPath: string | null = null;
+  let shellExpectedUrl = '';
+  let overlayExpectedUrl = '';
+  let shellActualUrl = '';
+  let overlayActualUrl = '';
+  let shellTitle = '';
+  let overlayTitle = '';
+  let builtShellUiLoaded = false;
+  let builtOverlayUiLoaded = false;
+  let shellReactRendered = false;
+  let overlayReactRendered = false;
+  let shellIpc: Record<string, unknown> = {};
+  let ipcGetState = false;
+  let ipcToggleTabBar = false;
+  let ipcToggleTabBarOrientation = false;
+  let ipcSplitPane = false;
+  let ipcResizeGutter = false;
+  let ipcDragOverlaySnapshot = false;
+  let ipcDragCancelPreserves = false;
+  let ipcDragCommitMutates = false;
+  let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
+  let dockIconPath: string | null = null;
+  let dockIconLoaded = false;
+  let dockIconSize: { width: number; height: number } | null = null;
+  let shellDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let overlayDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+
   let paneCapabilities: {
     borderRadiusSupported: boolean;
     borderRadiusApplied: boolean;
@@ -177,7 +216,32 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   const tempHtml = path.join(tmpdir(), `tilde-smoke-${process.pid}.html`);
 
   try {
-    const controller = createFallbackWorkspaceController({ initialUrl: 'about:blank' });
+    builtShellPath = resolveUiEntryPath('index.html');
+    builtOverlayPath = resolveUiEntryPath('overlay.html');
+    if (builtShellPath) shellExpectedUrl = pathToFileURL(builtShellPath).href;
+    if (builtOverlayPath) overlayExpectedUrl = pathToFileURL(builtOverlayPath).href;
+
+    const iconCandidate = resolveDockIconPath();
+    dockIconPath = iconCandidate;
+    if (iconCandidate) {
+      const image = nativeImage.createFromPath(iconCandidate);
+      if (image && !image.isEmpty()) {
+        dockIconLoaded = true;
+        dockIconSize = image.getSize();
+      }
+    }
+    if (!dockIconLoaded) {
+      notes.push(`Dock icon could not be loaded (candidate: ${String(dockIconPath)}).`);
+    }
+
+    const controller = createTilingCoreWorkspaceController({ initialUrl: 'about:blank' });
+    controllerKind = controller.kind;
+    controllerKindTilingCore = controller.kind === '@tilde/tiling-core';
+    // Keep smoke deterministic: avoid external network loads in the initial panes.
+    for (const pane of controller.getSnapshot().panes) {
+      controller.navigatePane(pane.id, 'about:blank');
+    }
+
     mainWindow = new MainWindow({
       controller,
       preloadPath: options.preloadPath,
@@ -199,13 +263,32 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       typeof (win as unknown as { setWindowButtonPosition?: unknown }).setWindowButtonPosition === 'function';
 
     await withTimeout(mainWindow.chromeReady, 8000, undefined);
-    await delay(200);
+    const chromeWc = mainWindow.chromeView.webContents;
+    await waitForAsync(async () => {
+      const bridgeType = await evaluate<string>(chromeWc, 'typeof window.tilde');
+      const islands = await evaluate<number>(
+        chromeWc,
+        "document.querySelectorAll('.pane-island').length",
+      );
+      return bridgeType === 'object' && islands > 0;
+    }, 6000, 100);
+    await delay(100);
 
+    shellActualUrl = chromeWc.getURL();
     try {
-      const bridgeType = await mainWindow.chromeView.webContents.executeJavaScript('typeof window.tilde', true);
-      chromeBridgeExposed = bridgeType === 'object';
+      shellTitle = chromeWc.getTitle();
+    } catch {
+      shellTitle = '';
+    }
+    builtShellUiLoaded = Boolean(shellExpectedUrl && shellActualUrl === shellExpectedUrl);
+    try {
+      chromeBridgeExposed = (await evaluate<string>(chromeWc, 'typeof window.tilde')) === 'object';
+      shellReactRendered = await evaluate<boolean>(
+        chromeWc,
+        "Boolean(document.querySelector('.app-root') && document.querySelectorAll('.pane-island').length > 0)",
+      );
     } catch (error) {
-      notes.push(`shell bridge check failed: ${String(error)}`);
+      notes.push(`shell renderer check failed: ${String(error)}`);
     }
 
     paneCapabilities = mainWindow.paneViews.getCapabilities();
@@ -215,39 +298,208 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         : 'WebContentsView.setBorderRadius support could not be confirmed on this Electron build.',
     );
 
-    // Exercise the drag overlay path (suppresses pane views, shows child window).
-    const paneId = controller.getSnapshot().activePaneId;
-    controller.beginPaneDrag(paneId, 420, 320);
-    controller.updatePaneDrag(520, 380, false);
+    // Pre-create the overlay child window so we can verify the real built
+    // overlay UI document and its preload bridge before dragging.
     mainWindow.overlay.ensureWindow();
     await withTimeout(mainWindow.overlay.waitForReady(), 8000, undefined);
-    await delay(200);
-
     const overlayWin = mainWindow.overlay.getWindow();
-    overlayCreated = overlayWin !== null && !overlayWin.isDestroyed();
-    if (overlayWin && overlayCreated) {
-      overlayIgnoreMouseEventsAvailable =
-        typeof (overlayWin as unknown as { setIgnoreMouseEvents?: unknown }).setIgnoreMouseEvents === 'function';
-      const overlayBounds = overlayWin.getBounds();
-      overlayWidth = overlayBounds.width;
-      overlayHeight = overlayBounds.height;
+    const overlayWc = overlayWin ? overlayWin.webContents : null;
+    if (overlayWin && overlayWc) {
+      await waitForAsync(
+        async () => (await evaluate<string>(overlayWc, 'typeof window.tildeOverlay')) === 'object',
+        4000,
+        100,
+      );
+      overlayActualUrl = overlayWc.getURL();
       try {
-        const overlayBridgeType = await overlayWin.webContents.executeJavaScript(
-          'typeof window.tildeOverlay',
-          true,
+        overlayTitle = overlayWc.getTitle();
+      } catch {
+        overlayTitle = '';
+      }
+      builtOverlayUiLoaded = Boolean(overlayExpectedUrl && overlayActualUrl === overlayExpectedUrl);
+      try {
+        overlayBridgeExposed =
+          (await evaluate<string>(overlayWc, 'typeof window.tildeOverlay')) === 'object';
+        await evaluate<boolean>(
+          overlayWc,
+          "window.__tildeOverlayEvents = []; window.tildeOverlay.onDragStateChange(function(state){ window.__tildeOverlayEvents.push(state); }); true;",
         );
-        overlayBridgeExposed = overlayBridgeType === 'object';
       } catch (error) {
         notes.push(`overlay bridge check failed: ${String(error)}`);
       }
-      notes.push(
-        `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, setIgnoreMouseEvents(true)); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
-      );
     } else {
       notes.push('Overlay child BrowserWindow was not created.');
     }
-    controller.endPaneDrag(true);
-    await delay(100);
+
+    const captureTrafficLight = (mode: string): void => {
+      trafficLightPositions.push({
+        mode,
+        position: mainWindow?.trafficLightPosition ?? null,
+      });
+    };
+    captureTrafficLight('initial');
+
+    const getShellState = async (): Promise<WorkspaceSnapshot> =>
+      evaluate<WorkspaceSnapshot>(chromeWc, 'window.tilde.getState()');
+
+    const initialSnapshot = await getShellState();
+    captureTrafficLight('shell-getState');
+    ipcGetState = Boolean(
+      initialSnapshot &&
+        typeof initialSnapshot.activeTabId === 'string' &&
+        Array.isArray(initialSnapshot.panes) &&
+        Array.isArray(initialSnapshot.gutters) &&
+        Array.isArray(initialSnapshot.tabs),
+    );
+
+    await evaluate<void>(chromeWc, 'window.tilde.toggleTabBar()');
+    const hiddenState = await getShellState();
+    captureTrafficLight('hidden');
+    await evaluate<void>(chromeWc, 'window.tilde.toggleTabBarOrientation()');
+    const hiddenFlippedState = await getShellState();
+    await evaluate<void>(chromeWc, 'window.tilde.toggleTabBar()');
+    const sideState = await getShellState();
+    captureTrafficLight('side');
+    await evaluate<void>(chromeWc, 'window.tilde.toggleTabBarOrientation()');
+    const topState = await getShellState();
+    captureTrafficLight('top');
+    ipcToggleTabBar =
+      hiddenState.tabBarMode === 'hidden' &&
+      sideState.tabBarMode === 'side' &&
+      topState.tabBarMode === 'top';
+    ipcToggleTabBarOrientation =
+      hiddenFlippedState.tabBarMode === 'hidden' && sideState.tabBarMode === 'side';
+
+    const beforeSplit = await getShellState();
+    const splitPaneId = beforeSplit.activePaneId;
+    await evaluate<void>(
+      chromeWc,
+      `window.tilde.splitPane(${JSON.stringify(splitPaneId)}, 'right', 'about:blank')`,
+    );
+    const afterSplit = await getShellState();
+    ipcSplitPane = Boolean(
+      afterSplit.panes.length === beforeSplit.panes.length + 1 &&
+        afterSplit.gutters.length === beforeSplit.gutters.length + 1 &&
+        afterSplit.activePaneId !== splitPaneId,
+    );
+
+    let afterResize = afterSplit;
+    const gutter = afterSplit.gutters[0];
+    if (gutter) {
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.resizeGutter(${JSON.stringify(gutter.splitPath)}, 40)`,
+      );
+      afterResize = await getShellState();
+      const resized = afterResize.gutters.find((candidate) => candidate.splitPath === gutter.splitPath);
+      ipcResizeGutter = Boolean(
+        resized && resized.ratio !== gutter.ratio && resized.ratio > gutter.ratio,
+      );
+    }
+
+    const stateBeforeDrag = afterResize;
+    const draggedPane =
+      stateBeforeDrag.panes.find((pane) => pane.id === stateBeforeDrag.activePaneId) ??
+      stateBeforeDrag.panes[0];
+    const targetPane =
+      draggedPane &&
+      stateBeforeDrag.panes.find(
+        (pane) =>
+          pane.id !== draggedPane.id &&
+          (pane.rect.x !== draggedPane.rect.x ||
+            pane.rect.y !== draggedPane.rect.y ||
+            pane.rect.width !== draggedPane.rect.width ||
+            pane.rect.height !== draggedPane.rect.height),
+      );
+
+    if (draggedPane && targetPane) {
+      const targetX = Math.round(targetPane.rect.x + targetPane.rect.width / 2);
+      const targetY = Math.round(targetPane.rect.y + targetPane.rect.height / 2);
+
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.startPaneDrag(${JSON.stringify(draggedPane.id)}, ${targetX}, ${targetY})`,
+      );
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.updatePaneDrag(${targetX}, ${targetY}, false)`,
+      );
+      await delay(200);
+
+      let overlayState: DragOverlaySnapshot | null = null;
+      let overlayEvents: Array<DragOverlaySnapshot | null> = [];
+      if (overlayWc) {
+        try {
+          overlayState = await evaluate<DragOverlaySnapshot | null>(
+            overlayWc,
+            'window.tildeOverlay.getDragState()',
+          );
+          overlayEvents = await evaluate<Array<DragOverlaySnapshot | null>>(
+            overlayWc,
+            'window.__tildeOverlayEvents || []',
+          );
+          overlayReactRendered = await waitForAsync(
+            async () => evaluate<boolean>(overlayWc, "Boolean(document.querySelector('.overlay-root'))"),
+            2000,
+            50,
+          );
+        } catch (error) {
+          notes.push(`overlay drag state check failed: ${String(error)}`);
+        }
+      }
+      const pushedActive =
+        Array.isArray(overlayEvents) &&
+        overlayEvents.some(
+          (event) =>
+            event !== null &&
+            event.active === true &&
+            event.draggedPaneId === draggedPane.id,
+        );
+      ipcDragOverlaySnapshot = Boolean(
+        overlayState &&
+          overlayState.active === true &&
+          overlayState.draggedPaneId === draggedPane.id &&
+          overlayState.activeDrop &&
+          overlayState.activeDrop.kind === 'pane-swap' &&
+          overlayState.activeDrop.targetPaneId === targetPane.id &&
+          pushedActive,
+      );
+      shellIpc.overlayDragState = overlayState
+        ? {
+            active: overlayState.active,
+            draggedPaneId: overlayState.draggedPaneId,
+            label: overlayState.activeDrop ? overlayState.activeDrop.label : null,
+          }
+        : null;
+
+      await evaluate<void>(chromeWc, 'window.tilde.endPaneDrag(false)');
+      const afterCancel = await getShellState();
+      ipcDragCancelPreserves =
+        JSON.stringify(afterCancel) === JSON.stringify(stateBeforeDrag);
+
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.startPaneDrag(${JSON.stringify(draggedPane.id)}, ${targetX}, ${targetY})`,
+      );
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.updatePaneDrag(${targetX}, ${targetY}, false)`,
+      );
+      await delay(80);
+      await evaluate<void>(chromeWc, 'window.tilde.endPaneDrag(true)');
+      const afterCommit = await getShellState();
+      const draggedAfter = afterCommit.panes.find((pane) => pane.id === draggedPane.id);
+      const targetAfter = afterCommit.panes.find((pane) => pane.id === targetPane.id);
+      ipcDragCommitMutates = Boolean(
+        JSON.stringify(afterCommit) !== JSON.stringify(stateBeforeDrag) &&
+          draggedAfter &&
+          targetAfter &&
+          JSON.stringify(draggedAfter.rect) === JSON.stringify(targetPane.rect) &&
+          JSON.stringify(targetAfter.rect) === JSON.stringify(draggedPane.rect),
+      );
+    } else {
+      notes.push('Drag smoke check could not pick a dragged/target pane pair.');
+    }
 
     // Widevine EME capability from a file:// page (secure context).
     try {
@@ -257,9 +509,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         'utf8',
       );
       const fileUrl = pathToFileURL(tempHtml).toString();
-      const snapshot = controller.getSnapshot();
-      controller.navigatePane(snapshot.activePaneId, fileUrl);
-      const paneWc = await waitForPaneWebContents(mainWindow, snapshot.activePaneId, 4000);
+      const snapshot = await getShellState();
+      const emePaneId = snapshot.activePaneId;
+      await evaluate<void>(
+        chromeWc,
+        `window.tilde.navigatePane(${JSON.stringify(emePaneId)}, ${JSON.stringify(fileUrl)})`,
+      );
+      const paneWc = await waitForPaneWebContents(mainWindow, emePaneId, 4000);
       if (paneWc) {
         appliedUserAgent = paneWc.getUserAgent();
         const loaded = await waitFor(
@@ -282,7 +538,34 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     } catch {
       gpuFeatureStatus = null;
     }
+
+    await delay(200);
+    const overlayWinNow = mainWindow.overlay.getWindow();
+    overlayCreated = overlayWinNow !== null && !overlayWinNow.isDestroyed();
+    if (overlayWinNow && overlayCreated) {
+      overlayIgnoreMouseEventsAvailable =
+        typeof (overlayWinNow as unknown as { setIgnoreMouseEvents?: unknown }).setIgnoreMouseEvents ===
+        'function';
+      const overlayBounds = overlayWinNow.getBounds();
+      overlayWidth = overlayBounds.width;
+      overlayHeight = overlayBounds.height;
+      notes.push(
+        `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, setIgnoreMouseEvents(true)); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
+      );
+    }
   } finally {
+    if (mainWindow) {
+      shellDiagnostics = {
+        consoleErrors: [...mainWindow.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.diagnostics.loadFailures],
+      };
+      overlayDiagnostics = {
+        consoleErrors: [...mainWindow.overlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.overlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.overlay.diagnostics.loadFailures],
+      };
+    }
     setActiveMainWindow(null);
     try {
       if (mainWindow) {
@@ -300,13 +583,37 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   }
 
   const checks = {
+    controllerKindTilingCore,
+    builtShellUiLoaded,
+    builtOverlayUiLoaded,
+    chromeConsoleClean: shellDiagnostics.consoleErrors.length === 0,
+    overlayConsoleClean: overlayDiagnostics.consoleErrors.length === 0,
+    chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
+    overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
+    rendererLoadFailuresClean:
+      shellDiagnostics.loadFailures.length === 0 && overlayDiagnostics.loadFailures.length === 0,
+    chromeBridgeExposed,
+    overlayBridgeExposed,
+    shellReactRendered,
+    overlayReactRendered,
+    ipcGetState,
+    ipcToggleTabBar,
+    ipcToggleTabBarOrientation,
+    ipcSplitPane,
+    ipcResizeGutter,
+    ipcDragOverlaySnapshot,
+    ipcDragCancelPreserves,
+    ipcDragCommitMutates,
+    dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
-    chromeBridgeExposed,
-    overlayCreated,
-    overlayBridgeExposed,
+    windowButtonPositionAvailable,
+    trafficLightPositionApplied: trafficLightPositions.some((entry) => entry.position !== null),
     borderRadiusSupported: paneCapabilities.borderRadiusSupported,
     borderRadiusApplied: paneCapabilities.borderRadiusApplied,
+    borderRadiusRadius12: paneCapabilities.borderRadiusRadius === 12,
+    overlayCreated,
+    overlayIgnoreMouseEventsAvailable,
     componentsReady: drm.componentsReady && drm.widevine.ready,
     widevineEmeSupported: emeResult.supported === true,
   };
@@ -321,6 +628,49 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     platform: drm.platform,
     arch: drm.arch,
     macOS: drm.osVersion,
+    controller: {
+      kind: controllerKind,
+      isTilingCore: controllerKindTilingCore,
+    },
+    builtUi: {
+      shell: {
+        expectedPath: builtShellPath,
+        expectedUrl: shellExpectedUrl,
+        actualUrl: shellActualUrl,
+        title: shellTitle,
+        loadedBuilt: builtShellUiLoaded,
+        reactRendered: shellReactRendered,
+      },
+      overlay: {
+        expectedPath: builtOverlayPath,
+        expectedUrl: overlayExpectedUrl,
+        actualUrl: overlayActualUrl,
+        title: overlayTitle,
+        loadedBuilt: builtOverlayUiLoaded,
+        reactRendered: overlayReactRendered,
+      },
+    },
+    rendererDiagnostics: {
+      shell: shellDiagnostics,
+      overlay: overlayDiagnostics,
+    },
+    shellIpc: {
+      getState: ipcGetState,
+      toggleTabBar: ipcToggleTabBar,
+      toggleTabBarOrientation: ipcToggleTabBarOrientation,
+      splitPane: ipcSplitPane,
+      resizeGutter: ipcResizeGutter,
+      dragOverlaySnapshot: ipcDragOverlaySnapshot,
+      dragCancelPreserves: ipcDragCancelPreserves,
+      dragCommitMutates: ipcDragCommitMutates,
+      ...shellIpc,
+    },
+    dockIcon: {
+      path: dockIconPath,
+      loaded: dockIconLoaded,
+      size: dockIconSize,
+    },
+    trafficLightPositions,
     drm: {
       ecsAvailable: drm.ecsAvailable,
       componentsReady: drm.componentsReady,
