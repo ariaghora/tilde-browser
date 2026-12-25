@@ -12,6 +12,7 @@ import {
   ChevronRightIcon,
   Columns2Icon,
   LockIcon,
+  PictureInPicture2Icon,
   PinIcon,
   PinOffIcon,
   ReloadIcon,
@@ -215,10 +216,24 @@ export function PaneHeader({
           // Pointer capture is best effort; window listeners still track drag.
         }
         invoke(bridge.startPaneDrag(pane.id, moveEvent.clientX, moveEvent.clientY));
-        invoke(bridge.updatePaneDrag(moveEvent.clientX, moveEvent.clientY, moveEvent.shiftKey));
+        invoke(
+          bridge.updatePaneDrag(
+            moveEvent.clientX,
+            moveEvent.clientY,
+            moveEvent.shiftKey,
+            moveEvent.altKey,
+          ),
+        );
         return;
       }
-      invoke(bridge.updatePaneDrag(moveEvent.clientX, moveEvent.clientY, moveEvent.shiftKey));
+      invoke(
+        bridge.updatePaneDrag(
+          moveEvent.clientX,
+          moveEvent.clientY,
+          moveEvent.shiftKey,
+          moveEvent.altKey,
+        ),
+      );
     };
 
     const handlePointerUp = (upEvent: PointerEvent): void => {
@@ -249,8 +264,10 @@ export function PaneHeader({
         cancelDrag();
         return;
       }
-      if (keyEvent.key === 'Shift') {
-        invoke(bridge.updatePaneDrag(session.lastX, session.lastY, true));
+      if (keyEvent.key === 'Shift' || keyEvent.key === 'Alt') {
+        invoke(
+          bridge.updatePaneDrag(session.lastX, session.lastY, keyEvent.shiftKey, keyEvent.altKey),
+        );
       }
     };
 
@@ -258,8 +275,10 @@ export function PaneHeader({
       if (!session.active) {
         return;
       }
-      if (keyEvent.key === 'Shift') {
-        invoke(bridge.updatePaneDrag(session.lastX, session.lastY, keyEvent.shiftKey));
+      if (keyEvent.key === 'Shift' || keyEvent.key === 'Alt') {
+        invoke(
+          bridge.updatePaneDrag(session.lastX, session.lastY, keyEvent.shiftKey, keyEvent.altKey),
+        );
       }
     };
 
@@ -410,6 +429,15 @@ export function PaneHeader({
             onClick={() => invoke(bridge.splitPane(pane.id, 'bottom'))}
           >
             <Rows2Icon />
+          </button>
+          <button
+            type="button"
+            className="pane-action"
+            title="Float pane (⌘⇧F)"
+            aria-label="Float pane"
+            onClick={() => invoke(bridge.floatPane(pane.id))}
+          >
+            <PictureInPicture2Icon />
           </button>
           <button
             type="button"

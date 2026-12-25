@@ -5,6 +5,7 @@ import { invoke } from '../bridge';
 import { clamp } from '../shared/format';
 import {
   CircleUserIcon,
+  CommandIcon,
   PanelLeftCloseIcon,
   PanelTopIcon,
   PlusIcon,
@@ -171,6 +172,15 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
           <span className="side-footer__sync" title="Synced" aria-label="Synced" />
         </div>
         <div className="side-footer__spacer" />
+        <button
+          type="button"
+          className="icon-button"
+          title="Command bar (⌘K)"
+          aria-label="Open command bar"
+          onClick={() => invoke(bridge.openCommandBar())}
+        >
+          <CommandIcon />
+        </button>
         <button
           type="button"
           className="icon-button"

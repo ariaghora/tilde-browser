@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkspaceSnapshot } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import '../command/command.css';
+import { CommandBar } from '../command/CommandBar';
 import { TopTabBar } from './TopTabBar';
 import { SideTabBar } from './SideTabBar';
 import { PaneIsland } from './PaneIsland';
+import { FloatingPaneIsland } from './FloatingPaneIsland';
 import { Gutter } from './Gutter';
 
 export function App() {
@@ -69,7 +72,10 @@ export function App() {
     if (!editingPaneId || !state) {
       return;
     }
-    if (!state.panes.some((pane) => pane.id === editingPaneId)) {
+    const exists =
+      state.panes.some((pane) => pane.id === editingPaneId) ||
+      (state.floatingPanes ?? []).some((pane) => pane.id === editingPaneId);
+    if (!exists) {
       setEditingPaneId(null);
     }
   }, [editingPaneId, state]);
@@ -88,6 +94,8 @@ export function App() {
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
+
+  const floatingPanes = state.floatingPanes ?? [];
 
   return (
     <div
@@ -115,6 +123,22 @@ export function App() {
           <Gutter key={gutter.splitPath} gutter={gutter} bridge={bridge} />
         ))}
       </div>
+      {floatingPanes.length > 0 ? (
+        <div className="floating-layer">
+          {floatingPanes.map((pane) => (
+            <FloatingPaneIsland
+              key={pane.id}
+              pane={pane}
+              bridge={bridge}
+              editingUrl={editingPaneId === pane.id}
+              onStartUrlEdit={handleStartUrlEdit}
+              onStopUrlEdit={handleStopUrlEdit}
+              mockMode={mockMode}
+            />
+          ))}
+        </div>
+      ) : null}
+      {mockMode ? <CommandBar /> : null}
     </div>
   );
 }

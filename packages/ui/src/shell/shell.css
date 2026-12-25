@@ -961,6 +961,252 @@ body.is-dragging-pane * {
   background: var(--color-content-backdrop);
 }
 
+/* Floating pane islands --------------------------------------------------- */
+
+.floating-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.floating-pane {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: auto;
+  background: var(--color-island);
+  border-radius: var(--radius-island);
+  box-shadow: var(--overlay-shadow);
+  animation: floating-pane-lift 180ms var(--ease-glass);
+  transition: box-shadow 180ms var(--ease-glass);
+}
+
+@keyframes floating-pane-lift {
+  from {
+    opacity: 0.85;
+    transform: scale(0.97) translateY(4px);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    box-shadow: var(--overlay-shadow);
+  }
+}
+
+/* Crisp Liquid Glass rim on floating pane islands. */
+.floating-pane::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  pointer-events: none;
+  transition: box-shadow 140ms ease;
+}
+
+.floating-pane.is-active {
+  box-shadow:
+    0 0 0 1.5px var(--color-accent-soft),
+    var(--overlay-shadow);
+}
+
+.floating-pane.is-active::after {
+  box-shadow:
+    inset 0 0 0 1px var(--color-accent),
+    inset 0 1px 0 rgba(214, 232, 255, 0.42);
+}
+
+.app-root[data-focused='false'] .floating-pane.is-active::after {
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.floating-pane.is-moving,
+.floating-pane.is-resizing {
+  transition: none;
+}
+
+.floating-pane__header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  height: var(--size-header);
+  min-height: var(--size-header);
+  padding: 0 6px 0 8px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.015)),
+    rgba(24, 25, 30, 0.92);
+  border-bottom: 1px solid var(--color-rim);
+  cursor: grab;
+  touch-action: none;
+  -webkit-app-region: no-drag;
+}
+
+.floating-pane__header.is-dragging {
+  cursor: grabbing;
+}
+
+.floating-pane__title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: -3px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.floating-pane.is-active .floating-pane__title {
+  color: var(--color-text);
+}
+
+.floating-pane__title:hover {
+  background: #ffffff0d;
+}
+
+.floating-pane__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.floating-pane__audio {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  color: var(--color-accent);
+}
+
+.floating-pane__content {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--color-content-backdrop);
+}
+
+/* Edge & corner resize handles for floating panes. */
+.floating-resize {
+  position: absolute;
+  z-index: 7;
+  touch-action: none;
+  -webkit-app-region: no-drag;
+}
+
+.floating-resize--n {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.floating-resize--s {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.floating-resize--e {
+  top: 10px;
+  right: 0;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.floating-resize--w {
+  top: 10px;
+  left: 0;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.floating-resize--nw {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.floating-resize--ne {
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.floating-resize--sw {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.floating-resize--se {
+  bottom: 0;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.floating-resize--se::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-bottom: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-bottom-right-radius: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.floating-pane:hover .floating-resize--se::after,
+.floating-resize--se.is-active::after {
+  opacity: 1;
+}
+
+body.is-moving-floating,
+body.is-moving-floating * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+body.is-resizing-floating,
+body.is-resizing-floating * {
+  user-select: none !important;
+}
+
 /* Gutters ----------------------------------------------------------------- */
 
 .gutter {

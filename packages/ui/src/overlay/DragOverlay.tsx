@@ -82,7 +82,7 @@ export function DragOverlay() {
       if (!current || !current.active || finishedRef.current) {
         return;
       }
-      invoke(bridge.updatePaneDrag(event.clientX, event.clientY, event.shiftKey));
+      invoke(bridge.updatePaneDrag(event.clientX, event.clientY, event.shiftKey, event.altKey));
     };
 
     const handlePointerUp = (): void => {
@@ -104,8 +104,15 @@ export function DragOverlay() {
         finishOnce(false);
         return;
       }
-      if (event.key === 'Shift' && !current.shiftPressed) {
-        invoke(bridge.updatePaneDrag(current.pointer.x, current.pointer.y, true));
+      if (event.key === 'Shift' || event.key === 'Alt') {
+        invoke(
+          bridge.updatePaneDrag(
+            current.pointer.x,
+            current.pointer.y,
+            event.shiftKey,
+            event.altKey,
+          ),
+        );
       }
     };
 
@@ -114,8 +121,15 @@ export function DragOverlay() {
       if (!current || !current.active || finishedRef.current) {
         return;
       }
-      if (event.key === 'Shift' && current.shiftPressed) {
-        invoke(bridge.updatePaneDrag(current.pointer.x, current.pointer.y, event.shiftKey));
+      if (event.key === 'Shift' || event.key === 'Alt') {
+        invoke(
+          bridge.updatePaneDrag(
+            current.pointer.x,
+            current.pointer.y,
+            event.shiftKey,
+            event.altKey,
+          ),
+        );
       }
     };
 
@@ -148,6 +162,7 @@ export function DragOverlay() {
 
 function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
   const { activeDrop, sourceRect, pointer } = state;
+  const isFloatDetach = Boolean(state.altPressed || activeDrop?.kind === 'float-detach');
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440;
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
   const ghostWidth = 256;
@@ -177,20 +192,25 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
       ) : null}
 
       {activeDrop ? (
-        <div className="drop-preview" style={rectStyle(activeDrop.previewRect)}>
+        <div
+          className={`drop-preview${isFloatDetach ? ' drop-preview--float' : ''}`}
+          style={rectStyle(activeDrop.previewRect)}
+        >
           <div className="drop-preview__label">{activeDrop.label}</div>
         </div>
       ) : null}
 
-      {state.targets.map((target) => (
-        <DockTarget
-          key={`${target.kind}-${target.targetPaneId ?? 'window'}`}
-          target={target}
-        />
-      ))}
+      {!isFloatDetach
+        ? state.targets.map((target) => (
+            <DockTarget
+              key={`${target.kind}-${target.targetPaneId ?? 'window'}`}
+              target={target}
+            />
+          ))
+        : null}
 
       <div
-        className="drag-ghost"
+        className={`drag-ghost${isFloatDetach ? ' drag-ghost--float' : ''}`}
         style={{
           left: ghostLeft,
           top: ghostTop,
@@ -205,10 +225,19 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
         <div className="drag-ghost__body" />
       </div>
 
-      <div className={`modifier-hints${state.shiftPressed ? ' is-shift' : ''}`}>
-        <span className="hint">
+      <div
+        className={`modifier-hints${state.shiftPressed ? ' is-shift' : ''}${isFloatDetach ? ' is-alt' : ''}`}
+      >
+        <span className="hint hint--shift">
           <kbd className="hint-key hint-key--shift">⇧</kbd>
           <span className="hint-label">Swap</span>
+        </span>
+        <span className="hint-sep" aria-hidden="true">
+          ·
+        </span>
+        <span className="hint hint--alt">
+          <kbd className="hint-key hint-key--alt">⌥</kbd>
+          <span className="hint-label">Float</span>
         </span>
         <span className="hint-sep" aria-hidden="true">
           ·
@@ -272,6 +301,8 @@ function placementShape(kind: DropZoneKind) {
       return <rect x="1.5" y="1.5" width="13" height="3" rx="1.5" fill="currentColor" />;
     case 'edge-bottom':
       return <rect x="1.5" y="11.5" width="13" height="3" rx="1.5" fill="currentColor" />;
+    case 'float-detach':
+      return <rect x="5" y="5" width="8" height="7" rx="2" fill="currentColor" />;
     default:
       return null;
   }

@@ -2,6 +2,7 @@ import type { TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { invoke } from '../bridge';
 import {
   ChevronsUpDownIcon,
+  CommandIcon,
   LayersIcon,
   PanelLeftCloseIcon,
   PanelLeftIcon,
@@ -51,6 +52,15 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
       </div>
 
       <div className="top-tab-bar__actions">
+        <button
+          type="button"
+          className="icon-button"
+          title="Command bar (⌘K)"
+          aria-label="Open command bar"
+          onClick={() => invoke(bridge.openCommandBar())}
+        >
+          <CommandIcon />
+        </button>
         <button
           type="button"
           className="icon-button"

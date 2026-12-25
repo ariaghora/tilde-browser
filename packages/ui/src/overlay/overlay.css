@@ -117,6 +117,28 @@ body {
   animation: drop-preview-in 140ms ease-out;
 }
 
+.drop-preview--float {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%),
+    rgba(24, 26, 34, 0.72);
+  border: 1.5px solid var(--color-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 0 0 2px var(--color-accent-soft),
+    var(--overlay-shadow);
+  backdrop-filter: blur(20px) saturate(1.6);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+}
+
+.drag-ghost--float {
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 2px var(--color-accent-soft),
+    var(--overlay-shadow);
+  transform: scale(1.03);
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 120ms ease;
+}
+
 @keyframes drop-preview-in {
   from {
     opacity: 0;
@@ -258,13 +280,15 @@ body {
   font-size: 11px;
 }
 
-.modifier-hints.is-shift .hint-key--shift {
+.modifier-hints.is-shift .hint-key--shift,
+.modifier-hints.is-alt .hint-key--alt {
   background: var(--color-accent);
   color: #0a1020;
   box-shadow: 0 0 0 2px var(--color-accent-wash);
 }
 
-.modifier-hints.is-shift .hint-label {
+.modifier-hints.is-shift .hint--shift .hint-label,
+.modifier-hints.is-alt .hint--alt .hint-label {
   color: var(--color-text);
 }
 
