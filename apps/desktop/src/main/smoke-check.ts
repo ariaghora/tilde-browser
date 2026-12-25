@@ -204,7 +204,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let commandBarQueryAndExecuteAction = false;
   let commandBarPaneJump = false;
   let commandBarCloseLeavesZeroStrayOverlays = false;
+  let linkDragProgressiveActivation = false;
+  let linkDragOverlayPillAndCancel = false;
+  let linkDragSplitCreatesTargetUrl = false;
+  let linkDragCenterNavigatesPane = false;
+  let linkDragAltFloatCreatesFloatingPane = false;
+  let linkDragTabBarOpensNewTab = false;
+  let linkDragUnsafeUrlsRejected = false;
+  let linkOptionClickSplitsAndFloats = false;
+  let linkPanePreloadIsolated = false;
   let slice2Report: Record<string, unknown> = {};
+  let linkDragReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -283,6 +293,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       preloadPath: options.preloadPath,
       overlayPreloadPath: options.overlayPreloadPath,
       commandPreloadPath: options.commandPreloadPath,
+      panePreloadPath: options.panePreloadPath,
       userAgent: drm.userAgent,
       show: false,
       animateLayout: false,
@@ -1015,11 +1026,308 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       notes.push('Command Bar WebContentsView was not available.');
     }
 
-    // Widevine EME capability from a file:// page (secure context).
+    // -------------------------------------------------------------------------
+    // Link drag-to-new-split, external URL drop, ⌥-float, tab-bar drop,
+    // unsafe URL rejection, and ⌥-click / ⌥⇧-click verification
+    // -------------------------------------------------------------------------
+    const overlayWinForLink = mainWindow.overlay.getWindow();
+    const overlayWcForLink =
+      overlayWinForLink && !overlayWinForLink.isDestroyed() ? overlayWinForLink.webContents : null;
+
+    if (overlayWcForLink) {
+      const baseLinkState = await getShellState();
+      const srcPane = baseLinkState.panes[0];
+      const otherPane = baseLinkState.panes[1] ?? baseLinkState.panes[0];
+
+      if (srcPane && otherPane) {
+        const srcBounds = mainWindow.paneViews.getAppliedBounds(srcPane.id) ?? srcPane.contentRect;
+        const interiorClientX = Math.round(srcBounds.width / 2);
+        const interiorClientY = Math.round(srcBounds.height / 2);
+
+        // 1. Progressive activation: quiet in source pane interior, wakes at outer edge
+        mainWindow.handlePaneLinkDragStart(srcPane.id, {
+          url: 'https://example.com/progressive',
+          title: 'Progressive Link',
+          clientX: interiorClientX,
+          clientY: interiorClientY,
+          altKey: false,
+        });
+        await delay(40);
+        const quietWhileInterior =
+          mainWindow.controller.getDragState() === null &&
+          mainWindow.overlay.isClickThrough() === true;
+
+        // Move into outer edge margin (~16px from right edge of source pane)
+        mainWindow.handlePaneLinkDragMove(srcPane.id, {
+          clientX: Math.max(8, srcBounds.width - 16),
+          clientY: interiorClientY,
+          altKey: false,
+        });
+        await delay(60);
+        const awakeDrag = mainWindow.controller.getDragState();
+        const awakeActive = Boolean(
+          awakeDrag &&
+            awakeDrag.active &&
+            awakeDrag.dragKind === 'link' &&
+            awakeDrag.draggedUrl === 'https://example.com/progressive' &&
+            mainWindow.overlay.isClickThrough() === false,
+        );
+        linkDragProgressiveActivation = quietWhileInterior && awakeActive;
+
+        // Verify built overlay UI renders .link-pill (not .drag-ghost) and restores click-through on cancel
+        const linkPillRendered = await waitForAsync(
+          async () =>
+            evaluate<boolean>(
+              overlayWcForLink,
+              "Boolean(document.querySelector('.link-pill') && !document.querySelector('.drag-ghost'))",
+            ),
+          2500,
+          40,
+        );
+        await evaluate<void>(overlayWcForLink, 'window.tildeOverlay.endLinkDrag(false)');
+        await delay(50);
+        const afterCancel = await getShellState();
+        linkDragOverlayPillAndCancel = Boolean(
+          linkPillRendered &&
+            mainWindow.controller.getDragState() === null &&
+            mainWindow.overlay.isClickThrough() === true &&
+            afterCancel.panes.length === baseLinkState.panes.length,
+        );
+
+        // 2. Link drop split creation with target URL (splitting source pane itself)
+        const splitTargetX = Math.round(srcPane.rect.x + srcPane.rect.width / 2 + 40);
+        const splitTargetY = Math.round(srcPane.rect.y + srcPane.rect.height / 2);
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            url: 'https://example.com/link-split',
+            title: 'Split Guide',
+            pointerX: splitTargetX,
+            pointerY: splitTargetY,
+            isExternal: false,
+          })})`,
+        );
+        await delay(50);
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.updateLinkDrag(${splitTargetX}, ${splitTargetY}, false)`,
+        );
+        await delay(30);
+        const splitDragState = mainWindow.controller.getDragState();
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.endLinkDrag(true, ${JSON.stringify({
+            uriList: '# comment\r\nhttps://example.com/link-split\r\n',
+            pointerX: splitTargetX,
+            pointerY: splitTargetY,
+            altPressed: false,
+          })})`,
+        );
+        await delay(50);
+        const afterSplitDrop = await getShellState();
+        const splitCreatedPane = afterSplitDrop.panes.find(
+          (p) => p.url === 'https://example.com/link-split',
+        );
+        linkDragSplitCreatesTargetUrl = Boolean(
+          splitDragState?.activeDrop?.kind === 'pane-right' &&
+            splitCreatedPane &&
+            afterSplitDrop.panes.length === baseLinkState.panes.length + 1 &&
+            mainWindow.controller.getDragState() === null &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+        if (splitCreatedPane) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closePane(${JSON.stringify(splitCreatedPane.id)})`,
+          );
+          await delay(30);
+        }
+
+        // 3. Center pane-navigate ("Open here") navigates hovered pane without adding panes
+        const beforeNav = await getShellState();
+        const navPane = beforeNav.panes[beforeNav.panes.length - 1] ?? srcPane;
+        const navCenterX = Math.round(navPane.rect.x + navPane.rect.width / 2);
+        const navCenterY = Math.round(navPane.rect.y + navPane.rect.height / 2);
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            url: 'https://example.com/link-nav',
+            title: 'Nav Target',
+            pointerX: navCenterX,
+            pointerY: navCenterY,
+            isExternal: false,
+          })})`,
+        );
+        await delay(40);
+        const navDragState = mainWindow.controller.getDragState();
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.endLinkDrag(true, ${JSON.stringify({
+            uriList: 'https://example.com/link-nav',
+            pointerX: navCenterX,
+            pointerY: navCenterY,
+            altPressed: false,
+          })})`,
+        );
+        await delay(40);
+        const afterNavDrop = await getShellState();
+        const navigatedPane = afterNavDrop.panes.find((p) => p.id === navPane.id);
+        linkDragCenterNavigatesPane = Boolean(
+          navDragState?.activeDrop?.kind === 'pane-navigate' &&
+            navDragState.activeDrop.label === 'Open here' &&
+            navigatedPane?.url === 'https://example.com/link-nav' &&
+            afterNavDrop.panes.length === beforeNav.panes.length &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+        mainWindow.controller.navigatePane(navPane.id, 'about:blank');
+
+        // 4. ⌥-drop floating pane creation
+        const beforeFloatLink = await getShellState();
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            url: 'https://example.com/link-float',
+            title: 'Floating Peek',
+            pointerX: 680,
+            pointerY: 380,
+            altPressed: true,
+            isExternal: false,
+          })})`,
+        );
+        await delay(40);
+        const floatDragState = mainWindow.controller.getDragState();
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.endLinkDrag(true, ${JSON.stringify({
+            uriList: 'https://example.com/link-float',
+            pointerX: 680,
+            pointerY: 380,
+            altPressed: true,
+          })})`,
+        );
+        await delay(40);
+        const afterFloatLink = await getShellState();
+        const createdFloat = afterFloatLink.floatingPanes.find(
+          (p) => p.url === 'https://example.com/link-float',
+        );
+        linkDragAltFloatCreatesFloatingPane = Boolean(
+          floatDragState?.activeDrop?.kind === 'float-detach' &&
+            createdFloat &&
+            afterFloatLink.panes.length === beforeFloatLink.panes.length &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+        if (createdFloat) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closePane(${JSON.stringify(createdFloat.id)})`,
+          );
+          await delay(30);
+        }
+
+        // 5. Tab bar drop opens URL in a new tab
+        const modeBeforeTabDrop = (await getShellState()).tabBarMode;
+        if (modeBeforeTabDrop !== 'top') {
+          await evaluate<void>(chromeWc, "window.tilde.setTabBarMode('top')");
+          await delay(40);
+        }
+        const beforeTabDrop = await getShellState();
+        const tabBarX = Math.round(beforeTabDrop.topBarRect.x + 220);
+        const tabBarY = Math.round(beforeTabDrop.topBarRect.y + beforeTabDrop.topBarRect.height / 2);
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            isExternal: true,
+            pointerX: tabBarX,
+            pointerY: tabBarY,
+          })})`,
+        );
+        await delay(40);
+        const tabBarDragState = mainWindow.controller.getDragState();
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.endLinkDrag(true, ${JSON.stringify({
+            uriList: 'https://example.com/link-tab',
+            pointerX: tabBarX,
+            pointerY: tabBarY,
+          })})`,
+        );
+        await delay(40);
+        const afterTabDrop = await getShellState();
+        const newTabPane = afterTabDrop.panes.find((p) => p.url === 'https://example.com/link-tab');
+        linkDragTabBarOpensNewTab = Boolean(
+          tabBarDragState?.activeDrop?.kind === 'tab-bar' &&
+            afterTabDrop.tabs.length === beforeTabDrop.tabs.length + 1 &&
+            newTabPane &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+        if (afterTabDrop.tabs.length > beforeTabDrop.tabs.length) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closeTab(${JSON.stringify(afterTabDrop.activeTabId)})`,
+          );
+          await delay(30);
+        }
+        if (modeBeforeTabDrop !== 'top') {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.setTabBarMode(${JSON.stringify(modeBeforeTabDrop)})`,
+          );
+          await delay(30);
+        }
+
+        // 6. Unsafe URL rejection (javascript:, file:, data:)
+        const beforeUnsafe = await getShellState();
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            url: 'javascript:alert(1)',
+            pointerX: 300,
+            pointerY: 300,
+            isExternal: false,
+          })})`,
+        );
+        await delay(30);
+        const jsRejected =
+          mainWindow.controller.getDragState() === null &&
+          mainWindow.overlay.isClickThrough() === true;
+
+        // External drag that drops a file: / data: payload must also be rejected cleanly
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.startLinkDrag(${JSON.stringify({
+            isExternal: true,
+            pointerX: splitTargetX,
+            pointerY: splitTargetY,
+          })})`,
+        );
+        await delay(30);
+        await evaluate<void>(
+          overlayWcForLink,
+          `window.tildeOverlay.endLinkDrag(true, ${JSON.stringify({
+            uriList: 'file:///etc/passwd',
+            plainText: 'data:text/html,<script>alert(1)</script>',
+            pointerX: splitTargetX,
+            pointerY: splitTargetY,
+          })})`,
+        );
+        await delay(40);
+        const afterUnsafe = await getShellState();
+        linkDragUnsafeUrlsRejected = Boolean(
+          jsRejected &&
+            afterUnsafe.panes.length === beforeUnsafe.panes.length &&
+            afterUnsafe.floatingPanes.length === beforeUnsafe.floatingPanes.length &&
+            afterUnsafe.tabs.length === beforeUnsafe.tabs.length &&
+            mainWindow.controller.getDragState() === null &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+      }
+    }
+
+    // Widevine EME capability + sandboxed pane-preload ⌥-click / ⌥⇧-click check from a file:// page.
     try {
       writeFileSync(
         tempHtml,
-        '<!doctype html><html><head><meta charset="utf-8"><title>tilde-smoke</title></head><body>smoke</body></html>',
+        '<!doctype html><html><head><meta charset="utf-8"><title>tilde-smoke</title></head><body><a id="smoke-link" href="https://example.com/opt-click">Opt Click Link</a></body></html>',
         'utf8',
       );
       const fileUrl = pathToFileURL(tempHtml).toString();
@@ -1037,6 +1345,69 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           8000,
           100,
         );
+        if (loaded) {
+          // Verify pane-preload exposes zero globals on window
+          linkPanePreloadIsolated = await evaluate<boolean>(
+            paneWc,
+            "typeof window.tilde === 'undefined' && typeof window.tildeOverlay === 'undefined' && typeof window.require === 'undefined' && typeof window.ipcRenderer === 'undefined'",
+          );
+
+          // Dispatch real DOM ⌥-click -> vertical split with target URL
+          const beforeOpt = await getShellState();
+          await evaluate<void>(
+            paneWc,
+            "document.getElementById('smoke-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, altKey: true }))",
+          );
+          const splitCreated = await waitForAsync(
+            async () => (await getShellState()).panes.some((p) => p.url === 'https://example.com/opt-click'),
+            2000,
+            40,
+          );
+          const afterOptSplit = await getShellState();
+          const optSplitPane = afterOptSplit.panes.find(
+            (p) => p.url === 'https://example.com/opt-click',
+          );
+
+          // Dispatch real DOM ⌥⇧-click -> floating peek pane with target URL
+          await evaluate<void>(
+            paneWc,
+            "document.getElementById('smoke-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, altKey: true, shiftKey: true }))",
+          );
+          const floatCreated = await waitForAsync(
+            async () =>
+              (await getShellState()).floatingPanes.some(
+                (p) => p.url === 'https://example.com/opt-click',
+              ),
+            2000,
+            40,
+          );
+          const afterOptFloat = await getShellState();
+          const optFloatPane = afterOptFloat.floatingPanes.find(
+            (p) => p.url === 'https://example.com/opt-click',
+          );
+
+          linkOptionClickSplitsAndFloats = Boolean(
+            splitCreated &&
+              optSplitPane &&
+              afterOptSplit.panes.length === beforeOpt.panes.length + 1 &&
+              floatCreated &&
+              optFloatPane,
+          );
+
+          // Clean up panes created by ⌥-click checks
+          if (optFloatPane) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(optFloatPane.id)})`,
+            );
+          }
+          if (optSplitPane) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(optSplitPane.id)})`,
+            );
+          }
+        }
         emeResult = loaded
           ? await requestWidevine(paneWc)
           : { supported: false, error: 'pane page did not load file:// smoke page' };
@@ -1046,6 +1417,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     } catch (error) {
       emeResult = { supported: false, error: String(error) };
     }
+
+    linkDragReport = {
+      progressiveActivation: linkDragProgressiveActivation,
+      overlayPillAndCancel: linkDragOverlayPillAndCancel,
+      splitCreatesTargetUrl: linkDragSplitCreatesTargetUrl,
+      centerNavigatesPane: linkDragCenterNavigatesPane,
+      altFloatCreatesFloatingPane: linkDragAltFloatCreatesFloatingPane,
+      tabBarOpensNewTab: linkDragTabBarOpensNewTab,
+      unsafeUrlsRejected: linkDragUnsafeUrlsRejected,
+      optionClickSplitsAndFloats: linkOptionClickSplitsAndFloats,
+      panePreloadIsolated: linkPanePreloadIsolated,
+    };
 
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
@@ -1142,6 +1525,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     commandBarQueryAndExecuteAction,
     commandBarPaneJump,
     commandBarCloseLeavesZeroStrayOverlays,
+    linkDragProgressiveActivation,
+    linkDragOverlayPillAndCancel,
+    linkDragSplitCreatesTargetUrl,
+    linkDragCenterNavigatesPane,
+    linkDragAltFloatCreatesFloatingPane,
+    linkDragTabBarOpensNewTab,
+    linkDragUnsafeUrlsRejected,
+    linkOptionClickSplitsAndFloats,
+    linkPanePreloadIsolated,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -1217,6 +1609,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       ...shellIpc,
     },
     slice2: slice2Report,
+    linkDrag: linkDragReport,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
