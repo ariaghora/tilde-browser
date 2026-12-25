@@ -39,6 +39,7 @@ import {
   TAB_BAR_HEIGHT,
   TILDE_TOKENS,
   WINDOW_INSET,
+  type WorkspaceState,
 } from '@tilde/tiling-core';
 import { hostnameOf, normalizeAddressInput } from './url';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
@@ -75,9 +76,25 @@ export interface PaneMetadataPatch {
   isMuted?: boolean;
 }
 
+export interface OpenWorkspaceTarget {
+  kind: 'open-pane' | 'open-tab';
+  paneId?: string;
+  tabId?: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  group?: string;
+  isFloating?: boolean;
+  isActive?: boolean;
+}
+
 export interface WorkspaceControllerOptions {
   /** URL used by a fresh tab when none is supplied. */
   initialUrl?: string;
+  /** Optional pre-hydrated `@tilde/tiling-core` workspace state restored from disk. */
+  initialState?: WorkspaceState;
+  /** Invoked whenever persisted workspace state mutates (drives debounced saves). */
+  onStatePersist?: (state: WorkspaceState) => void;
 }
 
 /**
@@ -92,6 +109,10 @@ export interface WorkspaceController {
   subscribe(listener: (snapshot: WorkspaceSnapshot) => void): () => void;
   subscribeDrag(listener: (state: DragOverlaySnapshot | null) => void): () => void;
   getAllPaneIds(): string[];
+  getWorkspaceState?(): WorkspaceState;
+  getPaneIdsForTab?(tabId: string): string[];
+  getTabIdForPane?(paneId: string): string | null;
+  getAllOpenTargets?(): OpenWorkspaceTarget[];
 
   setWindowSize(size: { width: number; height: number }): void;
   setWindowFocused(focused: boolean): void;
@@ -99,10 +120,20 @@ export interface WorkspaceController {
   createTab(options?: { url?: string; group?: string }): string;
   selectTab(tabId: string): void;
   closeTab(tabId?: string): void;
+  reopenLastClosed(): boolean;
   toggleTabBar(): void;
   toggleTabBarOrientation(): void;
   setTabBarMode(mode: TabBarMode): void;
   resizeSidebar(width: number): void;
+  setPaneHeaderAutoHide(enabled: boolean): void;
+  togglePaneHeaderAutoHide(): void;
+  isPaneHeaderAutoHide(): boolean;
+  createTabGroup(name: string): void;
+  renameTabGroup(oldNameOrId: string, newName: string): void;
+  deleteTabGroup(groupNameOrId: string): void;
+  toggleTabGroupCollapsed(groupNameOrId: string, collapsed?: boolean): void;
+  moveTabToGroup(tabId: string, groupNameOrId: string, beforeTabId?: string): void;
+  reorderTabGroups(orderedIds: string[]): void;
 
   focusPane(paneId: string): void;
   navigatePane(paneId: string, input: string): void;
@@ -635,6 +666,36 @@ class FallbackWorkspaceController implements WorkspaceController {
       return null;
     }
   setCommandBarOpen(_open: boolean): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  reopenLastClosed(): boolean {
+      return false;
+    }
+  setPaneHeaderAutoHide(_enabled: boolean): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  togglePaneHeaderAutoHide(): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  isPaneHeaderAutoHide(): boolean {
+      return true;
+    }
+  createTabGroup(_name: string): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  renameTabGroup(_oldNameOrId: string, _newName: string): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  deleteTabGroup(_groupNameOrId: string): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  toggleTabGroupCollapsed(_groupNameOrId: string, _collapsed?: boolean): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  moveTabToGroup(_tabId: string, _groupNameOrId: string, _beforeTabId?: string): void {
+      // Handled by TilingCoreWorkspaceController.
+    }
+  reorderTabGroups(_orderedIds: string[]): void {
       // Handled by TilingCoreWorkspaceController.
     }
 

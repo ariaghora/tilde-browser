@@ -4,6 +4,7 @@
 import {
   WorkspaceEngine,
   applyDrop,
+  collectLeafIds,
   type ActiveDrop as CoreActiveDrop,
   type DragOverlaySnapshot as CoreDragOverlaySnapshot,
   type PaneMetaPatch,
@@ -20,6 +21,7 @@ import type {
   WorkspaceSnapshot,
 } from '../shared/contract';
 import type {
+  OpenWorkspaceTarget,
   PaneMetadataPatch,
   WorkspaceController,
   WorkspaceControllerOptions,
@@ -43,9 +45,9 @@ function toContractDragSnapshot(snapshot: CoreDragOverlaySnapshot | null): DragO
 }
 
 function normalizeGroup(group: string | undefined, fallback: TabGroup): TabGroup {
-  const trimmed = group?.trim();
-  if (!trimmed) return fallback;
-  return trimmed.toUpperCase() as TabGroup;
+  if (group === undefined) return fallback;
+  const trimmed = group.trim();
+  return trimmed;
 }
 
 function paneTitleForUrl(url: string): string {
@@ -65,18 +67,24 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   private readonly listeners = new Set<(snapshot: WorkspaceSnapshot) => void>();
   private readonly dragListeners = new Set<(state: DragOverlaySnapshot | null) => void>();
+  private readonly onStatePersist?: (state: WorkspaceState) => void;
 
   constructor(options: WorkspaceControllerOptions = {}) {
-    let state = WorkspaceEngine.createInitial();
-    const initialUrl = options.initialUrl?.trim();
-    if (initialUrl) {
-      const normalized = normalizeAddressInput(initialUrl);
-      state = WorkspaceEngine.updatePaneMeta(state, state.activePaneId, {
-        url: normalized,
-        title: paneTitleForUrl(normalized),
-      });
+    this.onStatePersist = options.onStatePersist;
+    if (options.initialState) {
+      this.state = options.initialState;
+    } else {
+      let state = WorkspaceEngine.createInitial();
+      const initialUrl = options.initialUrl?.trim();
+      if (initialUrl) {
+        const normalized = normalizeAddressInput(initialUrl);
+        state = WorkspaceEngine.updatePaneMeta(state, state.activePaneId, {
+          url: normalized,
+          title: paneTitleForUrl(normalized),
+        });
+      }
+      this.state = state;
     }
-    this.state = state;
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -95,6 +103,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   private apply(next: WorkspaceState): boolean {
     if (next === this.state) return false;
     this.state = next;
+    this.onStatePersist?.(this.state);
     this.emit();
     return true;
   }
@@ -117,12 +126,81 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     return Object.keys(this.state.panes);
   }
 
+  getWorkspaceState(): WorkspaceState {
+    return this.state;
+  }
+
+  getPaneIdsForTab(tabId: string): string[] {
+    const tab = this.state.tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return [];
+    const ids = new Set<string>(collectLeafIds(tab.root));
+    for (const fp of this.state.floatingPanes) {
+      if (fp.tabId === tabId) ids.add(fp.paneId);
+    }
+    return [...ids];
+  }
+
+  getTabIdForPane(paneId: string): string | null {
+    for (const tab of this.state.tabs) {
+      if (collectLeafIds(tab.root).includes(paneId)) return tab.id;
+    }
+    const fp = this.state.floatingPanes.find((entry) => entry.paneId === paneId);
+    return fp ? fp.tabId : null;
+  }
+
+  getAllOpenTargets(): OpenWorkspaceTarget[] {
+    const targets: OpenWorkspaceTarget[] = [];
+    const floatingIds = new Set(this.state.floatingPanes.map((fp) => fp.paneId));
+    const activeTabId = this.state.activeTabId;
+    const activePaneId = this.state.activePaneId;
+
+    for (const tab of this.state.tabs) {
+      const paneIds = this.getPaneIdsForTab(tab.id);
+      const isTabActive = tab.id === activeTabId;
+      for (const paneId of paneIds) {
+        const pane = this.state.panes[paneId];
+        if (!pane || !pane.url) continue;
+        targets.push({
+          kind: isTabActive ? 'open-pane' : 'open-tab',
+          paneId: pane.id,
+          tabId: tab.id,
+          url: pane.url,
+          title: pane.title || tab.title,
+          ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+          group: tab.group,
+          isFloating: floatingIds.has(pane.id),
+          isActive: pane.id === activePaneId,
+        });
+      }
+    }
+    return targets;
+  }
+
   // --------------------------------------------------------------- snapshots
 
   getSnapshot(): WorkspaceSnapshot {
-    return toContractSnapshot(
+    const base = toContractSnapshot(
       WorkspaceEngine.computeWorkspaceSnapshot(this.state, this.windowSize, this.windowFocused),
     );
+    const tabs = base.tabs.map((tab) => {
+      const paneIds = this.getPaneIdsForTab(tab.id);
+      let hasMuted = false;
+      let hasUnmutedAudible = false;
+      for (const id of paneIds) {
+        const pane = this.state.panes[id];
+        if (!pane) continue;
+        if (pane.isMuted) hasMuted = true;
+        else if (pane.isAudible) hasUnmutedAudible = true;
+      }
+      return {
+        ...tab,
+        isMuted: hasMuted && !hasUnmutedAudible,
+      };
+    });
+    return {
+      ...base,
+      tabs,
+    };
   }
 
   setWindowSize(size: { width: number; height: number }): void {
@@ -164,6 +242,113 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   closeTab(tabId?: string): void {
     const id = tabId ?? this.state.activeTabId;
     this.apply(WorkspaceEngine.closeTab(this.state, id));
+  }
+
+  reopenLastClosed(): boolean {
+    const next = WorkspaceEngine.reopenLastClosed(this.state, this.windowSize);
+    return this.apply(next);
+  }
+
+  setPaneHeaderAutoHide(enabled: boolean): void {
+    this.apply(WorkspaceEngine.setPaneHeaderAutoHide(this.state, enabled));
+  }
+
+  togglePaneHeaderAutoHide(): void {
+    this.apply(WorkspaceEngine.togglePaneHeaderAutoHide(this.state));
+  }
+
+  isPaneHeaderAutoHide(): boolean {
+    return this.state.paneHeaderAutoHide !== false;
+  }
+
+  // ------------------------------------------------------------------ groups
+
+  createTabGroup(name: string): void {
+    this.apply(WorkspaceEngine.createGroup(this.state, name));
+  }
+
+  renameTabGroup(oldNameOrId: string, newName: string): void {
+    this.apply(WorkspaceEngine.renameGroup(this.state, oldNameOrId, newName));
+  }
+
+  deleteTabGroup(groupNameOrId: string): void {
+    this.apply(WorkspaceEngine.deleteGroup(this.state, groupNameOrId));
+  }
+
+  toggleTabGroupCollapsed(groupNameOrId: string, collapsed?: boolean): void {
+    this.apply(WorkspaceEngine.toggleGroupCollapsed(this.state, groupNameOrId, collapsed));
+  }
+
+  reorderTabGroups(orderedIds: string[]): void {
+    this.apply(WorkspaceEngine.reorderGroups(this.state, orderedIds));
+  }
+
+  moveTabToGroup(tabId: string, groupNameOrId: string, beforeTabId?: string): void {
+    const tabIndex = this.state.tabs.findIndex((tab) => tab.id === tabId);
+    if (tabIndex === -1) return;
+
+    const trimmedGroup = groupNameOrId.trim();
+    let nextState = this.state;
+
+    if (trimmedGroup) {
+      // Match an existing group case-insensitively or create it if new.
+      const snapshot = WorkspaceEngine.computeWorkspaceSnapshot(
+        nextState,
+        this.windowSize,
+        this.windowFocused,
+      );
+      const existingGroup = snapshot.tabGroups?.find(
+        (g) =>
+          g.id === trimmedGroup ||
+          g.name === trimmedGroup ||
+          g.id.toLowerCase() === trimmedGroup.toLowerCase() ||
+          g.name.toLowerCase() === trimmedGroup.toLowerCase(),
+      );
+      if (!existingGroup) {
+        nextState = WorkspaceEngine.createGroup(nextState, trimmedGroup);
+      }
+      const resolvedGroupId = existingGroup ? existingGroup.id : trimmedGroup;
+      nextState = WorkspaceEngine.setTabGroup(nextState, tabId, resolvedGroupId);
+    } else {
+      // Allow ungrouping a tab by moving it to the ungrouped section (`""`).
+      const tabs = nextState.tabs.map((tab) =>
+        tab.id === tabId ? { ...tab, group: '' } : tab,
+      );
+      nextState = { ...nextState, tabs };
+    }
+
+    // Optional tab reordering relative to `beforeTabId`.
+    if (beforeTabId && beforeTabId !== tabId) {
+      const moved = nextState.tabs.find((tab) => tab.id === tabId);
+      if (moved) {
+        const withoutMoved = nextState.tabs.filter((tab) => tab.id !== tabId);
+        const targetIdx = withoutMoved.findIndex((tab) => tab.id === beforeTabId);
+        if (targetIdx !== -1) {
+          withoutMoved.splice(targetIdx, 0, moved);
+          nextState = { ...nextState, tabs: withoutMoved };
+        }
+      }
+    } else if (beforeTabId === undefined) {
+      // When dropped onto a group header/footer without a specific beforeTabId, move to end of that group.
+      const moved = nextState.tabs.find((tab) => tab.id === tabId);
+      if (moved) {
+        const withoutMoved = nextState.tabs.filter((tab) => tab.id !== tabId);
+        let lastInGroup = -1;
+        for (let i = 0; i < withoutMoved.length; i += 1) {
+          if (withoutMoved[i]!.group.toLowerCase() === moved.group.toLowerCase()) {
+            lastInGroup = i;
+          }
+        }
+        if (lastInGroup !== -1) {
+          withoutMoved.splice(lastInGroup + 1, 0, moved);
+        } else {
+          withoutMoved.push(moved);
+        }
+        nextState = { ...nextState, tabs: withoutMoved };
+      }
+    }
+
+    this.apply(nextState);
   }
 
   toggleTabBar(): void {
@@ -419,6 +604,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     );
     if (next === this.state) return false;
     this.state = next;
+    this.onStatePersist?.(this.state);
     return true;
   }
 }
