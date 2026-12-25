@@ -42,6 +42,7 @@ import {
   type DragOverlaySnapshot,
   type ExtensionLoadResult,
   type ExtensionSnapshot,
+  type ExtensionsManagerSnapshot,
   type FindInPageSnapshot,
   type FloatingPaneSnapshot,
   type LinkDragStartPayload,
@@ -60,6 +61,7 @@ import * as path from 'node:path';
 import { FloatingPaneChromeManager } from './floating-pane-chrome';
 import { CommandBarController } from './command-bar-window';
 import { FindBarController } from './find-bar-window';
+import { ExtensionsManagerController } from './extensions-manager-window';
 import { DownloadManager } from './download-manager';
 import {
   ExtensionPopupHost,
@@ -200,6 +202,7 @@ export class MainWindow {
   readonly floatingChrome: FloatingPaneChromeManager;
   readonly commandBar: CommandBarController;
   readonly findBar: FindBarController;
+  readonly extensionsManagerOverlay: ExtensionsManagerController;
   readonly downloads: DownloadManager;
   readonly overlay: OverlayWindowController;
   readonly extensionPopup: ExtensionPopupHost;
@@ -233,6 +236,7 @@ export class MainWindow {
   private findFocusCounter = 0;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
+  private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
   private lastFocusedBrowsingPaneId: string | null = null;
   private armedLinkDrag: {
     sourcePaneId: string;
@@ -450,6 +454,15 @@ export class MainWindow {
       onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
     });
 
+    // 7b. Dedicated top-layer Extensions Manager popover host, stacked above all pane views.
+    this.extensionsManagerOverlay = new ExtensionsManagerController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
+    });
+
     // 8. Session download manager streaming live progress snapshots to the shell UI.
     this.downloads = new DownloadManager({
       onChange: (downloads) => {
@@ -531,6 +544,9 @@ export class MainWindow {
       this.header.setWindowActive(false);
       if (this.commandBar.isOpen()) {
         this.commandBar.close({ immediate: true, restoreFocus: false });
+      }
+      if (this.extensionsManagerState?.open) {
+        this.closeExtensionsManager();
       }
       this.clearArmedLinkDrag();
       if (this.controller.getDragState()?.active) {
@@ -1636,6 +1652,7 @@ export class MainWindow {
     // The controller emits the new layout, which is presented once, unanimated.
     this.runInstantLayout(() => this.controller.setWindowSize({ width, height }));
     this.commandBar.syncBounds();
+    this.extensionsManagerOverlay.syncBounds();
     this.overlay.syncBounds();
     this.notifyWindowBounds();
   }
@@ -1793,6 +1810,9 @@ export class MainWindow {
   }
 
   openExtensionPopup(extensionId: string, anchorRect?: Rect): Promise<boolean> {
+    if (this.extensionsManagerState?.open) {
+      this.closeExtensionsManager();
+    }
     return this.extensionPopup.open(extensionId, anchorRect);
   }
 
@@ -1800,8 +1820,35 @@ export class MainWindow {
     this.extensionPopup.close({ restoreFocus });
   }
 
+  isExtensionsManagerSender(sender: WebContents): boolean {
+    return this.extensionsManagerOverlay.isSender(sender);
+  }
+
+  toggleExtensionsManager(anchorRect?: Rect, placement: 'top' | 'side' = 'top'): void {
+    if (this.disposed) return;
+    if (this.extensionsManagerState?.open) {
+      this.closeExtensionsManager();
+      return;
+    }
+    if (this.extensionPopup.isOpen()) {
+      this.extensionPopup.close({ restoreFocus: false });
+    }
+    this.extensionsManagerState = { open: true, anchorRect, placement };
+    this.refresh(false);
+    this.extensionsManagerOverlay.focus();
+  }
+
+  closeExtensionsManager(): void {
+    if (!this.extensionsManagerState) return;
+    this.extensionsManagerState = null;
+    this.refresh(false);
+  }
+
   openExtensionOptions(extensionId: string): void {
     if (this.disposed || !extensionId) return;
+    if (this.extensionsManagerState?.open) {
+      this.closeExtensionsManager();
+    }
     const ext = this.extensionManager?.getExtension(extensionId);
     if (!ext || !ext.enabled || !ext.optionsUrl) return;
     const snap = this.controller.getSnapshot();
@@ -2232,11 +2279,13 @@ export class MainWindow {
       bookmarks: this.getBookmarks(),
       history: this.getRecentHistory(),
       extensions: this.extensionSnapshots,
+      extensionsManager: this.extensionsManagerState,
     };
 
     this.floatingChrome.sync(floatingPanes);
     this.syncPanes(snapshot);
     this.findBar.sync(snapshot);
+    this.extensionsManagerOverlay.sync(snapshot);
     this.reconcileViewStack(snapshot);
     const activeBrowsingId = this.resolveActiveBrowsingPaneId(snapshot);
     if (activeBrowsingId) {
@@ -2290,6 +2339,11 @@ export class MainWindow {
     if (this.findBar.isMounted()) {
       const findView = this.findBar.getView();
       if (findView) desired.push(findView);
+    }
+
+    if (this.extensionsManagerOverlay.isMounted()) {
+      const extMgrView = this.extensionsManagerOverlay.getView();
+      if (extMgrView) desired.push(extMgrView);
     }
 
     if (this.commandBar.isMounted()) {
@@ -2467,6 +2521,17 @@ export class MainWindow {
         return;
       }
 
+      // Esc dismisses the top-layer Extensions Manager popover if open.
+      if (
+        input.type === 'keyDown' &&
+        (input.key === 'Escape' || input.key === 'Esc') &&
+        this.extensionsManagerState?.open
+      ) {
+        event.preventDefault();
+        this.closeExtensionsManager();
+        return;
+      }
+
       // ⇧⌘T: reopen last closed tab or pane.
       if (
         input.type === 'keyDown' &&
@@ -2630,6 +2695,7 @@ export class MainWindow {
     this.extensionPopup.dispose();
     this.commandBar.dispose();
     this.findBar.dispose();
+    this.extensionsManagerOverlay.dispose();
     this.downloads.dispose();
     this.overlay.destroy();
     this.header.dispose();
@@ -2671,7 +2737,8 @@ function shellHandler<Args extends unknown[], Result>(
       event.sender !== win.chromeView.webContents &&
       !win.isPaneHeaderSender(event.sender) &&
       !win.isFloatingChromeSender(event.sender) &&
-      !win.isFindBarSender(event.sender)
+      !win.isFindBarSender(event.sender) &&
+      !win.isExtensionsManagerSender(event.sender)
     ) {
       throw new Error('Rejected shell IPC from untrusted sender');
     }
@@ -3257,6 +3324,23 @@ export function registerShellIpcHandlers(): void {
     S.closeExtensionPopup,
     shellHandler((win) => {
       win.closeExtensionPopup(false);
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleExtensionsManager,
+    shellHandler((win, anchorRect?: unknown, placement?: unknown) => {
+      win.toggleExtensionsManager(
+        sanitizeOptionalRect(anchorRect),
+        placement === 'side' ? 'side' : 'top',
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeExtensionsManager,
+    shellHandler((win) => {
+      win.closeExtensionsManager();
     }),
   );
 

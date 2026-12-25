@@ -300,6 +300,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track3ExtensionLoadAndMetadata = false;
   let track3ContentScriptAndIsolation = false;
   let track3ExtensionPopupLifecycle = false;
+  let track3ExtensionsManagerAbovePanes = false;
   let track3ExtensionUnload = false;
   let track3CompanionDevToolsToggle = false;
   let track3CompanionDevToolsCleanup = false;
@@ -2260,17 +2261,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               chromeWc,
               `window.tilde.focusPane(${JSON.stringify(extTestPane.id)})`,
             );
+            const extTestUrl = `${alphaUrl}?ext=1`;
             await evaluate<void>(
               chromeWc,
-              `window.tilde.navigatePane(${JSON.stringify(extTestPane.id)}, ${JSON.stringify(alphaUrl)})`,
+              `window.tilde.navigatePane(${JSON.stringify(extTestPane.id)}, ${JSON.stringify(extTestUrl)})`,
             );
             const extPaneWc = await waitForPaneWebContents(mainWindow, extTestPane.id, 6000);
             if (extPaneWc) {
-              try {
-                extPaneWc.reload();
-              } catch {
-                // ignore
-              }
               contentScriptInjected = await waitForAsync(async () => {
                 try {
                   const res = await evaluate<{ injected: string | null; version: string | null }>(
@@ -2288,6 +2285,36 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               'document.documentElement.dataset.tildeSampleExtInjected === undefined',
             );
             track3ContentScriptAndIsolation = contentScriptInjected && shellViewIsolated;
+
+            // 3.2b Verify top-layer Extensions Manager popover mounts ABOVE all pane views
+            //      in window.contentView.children so it is never occluded by live web pages.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.toggleExtensionsManager(${JSON.stringify({ x: 1320, y: 8, width: 28, height: 28 })}, 'top')`,
+            );
+            const extMgrMounted = await waitFor(
+              () => mainWindow?.extensionsManagerOverlay.isMounted() === true,
+              4000,
+              50,
+            );
+            const childrenWhileMgrOpen = mainWindow.window.contentView.children;
+            const mgrView = mainWindow.extensionsManagerOverlay.getView();
+            const mgrIdx = mgrView ? childrenWhileMgrOpen.indexOf(mgrView) : -1;
+            const allPanesBelowMgr =
+              mgrIdx > 0 &&
+              (await getShellState()).panes.every((pane) => {
+                const pv = mainWindow?.paneViews.getView(pane.id);
+                return !pv || childrenWhileMgrOpen.indexOf(pv) < mgrIdx;
+              });
+            await evaluate<void>(chromeWc, 'window.tilde.closeExtensionsManager()');
+            const extMgrDetached = await waitFor(
+              () => mainWindow?.extensionsManagerOverlay.isMounted() === false,
+              3000,
+              50,
+            );
+            track3ExtensionsManagerAbovePanes = Boolean(
+              extMgrMounted && allPanesBelowMgr && extMgrDetached,
+            );
 
             // 3.3 Open extension action popup anchored to toolbar rect, verify
             //     chrome-extension:// popup load, auto-size, active pane targeting,
@@ -2381,19 +2408,28 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const basePaneCount = dtBaseSnap.panes.length;
           const dtTargetWc = await waitForPaneWebContents(mainWindow, dtTargetPane.id, 6000);
           if (dtTargetWc) {
+            const winCountBeforeCompanion = BaseWindow.getAllWindows().length;
             // Open companion-split DevTools via shell IPC.
             await evaluate<void>(
               chromeWc,
               `window.tilde.toggleDevTools(${JSON.stringify(dtTargetPane.id)}, 'companion-split')`,
             );
             const companionOpened = await waitFor(
-              () =>
-                dtTargetWc.isDevToolsOpened() &&
-                Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id)),
+              () => {
+                const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+                if (!cId) return false;
+                const cWc = mainWindow?.paneViews.getWebContents(cId);
+                return Boolean(cWc && !cWc.isDestroyed() && cWc.getURL().startsWith('devtools://'));
+              },
               6000,
               80,
             );
             const companionId = mainWindow.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+            const companionWc = companionId
+              ? mainWindow.paneViews.getWebContents(companionId)
+              : null;
+            const noExtraWindowOpened =
+              BaseWindow.getAllWindows().length === winCountBeforeCompanion;
             const snapOpen = await getShellState();
             const targetSnapOpen = snapOpen.panes.find((p) => p.id === dtTargetPane.id);
             const companionSnap = companionId
@@ -2407,7 +2443,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             const companionToggledOff = await waitFor(
               () =>
-                !dtTargetWc.isDevToolsOpened() &&
+                (!companionWc || companionWc.isDestroyed()) &&
                 mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id) === null,
               5000,
               80,
@@ -2417,6 +2453,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
             track3CompanionDevToolsToggle = Boolean(
               companionOpened &&
+                noExtraWindowOpened &&
                 companionId &&
                 snapOpen.panes.length === basePaneCount + 1 &&
                 targetSnapOpen?.devToolsOpen === true &&
@@ -2435,13 +2472,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               `window.tilde.openDevTools(${JSON.stringify(dtTargetPane.id)}, 'companion-split')`,
             );
             await waitFor(
-              () =>
-                dtTargetWc.isDevToolsOpened() &&
-                Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id)),
+              () => {
+                const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+                if (!cId) return false;
+                const cWc = mainWindow?.paneViews.getWebContents(cId);
+                return Boolean(cWc && !cWc.isDestroyed() && cWc.getURL().startsWith('devtools://'));
+              },
               5000,
               80,
             );
             const companionId2 = mainWindow.paneViews.getDevToolsCompanionPaneId(dtTargetPane.id);
+            const companionWc2 = companionId2
+              ? mainWindow.paneViews.getWebContents(companionId2)
+              : null;
             if (companionId2) {
               await evaluate<void>(
                 chromeWc,
@@ -2449,7 +2492,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               );
               companionCloseCleanedDevTools = await waitFor(
                 () =>
-                  !dtTargetWc.isDevToolsOpened() &&
+                  (!companionWc2 || companionWc2.isDestroyed()) &&
                   mainWindow?.paneViews.getDevToolsState(dtTargetPane.id).open === false &&
                   (mainWindow?.getPresentedSnapshot().panes.length ?? 0) === basePaneCount,
                 5000,
@@ -2475,9 +2518,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   `window.tilde.openDevTools(${JSON.stringify(tempInspected.id)}, 'companion-split')`,
                 );
                 const tempCompanionOpened = await waitFor(
-                  () =>
-                    tempWc.isDevToolsOpened() &&
-                    Boolean(mainWindow?.paneViews.getDevToolsCompanionPaneId(tempInspected.id)),
+                  () => {
+                    const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(tempInspected.id);
+                    if (!cId) return false;
+                    const cWc = mainWindow?.paneViews.getWebContents(cId);
+                    return Boolean(cWc && !cWc.isDestroyed() && cWc.getURL().startsWith('devtools://'));
+                  },
                   5000,
                   80,
                 );
@@ -2543,6 +2589,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             contentScriptInjected,
             shellViewIsolated,
           },
+          extensionsManagerAbovePanes: track3ExtensionsManagerAbovePanes,
           extensionPopupLifecycle: {
             ok: track3ExtensionPopupLifecycle,
             bounds: popupMeasuredBounds,
@@ -2992,6 +3039,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track3ExtensionLoadAndMetadata,
     track3ContentScriptAndIsolation,
     track3ExtensionPopupLifecycle,
+    track3ExtensionsManagerAbovePanes,
     track3ExtensionUnload,
     track3CompanionDevToolsToggle,
     track3CompanionDevToolsCleanup,
