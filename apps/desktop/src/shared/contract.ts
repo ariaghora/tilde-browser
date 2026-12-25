@@ -94,7 +94,7 @@ export interface WorkspaceSnapshot {
   gutters: GutterSnapshot[];
   activePaneId: string;
   /** Monotonic request id that asks the UI to focus the inline URL bar for the active pane. */
-  urlFocusRequestId?: string;
+  urlFocusRequestId?: string | number;
 }
 
 export interface DockTargetOption {
@@ -133,24 +133,24 @@ export interface DragOverlaySnapshot {
 export interface TildeShellBridge {
   getState(): Promise<WorkspaceSnapshot>;
   onStateChange(listener: (state: WorkspaceSnapshot) => void): () => void;
-  createTab(url?: string): Promise<WorkspaceSnapshot>;
-  selectTab(tabId: string): Promise<WorkspaceSnapshot>;
-  closeTab(tabId?: string): Promise<WorkspaceSnapshot>;
-  toggleTabBar(): Promise<WorkspaceSnapshot>;
-  toggleTabBarOrientation(): Promise<WorkspaceSnapshot>;
-  setTabBarMode(mode: TabBarMode): Promise<WorkspaceSnapshot>;
-  resizeSidebar(width: number): Promise<WorkspaceSnapshot>;
-  focusPane(paneId: string): Promise<WorkspaceSnapshot>;
-  navigatePane(paneId: string, input: string): Promise<WorkspaceSnapshot>;
-  reloadPane(paneId: string): Promise<WorkspaceSnapshot>;
-  goBack(paneId: string): Promise<WorkspaceSnapshot>;
-  goForward(paneId: string): Promise<WorkspaceSnapshot>;
-  splitPane(paneId: string, direction: SplitDirection, url?: string): Promise<WorkspaceSnapshot>;
-  closePane(paneId: string): Promise<WorkspaceSnapshot>;
-  resizeGutter(splitPath: string, ratio: number): Promise<WorkspaceSnapshot>;
-  startPaneDrag(paneId: string, pointer: Point): Promise<void>;
-  updatePaneDrag(pointer: Point, shiftPressed?: boolean): Promise<void>;
-  endPaneDrag(cancelled?: boolean): Promise<void>;
+  createTab(options?: { url?: string; group?: string }): Promise<void>;
+  selectTab(tabId: string): Promise<void>;
+  closeTab(tabId: string): Promise<void>;
+  toggleTabBar(): Promise<void>;
+  toggleTabBarOrientation(): Promise<void>;
+  setTabBarMode(mode: TabBarMode): Promise<void>;
+  resizeSidebar(width: number): Promise<void>;
+  focusPane(paneId: string): Promise<void>;
+  navigatePane(paneId: string, input: string): Promise<void>;
+  reloadPane(paneId: string): Promise<void>;
+  goBack(paneId: string): Promise<void>;
+  goForward(paneId: string): Promise<void>;
+  splitPane(paneId: string, direction: DockDirection, url?: string): Promise<void>;
+  closePane(paneId: string): Promise<void>;
+  resizeGutter(splitPath: string, deltaPx: number): Promise<void>;
+  startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void>;
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void>;
+  endPaneDrag(commit: boolean): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */

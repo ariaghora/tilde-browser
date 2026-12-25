@@ -8,8 +8,7 @@
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
-  Point,
-  SplitDirection,
+  DockDirection,
   TabBarMode,
   TildeShellBridge,
   WorkspaceSnapshot,
@@ -42,6 +41,10 @@ function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnap
   return ipcRenderer.invoke(channel, ...args) as Promise<WorkspaceSnapshot>;
 }
 
+function invokeVoid(channel: string, ...args: unknown[]): Promise<void> {
+  return ipcRenderer.invoke(channel, ...args) as Promise<void>;
+}
+
 const bridge: TildeShellBridge = {
   getState(): Promise<WorkspaceSnapshot> {
     return invokeState(CH.getState);
@@ -57,76 +60,76 @@ const bridge: TildeShellBridge = {
     };
   },
 
-  createTab(url?: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.createTab, url);
+  createTab(options?: { url?: string; group?: string }): Promise<void> {
+    return invokeVoid(CH.createTab, options);
   },
 
-  selectTab(tabId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.selectTab, tabId);
+  selectTab(tabId: string): Promise<void> {
+    return invokeVoid(CH.selectTab, tabId);
   },
 
-  closeTab(tabId?: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.closeTab, tabId);
+  closeTab(tabId: string): Promise<void> {
+    return invokeVoid(CH.closeTab, tabId);
   },
 
-  toggleTabBar(): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.toggleTabBar);
+  toggleTabBar(): Promise<void> {
+    return invokeVoid(CH.toggleTabBar);
   },
 
-  toggleTabBarOrientation(): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.toggleTabBarOrientation);
+  toggleTabBarOrientation(): Promise<void> {
+    return invokeVoid(CH.toggleTabBarOrientation);
   },
 
-  setTabBarMode(mode: TabBarMode): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.setTabBarMode, mode);
+  setTabBarMode(mode: TabBarMode): Promise<void> {
+    return invokeVoid(CH.setTabBarMode, mode);
   },
 
-  resizeSidebar(width: number): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.resizeSidebar, width);
+  resizeSidebar(width: number): Promise<void> {
+    return invokeVoid(CH.resizeSidebar, width);
   },
 
-  focusPane(paneId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.focusPane, paneId);
+  focusPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.focusPane, paneId);
   },
 
-  navigatePane(paneId: string, input: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.navigatePane, paneId, input);
+  navigatePane(paneId: string, input: string): Promise<void> {
+    return invokeVoid(CH.navigatePane, paneId, input);
   },
 
-  reloadPane(paneId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.reloadPane, paneId);
+  reloadPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.reloadPane, paneId);
   },
 
-  goBack(paneId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.goBack, paneId);
+  goBack(paneId: string): Promise<void> {
+    return invokeVoid(CH.goBack, paneId);
   },
 
-  goForward(paneId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.goForward, paneId);
+  goForward(paneId: string): Promise<void> {
+    return invokeVoid(CH.goForward, paneId);
   },
 
-  splitPane(paneId: string, direction: SplitDirection, url?: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.splitPane, paneId, direction, url);
+  splitPane(paneId: string, direction: DockDirection, url?: string): Promise<void> {
+    return invokeVoid(CH.splitPane, paneId, direction, url);
   },
 
-  closePane(paneId: string): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.closePane, paneId);
+  closePane(paneId: string): Promise<void> {
+    return invokeVoid(CH.closePane, paneId);
   },
 
-  resizeGutter(splitPath: string, ratio: number): Promise<WorkspaceSnapshot> {
-    return invokeState(CH.resizeGutter, splitPath, ratio);
+  resizeGutter(splitPath: string, deltaPx: number): Promise<void> {
+    return invokeVoid(CH.resizeGutter, splitPath, deltaPx);
   },
 
-  startPaneDrag(paneId: string, pointer: Point): Promise<void> {
-    return ipcRenderer.invoke(CH.startPaneDrag, paneId, pointer) as Promise<void>;
+  startPaneDrag(paneId: string, pointerX: number, pointerY: number): Promise<void> {
+    return invokeVoid(CH.startPaneDrag, paneId, pointerX, pointerY);
   },
 
-  updatePaneDrag(pointer: Point, shiftPressed?: boolean): Promise<void> {
-    return ipcRenderer.invoke(CH.updatePaneDrag, pointer, shiftPressed === true) as Promise<void>;
+  updatePaneDrag(pointerX: number, pointerY: number, shiftPressed: boolean): Promise<void> {
+    return invokeVoid(CH.updatePaneDrag, pointerX, pointerY, shiftPressed === true);
   },
 
-  endPaneDrag(cancelled?: boolean): Promise<void> {
-    return ipcRenderer.invoke(CH.endPaneDrag, cancelled === true) as Promise<void>;
+  endPaneDrag(commit: boolean): Promise<void> {
+    return invokeVoid(CH.endPaneDrag, commit === true);
   },
 };
 
