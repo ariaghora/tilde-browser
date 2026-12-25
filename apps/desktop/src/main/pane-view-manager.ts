@@ -24,255 +24,40 @@ import { clipboard, Menu, WebContentsView } from 'electron';
 import type {
   BaseWindow,
   ContextMenuParams,
-  MenuItemConstructorOptions,
   WebContents,
 } from 'electron';
 import type { DockDirection, Rect, WorkspaceSnapshot } from '../shared/contract';
+import {
+  buildPaneContextMenuTemplate,
+  clampZoomFactor,
+  classifyWindowOpenAction,
+  MAX_ZOOM_FACTOR,
+  MIN_ZOOM_FACTOR,
+  stepZoomFactor,
+  ZOOM_FACTORS,
+  zoomFactorToLevel,
+  type LinkOpenDefaultMode,
+  type PaneContextMenuActions,
+  type WindowOpenDecision,
+} from './browsing-helpers';
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
-import { hostnameOf, isWebUrl } from './url';
+import { hostnameOf } from './url';
+
+export {
+  buildPaneContextMenuTemplate,
+  clampZoomFactor,
+  classifyWindowOpenAction,
+  MAX_ZOOM_FACTOR,
+  MIN_ZOOM_FACTOR,
+  stepZoomFactor,
+  ZOOM_FACTORS,
+  zoomFactorToLevel,
+  type LinkOpenDefaultMode,
+  type PaneContextMenuActions,
+  type WindowOpenDecision,
+};
 
 type ContentView = BaseWindow['contentView'];
-
-/** Standard browser zoom factors (1.0 = 100%). */
-export const ZOOM_FACTORS: readonly number[] = [
-  0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
-];
-
-export const MIN_ZOOM_FACTOR = ZOOM_FACTORS[0]!;
-export const MAX_ZOOM_FACTOR = ZOOM_FACTORS[ZOOM_FACTORS.length - 1]!;
-
-export function clampZoomFactor(factor: number): number {
-  if (!Number.isFinite(factor) || factor <= 0) return 1.0;
-  const clamped = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, factor));
-  return Math.round(clamped * 100) / 100;
-}
-
-export function stepZoomFactor(current: number, direction: 'in' | 'out'): number {
-  const normalized = clampZoomFactor(current);
-  if (direction === 'in') {
-    for (const step of ZOOM_FACTORS) {
-      if (step > normalized + 0.005) return step;
-    }
-    return MAX_ZOOM_FACTOR;
-  }
-  for (let i = ZOOM_FACTORS.length - 1; i >= 0; i -= 1) {
-    const step = ZOOM_FACTORS[i]!;
-    if (step < normalized - 0.005) return step;
-  }
-  return MIN_ZOOM_FACTOR;
-}
-
-/** Converts a linear zoom factor (1.0 = 100%) to Chromium's logarithmic zoom level (`1.2 ^ level = factor`). */
-export function zoomFactorToLevel(factor: number): number {
-  const clamped = clampZoomFactor(factor);
-  if (Math.abs(clamped - 1.0) < 0.001) return 0;
-  return Math.log(clamped) / Math.log(1.2);
-}
-
-export type LinkOpenDefaultMode = 'split' | 'tab';
-
-export type WindowOpenDecision =
-  | { kind: 'block' }
-  | { kind: 'allow-popup'; width: number; height: number }
-  | { kind: 'route'; target: 'split' | 'tab'; url: string };
-
-const OAUTH_HOST_PATTERNS = [
-  /^accounts\.google\.com$/i,
-  /^appleid\.apple\.com$/i,
-  /^login\.microsoftonline\.com$/i,
-  /^login\.live\.com$/i,
-  /(?:^|\.)auth0\.com$/i,
-  /(?:^|\.)okta\.com$/i,
-  /^id\.atlassian\.com$/i,
-];
-
-const OAUTH_PATH_PATTERN = /\/(?:oauth2?|authorize|auth\/|login\/oauth|openid|sso|saml|signin)/i;
-
-function parsePopupFeatures(features: string | undefined): {
-  width?: number;
-  height?: number;
-  isPopupFlag: boolean;
-} {
-  if (!features) return { isPopupFlag: false };
-  let width: number | undefined;
-  let height: number | undefined;
-  let isPopupFlag = false;
-  for (const part of features.split(',')) {
-    const [rawKey, rawVal] = part.split('=').map((s) => s.trim().toLowerCase());
-    if (!rawKey) continue;
-    if (rawKey === 'width' || rawKey === 'innerwidth') {
-      const parsed = Number(rawVal);
-      if (Number.isFinite(parsed) && parsed > 0) width = parsed;
-    } else if (rawKey === 'height' || rawKey === 'innerheight') {
-      const parsed = Number(rawVal);
-      if (Number.isFinite(parsed) && parsed > 0) height = parsed;
-    } else if (
-      (rawKey === 'popup' || rawKey === 'dialog' || rawKey === 'menubar' || rawKey === 'toolbar') &&
-      (rawVal === undefined || rawVal === 'yes' || rawVal === '1' || rawVal === 'true' || rawVal === 'no' || rawVal === '0')
-    ) {
-      if (rawKey === 'popup' || rawKey === 'dialog') {
-        if (rawVal !== 'no' && rawVal !== '0') isPopupFlag = true;
-      } else if (rawVal === 'no' || rawVal === '0') {
-        isPopupFlag = true;
-      }
-    }
-  }
-  return { width, height, isPopupFlag };
-}
-
-function isLikelyAuthPopupUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (OAUTH_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname))) return true;
-    return OAUTH_PATH_PATTERN.test(parsed.pathname);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Classifies an Electron `setWindowOpenHandler` request:
- * - Non-web / unsafe URLs are blocked.
- * - True OAuth / small modal auth popups (`width`/`height` <= 900 or popup features) are allowed
- *   so `window.opener` auth flows work natively.
- * - `background-tab` (`⌘`-click) opens in a new tab.
- * - Regular `target="_blank"` links route into an adjacent split pane (or new tab if user default is `'tab'`).
- */
-export function classifyWindowOpenAction(
-  details: { url?: string; disposition?: string; features?: string },
-  options: { defaultMode?: LinkOpenDefaultMode } = {},
-): WindowOpenDecision {
-  const targetUrl = typeof details.url === 'string' ? details.url.trim() : '';
-  if (!targetUrl || (!isWebUrl(targetUrl) && !targetUrl.startsWith('about:'))) {
-    return { kind: 'block' };
-  }
-
-  const parsedFeatures = parsePopupFeatures(details.features);
-  const hasSmallModalBounds =
-    parsedFeatures.width !== undefined &&
-    parsedFeatures.height !== undefined &&
-    parsedFeatures.width <= 900 &&
-    parsedFeatures.height <= 900;
-  const looksLikeModalPopup =
-    hasSmallModalBounds ||
-    (parsedFeatures.isPopupFlag && (details.disposition === 'new-window' || isLikelyAuthPopupUrl(targetUrl))) ||
-    (details.disposition === 'new-window' && isLikelyAuthPopupUrl(targetUrl));
-
-  if (looksLikeModalPopup && !targetUrl.startsWith('about:')) {
-    return {
-      kind: 'allow-popup',
-      width: Math.max(360, Math.min(900, Math.round(parsedFeatures.width ?? 520))),
-      height: Math.max(420, Math.min(900, Math.round(parsedFeatures.height ?? 680))),
-    };
-  }
-
-  // `⌘`-click in Chromium/Electron emits `background-tab`.
-  if (details.disposition === 'background-tab') {
-    return { kind: 'route', target: 'tab', url: targetUrl };
-  }
-
-  const defaultMode: LinkOpenDefaultMode =
-    options.defaultMode ??
-    (process.env.TILDE_LINK_OPEN_MODE === 'tab' ? 'tab' : 'split');
-
-  return { kind: 'route', target: defaultMode, url: targetUrl };
-}
-
-export interface PaneContextMenuActions {
-  canGoBack: boolean;
-  canGoForward: boolean;
-  openLinkInSplitRight(url: string): void;
-  openLinkInSplitBelow(url: string): void;
-  openLinkInNewTab(url: string): void;
-  copyText(text: string): void;
-  saveImage(srcUrl: string): void;
-  copyImageAt(x: number, y: number): void;
-  goBack(): void;
-  goForward(): void;
-  reload(): void;
-  inspectElement(x: number, y: number): void;
-}
-
-export function buildPaneContextMenuTemplate(
-  params: Pick<
-    ContextMenuParams,
-    'linkURL' | 'mediaType' | 'srcURL' | 'isEditable' | 'selectionText' | 'x' | 'y'
-  >,
-  actions: PaneContextMenuActions,
-): MenuItemConstructorOptions[] {
-  const items: MenuItemConstructorOptions[] = [];
-
-  if (params.linkURL && (isWebUrl(params.linkURL) || params.linkURL.startsWith('mailto:'))) {
-    const linkUrl = params.linkURL;
-    if (isWebUrl(linkUrl)) {
-      items.push(
-        {
-          label: 'Open Link in Split Right',
-          click: () => actions.openLinkInSplitRight(linkUrl),
-        },
-        {
-          label: 'Open Link in Split Below',
-          click: () => actions.openLinkInSplitBelow(linkUrl),
-        },
-        {
-          label: 'Open Link in New Tab',
-          click: () => actions.openLinkInNewTab(linkUrl),
-        },
-      );
-    }
-    items.push(
-      {
-        label: 'Copy Link',
-        click: () => actions.copyText(linkUrl),
-      },
-      { type: 'separator' },
-    );
-  }
-
-  if (params.mediaType === 'image' && params.srcURL) {
-    const srcUrl = params.srcURL;
-    items.push(
-      {
-        label: 'Save Image',
-        click: () => actions.saveImage(srcUrl),
-      },
-      {
-        label: 'Copy Image',
-        click: () => actions.copyImageAt(params.x, params.y),
-      },
-      {
-        label: 'Copy Image Address',
-        click: () => actions.copyText(srcUrl),
-      },
-      { type: 'separator' },
-    );
-  }
-
-  if (params.isEditable) {
-    items.push(
-      { role: 'cut' },
-      { role: 'copy' },
-      { role: 'paste' },
-      { role: 'selectAll' },
-      { type: 'separator' },
-    );
-  } else if (params.selectionText && params.selectionText.trim().length > 0) {
-    items.push({ role: 'copy' }, { type: 'separator' });
-  }
-
-  items.push(
-    { label: 'Back', enabled: actions.canGoBack, click: () => actions.goBack() },
-    { label: 'Forward', enabled: actions.canGoForward, click: () => actions.goForward() },
-    { label: 'Reload', click: () => actions.reload() },
-    { type: 'separator' },
-    {
-      label: 'Inspect Element',
-      click: () => actions.inspectElement(params.x, params.y),
-    },
-  );
-
-  return items;
-}
 
 function safeWebContentsUrl(wc: WebContents): string {
   try {

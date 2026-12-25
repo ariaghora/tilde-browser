@@ -15,11 +15,12 @@ import type { BaseWindow, WebContents } from 'electron';
 import {
   IPC_CHANNELS,
   type FindInPageSnapshot,
-  type PaneSnapshot,
   type Rect,
   type WorkspaceSnapshot,
 } from '../shared/contract';
+import { findBarBoundsFor } from './browsing-helpers';
 import { resolveUiEntryPath } from './paths';
+export { findBarBoundsFor };
 
 export interface FindBarControllerOptions {
   window: BaseWindow;
@@ -32,12 +33,6 @@ export interface FindBarControllerOptions {
 interface GuardedView {
   setBackgroundColor?: (color: string) => void;
 }
-
-const FIND_BAR_MAX_WIDTH = 368;
-const FIND_BAR_MIN_WIDTH = 232;
-const FIND_BAR_HEIGHT = 54;
-const FIND_BAR_MARGIN_X = 4;
-const FIND_BAR_MARGIN_Y = 2;
 
 const FALLBACK_FIND_HTML = `<!doctype html>
 <html>
@@ -89,30 +84,6 @@ const FALLBACK_FIND_HTML = `<!doctype html>
 </script>
 </body>
 </html>`;
-
-/**
- * Computes integral window-coordinate bounds for the floating `#find-bar`
- * `WebContentsView`, anchored top-right inside the target pane's visible area.
- */
-export function findBarBoundsFor(
-  pane: Pick<PaneSnapshot, 'rect' | 'contentRect'>,
-  autoHide: boolean,
-  isFloating: boolean,
-): Rect {
-  const availableWidth = Math.max(0, Math.round(pane.rect.width) - FIND_BAR_MARGIN_X * 2);
-  const width = Math.min(FIND_BAR_MAX_WIDTH, Math.max(Math.min(FIND_BAR_MIN_WIDTH, availableWidth), availableWidth));
-  const clampedWidth = Math.max(0, Math.min(width, availableWidth));
-  const x = Math.round(pane.rect.x + pane.rect.width) - clampedWidth - FIND_BAR_MARGIN_X;
-  const topAnchor = autoHide && !isFloating ? pane.rect.y : pane.contentRect.y;
-  const y = Math.round(topAnchor) + FIND_BAR_MARGIN_Y;
-  const maxHeight = Math.max(0, Math.round(pane.rect.y + pane.rect.height) - y);
-  return {
-    x: Math.max(0, x),
-    y: Math.max(0, y),
-    width: clampedWidth,
-    height: Math.min(FIND_BAR_HEIGHT, maxHeight),
-  };
-}
 
 export class FindBarController {
   private readonly window: BaseWindow;
