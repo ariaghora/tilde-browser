@@ -50,11 +50,19 @@ import {
   type PaneSnapshot,
   type Point,
   type Rect,
+  type SwipeGestureDirection,
+  type SwipeGestureSnapshot,
   type TabBarMode,
   type UrlSuggestion,
   type WorkspaceSnapshot,
 } from '../shared/contract';
-import { LAYOUT, type PaneMetadataPatch, type WorkspaceController } from './engine-adapter';
+import {
+  LAYOUT,
+  type PaneMetadataPatch,
+  type TransferredPanePayload,
+  type TransferredTabPayload,
+  type WorkspaceController,
+} from './engine-adapter';
 import { OverlayWindowController } from './overlay-window';
 import { FloatingHeaderController } from './floating-header';
 import * as path from 'node:path';
@@ -63,6 +71,7 @@ import { CommandBarController } from './command-bar-window';
 import { FindBarController } from './find-bar-window';
 import { ExtensionsManagerController } from './extensions-manager-window';
 import { DownloadManager } from './download-manager';
+import { SwipeIndicatorController } from './swipe-indicator-window';
 import {
   ExtensionPopupHost,
   SHELL_SESSION_PARTITION,
@@ -83,6 +92,13 @@ import {
   createRendererDiagnostics,
   type RendererDiagnostics,
 } from './renderer-diagnostics';
+import {
+  computeDetachedWindowBounds,
+  rectContainsPoint,
+  shouldDetachAtScreenPoint,
+  WindowRegistry,
+  type RegistrableWindow,
+} from './window-registry';
 
 export interface MainWindowOptions {
   controller: WorkspaceController;
@@ -99,12 +115,28 @@ export interface MainWindowOptions {
   browsingStore?: BrowsingStore;
   /** Optional Chrome extension registry & loader (shared across windows). */
   extensionManager?: ExtensionManager;
+  /** Optional shared download manager (when omitted, window creates its own). */
+  downloadManager?: DownloadManager;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
   /** Called whenever window bounds change (drives debounced workspace persistence). */
   onWindowBoundsChange?: (bounds: Rect) => void;
   /** Called whenever pane header auto-hide toggles. */
   onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
+  /** Called when the user triggers ⌘N / New Window from this window. */
+  onRequestNewWindow?: (sourceWindow: MainWindow) => void;
+  /** Called when a tab is dragged outside all windows to spawn a detached window. */
+  onDetachTabToNewWindow?: (
+    payload: TransferredTabPayload,
+    bounds: Rect,
+    sourceWindow: MainWindow,
+  ) => void;
+  /** Called when a pane is dragged outside all windows to spawn a detached window. */
+  onDetachPaneToNewWindow?: (
+    payload: TransferredPanePayload,
+    bounds: Rect,
+    sourceWindow: MainWindow,
+  ) => void;
   log?: (message: string) => void;
 }
 
@@ -192,11 +224,12 @@ function sanitizeDevToolsMode(value: unknown): DevToolsMode {
   return value === 'detached' ? 'detached' : 'companion-split';
 }
 
-export class MainWindow {
+export class MainWindow implements RegistrableWindow<WebContents> {
   private static readonly MAX_COMMAND_HISTORY = 50;
 
   readonly controller: WorkspaceController;
   readonly window: BaseWindow;
+  readonly windowId: number;
   readonly chromeView: WebContentsView;
   readonly paneViews: PaneViewManager;
   readonly floatingChrome: FloatingPaneChromeManager;
@@ -204,6 +237,7 @@ export class MainWindow {
   readonly findBar: FindBarController;
   readonly extensionsManagerOverlay: ExtensionsManagerController;
   readonly downloads: DownloadManager;
+  readonly swipeIndicator: SwipeIndicatorController;
   readonly overlay: OverlayWindowController;
   readonly extensionPopup: ExtensionPopupHost;
   /** Resolves when the chrome UI document (or fallback page) finished loading. */
@@ -222,7 +256,10 @@ export class MainWindow {
   private unsubscribeState: () => void = () => undefined;
   private unsubscribeDrag: () => void = () => undefined;
   private unsubscribeExtensions: () => void = () => undefined;
+  private unsubscribeDownloads: () => void = () => undefined;
+  private readonly ownsDownloadManager: boolean;
   private dragActive = false;
+  private isFullScreen = false;
   private disposed = false;
   private shown = false;
   private showFallbackTimer: NodeJS.Timeout | null = null;
@@ -232,6 +269,17 @@ export class MainWindow {
   private readonly extensionManager?: ExtensionManager;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
   private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
+  private readonly onRequestNewWindow?: (sourceWindow: MainWindow) => void;
+  private readonly onDetachTabToNewWindow?: (
+    payload: TransferredTabPayload,
+    bounds: Rect,
+    sourceWindow: MainWindow,
+  ) => void;
+  private readonly onDetachPaneToNewWindow?: (
+    payload: TransferredPanePayload,
+    bounds: Rect,
+    sourceWindow: MainWindow,
+  ) => void;
   private findState: FindInPageSnapshot | null = null;
   private findFocusCounter = 0;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
@@ -261,6 +309,9 @@ export class MainWindow {
     this.extensionManager = options.extensionManager;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
     this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
+    this.onRequestNewWindow = options.onRequestNewWindow;
+    this.onDetachTabToNewWindow = options.onDetachTabToNewWindow;
+    this.onDetachPaneToNewWindow = options.onDetachPaneToNewWindow;
     this.paneHeaderAutoHide = this.controller.isPaneHeaderAutoHide();
 
     const glass = planWindowGlass(this.log);
@@ -281,6 +332,12 @@ export class MainWindow {
       show: false,
       ...glass.windowOptions,
     });
+    this.windowId = this.window.id;
+    try {
+      this.isFullScreen = this.window.isFullScreen();
+    } catch {
+      this.isFullScreen = false;
+    }
     this.glassBackend = applyWindowGlass(this.window, glass, this.log);
 
     const initialBounds = this.window.getContentBounds();
@@ -463,14 +520,32 @@ export class MainWindow {
       onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
     });
 
-    // 8. Session download manager streaming live progress snapshots to the shell UI.
-    this.downloads = new DownloadManager({
-      onChange: (downloads) => {
-        this.downloadSnapshots = downloads;
-        this.refresh(false);
-      },
+    // 7c. Top-layer GPU-composited edge-chevron overlay for two-finger trackpad back/forward swipes.
+    this.swipeIndicator = new SwipeIndicatorController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
       log: options.log,
     });
+
+    // 8. Session download manager streaming live progress snapshots to the shell UI.
+    if (options.downloadManager) {
+      this.ownsDownloadManager = false;
+      this.downloads = options.downloadManager;
+      this.unsubscribeDownloads = this.downloads.subscribe((downloads) => {
+        this.downloadSnapshots = downloads;
+        this.refresh(false);
+      });
+    } else {
+      this.ownsDownloadManager = true;
+      this.downloads = new DownloadManager({
+        onChange: (downloads) => {
+          this.downloadSnapshots = downloads;
+          this.refresh(false);
+        },
+        log: options.log,
+      });
+    }
     this.downloadSnapshots = this.downloads.getSnapshots();
 
     // 9. Extension browser-action popover host (anchored floating window in browsing session).
@@ -538,6 +613,7 @@ export class MainWindow {
     this.window.on('focus', () => {
       this.controller.setWindowFocused(true);
       this.header.setWindowActive(true);
+      mainWindowRegistry.setFocused(this);
     });
     this.window.on('blur', () => {
       this.controller.setWindowFocused(false);
@@ -549,16 +625,54 @@ export class MainWindow {
         this.closeExtensionsManager();
       }
       this.clearArmedLinkDrag();
-      if (this.controller.getDragState()?.active) {
+      const crossDrag = mainWindowRegistry.getCrossWindowPaneDrag();
+      if (
+        this.controller.getDragState()?.active &&
+        crossDrag?.sourceWindowId !== this.windowId
+      ) {
         this.controller.cancelPaneDrag();
       }
     });
-    this.window.on('enter-full-screen', () => this.handleWindowMetrics());
-    this.window.on('leave-full-screen', () => this.handleWindowMetrics());
+    this.window.on('enter-full-screen', () => this.handleFullScreenChange(true));
+    this.window.on('leave-full-screen', () => this.handleFullScreenChange(false));
+
+    // Two-finger trackpad scroll-touch lifecycle & native macOS swipe / app-command hooks.
+    const winEmitter = this.window as unknown as {
+      on(event: string, listener: (...args: unknown[]) => void): void;
+    };
+    winEmitter.on('enter-html-full-screen', () => this.handleFullScreenChange(true));
+    winEmitter.on('leave-html-full-screen', () => this.handleFullScreenChange(false));
+    winEmitter.on('scroll-touch-begin', () => {
+      this.paneViews.broadcastScrollTouchPhase('begin');
+    });
+    winEmitter.on('scroll-touch-end', () => {
+      this.paneViews.broadcastScrollTouchPhase('end');
+    });
+    winEmitter.on('swipe', (_event: unknown, direction: unknown) => {
+      if (direction === 'right') {
+        this.triggerDiscreteHistorySwipe('back');
+      } else if (direction === 'left') {
+        this.triggerDiscreteHistorySwipe('forward');
+      }
+    });
+    winEmitter.on('app-command', (_event: unknown, command: unknown) => {
+      if (command === 'browser-backward') {
+        this.triggerDiscreteHistorySwipe('back');
+      } else if (command === 'browser-forward') {
+        this.triggerDiscreteHistorySwipe('forward');
+      }
+    });
+
     this.window.on('closed', () => {
       this.dispose();
       this.onClosed?.();
     });
+
+    mainWindowRegistry.register(this);
+    if (this.isFullScreen) {
+      this.overlay.syncSpaceBehavior(true);
+      this.extensionPopup.syncSpaceBehavior(true);
+    }
 
     this.controller.setWindowSize({ width: initialBounds.width, height: initialBounds.height });
     this.seedInitialHistory();
@@ -578,6 +692,24 @@ export class MainWindow {
 
   createTab(url?: string): void {
     this.controller.createTab(url !== undefined ? { url } : undefined);
+  }
+
+  requestNewWindow(): void {
+    if (this.disposed) return;
+    this.onRequestNewWindow?.(this);
+  }
+
+  closeWindow(): void {
+    if (this.disposed || this.window.isDestroyed()) return;
+    try {
+      this.window.close();
+    } catch (error) {
+      this.log(`closeWindow failed: ${String(error)}`);
+    }
+  }
+
+  isFullScreenActive(): boolean {
+    return this.isFullScreen;
   }
 
   selectTab(tabId: string): void {
@@ -944,10 +1076,477 @@ export class MainWindow {
     }
   }
 
+  getContentBounds(): Rect {
+    try {
+      const b = this.window.getContentBounds();
+      return { x: b.x, y: b.y, width: b.width, height: b.height };
+    } catch {
+      return { x: 0, y: 0, width: 1440, height: 900 };
+    }
+  }
+
+  isDestroyed(): boolean {
+    return this.disposed || this.window.isDestroyed();
+  }
+
+  isVisible(): boolean {
+    if (this.isDestroyed()) return false;
+    try {
+      return this.window.isVisible();
+    } catch {
+      return false;
+    }
+  }
+
+  isShellSender(sender: WebContents): boolean {
+    return (
+      sender === this.chromeView.webContents ||
+      this.isPaneHeaderSender(sender) ||
+      this.isFloatingChromeSender(sender) ||
+      this.isFindBarSender(sender) ||
+      this.isExtensionsManagerSender(sender) ||
+      this.isSwipeIndicatorSender(sender)
+    );
+  }
+
+  isOverlaySender(sender: WebContents): boolean {
+    const overlayWin = this.overlay.getWindow();
+    return Boolean(overlayWin && sender === overlayWin.webContents);
+  }
+
+  isSwipeIndicatorSender(sender: WebContents): boolean {
+    return this.swipeIndicator.isSender(sender);
+  }
+
+  getPaneIdForSender(sender: WebContents): string | null {
+    return this.paneViews.getPaneIdForWebContents(sender);
+  }
+
   cancelActiveDrag(): void {
     this.clearArmedLinkDrag();
     this.clearPendingLinkDragEnd();
+    this.clearCrossWindowPaneDragPreview();
     this.controller.cancelPaneDrag();
+  }
+
+  // ----------------------------------------- cross-window pane & tab drag flow
+
+  private resolveScreenPointForWindowDrag(pointerX: number, pointerY: number): Point {
+    const content = this.getContentBounds();
+    const projected: Point = {
+      x: Math.round(content.x + pointerX),
+      y: Math.round(content.y + pointerY),
+    };
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      // Use the live OS cursor when it is reasonably consistent with the pointer
+      // event (or when dragging outside the source window); fall back to projected
+      // coordinates for synthetic/headless pointer tests.
+      const outsideSource = !rectContainsPoint(this.getWindowBounds(), cursor, 0);
+      const closeToProjected =
+        Math.hypot(cursor.x - projected.x, cursor.y - projected.y) <= 120;
+      if (outsideSource || closeToProjected) {
+        return { x: Math.round(cursor.x), y: Math.round(cursor.y) };
+      }
+    } catch {
+      // headless fallback
+    }
+    return projected;
+  }
+
+  private clearCrossWindowPaneDragPreview(): void {
+    const cross = mainWindowRegistry.getCrossWindowPaneDrag();
+    if (!cross || cross.sourceWindowId !== this.windowId) return;
+    if (cross.targetWindowId !== null) {
+      const target = mainWindowRegistry.getWindowById(cross.targetWindowId);
+      target?.controller.clearExternalPaneDrop?.();
+    }
+    mainWindowRegistry.setCrossWindowPaneDrag(null);
+  }
+
+  handlePaneDragUpdate(
+    pointerX: number,
+    pointerY: number,
+    shiftPressed: boolean,
+    altPressed: boolean,
+  ): void {
+    const drag = this.controller.getDragState();
+    if (!drag || !drag.active || drag.dragKind === 'link') return;
+
+    const screenPoint = this.resolveScreenPointForWindowDrag(pointerX, pointerY);
+    const previousCross = mainWindowRegistry.getCrossWindowPaneDrag();
+    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(screenPoint, this.windowId);
+
+    if (targetWin && !targetWin.isDestroyed()) {
+      if (
+        previousCross &&
+        previousCross.targetWindowId !== null &&
+        previousCross.targetWindowId !== targetWin.windowId
+      ) {
+        mainWindowRegistry
+          .getWindowById(previousCross.targetWindowId)
+          ?.controller.clearExternalPaneDrop?.();
+      }
+      const payload = this.controller.exportPaneTransfer?.(drag.draggedPaneId);
+      if (payload) {
+        const targetContent = targetWin.getContentBounds();
+        const targetLocalX = Math.round(screenPoint.x - targetContent.x);
+        const targetLocalY = Math.round(screenPoint.y - targetContent.y);
+        targetWin.controller.previewExternalPaneDrop?.({
+          paneId: payload.id,
+          title: payload.title,
+          url: payload.url,
+          faviconUrl: payload.faviconUrl,
+          pointerX: targetLocalX,
+          pointerY: targetLocalY,
+          altPressed,
+        });
+        mainWindowRegistry.setCrossWindowPaneDrag({
+          sourceWindowId: this.windowId,
+          draggedPaneId: drag.draggedPaneId,
+          targetWindowId: targetWin.windowId,
+          detachedOutside: false,
+        });
+        // Suppress local drop highlight in source window while hovering another window.
+        this.overlay.update({
+          ...drag,
+          pointer: { x: pointerX, y: pointerY },
+          shiftPressed,
+          altPressed,
+          activeDrop: null,
+          hoveredPaneId: null,
+        });
+        return;
+      }
+    }
+
+    if (previousCross && previousCross.sourceWindowId === this.windowId && previousCross.targetWindowId !== null) {
+      mainWindowRegistry
+        .getWindowById(previousCross.targetWindowId)
+        ?.controller.clearExternalPaneDrop?.();
+    }
+
+    const outsideSource = shouldDetachAtScreenPoint(screenPoint, this.getWindowBounds());
+    if (outsideSource && this.onDetachPaneToNewWindow) {
+      mainWindowRegistry.setCrossWindowPaneDrag({
+        sourceWindowId: this.windowId,
+        draggedPaneId: drag.draggedPaneId,
+        targetWindowId: null,
+        detachedOutside: true,
+      });
+      this.overlay.update({
+        ...drag,
+        pointer: { x: pointerX, y: pointerY },
+        shiftPressed,
+        altPressed,
+        hoveredPaneId: null,
+        activeDrop: {
+          kind: 'window-detach',
+          previewRect: drag.sourceRect,
+          label: 'New Window',
+        },
+      });
+      return;
+    }
+
+    if (previousCross && previousCross.sourceWindowId === this.windowId) {
+      mainWindowRegistry.setCrossWindowPaneDrag(null);
+    }
+    this.controller.updatePaneDrag(pointerX, pointerY, shiftPressed, altPressed);
+  }
+
+  handlePaneDragEnd(commit: boolean): void {
+    const drag = this.controller.getDragState();
+    const cross = mainWindowRegistry.getCrossWindowPaneDrag();
+    const isOwnCross = Boolean(cross && cross.sourceWindowId === this.windowId);
+
+    if (!commit || !isOwnCross || !cross) {
+      this.clearCrossWindowPaneDragPreview();
+      this.controller.endPaneDrag(commit);
+      return;
+    }
+
+    const paneId = cross.draggedPaneId;
+    const altPressed = Boolean(drag?.altPressed);
+    const screenPoint = drag
+      ? this.resolveScreenPointForWindowDrag(drag.pointer.x, drag.pointer.y)
+      : (() => {
+          try {
+            return screen.getCursorScreenPoint();
+          } catch {
+            return { x: 140, y: 120 };
+          }
+        })();
+
+    if (cross.targetWindowId !== null) {
+      const targetWin = mainWindowRegistry.getWindowById(cross.targetWindowId);
+      this.clearCrossWindowPaneDragPreview();
+      this.controller.cancelPaneDrag();
+      if (targetWin && !targetWin.isDestroyed()) {
+        const payload = this.controller.exportPaneTransfer?.(paneId);
+        if (payload) {
+          const targetContent = targetWin.getContentBounds();
+          const newPaneId = targetWin.controller.commitExternalPaneDrop?.(
+            payload,
+            Math.round(screenPoint.x - targetContent.x),
+            Math.round(screenPoint.y - targetContent.y),
+            altPressed,
+          );
+          if (newPaneId) {
+            const removed = this.controller.removePaneForTransfer?.(paneId);
+            if (removed?.emptyWindow) {
+              this.closeWindow();
+            }
+            targetWin.window.show();
+            targetWin.window.focus();
+            targetWin.paneViews.focusPaneView(newPaneId);
+            return;
+          }
+        }
+      }
+      return;
+    }
+
+    if (cross.detachedOutside) {
+      this.clearCrossWindowPaneDragPreview();
+      this.controller.cancelPaneDrag();
+      this.detachPaneToNewWindow(paneId, screenPoint);
+      return;
+    }
+
+    this.clearCrossWindowPaneDragPreview();
+    this.controller.endPaneDrag(commit);
+  }
+
+  startTabDrag(tabId: string): void {
+    if (this.disposed || !tabId) return;
+    mainWindowRegistry.startTabDrag(this.windowId, tabId);
+  }
+
+  endTabDrag(tabId: string, screenX: number, screenY: number, droppedOutside: boolean): void {
+    const active = mainWindowRegistry.getActiveTabDrag();
+    mainWindowRegistry.clearTabDrag(tabId);
+    if (this.disposed || !tabId) return;
+    // If already accepted by another window via `acceptCrossWindowTabDrop`, active was cleared.
+    if (!active || active.sourceWindowId !== this.windowId || active.tabId !== tabId) return;
+
+    let point: Point = { x: Math.round(screenX), y: Math.round(screenY) };
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      point = { x: Math.round(cursor.x), y: Math.round(cursor.y) };
+    } catch {
+      // use supplied screen coordinates in headless tests
+    }
+
+    // 1. Dropped onto another Tilde window -> transfer tab into that window.
+    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(point, this.windowId);
+    if (targetWin && !targetWin.isDestroyed()) {
+      targetWin.acceptCrossWindowTabDrop(this.windowId, tabId);
+      return;
+    }
+
+    // 2. Dropped outside the source window -> detach tab into a new window (when >1 tab).
+    const outsideSource =
+      droppedOutside && shouldDetachAtScreenPoint(point, this.getWindowBounds());
+    if (outsideSource && this.controller.getSnapshot().tabs.length > 1) {
+      this.detachTabToNewWindow(tabId, point);
+    }
+  }
+
+  acceptCrossWindowTabDrop(
+    sourceWindowId: number,
+    tabId: string,
+    groupName?: string,
+    beforeTabId?: string,
+  ): boolean {
+    if (this.disposed || sourceWindowId === this.windowId || !tabId) return false;
+    const sourceWin = mainWindowRegistry.getWindowById(sourceWindowId);
+    if (!sourceWin || sourceWin.isDestroyed()) return false;
+    const payload = sourceWin.controller.exportTabTransfer?.(tabId);
+    if (!payload) return false;
+    const importedId = this.controller.importTabTransfer?.(payload, {
+      ...(groupName !== undefined ? { groupName } : {}),
+      ...(beforeTabId !== undefined ? { beforeTabId } : {}),
+    });
+    if (!importedId) return false;
+    mainWindowRegistry.clearTabDrag(tabId);
+    const removed = sourceWin.controller.removeTabForTransfer?.(tabId);
+    if (removed?.emptyWindow) {
+      sourceWin.closeWindow();
+    }
+    try {
+      this.window.show();
+      this.window.focus();
+    } catch {
+      // ignore
+    }
+    const nextActivePane = this.controller.getSnapshot().activePaneId;
+    if (nextActivePane) {
+      this.paneViews.focusPaneView(nextActivePane);
+    }
+    return true;
+  }
+
+  detachTabToNewWindow(tabId: string, screenPoint?: Point): boolean {
+    if (this.disposed || !tabId || !this.onDetachTabToNewWindow) return false;
+    const payload = this.controller.exportTabTransfer?.(tabId);
+    if (!payload) return false;
+    const currentBounds = this.getWindowBounds();
+    const dropPoint = screenPoint ?? {
+      x: currentBounds.x + 80,
+      y: currentBounds.y + 60,
+    };
+    const workArea = this.getDisplayWorkAreaForPoint(dropPoint);
+    const nextBounds = computeDetachedWindowBounds(
+      dropPoint,
+      { width: currentBounds.width, height: currentBounds.height },
+      workArea,
+    );
+    const removed = this.controller.removeTabForTransfer?.(tabId);
+    this.onDetachTabToNewWindow(payload, nextBounds, this);
+    if (removed?.emptyWindow) {
+      this.closeWindow();
+    }
+    return true;
+  }
+
+  detachPaneToNewWindow(paneId: string, screenPoint?: Point): boolean {
+    if (this.disposed || !paneId || !this.onDetachPaneToNewWindow) return false;
+    const payload = this.controller.exportPaneTransfer?.(paneId);
+    if (!payload) return false;
+    const currentBounds = this.getWindowBounds();
+    const dropPoint = screenPoint ?? {
+      x: currentBounds.x + 80,
+      y: currentBounds.y + 60,
+    };
+    const workArea = this.getDisplayWorkAreaForPoint(dropPoint);
+    const nextBounds = computeDetachedWindowBounds(
+      dropPoint,
+      { width: currentBounds.width, height: currentBounds.height },
+      workArea,
+    );
+    const removed = this.controller.removePaneForTransfer?.(paneId);
+    this.onDetachPaneToNewWindow(payload, nextBounds, this);
+    if (removed?.emptyWindow) {
+      this.closeWindow();
+    }
+    return true;
+  }
+
+  private getDisplayWorkAreaForPoint(point: Point): Rect | null {
+    try {
+      const display = screen.getDisplayNearestPoint(point);
+      const wa = display.workArea;
+      return { x: wa.x, y: wa.y, width: wa.width, height: wa.height };
+    } catch {
+      return null;
+    }
+  }
+
+  // ----------------------------------------- two-finger trackpad swipe flow
+
+  getSwipeGestureState(): SwipeGestureSnapshot | null {
+    return this.swipeIndicator.getState();
+  }
+
+  handlePaneSwipeGesture(
+    paneId: string,
+    payload: { phase?: unknown; direction?: unknown; progress?: unknown; ready?: unknown },
+  ): void {
+    if (this.disposed) return;
+    const direction: SwipeGestureDirection | null =
+      payload.direction === 'back' || payload.direction === 'forward' ? payload.direction : null;
+    if (!direction) return;
+    const phase = asOptionalString(payload.phase);
+    const paneRect = this.getPaneContentRect(paneId);
+
+    if (phase === 'update') {
+      if (!paneRect) return;
+      const caps = this.paneViews.getNavigationCapabilities(paneId);
+      if (direction === 'back' && !caps.canGoBack) return;
+      if (direction === 'forward' && !caps.canGoForward) return;
+      const progress = Math.max(0, Math.min(1.25, asFiniteNumber(payload.progress, 0)));
+      const ready = payload.ready === true || progress >= 1;
+      this.swipeIndicator.show(
+        {
+          paneId,
+          direction,
+          progress,
+          ready,
+          phase: 'active',
+        },
+        paneRect,
+      );
+      this.reconcileViewStack(this.getPresentedSnapshot());
+      return;
+    }
+
+    if (phase === 'commit') {
+      const caps = this.paneViews.getNavigationCapabilities(paneId);
+      const canNav = direction === 'back' ? caps.canGoBack : caps.canGoForward;
+      if (canNav) {
+        if (direction === 'back') this.paneViews.goBack(paneId);
+        else this.paneViews.goForward(paneId);
+        this.swipeIndicator.finish('committing', paneRect ?? undefined);
+      } else {
+        this.swipeIndicator.finish('cancelling', paneRect ?? undefined);
+      }
+      return;
+    }
+
+    if (phase === 'cancel') {
+      this.swipeIndicator.finish('cancelling', paneRect ?? undefined);
+    }
+  }
+
+  private triggerDiscreteHistorySwipe(direction: SwipeGestureDirection): void {
+    if (this.disposed) return;
+    const snap = this.getPresentedSnapshot();
+    let targetPaneId: string | null = null;
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      const content = this.getContentBounds();
+      const localPoint: Point = {
+        x: Math.round(cursor.x - content.x),
+        y: Math.round(cursor.y - content.y),
+      };
+      targetPaneId = this.paneViews.getPaneIdAtPoint(localPoint, snap);
+    } catch {
+      targetPaneId = null;
+    }
+    const paneId = targetPaneId || snap.activePaneId;
+    if (!paneId) return;
+    const caps = this.paneViews.getNavigationCapabilities(paneId);
+    const canNav = direction === 'back' ? caps.canGoBack : caps.canGoForward;
+    if (!canNav) return;
+
+    const paneRect = this.getPaneContentRect(paneId);
+    if (paneRect) {
+      this.swipeIndicator.show(
+        {
+          paneId,
+          direction,
+          progress: 1,
+          ready: true,
+          phase: 'active',
+        },
+        paneRect,
+      );
+      this.reconcileViewStack(snap);
+    }
+    if (direction === 'back') this.paneViews.goBack(paneId);
+    else this.paneViews.goForward(paneId);
+    this.swipeIndicator.finish('committing', paneRect ?? undefined);
+  }
+
+  private getPaneContentRect(paneId: string): Rect | null {
+    const applied = this.paneViews.getAppliedBounds(paneId);
+    if (applied) return applied;
+    const snap = this.getPresentedSnapshot();
+    const pane =
+      snap.panes.find((candidate) => candidate.id === paneId) ??
+      (snap.floatingPanes ?? []).find((candidate) => candidate.id === paneId);
+    return pane ? pane.contentRect : null;
   }
 
   // --------------------------------------------------- link drag & click flow
@@ -1448,6 +2047,12 @@ export class MainWindow {
         case 'new-tab':
           this.createTab();
           break;
+        case 'new-window':
+          this.requestNewWindow();
+          return;
+        case 'close-window':
+          this.closeWindow();
+          return;
         case 'focus-url':
           this.focusActiveUrlBar();
           return;
@@ -1655,6 +2260,21 @@ export class MainWindow {
     this.extensionsManagerOverlay.syncBounds();
     this.overlay.syncBounds();
     this.notifyWindowBounds();
+  }
+
+  private handleFullScreenChange(fullScreen: boolean): void {
+    if (this.disposed) return;
+    this.isFullScreen = fullScreen;
+    // In macOS full screen, native traffic lights move into the auto-hiding menu bar.
+    // Reset cached mode so exiting full screen immediately restores Tilde's traffic-light origin.
+    this.trafficLightMode = null;
+    this.overlay.syncSpaceBehavior(fullScreen);
+    this.extensionPopup.syncSpaceBehavior(fullScreen);
+    if (!fullScreen) {
+      this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
+    }
+    this.handleWindowMetrics();
+    this.refresh(false);
   }
 
   private handleStateChange(snapshot: WorkspaceSnapshot): void {
@@ -2195,6 +2815,8 @@ export class MainWindow {
       const next: PaneSnapshot = {
         ...pane,
         rect,
+        // In native full-screen, traffic lights move into macOS's auto-hiding menu bar.
+        reservesTrafficLights: this.isFullScreen ? false : pane.reservesTrafficLights,
         headerRect: { x: rect.x, y: rect.y, width: rect.width, height: headerHeight },
         contentRect: autoHide
           ? { ...rect }
@@ -2268,6 +2890,8 @@ export class MainWindow {
 
     const snapshot: WorkspaceSnapshot = {
       ...target,
+      windowId: this.windowId,
+      isFullScreen: this.isFullScreen,
       panes,
       floatingPanes,
       paneHeaderAutoHide: autoHide,
@@ -2334,6 +2958,11 @@ export class MainWindow {
       if (chrome) desired.push(chrome);
       const web = this.paneViews.getView(fp.id);
       if (web) desired.push(web);
+    }
+
+    if (this.swipeIndicator.isMounted()) {
+      const swipeView = this.swipeIndicator.getView();
+      if (swipeView) desired.push(swipeView);
     }
 
     if (this.findBar.isMounted()) {
@@ -2404,6 +3033,11 @@ export class MainWindow {
   }
 
   private syncTrafficLightPosition(mode: TabBarMode): void {
+    // In native macOS full-screen, traffic lights are managed by macOS's menu bar.
+    if (this.isFullScreen) {
+      this.trafficLightMode = null;
+      return;
+    }
     // Only the tab bar mode moves the traffic lights; do not touch the native
     // window buttons on every state change of a resize.
     if (mode === this.trafficLightMode) return;
@@ -2445,6 +3079,32 @@ export class MainWindow {
   private attachGlobalKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
       const mod = input.meta || input.control;
+
+      // ⌘N: open a new Tilde window from anywhere (including focused web panes).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        input.key.toLowerCase() === 'n'
+      ) {
+        event.preventDefault();
+        this.requestNewWindow();
+        return;
+      }
+
+      // ⇧⌘W: close the current window.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        input.key.toLowerCase() === 'w'
+      ) {
+        event.preventDefault();
+        this.closeWindow();
+        return;
+      }
 
       // ⌘K: toggle Command Bar from anywhere (even inside web pane inputs).
       if (
@@ -2670,6 +3330,8 @@ export class MainWindow {
   private dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearCrossWindowPaneDragPreview();
+    mainWindowRegistry.unregister(this);
     this.clearArmedLinkDrag();
     this.clearPendingLinkDragEnd();
     if (this.showFallbackTimer) {
@@ -2692,11 +3354,19 @@ export class MainWindow {
     } catch {
       // ignore
     }
+    try {
+      this.unsubscribeDownloads();
+    } catch {
+      // ignore
+    }
     this.extensionPopup.dispose();
     this.commandBar.dispose();
     this.findBar.dispose();
     this.extensionsManagerOverlay.dispose();
-    this.downloads.dispose();
+    this.swipeIndicator.dispose();
+    if (this.ownsDownloadManager) {
+      this.downloads.dispose();
+    }
     this.overlay.destroy();
     this.header.dispose();
     this.floatingChrome.disposeAll();
@@ -2712,34 +3382,38 @@ export class MainWindow {
   }
 }
 
+/** Canonical alias for multi-window architecture consumers. */
+export { MainWindow as MainWindowController };
+
 // ---------------------------------------------------------------------------
-// Shell IPC registration
+// Multi-window registry & per-sender IPC registration
 // ---------------------------------------------------------------------------
 
-let activeMainWindow: MainWindow | null = null;
+export const mainWindowRegistry = new WindowRegistry<MainWindow, WebContents>();
 let ipcRegistered = false;
 
 export function setActiveMainWindow(win: MainWindow | null): void {
-  activeMainWindow = win;
+  if (!win) return;
+  if (!mainWindowRegistry.getWindowById(win.windowId)) {
+    mainWindowRegistry.register(win);
+  } else {
+    mainWindowRegistry.setFocused(win);
+  }
 }
 
 export function getActiveMainWindow(): MainWindow | null {
-  return activeMainWindow;
+  return mainWindowRegistry.getFocusedWindow();
 }
 
 function shellHandler<Args extends unknown[], Result>(
   handler: (win: MainWindow, ...args: Args) => Result,
 ): (event: IpcMainInvokeEvent, ...args: Args) => Result {
   return (event, ...args) => {
-    const win = activeMainWindow;
-    if (!win) throw new Error('Tilde main window is not open');
-    if (
-      event.sender !== win.chromeView.webContents &&
-      !win.isPaneHeaderSender(event.sender) &&
-      !win.isFloatingChromeSender(event.sender) &&
-      !win.isFindBarSender(event.sender) &&
-      !win.isExtensionsManagerSender(event.sender)
-    ) {
+    if (mainWindowRegistry.size === 0) {
+      throw new Error('Tilde main window is not open');
+    }
+    const win = mainWindowRegistry.resolveShellWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected shell IPC from untrusted sender');
     }
     return handler(win, ...args);
@@ -2922,7 +3596,7 @@ export function registerShellIpcHandlers(): void {
         shiftPressed?: unknown,
         altPressed?: unknown,
       ) => {
-        win.controller.updatePaneDrag(
+        win.handlePaneDragUpdate(
           asFiniteNumber(pointerX, 0),
           asFiniteNumber(pointerY, 0),
           shiftPressed === true,
@@ -2935,7 +3609,7 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.endPaneDrag,
     shellHandler((win, commit?: unknown) => {
-      win.controller.endPaneDrag(commit === true);
+      win.handlePaneDragEnd(commit === true);
     }),
   );
 
@@ -3366,11 +4040,85 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  // Multi-window lifecycle & cross-window tab/pane drag IPC handlers.
+  ipcMain.handle(
+    S.newWindow,
+    shellHandler((win) => {
+      win.requestNewWindow();
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeWindow,
+    shellHandler((win) => {
+      win.closeWindow();
+    }),
+  );
+
+  ipcMain.handle(
+    S.startTabDrag,
+    shellHandler((win, tabId: unknown) => {
+      win.startTabDrag(asString(tabId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.endTabDrag,
+    shellHandler((win, tabId: unknown, screenX: unknown, screenY: unknown, droppedOutside?: unknown) => {
+      win.endTabDrag(
+        asString(tabId),
+        asFiniteNumber(screenX, 0),
+        asFiniteNumber(screenY, 0),
+        droppedOutside === true,
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.acceptCrossWindowTabDrop,
+    shellHandler(
+      (win, sourceWindowId: unknown, tabId: unknown, groupName?: unknown, beforeTabId?: unknown) => {
+        win.acceptCrossWindowTabDrop(
+          asFiniteNumber(sourceWindowId, -1),
+          asString(tabId),
+          asOptionalString(groupName),
+          asOptionalString(beforeTabId),
+        );
+      },
+    ),
+  );
+
+  ipcMain.handle(
+    S.detachTabToNewWindow,
+    shellHandler((win, tabId: unknown, screenX?: unknown, screenY?: unknown) => {
+      const point =
+        typeof screenX === 'number' && typeof screenY === 'number'
+          ? { x: screenX, y: screenY }
+          : undefined;
+      win.detachTabToNewWindow(asString(tabId), point);
+    }),
+  );
+
+  ipcMain.handle(
+    S.detachPaneToNewWindow,
+    shellHandler((win, paneId: unknown, screenX?: unknown, screenY?: unknown) => {
+      const point =
+        typeof screenX === 'number' && typeof screenY === 'number'
+          ? { x: screenX, y: screenY }
+          : undefined;
+      win.detachPaneToNewWindow(asString(paneId), point);
+    }),
+  );
+
+  ipcMain.handle(
+    S.getSwipeGestureState,
+    shellHandler((win) => win.getSwipeGestureState()),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
-    const win = activeMainWindow;
-    if (!win) return null;
-    const overlayWin = win.overlay.getWindow();
-    if (overlayWin && event.sender !== overlayWin.webContents) {
+    if (mainWindowRegistry.size === 0) return null;
+    const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected overlay IPC from untrusted sender');
     }
     return win.controller.getDragState();
@@ -3385,14 +4133,13 @@ export function registerShellIpcHandlers(): void {
       shiftPressed?: unknown,
       altPressed?: unknown,
     ) => {
-      const win = activeMainWindow;
-      if (!win) return;
-      const overlayWin = win.overlay.getWindow();
-      if (!overlayWin || event.sender !== overlayWin.webContents) {
+      if (mainWindowRegistry.size === 0) return;
+      const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
+      if (!win) {
         throw new Error('Rejected overlay IPC from untrusted sender');
       }
       if (!win.controller.getDragState()?.active) return;
-      win.controller.updatePaneDrag(
+      win.handlePaneDragUpdate(
         asFiniteNumber(pointerX, 0),
         asFiniteNumber(pointerY, 0),
         shiftPressed === true,
@@ -3402,23 +4149,21 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.overlay.endPaneDrag, (event, commit?: unknown) => {
-    const win = activeMainWindow;
-    if (!win) return;
-    const overlayWin = win.overlay.getWindow();
-    if (!overlayWin || event.sender !== overlayWin.webContents) {
+    if (mainWindowRegistry.size === 0) return;
+    const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected overlay IPC from untrusted sender');
     }
     if (!win.controller.getDragState()?.active) return;
-    win.controller.endPaneDrag(commit === true);
+    win.handlePaneDragEnd(commit === true);
   });
 
   ipcMain.handle(
     IPC_CHANNELS.overlay.updateLinkDrag,
     (event, pointerX: unknown, pointerY: unknown, altPressed?: unknown) => {
-      const win = activeMainWindow;
-      if (!win) return;
-      const overlayWin = win.overlay.getWindow();
-      if (!overlayWin || event.sender !== overlayWin.webContents) {
+      if (mainWindowRegistry.size === 0) return;
+      const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
+      if (!win) {
         throw new Error('Rejected overlay IPC from untrusted sender');
       }
       const drag = win.controller.getDragState();
@@ -3434,10 +4179,9 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.overlay.endLinkDrag,
     (event, commit?: unknown, rawPayload?: unknown) => {
-      const win = activeMainWindow;
-      if (!win) return;
-      const overlayWin = win.overlay.getWindow();
-      if (!overlayWin || event.sender !== overlayWin.webContents) {
+      if (mainWindowRegistry.size === 0) return;
+      const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
+      if (!win) {
         throw new Error('Rejected overlay IPC from untrusted sender');
       }
       const drag = win.controller.getDragState();
@@ -3472,15 +4216,13 @@ export function registerShellIpcHandlers(): void {
     handler: (win: MainWindow, paneId: string, payload: Record<string, unknown>) => void,
   ): void => {
     ipcMain.on(channel, (event, rawPayload?: unknown) => {
-      const win = activeMainWindow;
-      if (!win) return;
-      const paneId = win.paneViews.getPaneIdForWebContents(event.sender);
-      if (!paneId) return;
+      const match = mainWindowRegistry.resolvePaneForSender(event.sender);
+      if (!match) return;
       const payload =
         rawPayload && typeof rawPayload === 'object'
           ? (rawPayload as Record<string, unknown>)
           : {};
-      handler(win, paneId, payload);
+      handler(match.window, match.paneId, payload);
     });
   };
 
@@ -3502,30 +4244,33 @@ export function registerShellIpcHandlers(): void {
   paneListener(P.linkClick, (win, paneId, payload) => {
     win.handlePaneLinkClick(paneId, payload);
   });
+  paneListener(P.swipeGesture, (win, paneId, payload) => {
+    win.handlePaneSwipeGesture(paneId, payload);
+  });
 
   // Command Bar (`⌘K`) IPC handlers.
   ipcMain.handle(IPC_CHANNELS.command.getState, (event) => {
-    const win = activeMainWindow;
-    if (!win) throw new Error('Tilde main window is not open');
-    if (!win.isCommandBarSender(event.sender)) {
+    if (mainWindowRegistry.size === 0) throw new Error('Tilde main window is not open');
+    const win = mainWindowRegistry.resolveCommandBarWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected command bar IPC from untrusted sender');
     }
     return win.getCommandBarSnapshot();
   });
 
   ipcMain.handle(IPC_CHANNELS.command.close, (event) => {
-    const win = activeMainWindow;
-    if (!win) return;
-    if (!win.isCommandBarSender(event.sender)) {
+    if (mainWindowRegistry.size === 0) return;
+    const win = mainWindowRegistry.resolveCommandBarWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected command bar IPC from untrusted sender');
     }
     win.closeCommandBar();
   });
 
   ipcMain.handle(IPC_CHANNELS.command.execute, (event, request: unknown) => {
-    const win = activeMainWindow;
-    if (!win) return;
-    if (!win.isCommandBarSender(event.sender)) {
+    if (mainWindowRegistry.size === 0) return;
+    const win = mainWindowRegistry.resolveCommandBarWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected command bar IPC from untrusted sender');
     }
     if (!request || typeof request !== 'object') return;
@@ -3535,9 +4280,9 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.command.queryUrlSuggestions,
     (event, query: unknown, paneId?: unknown) => {
-      const win = activeMainWindow;
-      if (!win) return [];
-      if (!win.isCommandBarSender(event.sender)) {
+      if (mainWindowRegistry.size === 0) return [];
+      const win = mainWindowRegistry.resolveCommandBarWindow(event.sender);
+      if (!win) {
         throw new Error('Rejected command bar IPC from untrusted sender');
       }
       return win.queryUrlSuggestions(asString(query), asOptionalString(paneId));
@@ -3545,9 +4290,9 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.command.toggleBookmark, (event, paneId?: unknown) => {
-    const win = activeMainWindow;
-    if (!win) return;
-    if (!win.isCommandBarSender(event.sender)) {
+    if (mainWindowRegistry.size === 0) return;
+    const win = mainWindowRegistry.resolveCommandBarWindow(event.sender);
+    if (!win) {
       throw new Error('Rejected command bar IPC from untrusted sender');
     }
     win.toggleBookmark(asOptionalString(paneId));
@@ -3558,10 +4303,17 @@ export function registerShellIpcHandlers(): void {
 // macOS application menu & accelerators
 // ---------------------------------------------------------------------------
 
-export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
+export interface ApplicationMenuOptions {
+  onNewWindow?: () => void;
+}
+
+export function buildApplicationMenu(
+  getWindow: () => MainWindow | null,
+  options: ApplicationMenuOptions = {},
+): void {
   const isMac = process.platform === 'darwin';
   const withWindow = (action: (win: MainWindow) => void) => (): void => {
-    const win = getWindow();
+    const win = getWindow() ?? mainWindowRegistry.getFocusedWindow();
     if (win) action(win);
   };
 
@@ -3589,6 +4341,18 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
     {
       label: 'File',
       submenu: [
+        {
+          label: 'New Window',
+          accelerator: 'CommandOrControl+N',
+          click: () => {
+            if (options.onNewWindow) {
+              options.onNewWindow();
+            } else {
+              const win = getWindow() ?? mainWindowRegistry.getFocusedWindow();
+              win?.requestNewWindow();
+            }
+          },
+        },
         { label: 'New Tab', accelerator: 'CommandOrControl+T', click: withWindow((win) => win.createTab()) },
         {
           label: 'Reopen Closed Tab or Pane',
@@ -3605,6 +4369,11 @@ export function buildApplicationMenu(getWindow: () => MainWindow | null): void {
           label: 'Close Pane or Tab',
           accelerator: 'CommandOrControl+W',
           click: withWindow((win) => win.closeActivePaneOrTab()),
+        },
+        {
+          label: 'Close Window',
+          accelerator: 'CommandOrControl+Shift+W',
+          click: withWindow((win) => win.closeWindow()),
         },
         ...(isMac
           ? []

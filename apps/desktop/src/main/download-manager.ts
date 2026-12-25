@@ -267,6 +267,13 @@ export class DownloadManager {
       .map((record) => ({ ...record.snapshot }));
   }
 
+  subscribe(listener: (downloads: DownloadItemSnapshot[]) => void): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
   pause(downloadId: string): boolean {
     const record = this.records.get(downloadId);
     if (!record || !record.item) return false;

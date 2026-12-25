@@ -6,31 +6,42 @@
  * deterministic headless verification.
  */
 
-import { app, nativeImage, nativeTheme } from 'electron';
+import { app, nativeImage, nativeTheme, screen } from 'electron';
 import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { applyEarlyBrowserIdentity } from './browser-identity';
+import { DownloadManager } from './download-manager';
 import { getDrmStatus, initDrm } from './drm';
 import { runDrmVerify } from './drm-verify';
-import type { WorkspaceController } from './engine-adapter';
+import type {
+  TransferredPanePayload,
+  TransferredTabPayload,
+} from './engine-adapter';
 import { createExtensionManager, type ExtensionManager } from './extensions';
 import { resolveDockIconPath } from './paths';
 import { runSmokeCheck } from './smoke-check';
+import type { Rect } from '../shared/contract';
 import {
   createBrowsingStore,
   createWorkspaceStore,
   type BrowsingStore,
+  type PersistedWindowStateInput,
   type PersistedWorkspaceExtras,
   type RestoredWorkspaceResult,
   type WorkspaceStore,
 } from './storage';
-import { createTilingCoreWorkspaceController } from './tiling-core-controller';
+import {
+  createTilingCoreWorkspaceController,
+  createWorkspaceStateFromPaneTransfer,
+  createWorkspaceStateFromTabTransfer,
+} from './tiling-core-controller';
 import {
   buildApplicationMenu,
   MainWindow,
+  mainWindowRegistry,
   registerShellIpcHandlers,
-  setActiveMainWindow,
 } from './window-manager';
+import { computeCascadedWindowBounds } from './window-registry';
 
 const SMOKE_CHECK = process.argv.includes('--smoke-check');
 const VERIFY_DRM = process.argv.includes('--verify-drm');
@@ -40,14 +51,15 @@ app.setName('Tilde');
 // so every subsequent WebContentsView and OAuth popup inherits a consistent identity.
 applyEarlyBrowserIdentity({ log: (message) => console.log(`[tilde:identity] ${message}`) });
 
-let controller: WorkspaceController | null = null;
-let mainWindow: MainWindow | null = null;
 let workspaceStore: WorkspaceStore | null = null;
 let browsingStore: BrowsingStore | null = null;
 let extensionManager: ExtensionManager | null = null;
-let restoredWorkspace: RestoredWorkspaceResult | null = null;
-let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
+let downloadManager: DownloadManager | null = null;
+let restoredWindows: RestoredWorkspaceResult[] = [];
+const windowExtrasById = new Map<number, PersistedWorkspaceExtras>();
+let lastClosedWindowEntry: PersistedWindowStateInput | null = null;
 let quitFlushed = false;
+let appQuitting = false;
 const pendingExternalUrls: string[] = [];
 
 function isOpenableExternalUrl(rawUrl: string): boolean {
@@ -61,13 +73,14 @@ function isOpenableExternalUrl(rawUrl: string): boolean {
 
 function handleExternalUrl(rawUrl: string): void {
   if (!isOpenableExternalUrl(rawUrl)) return;
-  if (!mainWindow || mainWindow.window.isDestroyed()) {
+  const target = mainWindowRegistry.getFocusedWindow();
+  if (!target || target.isDestroyed()) {
     pendingExternalUrls.push(rawUrl);
     return;
   }
-  ensureController().createTab({ url: rawUrl });
-  mainWindow.window.show();
-  mainWindow.window.focus();
+  target.controller.createTab({ url: rawUrl });
+  target.window.show();
+  target.window.focus();
 }
 
 app.on('open-url', (event, url) => {
@@ -110,47 +123,54 @@ function ensureStores(): { workspace: WorkspaceStore; browsing: BrowsingStore } 
     workspaceStore = createWorkspaceStore({
       log: (message) => console.log(message),
     });
-    restoredWorkspace = workspaceStore.load();
-    if (restoredWorkspace) {
-      latestWorkspaceExtras = {
-        ...(typeof restoredWorkspace.paneHeaderAutoHide === 'boolean'
-          ? { paneHeaderAutoHide: restoredWorkspace.paneHeaderAutoHide }
-          : {}),
-        ...(restoredWorkspace.windowBounds
-          ? { windowBounds: restoredWorkspace.windowBounds }
-          : {}),
-      };
-    }
+    restoredWindows = workspaceStore.loadWindows();
   }
   if (!browsingStore) {
     browsingStore = createBrowsingStore({
       log: (message) => console.log(message),
     });
   }
+  if (!downloadManager) {
+    downloadManager = new DownloadManager({
+      log: (message) => console.log(`[tilde:downloads] ${message}`),
+    });
+  }
   return { workspace: workspaceStore, browsing: browsingStore };
 }
 
-function scheduleWorkspaceSave(state?: WorkspaceState): void {
+function collectWindowPersistenceEntries(): PersistedWindowStateInput[] {
+  const openWindows = mainWindowRegistry.getAllWindows();
+  const entries: PersistedWindowStateInput[] = [];
+  for (const win of openWindows) {
+    const state = win.controller.getWorkspaceState?.();
+    if (!state) continue;
+    const cachedExtras = windowExtrasById.get(win.windowId) ?? {};
+    const extras: PersistedWorkspaceExtras = {
+      ...cachedExtras,
+      paneHeaderAutoHide: win.isPaneHeaderAutoHide(),
+      ...(win.isFullScreenActive() ? {} : { windowBounds: win.getWindowBounds() }),
+    };
+    entries.push({ state, extras });
+  }
+  return entries;
+}
+
+function scheduleWorkspaceSave(): void {
   if (!workspaceStore) return;
-  const current = state ?? controller?.getWorkspaceState?.();
-  if (!current) return;
-  workspaceStore.save(current, latestWorkspaceExtras);
+  const entries = collectWindowPersistenceEntries();
+  if (entries.length === 0) return;
+  workspaceStore.saveWindows(entries);
 }
 
 function flushPersistenceOnQuit(): void {
   if (quitFlushed) return;
   quitFlushed = true;
   try {
-    const state = controller?.getWorkspaceState?.();
-    if (workspaceStore && state) {
-      if (mainWindow && !mainWindow.window.isDestroyed()) {
-        latestWorkspaceExtras = {
-          ...latestWorkspaceExtras,
-          paneHeaderAutoHide: mainWindow.isPaneHeaderAutoHide(),
-          windowBounds: mainWindow.getWindowBounds(),
-        };
-      }
-      workspaceStore.saveNow(state, latestWorkspaceExtras);
+    const entries = collectWindowPersistenceEntries();
+    if (workspaceStore && entries.length > 0) {
+      workspaceStore.saveWindowsNow(entries);
+    } else if (workspaceStore && lastClosedWindowEntry) {
+      workspaceStore.saveWindowsNow([lastClosedWindowEntry]);
     } else {
       workspaceStore?.flush();
     }
@@ -164,24 +184,48 @@ function flushPersistenceOnQuit(): void {
   }
 }
 
-function ensureController(): WorkspaceController {
-  if (!controller) {
-    ensureStores();
-    controller = createTilingCoreWorkspaceController({
-      initialState: restoredWorkspace?.state,
-      initialUrl: restoredWorkspace ? undefined : process.env.TILDE_HOME_URL || undefined,
-      onStatePersist: (state) => {
-        scheduleWorkspaceSave(state);
-      },
-    });
-  }
-  return controller;
+interface CreateMainWindowOptions {
+  initialState?: WorkspaceState;
+  initialUrl?: string;
+  initialWindowBounds?: Rect;
+  paneHeaderAutoHide?: boolean;
+  cascadeFrom?: MainWindow | null;
 }
 
-function createMainWindow(): MainWindow {
+function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
   const { browsing } = ensureStores();
+  let initialBounds = options.initialWindowBounds;
+  if (!initialBounds && options.cascadeFrom && !options.cascadeFrom.isDestroyed()) {
+    const sourceBounds = options.cascadeFrom.getWindowBounds();
+    let workArea: Rect | null = null;
+    try {
+      const display = screen.getDisplayMatching(sourceBounds);
+      workArea = {
+        x: display.workArea.x,
+        y: display.workArea.y,
+        width: display.workArea.width,
+        height: display.workArea.height,
+      };
+    } catch {
+      workArea = null;
+    }
+    initialBounds = computeCascadedWindowBounds(sourceBounds, workArea);
+  }
+
+  const controller = createTilingCoreWorkspaceController({
+    initialState: options.initialState,
+    initialUrl:
+      options.initialState ? undefined : options.initialUrl ?? (process.env.TILDE_HOME_URL || undefined),
+    onStatePersist: () => {
+      scheduleWorkspaceSave();
+    },
+  });
+  if (typeof options.paneHeaderAutoHide === 'boolean') {
+    controller.setPaneHeaderAutoHide(options.paneHeaderAutoHide);
+  }
+
   const win = new MainWindow({
-    controller: ensureController(),
+    controller,
     preloadPath: shellPreloadPath(),
     overlayPreloadPath: overlayPreloadPath(),
     commandPreloadPath: commandPreloadPath(),
@@ -189,23 +233,78 @@ function createMainWindow(): MainWindow {
     userAgent: getDrmStatus().userAgent,
     browsingStore: browsing,
     extensionManager: extensionManager ?? undefined,
-    initialWindowBounds: latestWorkspaceExtras.windowBounds,
+    downloadManager: downloadManager ?? undefined,
+    initialWindowBounds: initialBounds,
     onWindowBoundsChange: (bounds) => {
-      latestWorkspaceExtras = { ...latestWorkspaceExtras, windowBounds: bounds };
+      const prev = windowExtrasById.get(win.windowId) ?? {};
+      windowExtrasById.set(win.windowId, { ...prev, windowBounds: bounds });
       scheduleWorkspaceSave();
     },
     onPaneHeaderAutoHideChange: (enabled) => {
-      latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
+      const prev = windowExtrasById.get(win.windowId) ?? {};
+      windowExtrasById.set(win.windowId, { ...prev, paneHeaderAutoHide: enabled });
       scheduleWorkspaceSave();
+    },
+    onRequestNewWindow: (sourceWin) => {
+      createMainWindow({
+        cascadeFrom: sourceWin,
+        paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
+      });
+    },
+    onDetachTabToNewWindow: (payload: TransferredTabPayload, bounds: Rect, sourceWin: MainWindow) => {
+      const detachedState = createWorkspaceStateFromTabTransfer(payload, {
+        tabBarMode: sourceWin.controller.getSnapshot().tabBarMode,
+        paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
+      });
+      createMainWindow({
+        initialState: detachedState,
+        initialWindowBounds: bounds,
+        paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
+      });
+    },
+    onDetachPaneToNewWindow: (payload: TransferredPanePayload, bounds: Rect, sourceWin: MainWindow) => {
+      const detachedState = createWorkspaceStateFromPaneTransfer(payload, {
+        tabBarMode: sourceWin.controller.getSnapshot().tabBarMode,
+        paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
+      });
+      createMainWindow({
+        initialState: detachedState,
+        initialWindowBounds: bounds,
+        paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
+      });
     },
     show: true,
   });
-  mainWindow = win;
-  setActiveMainWindow(win);
+
+  windowExtrasById.set(win.windowId, {
+    ...(typeof options.paneHeaderAutoHide === 'boolean'
+      ? { paneHeaderAutoHide: options.paneHeaderAutoHide }
+      : {}),
+    ...(initialBounds ? { windowBounds: initialBounds } : {}),
+  });
+
+  win.window.on('close', () => {
+    const state = win.controller.getWorkspaceState?.();
+    if (state) {
+      lastClosedWindowEntry = {
+        state,
+        extras: {
+          ...(windowExtrasById.get(win.windowId) ?? {}),
+          paneHeaderAutoHide: win.isPaneHeaderAutoHide(),
+          ...(win.isFullScreenActive() ? {} : { windowBounds: win.getWindowBounds() }),
+        },
+      };
+    }
+  });
+
   win.onClosed = () => {
-    if (mainWindow === win) mainWindow = null;
-    setActiveMainWindow(null);
+    windowExtrasById.delete(win.windowId);
+    if (!appQuitting) {
+      scheduleWorkspaceSave();
+    }
   };
+
+  scheduleWorkspaceSave();
   return win;
 }
 
@@ -238,8 +337,10 @@ async function bootstrap(): Promise<void> {
   // Load persisted Chrome extensions into the persistent browsing session after
   // Widevine CDM initialization so DRM and extension runtimes coexist cleanly.
   extensionManager = createExtensionManager({
-    getParentWindow: () =>
-      mainWindow && !mainWindow.window.isDestroyed() ? mainWindow.window : null,
+    getParentWindow: () => {
+      const focused = mainWindowRegistry.getFocusedWindow();
+      return focused && !focused.isDestroyed() ? focused.window : null;
+    },
     log: (message) => console.log(`[tilde:extensions] ${message}`),
   });
   try {
@@ -250,29 +351,56 @@ async function bootstrap(): Promise<void> {
 
   applyDockIcon();
   registerShellIpcHandlers();
-  createMainWindow();
-  buildApplicationMenu(() => mainWindow);
+  ensureStores();
 
-  if (pendingExternalUrls.length > 0 && mainWindow) {
+  if (restoredWindows.length > 0) {
+    for (const restored of restoredWindows) {
+      createMainWindow({
+        initialState: restored.state,
+        initialWindowBounds: restored.windowBounds,
+        paneHeaderAutoHide: restored.paneHeaderAutoHide,
+      });
+    }
+  } else {
+    createMainWindow();
+  }
+
+  buildApplicationMenu(() => mainWindowRegistry.getFocusedWindow(), {
+    onNewWindow: () => {
+      const focused = mainWindowRegistry.getFocusedWindow();
+      createMainWindow({
+        cascadeFrom: focused,
+        ...(focused ? { paneHeaderAutoHide: focused.isPaneHeaderAutoHide() } : {}),
+      });
+    },
+  });
+
+  const initialWindow = mainWindowRegistry.getFocusedWindow();
+  if (pendingExternalUrls.length > 0 && initialWindow) {
     const urls = pendingExternalUrls.splice(0, pendingExternalUrls.length);
     for (const url of urls) {
-      ensureController().createTab({ url });
+      initialWindow.controller.createTab({ url });
     }
-    mainWindow.window.show();
-    mainWindow.window.focus();
+    initialWindow.window.show();
+    initialWindow.window.focus();
   }
 
   app.on('second-instance', () => {
-    if (!mainWindow) return;
-    const win = mainWindow.window;
-    if (!win.isDestroyed()) {
-      win.show();
-      win.focus();
+    const focused = mainWindowRegistry.getFocusedWindow();
+    if (!focused) {
+      createMainWindow();
+      return;
+    }
+    if (!focused.isDestroyed()) {
+      focused.window.show();
+      focused.window.focus();
     }
   });
 
   app.on('activate', () => {
-    if (!mainWindow) createMainWindow();
+    if (mainWindowRegistry.size === 0) {
+      createMainWindow();
+    }
   });
 
   app.on('window-all-closed', () => {
@@ -280,11 +408,14 @@ async function bootstrap(): Promise<void> {
   });
 
   app.on('before-quit', () => {
+    appQuitting = true;
     flushPersistenceOnQuit();
   });
 
   app.on('will-quit', () => {
+    appQuitting = true;
     flushPersistenceOnQuit();
+    downloadManager?.dispose();
     extensionManager?.dispose();
   });
 }
