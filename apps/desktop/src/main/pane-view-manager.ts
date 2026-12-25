@@ -30,6 +30,7 @@ import {
   IPC_CHANNELS,
   type DevToolsMode,
   type DockDirection,
+  type Point,
   type Rect,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -304,6 +305,57 @@ export class PaneViewManager {
         // ignore
       }
     }
+  }
+
+  /** Notifies mounted pane preloads of macOS trackpad scroll-touch begin/end phases. */
+  broadcastScrollTouchPhase(phase: 'begin' | 'end'): void {
+    for (const record of this.records.values()) {
+      if (!record.mounted) continue;
+      const wc = record.view.webContents;
+      if (wc.isDestroyed()) continue;
+      try {
+        wc.send(IPC_CHANNELS.pane.scrollTouchPhase, phase);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Returns current back/forward history capabilities for `paneId`. */
+  getNavigationCapabilities(paneId: string): { canGoBack: boolean; canGoForward: boolean } {
+    const record = this.records.get(paneId);
+    if (!record) return { canGoBack: false, canGoForward: false };
+    const patch = this.navigationPatch(record);
+    return {
+      canGoBack: Boolean(patch.canGoBack),
+      canGoForward: Boolean(patch.canGoForward),
+    };
+  }
+
+  /** Resolves the topmost mounted pane containing window-content `point`, if any. */
+  getPaneIdAtPoint(point: Point, snapshot: WorkspaceSnapshot): string | null {
+    const floating = [...(snapshot.floatingPanes ?? [])].sort((a, b) => b.zIndex - a.zIndex);
+    for (const fp of floating) {
+      if (
+        point.x >= fp.rect.x &&
+        point.x <= fp.rect.x + fp.rect.width &&
+        point.y >= fp.rect.y &&
+        point.y <= fp.rect.y + fp.rect.height
+      ) {
+        return fp.id;
+      }
+    }
+    for (const pane of snapshot.panes) {
+      if (
+        point.x >= pane.rect.x &&
+        point.x <= pane.rect.x + pane.rect.width &&
+        point.y >= pane.rect.y &&
+        point.y <= pane.rect.y + pane.rect.height
+      ) {
+        return pane.id;
+      }
+    }
+    return null;
   }
 
   focusPaneView(paneId: string): void {
@@ -952,6 +1004,10 @@ export class PaneViewManager {
       this.callbacks.onMetadata(paneId, { isLoading: false, ...this.navigationPatch(record) });
     });
 
+    wc.on('dom-ready', () => {
+      this.pushNavState(record);
+    });
+
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return; // -3 = ERR_ABORTED
       this.log(`pane ${paneId} did-fail-load (${errorCode} ${errorDescription}) ${validatedURL}`);
@@ -1103,13 +1159,48 @@ export class PaneViewManager {
     } catch {
       // ignore
     }
-    return {
+    const patch: PaneMetadataPatch = {
       isLoading: wc.isLoading(),
       canGoBack,
       canGoForward,
       isAudible: this.isAudible(wc),
       isMuted: this.isMuted(wc),
     };
+    this.pushNavState(record, canGoBack, canGoForward);
+    return patch;
+  }
+
+  private pushNavState(record: PaneViewRecord, canGoBack?: boolean, canGoForward?: boolean): void {
+    const wc = record.view.webContents;
+    if (wc.isDestroyed() || record.isDevToolsHost) return;
+    let back = canGoBack;
+    let forward = canGoForward;
+    if (back === undefined || forward === undefined) {
+      const history = (wc as unknown as {
+        navigationHistory?: { canGoBack?(): boolean; canGoForward?(): boolean };
+      }).navigationHistory;
+      try {
+        if (history && typeof history.canGoBack === 'function' && typeof history.canGoForward === 'function') {
+          back = history.canGoBack();
+          forward = history.canGoForward();
+        } else {
+          const legacy = wc as unknown as { canGoBack?: () => boolean; canGoForward?: () => boolean };
+          back = typeof legacy.canGoBack === 'function' ? legacy.canGoBack() : false;
+          forward = typeof legacy.canGoForward === 'function' ? legacy.canGoForward() : false;
+        }
+      } catch {
+        back = false;
+        forward = false;
+      }
+    }
+    try {
+      wc.send(IPC_CHANNELS.pane.navState, {
+        canGoBack: Boolean(back),
+        canGoForward: Boolean(forward),
+      });
+    } catch {
+      // ignore
+    }
   }
 
   private isAudible(wc: WebContents): boolean {

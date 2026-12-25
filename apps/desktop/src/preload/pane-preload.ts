@@ -27,10 +27,19 @@ const CH_LINK_DRAG_DROP = 'tilde:pane-link-drag-drop';
 const CH_LINK_DRAG_OVERLAY_ACTIVE = 'tilde:pane-link-drag-overlay-active';
 const CH_EXTERNAL_DRAG_ENTER = 'tilde:pane-external-drag-enter';
 const CH_LINK_CLICK = 'tilde:pane-link-click';
+const CH_NAV_STATE = 'tilde:pane-nav-state';
+const CH_SCROLL_TOUCH_PHASE = 'tilde:pane-scroll-touch-phase';
+const CH_SWIPE_GESTURE = 'tilde:pane-swipe-gesture';
 
 const EXTERNAL_EDGE_MARGIN = 44;
 const MOVE_THROTTLE_MS = 16;
 const EXTERNAL_THROTTLE_MS = 32;
+const SWIPE_DEADZONE_PX = 14;
+const SWIPE_COMMIT_THRESHOLD_PX = 110;
+const SWIPE_MAX_PROGRESS = 1.25;
+const SWIPE_IDLE_TIMEOUT_MS = 140;
+const SWIPE_COOLDOWN_MS = 420;
+const SWIPE_HORIZONTAL_DOMINANCE_RATIO = 1.35;
 
 function sanitizeHttpHref(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -132,6 +141,45 @@ function isInEdgeMargin(clientX: number, clientY: number): boolean {
     clientY <= margin ||
     clientY >= h - margin
   );
+}
+
+/**
+ * Inspects `target` and its ancestors up to `document.documentElement` to see
+ * whether any horizontal scroll container still has room to scroll in the
+ * requested direction. Prevents two-finger back/forward swipe from hijacking
+ * wide tables, code blocks, carousels, or canvases.
+ */
+function canAncestorsScrollHorizontally(target: EventTarget | null, dir: 'left' | 'right'): boolean {
+  let node: Element | null =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+
+  while (node && node !== document.documentElement) {
+    const maxScroll = node.scrollWidth - node.clientWidth;
+    if (maxScroll > 1) {
+      const style = window.getComputedStyle(node);
+      const overflowX = style.overflowX;
+      if (overflowX === 'auto' || overflowX === 'scroll' || overflowX === 'overlay') {
+        if (dir === 'left' && node.scrollLeft > 1) return true;
+        if (dir === 'right' && node.scrollLeft < maxScroll - 1) return true;
+      }
+    }
+    node = node.parentElement;
+  }
+
+  const root = document.scrollingElement || document.documentElement;
+  if (root) {
+    const maxRootScroll = root.scrollWidth - root.clientWidth;
+    if (maxRootScroll > 1) {
+      const rootStyle = window.getComputedStyle(root);
+      if (rootStyle.overflowX !== 'hidden' && rootStyle.overflowX !== 'clip') {
+        const left = root.scrollLeft || window.scrollX || 0;
+        if (dir === 'left' && left > 1) return true;
+        if (dir === 'right' && left < maxRootScroll - 1) return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 // Pane views enable `nodeIntegrationInSubFrames` so the session-level browser
@@ -332,4 +380,171 @@ const handleExternalDrag = (event: DragEvent): void => {
 
 window.addEventListener('dragenter', handleExternalDrag, false);
 window.addEventListener('dragover', handleExternalDrag, false);
+
+// 4. Two-finger trackpad back/forward overscroll gesture detection (passive wheel).
+let navCanGoBack = false;
+let navCanGoForward = false;
+let swipeDirection: 'back' | 'forward' | null = null;
+let swipeAccumulatedPx = 0;
+let swipeActive = false;
+let swipeReady = false;
+let swipeCooldownUntil = 0;
+let swipeTouchActive = false;
+let swipeSuppressUntilNextTouch = false;
+let swipeLastEmitAt = 0;
+let swipeIdleTimer: number | null = null;
+
+const clearSwipeIdleTimer = (): void => {
+  if (swipeIdleTimer !== null) {
+    window.clearTimeout(swipeIdleTimer);
+    swipeIdleTimer = null;
+  }
+};
+
+const cancelSwipe = (): void => {
+  clearSwipeIdleTimer();
+  const prevDir = swipeDirection;
+  const wasActive = swipeActive;
+  swipeDirection = null;
+  swipeAccumulatedPx = 0;
+  swipeActive = false;
+  swipeReady = false;
+  if (wasActive && prevDir) {
+    ipcRenderer.send(CH_SWIPE_GESTURE, {
+      phase: 'cancel',
+      direction: prevDir,
+      progress: 0,
+      ready: false,
+    });
+  }
+};
+
+const finishSwipe = (): void => {
+  clearSwipeIdleTimer();
+  const dir = swipeDirection;
+  const wasActive = swipeActive;
+  const wasReady = swipeReady;
+  swipeDirection = null;
+  swipeAccumulatedPx = 0;
+  swipeActive = false;
+  swipeReady = false;
+  if (!wasActive || !dir) return;
+  if (wasReady) {
+    swipeCooldownUntil = performance.now() + SWIPE_COOLDOWN_MS;
+    ipcRenderer.send(CH_SWIPE_GESTURE, {
+      phase: 'commit',
+      direction: dir,
+      progress: 1,
+      ready: true,
+    });
+  } else {
+    ipcRenderer.send(CH_SWIPE_GESTURE, {
+      phase: 'cancel',
+      direction: dir,
+      progress: 0,
+      ready: false,
+    });
+  }
+};
+
+ipcRenderer.on(CH_NAV_STATE, (_event, raw: unknown) => {
+  if (!raw || typeof raw !== 'object') return;
+  const record = raw as { canGoBack?: unknown; canGoForward?: unknown };
+  navCanGoBack = record.canGoBack === true;
+  navCanGoForward = record.canGoForward === true;
+});
+
+ipcRenderer.on(CH_SCROLL_TOUCH_PHASE, (_event, phase: unknown) => {
+  if (phase === 'begin') {
+    swipeTouchActive = true;
+    swipeSuppressUntilNextTouch = false;
+  } else if (phase === 'end') {
+    swipeTouchActive = false;
+    swipeSuppressUntilNextTouch = true;
+    finishSwipe();
+  }
+});
+
+window.addEventListener(
+  'wheel',
+  (event: WheelEvent) => {
+    if (event.ctrlKey || event.metaKey) {
+      cancelSwipe();
+      return;
+    }
+    const now = performance.now();
+    if (now < swipeCooldownUntil) return;
+    if (swipeSuppressUntilNextTouch && !swipeTouchActive) return;
+
+    const dx = event.deltaX;
+    const dy = event.deltaY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    if (absX < 0.5) return;
+
+    if (!swipeActive && absX <= absY * SWIPE_HORIZONTAL_DOMINANCE_RATIO) {
+      if (absY > 4) cancelSwipe();
+      return;
+    }
+
+    if (!swipeDirection) {
+      const candidate: 'back' | 'forward' = dx < 0 ? 'back' : 'forward';
+      if (candidate === 'back') {
+        if (!navCanGoBack || canAncestorsScrollHorizontally(event.target, 'left')) return;
+      } else {
+        if (!navCanGoForward || canAncestorsScrollHorizontally(event.target, 'right')) return;
+      }
+      swipeDirection = candidate;
+      swipeAccumulatedPx = 0;
+    } else {
+      if (swipeDirection === 'back' && canAncestorsScrollHorizontally(event.target, 'left')) {
+        cancelSwipe();
+        return;
+      }
+      if (swipeDirection === 'forward' && canAncestorsScrollHorizontally(event.target, 'right')) {
+        cancelSwipe();
+        return;
+      }
+    }
+
+    const signedDelta = swipeDirection === 'back' ? -dx : dx;
+    swipeAccumulatedPx += signedDelta;
+    if (swipeAccumulatedPx <= 0) {
+      cancelSwipe();
+      return;
+    }
+
+    clearSwipeIdleTimer();
+    swipeIdleTimer = window.setTimeout(() => {
+      swipeIdleTimer = null;
+      finishSwipe();
+    }, SWIPE_IDLE_TIMEOUT_MS);
+
+    if (swipeAccumulatedPx < SWIPE_DEADZONE_PX) return;
+
+    swipeActive = true;
+    const span = Math.max(1, SWIPE_COMMIT_THRESHOLD_PX - SWIPE_DEADZONE_PX);
+    const progress = Math.min(SWIPE_MAX_PROGRESS, (swipeAccumulatedPx - SWIPE_DEADZONE_PX) / span);
+    const prevReady = swipeReady;
+    swipeReady = progress >= 1;
+    if (swipeReady !== prevReady || now - swipeLastEmitAt >= MOVE_THROTTLE_MS) {
+      swipeLastEmitAt = now;
+      ipcRenderer.send(CH_SWIPE_GESTURE, {
+        phase: 'update',
+        direction: swipeDirection,
+        progress,
+        ready: swipeReady,
+      });
+    }
+  },
+  { passive: true, capture: true },
+);
+
+window.addEventListener('pointerdown', () => {
+  if (swipeActive || swipeDirection) cancelSwipe();
+}, true);
+
+window.addEventListener('keydown', () => {
+  if (swipeActive || swipeDirection) cancelSwipe();
+}, true);
 }

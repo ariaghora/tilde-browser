@@ -105,6 +105,7 @@ export class DownloadManager {
   private readonly log: (message: string) => void;
 
   private readonly records = new Map<string, TrackedDownload>();
+  private readonly subscribers = new Set<(downloads: DownloadItemSnapshot[]) => void>();
   private seq = 0;
   private disposed = false;
   private lastEmitAt = 0;
@@ -393,6 +394,7 @@ export class DownloadManager {
       clearTimeout(this.emitTimer);
       this.emitTimer = null;
     }
+    this.subscribers.clear();
     if (this.targetSession) {
       try {
         if (typeof this.targetSession.removeListener === 'function') {
@@ -426,7 +428,9 @@ export class DownloadManager {
       this.emitTimer = null;
     }
     this.lastEmitAt = this.now();
-    this.onChange?.(this.getSnapshots());
+    const snapshots = this.getSnapshots();
+    this.onChange?.(snapshots);
+    for (const listener of [...this.subscribers]) listener(snapshots);
   }
 
   private emitThrottled(): void {

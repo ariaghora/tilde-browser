@@ -41,6 +41,7 @@ import {
   TAB_BAR_HEIGHT,
   TILDE_TOKENS,
   WINDOW_INSET,
+  type SplitTreeNode,
   type WorkspaceState,
 } from '@tilde/tiling-core';
 import { hostnameOf, normalizeAddressInput } from './url';
@@ -88,6 +89,32 @@ export interface OpenWorkspaceTarget {
   group?: string;
   isFloating?: boolean;
   isActive?: boolean;
+}
+
+export interface TransferredPanePayload {
+  id: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isMuted?: boolean;
+  wasFloating?: boolean;
+}
+
+export interface TransferredFloatingPaneEntry {
+  paneId: string;
+  rect: Rect;
+  zIndex: number;
+  alwaysOnTop: boolean;
+}
+
+export interface TransferredTabPayload {
+  title: string;
+  group: string;
+  faviconUrl?: string;
+  root: SplitTreeNode | null;
+  activePaneId: string;
+  panes: Record<string, TransferredPanePayload>;
+  floatingPanes: TransferredFloatingPaneEntry[];
 }
 
 export interface WorkspaceControllerOptions {
@@ -176,6 +203,32 @@ export interface WorkspaceController {
   ): DragOverlaySnapshot | null;
   endLinkDrag(commit: boolean, payload?: LinkDropPayload): boolean;
   cancelLinkDrag(): void;
+
+  /** Cross-window tab & pane transfer operations. */
+  exportTabTransfer?(tabId: string): TransferredTabPayload | null;
+  importTabTransfer?(
+    payload: TransferredTabPayload,
+    options?: { groupName?: string; beforeTabId?: string },
+  ): string | null;
+  removeTabForTransfer?(tabId: string): { removed: boolean; emptyWindow: boolean };
+  exportPaneTransfer?(paneId: string): TransferredPanePayload | null;
+  removePaneForTransfer?(paneId: string): { removed: boolean; emptyWindow: boolean };
+  previewExternalPaneDrop?(input: {
+    paneId: string;
+    title: string;
+    url: string;
+    faviconUrl?: string;
+    pointerX: number;
+    pointerY: number;
+    altPressed?: boolean;
+  }): DragOverlaySnapshot | null;
+  clearExternalPaneDrop?(): void;
+  commitExternalPaneDrop?(
+    payload: TransferredPanePayload,
+    pointerX: number,
+    pointerY: number,
+    altPressed?: boolean,
+  ): string | null;
 }
 
 interface PaneState {

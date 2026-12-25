@@ -9,6 +9,9 @@ import {
   sanitizeHttpUrl,
   type ActiveDrop as CoreActiveDrop,
   type DragOverlaySnapshot as CoreDragOverlaySnapshot,
+  type FloatingPaneState,
+  type PaneState,
+  type SplitTreeNode,
   type PaneMetaPatch,
   type TabGroup,
   type WorkspaceSnapshot as CoreWorkspaceSnapshot,
@@ -27,6 +30,8 @@ import type {
 import type {
   OpenWorkspaceTarget,
   PaneMetadataPatch,
+  TransferredPanePayload,
+  TransferredTabPayload,
   WorkspaceController,
   WorkspaceControllerOptions,
 } from './engine-adapter';
@@ -50,6 +55,16 @@ type DragSessionState =
       pointerX: number;
       pointerY: number;
       altPressed: boolean;
+    }
+  | {
+      kind: 'external-pane';
+      paneId: string;
+      url: string;
+      title: string;
+      faviconUrl?: string;
+      pointerX: number;
+      pointerY: number;
+      altPressed: boolean;
     };
 
 function toContractSnapshot(snapshot: CoreWorkspaceSnapshot): WorkspaceSnapshot {
@@ -69,6 +84,135 @@ function normalizeGroup(group: string | undefined, fallback: TabGroup): TabGroup
 function paneTitleForUrl(url: string): string {
   if (!url || url === 'about:blank') return 'New Tab';
   return hostnameOf(url) || 'New Tab';
+}
+
+function remapSplitTree(
+  node: SplitTreeNode | null,
+  idMap: ReadonlyMap<string, string>,
+): SplitTreeNode | null {
+  if (!node) return null;
+  if (node.type === 'leaf') {
+    const mapped = idMap.get(node.paneId) ?? node.paneId;
+    return { type: 'leaf', paneId: mapped };
+  }
+  return {
+    type: 'split',
+    direction: node.direction,
+    ratio: node.ratio,
+    first: remapSplitTree(node.first, idMap)!,
+    second: remapSplitTree(node.second, idMap)!,
+  };
+}
+
+function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
+  if (!node) return null;
+  if (node.type === 'leaf') {
+    return { type: 'leaf', paneId: node.paneId };
+  }
+  return {
+    type: 'split',
+    direction: node.direction,
+    ratio: node.ratio,
+    first: cloneSplitTree(node.first)!,
+    second: cloneSplitTree(node.second)!,
+  };
+}
+
+/**
+ * Creates a clean standalone `WorkspaceState` initialized from a detached tab
+ * transfer payload (preserving its full split tree, pane URLs, and floating panes).
+ */
+export function createWorkspaceStateFromTabTransfer(
+  payload: TransferredTabPayload,
+  options: { tabBarMode?: WorkspaceState['tabBarMode']; paneHeaderAutoHide?: boolean } = {},
+): WorkspaceState {
+  const base = WorkspaceEngine.createInitial();
+  const idMap = new Map<string, string>();
+  let paneSeq = 1;
+  const panes: Record<string, PaneState> = {};
+  for (const [oldId, pane] of Object.entries(payload.panes)) {
+    const newId = `pane-${paneSeq++}`;
+    idMap.set(oldId, newId);
+    panes[newId] = {
+      id: newId,
+      url: pane.url,
+      title: pane.title || paneTitleForUrl(pane.url),
+      ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      isAudible: false,
+      isMuted: Boolean(pane.isMuted),
+    };
+  }
+
+  if (Object.keys(panes).length === 0) {
+    return base;
+  }
+
+  const tabId = 'tab-1';
+  const mappedRoot = remapSplitTree(payload.root, idMap);
+  const mappedActivePaneId =
+    idMap.get(payload.activePaneId) ?? Object.keys(panes)[0]!;
+  const floatingPanes: FloatingPaneState[] = payload.floatingPanes
+    .map((fp, idx) => {
+      const mappedPaneId = idMap.get(fp.paneId);
+      if (!mappedPaneId) return null;
+      return {
+        paneId: mappedPaneId,
+        tabId,
+        rect: { ...fp.rect },
+        zIndex: idx + 1,
+        alwaysOnTop: Boolean(fp.alwaysOnTop),
+      };
+    })
+    .filter((entry): entry is FloatingPaneState => entry !== null);
+
+  return {
+    ...base,
+    tabBarMode: options.tabBarMode ?? base.tabBarMode,
+    ...(typeof options.paneHeaderAutoHide === 'boolean'
+      ? { paneHeaderAutoHide: options.paneHeaderAutoHide }
+      : {}),
+    tabs: [
+      {
+        id: tabId,
+        title: payload.title || panes[mappedActivePaneId]?.title || 'New Tab',
+        group: (payload.group || 'WORK') as TabGroup,
+        ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+        root: mappedRoot,
+        activePaneId: mappedActivePaneId,
+      },
+    ],
+    activeTabId: tabId,
+    activePaneId: mappedActivePaneId,
+    panes,
+    floatingPanes,
+    nextTabSeq: 2,
+    nextPaneSeq: paneSeq,
+  };
+}
+
+/**
+ * Creates a clean standalone `WorkspaceState` initialized from a detached pane
+ * transfer payload.
+ */
+export function createWorkspaceStateFromPaneTransfer(
+  payload: TransferredPanePayload,
+  options: { tabBarMode?: WorkspaceState['tabBarMode']; paneHeaderAutoHide?: boolean } = {},
+): WorkspaceState {
+  return createWorkspaceStateFromTabTransfer(
+    {
+      title: payload.title || paneTitleForUrl(payload.url),
+      group: 'WORK',
+      ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+      root: { type: 'leaf', paneId: payload.id },
+      activePaneId: payload.id,
+      panes: { [payload.id]: payload },
+      floatingPanes: [],
+    },
+    options,
+  );
 }
 
 export class TilingCoreWorkspaceController implements WorkspaceController {
@@ -520,6 +664,26 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   private buildDragSnapshot(): DragOverlaySnapshot | null {
     const session = this.dragSession;
     if (!session) return null;
+    if (session.kind === 'external-pane') {
+      const snap = toContractDragSnapshot(
+        WorkspaceEngine.computeLinkDragOverlaySnapshot(this.state, this.windowSize, this.windowFocused, {
+          url: session.url || 'https://example.com',
+          title: session.title,
+          sourcePaneId: null,
+          isExternal: true,
+          pointer: { x: session.pointerX, y: session.pointerY },
+          altPressed: session.altPressed,
+        }),
+      );
+      if (!snap) return null;
+      return {
+        ...snap,
+        dragKind: 'pane',
+        draggedPaneId: session.paneId,
+        draggedTitle: session.title,
+        ...(session.faviconUrl ? { draggedFaviconUrl: session.faviconUrl } : {}),
+      };
+    }
     if (session.kind === 'link') {
       return toContractDragSnapshot(
         WorkspaceEngine.computeLinkDragOverlaySnapshot(this.state, this.windowSize, this.windowFocused, {
@@ -747,6 +911,270 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   cancelLinkDrag(): void {
     this.endLinkDrag(false);
+  }
+
+  // --------------------------------------------------- cross-window transfers
+
+  exportTabTransfer(tabId: string): TransferredTabPayload | null {
+    const tab = this.state.tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return null;
+    const paneIds = this.getPaneIdsForTab(tabId);
+    const panes: Record<string, TransferredPanePayload> = {};
+    const floatingEntries = this.state.floatingPanes.filter((fp) => fp.tabId === tabId);
+    const floatingIds = new Set(floatingEntries.map((fp) => fp.paneId));
+
+    for (const pid of paneIds) {
+      const pane = this.state.panes[pid];
+      if (!pane) continue;
+      panes[pid] = {
+        id: pane.id,
+        url: pane.url,
+        title: pane.title,
+        ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+        ...(pane.isMuted ? { isMuted: true } : {}),
+        ...(floatingIds.has(pid) ? { wasFloating: true } : {}),
+      };
+    }
+
+    if (Object.keys(panes).length === 0) return null;
+
+    return {
+      title: tab.title,
+      group: tab.group,
+      ...(tab.faviconUrl ? { faviconUrl: tab.faviconUrl } : {}),
+      root: cloneSplitTree(tab.root),
+      activePaneId: tab.activePaneId,
+      panes,
+      floatingPanes: floatingEntries.map((fp) => ({
+        paneId: fp.paneId,
+        rect: { ...fp.rect },
+        zIndex: fp.zIndex,
+        alwaysOnTop: Boolean(fp.alwaysOnTop),
+      })),
+    };
+  }
+
+  importTabTransfer(
+    payload: TransferredTabPayload,
+    options: { groupName?: string; beforeTabId?: string } = {},
+  ): string | null {
+    const entries = Object.entries(payload.panes);
+    if (entries.length === 0) return null;
+
+    let nextPaneSeq = this.state.nextPaneSeq;
+    const idMap = new Map<string, string>();
+    const nextPanes: Record<string, PaneState> = { ...this.state.panes };
+    for (const [oldId, pane] of entries) {
+      let newId = `pane-${nextPaneSeq++}`;
+      while (nextPanes[newId]) {
+        newId = `pane-${nextPaneSeq++}`;
+      }
+      idMap.set(oldId, newId);
+      nextPanes[newId] = {
+        id: newId,
+        url: pane.url,
+        title: pane.title || paneTitleForUrl(pane.url),
+        ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        isAudible: false,
+        isMuted: Boolean(pane.isMuted),
+      };
+    }
+
+    let nextTabSeq = this.state.nextTabSeq;
+    const existingTabIds = new Set(this.state.tabs.map((t) => t.id));
+    let newTabId = `tab-${nextTabSeq++}`;
+    while (existingTabIds.has(newTabId)) {
+      newTabId = `tab-${nextTabSeq++}`;
+    }
+
+    const mappedRoot = remapSplitTree(payload.root, idMap);
+    const mappedActivePaneId =
+      idMap.get(payload.activePaneId) ?? [...idMap.values()][0]!;
+    const resolvedGroup = (
+      options.groupName !== undefined ? options.groupName.trim() : payload.group || 'WORK'
+    ) as TabGroup;
+
+    const newTab = {
+      id: newTabId,
+      title: payload.title || nextPanes[mappedActivePaneId]?.title || 'New Tab',
+      group: resolvedGroup,
+      ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+      root: mappedRoot,
+      activePaneId: mappedActivePaneId,
+    };
+
+    const tabs = [...this.state.tabs];
+    if (options.beforeTabId) {
+      const idx = tabs.findIndex((t) => t.id === options.beforeTabId);
+      if (idx !== -1) {
+        tabs.splice(idx, 0, newTab);
+      } else {
+        tabs.push(newTab);
+      }
+    } else {
+      tabs.push(newTab);
+    }
+
+    let maxZ = this.state.floatingPanes.reduce((acc, fp) => Math.max(acc, fp.zIndex), 0);
+    const importedFloating: FloatingPaneState[] = payload.floatingPanes
+      .map((fp) => {
+        const mappedPaneId = idMap.get(fp.paneId);
+        if (!mappedPaneId) return null;
+        maxZ += 1;
+        return {
+          paneId: mappedPaneId,
+          tabId: newTabId,
+          rect: { ...fp.rect },
+          zIndex: maxZ,
+          alwaysOnTop: Boolean(fp.alwaysOnTop),
+        };
+      })
+      .filter((entry): entry is FloatingPaneState => entry !== null);
+
+    const nextState: WorkspaceState = {
+      ...this.state,
+      tabs,
+      panes: nextPanes,
+      floatingPanes: [...this.state.floatingPanes, ...importedFloating],
+      activeTabId: newTabId,
+      activePaneId: mappedActivePaneId,
+      nextTabSeq,
+      nextPaneSeq,
+    };
+
+    this.apply(nextState);
+    return newTabId;
+  }
+
+  removeTabForTransfer(tabId: string): { removed: boolean; emptyWindow: boolean } {
+    const exists = this.state.tabs.some((tab) => tab.id === tabId);
+    if (!exists) return { removed: false, emptyWindow: false };
+    if (this.state.tabs.length <= 1) {
+      return { removed: true, emptyWindow: true };
+    }
+    this.apply(WorkspaceEngine.closeTab(this.state, tabId));
+    return { removed: true, emptyWindow: false };
+  }
+
+  exportPaneTransfer(paneId: string): TransferredPanePayload | null {
+    const pane = this.state.panes[paneId];
+    if (!pane) return null;
+    const wasFloating = this.state.floatingPanes.some((fp) => fp.paneId === paneId);
+    return {
+      id: pane.id,
+      url: pane.url,
+      title: pane.title,
+      ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+      ...(pane.isMuted ? { isMuted: true } : {}),
+      ...(wasFloating ? { wasFloating: true } : {}),
+    };
+  }
+
+  removePaneForTransfer(paneId: string): { removed: boolean; emptyWindow: boolean } {
+    if (!this.state.panes[paneId]) return { removed: false, emptyWindow: false };
+    const totalPanes = Object.keys(this.state.panes).length;
+    if (totalPanes <= 1 && this.state.tabs.length <= 1) {
+      return { removed: true, emptyWindow: true };
+    }
+    this.apply(WorkspaceEngine.closePane(this.state, paneId));
+    return { removed: true, emptyWindow: false };
+  }
+
+  previewExternalPaneDrop(input: {
+    paneId: string;
+    title: string;
+    url: string;
+    faviconUrl?: string;
+    pointerX: number;
+    pointerY: number;
+    altPressed?: boolean;
+  }): DragOverlaySnapshot | null {
+    this.dragSession = {
+      kind: 'external-pane',
+      paneId: input.paneId,
+      url: input.url || 'about:blank',
+      title: input.title || paneTitleForUrl(input.url),
+      ...(input.faviconUrl ? { faviconUrl: input.faviconUrl } : {}),
+      pointerX: Number.isFinite(input.pointerX) ? input.pointerX : 0,
+      pointerY: Number.isFinite(input.pointerY) ? input.pointerY : 0,
+      altPressed: input.altPressed === true,
+    };
+    this.dragSnapshot = this.buildDragSnapshot();
+    this.emitDrag();
+    return this.dragSnapshot;
+  }
+
+  clearExternalPaneDrop(): void {
+    if (!this.dragSession || this.dragSession.kind !== 'external-pane') return;
+    this.dragSession = null;
+    this.dragSnapshot = null;
+    this.emitDrag();
+  }
+
+  commitExternalPaneDrop(
+    payload: TransferredPanePayload,
+    pointerX: number,
+    pointerY: number,
+    altPressed = false,
+  ): string | null {
+    const preview = this.previewExternalPaneDrop({
+      paneId: payload.id,
+      title: payload.title,
+      url: payload.url,
+      faviconUrl: payload.faviconUrl,
+      pointerX,
+      pointerY,
+      altPressed,
+    });
+    const drop = preview?.activeDrop ?? null;
+    this.dragSession = null;
+    this.dragSnapshot = null;
+    this.emitDrag();
+
+    const normalizedUrl = payload.url?.trim() ? normalizeAddressInput(payload.url) : 'about:blank';
+    const beforePanes = new Set(Object.keys(this.state.panes));
+
+    let next: WorkspaceState = this.state;
+    if (drop && drop.kind === 'float-detach') {
+      next = WorkspaceEngine.createFloatingPaneWithUrl(this.state, normalizedUrl, {
+        title: payload.title || paneTitleForUrl(normalizedUrl),
+        windowSize: this.windowSize,
+      });
+    } else if (drop && drop.kind === 'tab-bar') {
+      next = WorkspaceEngine.createTab(this.state, {
+        url: normalizedUrl,
+        title: payload.title || paneTitleForUrl(normalizedUrl),
+      });
+    } else if (drop) {
+      const effectiveDrop: CoreActiveDrop =
+        drop.kind === 'pane-navigate'
+          ? { ...drop, kind: 'pane-right' }
+          : (drop as CoreActiveDrop);
+      next = WorkspaceEngine.applyWorkspaceLinkDrop(this.state, normalizedUrl, effectiveDrop, {
+        title: payload.title || paneTitleForUrl(normalizedUrl),
+        windowSize: this.windowSize,
+      });
+    } else {
+      next = WorkspaceEngine.createTab(this.state, {
+        url: normalizedUrl,
+        title: payload.title || paneTitleForUrl(normalizedUrl),
+      });
+    }
+
+    if (next === this.state) return null;
+    const newPaneId = Object.keys(next.panes).find((id) => !beforePanes.has(id)) ?? next.activePaneId;
+    if (newPaneId) {
+      next = WorkspaceEngine.updatePaneMeta(next, newPaneId, {
+        title: payload.title || paneTitleForUrl(normalizedUrl),
+        ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+        ...(payload.isMuted ? { isMuted: true } : {}),
+      });
+    }
+    this.apply(next);
+    return newPaneId ?? null;
   }
 
   private commitDrop(draggedPaneId: string, drop: CoreActiveDrop): boolean {

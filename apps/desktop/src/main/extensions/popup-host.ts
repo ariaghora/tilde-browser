@@ -28,6 +28,7 @@ import {
   createRendererDiagnostics,
   type RendererDiagnostics,
 } from '../renderer-diagnostics';
+import { applyMacSpacesBehavior } from '../swipe-gesture';
 
 export const POPUP_MIN_WIDTH = 180;
 export const POPUP_MIN_HEIGHT = 80;
@@ -286,6 +287,7 @@ export class ExtensionPopupHost {
   private lastClosedExtensionId: string | null = null;
   private lastClosedAt = 0;
   private disposed = false;
+  private hostFullScreen = false;
 
   private readonly handleParentGeometryChange = (): void => {
     if (this.isOpen()) {
@@ -455,6 +457,14 @@ export class ExtensionPopupHost {
       },
     });
 
+    const isFullScreen = (() => {
+      try {
+        return this.hostFullScreen || this.hostWindow.isFullScreen();
+      } catch {
+        return this.hostFullScreen;
+      }
+    })();
+    applyMacSpacesBehavior(popupWin, isFullScreen, 'popup');
     this.popupWindow = popupWin;
     const openedAt = Date.now();
     this.state = {
@@ -621,6 +631,14 @@ export class ExtensionPopupHost {
     if (!this.state) return;
     const match = extensions.find((ext) => ext.id === this.state?.extensionId);
     if (!match || !match.enabled || !match.loaded) {
+      this.close({ restoreFocus: false });
+    }
+  }
+
+  /** Keeps any open popup anchored to the active macOS Space (and dismisses across full-screen transitions). */
+  syncSpaceBehavior(isFullScreen: boolean): void {
+    this.hostFullScreen = isFullScreen;
+    if (this.isOpen()) {
       this.close({ restoreFocus: false });
     }
   }

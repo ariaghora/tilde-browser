@@ -21,6 +21,7 @@ import {
   createRendererDiagnostics,
   type RendererDiagnostics,
 } from './renderer-diagnostics';
+import { applyMacSpacesBehavior } from './swipe-gesture';
 
 export const OVERLAY_HTML = `<!doctype html>
 <html>
@@ -117,6 +118,7 @@ export const OVERLAY_HTML = `<!doctype html>
       case 'pane-navigate': return 'Open here';
       case 'float-detach': return 'Float pane';
       case 'tab-bar': return 'New tab';
+      case 'window-detach': return 'New window';
       default: return drop.label || '';
     }
   }
@@ -325,6 +327,7 @@ export class OverlayWindowController {
   private pendingState: DragOverlaySnapshot | null = null;
   private clickThrough = true;
   private destroyed = false;
+  private hostFullScreen = false;
 
   constructor(
     mainWindow: BaseWindow,
@@ -391,6 +394,7 @@ export class OverlayWindowController {
     // Click-through at rest; disabled while a drag is active so the overlay
     // shields underlying mounted pane WebContentsViews from hover/pointer hit-testing.
     this.setClickThrough(win, true);
+    applyMacSpacesBehavior(win, this.isHostFullScreen(), 'overlay');
 
     this.syncBoundsTo(win);
 
@@ -469,6 +473,7 @@ export class OverlayWindowController {
     const win = this.ensureWindow();
     this.pendingState = state;
     this.setClickThrough(win, false);
+    applyMacSpacesBehavior(win, this.isHostFullScreen(), 'overlay');
     if (!win.isVisible()) {
       this.syncBoundsTo(win);
       try {
@@ -504,6 +509,15 @@ export class OverlayWindowController {
     this.syncBoundsTo(win);
   }
 
+  /** Keeps the overlay window on the parent window's active macOS Space (including full-screen Spaces). */
+  syncSpaceBehavior(isFullScreen: boolean): void {
+    this.hostFullScreen = isFullScreen;
+    const win = this.overlayWindow;
+    if (win && !win.isDestroyed()) {
+      applyMacSpacesBehavior(win, isFullScreen, 'overlay');
+    }
+  }
+
   destroy(): void {
     this.destroyed = true;
     this.pendingState = null;
@@ -522,6 +536,14 @@ export class OverlayWindowController {
   }
 
   // ---------------------------------------------------------------- internals
+
+  private isHostFullScreen(): boolean {
+    try {
+      return this.hostFullScreen || this.mainWindow.isFullScreen();
+    } catch {
+      return this.hostFullScreen;
+    }
+  }
 
   private setClickThrough(win: BrowserWindow, clickThrough: boolean): void {
     if (win.isDestroyed()) return;
