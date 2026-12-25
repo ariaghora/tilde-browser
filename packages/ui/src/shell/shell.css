@@ -935,6 +935,12 @@ body.is-dragging-pane * {
   transform: none;
 }
 
+.floating-header.is-drag-hidden {
+  opacity: 0;
+  transform: none;
+  transition: opacity 60ms ease;
+}
+
 .pane-float .pane-actions,
 .floating-header .pane-actions {
   background: none;

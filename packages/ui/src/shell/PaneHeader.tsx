@@ -28,6 +28,8 @@ export interface PaneHeaderProps {
   headerHeight: number;
   /** Current titlebar mode, shown and switched by the pin button. */
   autoHide: boolean;
+  /** True while main reports an active pane drag session. */
+  dragActive?: boolean;
 }
 
 interface DragSession {
@@ -37,6 +39,7 @@ interface DragSession {
   lastX: number;
   lastY: number;
   active: boolean;
+  confirmedByMain: boolean;
 }
 
 export function PaneHeader({
@@ -47,6 +50,7 @@ export function PaneHeader({
   onStopUrlEdit,
   headerHeight,
   autoHide,
+  dragActive,
 }: PaneHeaderProps) {
   const headerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -74,6 +78,34 @@ export function PaneHeader({
       cleanupRef.current = null;
     }
   };
+
+  const resetDragUi = (pointerId?: number): void => {
+    sessionRef.current = null;
+    setIsDragging(false);
+    document.body.classList.remove('is-dragging-pane');
+    removeWindowListeners();
+    const headerEl = headerRef.current;
+    if (pointerId !== undefined && headerEl && headerEl.hasPointerCapture?.(pointerId)) {
+      try {
+        headerEl.releasePointerCapture(pointerId);
+      } catch {
+        // The capture may already have been released by the browser.
+      }
+    }
+  };
+
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (!session || !session.active) {
+      return;
+    }
+    if (dragActive) {
+      session.confirmedByMain = true;
+    } else if (session.confirmedByMain) {
+      // Drag ended externally (e.g. Escape via before-input-event or overlay fallback).
+      resetDragUi(session.pointerId);
+    }
+  }, [dragActive]);
 
   useEffect(() => {
     return () => {
@@ -123,12 +155,15 @@ export function PaneHeader({
       return;
     }
     suppressClickRef.current = false;
-    if (editingUrl || sessionRef.current) {
+    if (editingUrl) {
       return;
     }
     const target = event.target as Element | null;
     if (target && target.closest('button, input, textarea, [data-no-drag]')) {
       return;
+    }
+    if (sessionRef.current) {
+      resetDragUi(sessionRef.current.pointerId);
     }
 
     removeWindowListeners();
@@ -140,22 +175,12 @@ export function PaneHeader({
       lastX: event.clientX,
       lastY: event.clientY,
       active: false,
+      confirmedByMain: false,
     };
     sessionRef.current = session;
 
     const finishDrag = (): void => {
-      sessionRef.current = null;
-      setIsDragging(false);
-      document.body.classList.remove('is-dragging-pane');
-      removeWindowListeners();
-      const headerEl = headerRef.current;
-      if (headerEl && headerEl.hasPointerCapture?.(session.pointerId)) {
-        try {
-          headerEl.releasePointerCapture(session.pointerId);
-        } catch {
-          // The capture may already have been released by the browser.
-        }
-      }
+      resetDragUi(session.pointerId);
     };
 
     const cancelDrag = (): void => {

@@ -72,7 +72,8 @@ export function FloatingPaneHeaderApp() {
   }
   // Keep the last pane while the titlebar fades out.
   const pane = livePane ?? lastPaneRef.current;
-  const visible = Boolean(floating?.visible && livePane);
+  const dragging = Boolean(floating?.dragging || state?.dragActive);
+  const visible = Boolean(floating?.visible && livePane && !dragging);
   const floatingPaneId = floating?.paneId ?? null;
   const urlFocusRequestId = state?.urlFocusRequestId;
 
@@ -100,7 +101,7 @@ export function FloatingPaneHeaderApp() {
 
   return (
     <div
-      className={`floating-header${visible ? ' is-visible' : ''}${pane?.isActive ? ' is-active' : ''}`}
+      className={`floating-header${visible ? ' is-visible' : ''}${dragging ? ' is-drag-hidden' : ''}${pane?.isActive ? ' is-active' : ''}`}
       onPointerDown={() => {
         if (pane && !pane.isActive) {
           invoke(bridge.focusPane(pane.id));
@@ -117,6 +118,7 @@ export function FloatingPaneHeaderApp() {
           onStopUrlEdit={() => setEditing(false)}
           headerHeight={floating?.rect.height ?? pane.headerRect.height}
           autoHide
+          dragActive={dragging}
         />
       ) : null}
     </div>

@@ -182,6 +182,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let ipcDragOverlaySnapshot = false;
   let ipcDragCancelPreserves = false;
   let ipcDragCommitMutates = false;
+  let paneViewsMountedDuringDrag = false;
+  let overlayInputShieldToggles = false;
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -342,7 +344,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       builtOverlayUiLoaded = Boolean(overlayExpectedUrl && overlayActualUrl === overlayExpectedUrl);
       try {
         overlayBridgeExposed =
-          (await evaluate<string>(overlayWc, 'typeof window.tildeOverlay')) === 'object';
+          (await evaluate<boolean>(
+            overlayWc,
+            "typeof window.tildeOverlay === 'object' && typeof window.tildeOverlay.updatePaneDrag === 'function' && typeof window.tildeOverlay.endPaneDrag === 'function'",
+          )) === true;
         await evaluate<boolean>(
           overlayWc,
           "window.__tildeOverlayEvents = []; window.tildeOverlay.onDragStateChange(function(state){ window.__tildeOverlayEvents.push(state); }); true;",
@@ -479,6 +484,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
       await delay(200);
 
+      const mountedDuringDrag =
+        stateBeforeDrag.panes.every(
+          (pane) =>
+            mainWindow?.paneViews.isMounted(pane.id) === true &&
+            mainWindow?.paneViews.getAppliedBounds(pane.id) !== null,
+        ) && win.contentView.children.length >= 1 + stateBeforeDrag.panes.length;
+      const shieldActiveDuringDrag = mainWindow.overlay.isClickThrough() === false;
+
       let overlayState: DragOverlaySnapshot | null = null;
       let overlayEvents: Array<DragOverlaySnapshot | null> = [];
       if (overlayWc) {
@@ -529,6 +542,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const afterCancel = await getShellState();
       ipcDragCancelPreserves =
         JSON.stringify(afterCancel) === JSON.stringify(stateBeforeDrag);
+      const clickThroughRestored = mainWindow.overlay.isClickThrough() === true;
+      paneViewsMountedDuringDrag = mountedDuringDrag;
+      overlayInputShieldToggles = shieldActiveDuringDrag && clickThroughRestored;
 
       await evaluate<void>(
         chromeWc,
@@ -603,7 +619,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       overlayWidth = overlayBounds.width;
       overlayHeight = overlayBounds.height;
       notes.push(
-        `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, setIgnoreMouseEvents(true)); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
+        `Overlay child BrowserWindow created (transparent, hasShadow=false, focusable=false, resizable=false, movable=false, skipTaskbar=true, click-through at rest and input shield while dragging); bounds ${overlayWidth}x${overlayHeight} vs main content ${mainContentWidth}x${mainContentHeight}.`,
       );
     }
   } finally {
@@ -657,6 +673,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     ipcDragOverlaySnapshot,
     ipcDragCancelPreserves,
     ipcDragCommitMutates,
+    paneViewsMountedDuringDrag,
+    overlayInputShieldToggles,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,

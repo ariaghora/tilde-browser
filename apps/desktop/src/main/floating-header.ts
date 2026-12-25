@@ -245,7 +245,7 @@ export class FloatingHeaderController {
    * renderer had time to take the hold.
    */
   reveal(paneId: string, graceMs: number): boolean {
-    if (!this.enabled || !this.view) return false;
+    if (!this.enabled || !this.view || this.dragActive) return false;
     this.clearDetachTimer();
     this.current = { paneId, visible: true };
     this.candidate = null;
@@ -303,7 +303,12 @@ export class FloatingHeaderController {
         this.log(`floating titlebar mount failed: ${String(error)}`);
       }
     }
-    return { paneId: pane.id, rect, visible: current.visible };
+    return {
+      paneId: pane.id,
+      rect,
+      visible: current.visible && !dragActive,
+      dragging: dragActive,
+    };
   }
 
   /** Moves the titlebar back above page views that were mounted after it. */
@@ -363,6 +368,10 @@ export class FloatingHeaderController {
 
   private tick(): void {
     if (!this.enabled || !this.view || this.disposed) return;
+    if (this.dragActive) {
+      this.candidate = null;
+      return;
+    }
     const now = Date.now();
     const cursor = this.cursorInContent();
     const current = this.current;

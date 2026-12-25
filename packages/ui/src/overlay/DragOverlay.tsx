@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type {
   DockTargetOption,
@@ -6,7 +6,7 @@ import type {
   DropZoneKind,
   Rect,
 } from '../bridge-types';
-import { getOverlayBridge } from '../bridge';
+import { getOverlayBridge, invoke } from '../bridge';
 import { Favicon } from '../shared/Favicon';
 import { formatDimensions } from '../shared/format';
 
@@ -21,6 +21,9 @@ function rectStyle(rect: Rect): CSSProperties {
 
 export function DragOverlay() {
   const [dragState, setDragState] = useState<DragOverlaySnapshot | null>(null);
+  const stateRef = useRef<DragOverlaySnapshot | null>(null);
+  const finishedRef = useRef(false);
+  const sessionKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -45,6 +48,96 @@ export function DragOverlay() {
       unsubscribe();
     };
   }, []);
+
+  const isActive = Boolean(dragState && dragState.active);
+  const draggedPaneId = dragState?.draggedPaneId ?? null;
+  stateRef.current = dragState;
+  if (isActive) {
+    if (sessionKeyRef.current !== draggedPaneId) {
+      sessionKeyRef.current = draggedPaneId;
+      finishedRef.current = false;
+    }
+  } else {
+    sessionKeyRef.current = null;
+    finishedRef.current = false;
+  }
+
+  useEffect(() => {
+    if (!isActive) {
+      return;
+    }
+    const bridge = getOverlayBridge();
+
+    const finishOnce = (commit: boolean): void => {
+      const current = stateRef.current;
+      if (!current || !current.active || finishedRef.current) {
+        return;
+      }
+      finishedRef.current = true;
+      invoke(bridge.endPaneDrag(commit));
+    };
+
+    const handlePointerMove = (event: PointerEvent): void => {
+      const current = stateRef.current;
+      if (!current || !current.active || finishedRef.current) {
+        return;
+      }
+      invoke(bridge.updatePaneDrag(event.clientX, event.clientY, event.shiftKey));
+    };
+
+    const handlePointerUp = (): void => {
+      finishOnce(true);
+    };
+
+    const handlePointerCancel = (): void => {
+      finishOnce(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      const current = stateRef.current;
+      if (!current || !current.active || finishedRef.current) {
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        finishOnce(false);
+        return;
+      }
+      if (event.key === 'Shift' && !current.shiftPressed) {
+        invoke(bridge.updatePaneDrag(current.pointer.x, current.pointer.y, true));
+      }
+    };
+
+    const handleKeyUp = (event: KeyboardEvent): void => {
+      const current = stateRef.current;
+      if (!current || !current.active || finishedRef.current) {
+        return;
+      }
+      if (event.key === 'Shift' && current.shiftPressed) {
+        invoke(bridge.updatePaneDrag(current.pointer.x, current.pointer.y, event.shiftKey));
+      }
+    };
+
+    const handleContextMenu = (event: MouseEvent): void => {
+      event.preventDefault();
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('contextmenu', handleContextMenu);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, [isActive]);
 
   if (!dragState || !dragState.active) {
     return null;

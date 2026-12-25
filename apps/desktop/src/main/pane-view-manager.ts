@@ -45,8 +45,6 @@ export interface PaneViewManagerOptions {
 }
 
 export interface PaneViewSyncOptions {
-  /** True while a pane drag is active: pointer events must reach the chrome view. */
-  suppress: boolean;
   /** Every pane id still open across all tabs (used to dispose closed panes). */
   openPaneIds: Set<string>;
 }
@@ -243,12 +241,8 @@ export class PaneViewManager {
       if (pane.url && pane.url !== record.requestedUrl) {
         this.loadUrl(record, pane.url);
       }
-      if (options.suppress) {
-        this.unmount(record);
-      } else {
-        this.applyBounds(record, pane);
-        if (this.mount(record)) attached = true;
-      }
+      this.applyBounds(record, pane);
+      if (this.mount(record)) attached = true;
     }
 
     for (const record of this.records.values()) {

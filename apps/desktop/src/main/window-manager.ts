@@ -6,7 +6,9 @@
  *   2. Active tab pane WebContentsViews, mounted above chrome at contentRect
  *   3. Floating pane titlebar WebContentsView, attached above the pane views
  *      only while an auto-hidden titlebar is revealed
- *   4. Transparent, click-through drag overlay child BrowserWindow
+ *   4. Transparent drag overlay child BrowserWindow (click-through at rest;
+ *      shields pointer hit-testing over mounted pane views while a drag is
+ *      active so live pages stay visible underneath)
  *
  * This class also owns what the renderers are shown: the controller's layout
  * is the target, and pane rects are eased toward it when the layout changes
@@ -157,7 +159,7 @@ export class MainWindow {
   private readonly shouldShow: boolean;
   private unsubscribeState: () => void = () => undefined;
   private unsubscribeDrag: () => void = () => undefined;
-  private paneViewsSuppressed = false;
+  private dragActive = false;
   private disposed = false;
   private shown = false;
   private showFallbackTimer: NodeJS.Timeout | null = null;
@@ -234,7 +236,7 @@ export class MainWindow {
           this.controller.focusPane(paneId);
         },
         onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
-          this.attachEscapeHandler(webContents);
+          this.attachDragKeyboardHandler(webContents);
         },
         onPageBackground: () => {
           // Only pinned titlebars paint the page colour behind the page view.
@@ -244,8 +246,13 @@ export class MainWindow {
       log: options.log ? options.log : undefined,
     });
 
-    // 3. Transparent, click-through drag overlay child window.
-    this.overlay = new OverlayWindowController(this.window, options.overlayPreloadPath, options.log);
+    // 3. Transparent drag overlay child window (click-through at rest; input shield while dragging).
+    this.overlay = new OverlayWindowController(
+      this.window,
+      options.overlayPreloadPath,
+      options.log,
+      (webContents) => this.attachDragKeyboardHandler(webContents),
+    );
 
     // 4. Floating pane titlebar, attached above the pane views only while revealed.
     this.header = new FloatingHeaderController({
@@ -262,10 +269,10 @@ export class MainWindow {
     });
     this.header.setEnabled(this.paneHeaderAutoHide);
     const headerWebContents = this.header.getWebContents();
-    if (headerWebContents) this.attachEscapeHandler(headerWebContents);
+    if (headerWebContents) this.attachDragKeyboardHandler(headerWebContents);
 
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
-    this.attachEscapeHandler(this.chromeView.webContents);
+    this.attachDragKeyboardHandler(this.chromeView.webContents);
 
     this.chromeReady = new Promise<void>((resolve) => {
       let resolved = false;
@@ -300,6 +307,9 @@ export class MainWindow {
     this.window.on('blur', () => {
       this.controller.setWindowFocused(false);
       this.header.setWindowActive(false);
+      if (this.controller.getDragState()?.active) {
+        this.controller.cancelPaneDrag();
+      }
     });
     this.window.on('enter-full-screen', () => this.handleWindowMetrics());
     this.window.on('leave-full-screen', () => this.handleWindowMetrics());
@@ -702,12 +712,13 @@ export class MainWindow {
     });
     this.presentedRects = rects;
 
-    const floatingHeader = this.header.layout(panes, this.paneViewsSuppressed);
+    const floatingHeader = this.header.layout(panes, this.dragActive);
     const snapshot: WorkspaceSnapshot = {
       ...target,
       panes,
       paneHeaderAutoHide: autoHide,
       floatingHeader,
+      dragActive: this.dragActive,
     };
     // A newly attached page view lands above the titlebar view; put it back on top.
     if (this.syncPanes(snapshot)) this.header.raise();
@@ -718,7 +729,6 @@ export class MainWindow {
   /** Applies a presented snapshot to the page views; true when one was newly attached. */
   private syncPanes(snapshot: WorkspaceSnapshot): boolean {
     return this.paneViews.sync(snapshot, {
-      suppress: this.paneViewsSuppressed,
       openPaneIds: new Set(this.controller.getAllPaneIds()),
     });
   }
@@ -726,13 +736,19 @@ export class MainWindow {
   private handleDragChange(state: DragOverlaySnapshot | null): void {
     if (this.disposed) return;
     const active = state !== null && state.active;
-    if (active !== this.paneViewsSuppressed) {
-      this.paneViewsSuppressed = active;
-      // While dragging, pane views are unmounted so pointer events (and the
-      // renderer's pointer capture on the drag grip) stay on the chrome view.
-      this.refresh(true);
+    if (!active) {
+      this.overlay.update(null);
     }
-    this.overlay.update(active && state ? state : null);
+    if (active !== this.dragActive) {
+      this.dragActive = active;
+      // Keep live pane WebContentsViews mounted and visible underneath the
+      // semi-transparent drag overlay; only hide/detach the floating header.
+      this.header.setDragActive(active);
+      this.refresh(false);
+    }
+    if (active && state) {
+      this.overlay.update(state);
+    }
   }
 
   private syncTrafficLightPosition(mode: TabBarMode): void {
@@ -768,13 +784,24 @@ export class MainWindow {
     }
   }
 
-  private attachEscapeHandler(wc: WebContents): void {
+  private attachDragKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return;
-      if (input.key !== 'Escape' && input.key !== 'Esc') return;
-      if (!this.controller.getDragState()) return;
-      event.preventDefault();
-      this.controller.cancelPaneDrag();
+      const drag = this.controller.getDragState();
+      if (!drag || !drag.active) return;
+
+      if (input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc')) {
+        event.preventDefault();
+        this.controller.cancelPaneDrag();
+        return;
+      }
+
+      if (input.key === 'Shift') {
+        if (input.type === 'keyDown' && !drag.shiftPressed) {
+          this.controller.updatePaneDrag(drag.pointer.x, drag.pointer.y, true);
+        } else if (input.type === 'keyUp' && drag.shiftPressed) {
+          this.controller.updatePaneDrag(drag.pointer.x, drag.pointer.y, Boolean(input.shift));
+        }
+      }
     });
   }
 
@@ -1026,6 +1053,35 @@ export function registerShellIpcHandlers(): void {
       throw new Error('Rejected overlay IPC from untrusted sender');
     }
     return win.controller.getDragState();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlay.updatePaneDrag,
+    (event, pointerX: unknown, pointerY: unknown, shiftPressed?: unknown) => {
+      const win = activeMainWindow;
+      if (!win) return;
+      const overlayWin = win.overlay.getWindow();
+      if (!overlayWin || event.sender !== overlayWin.webContents) {
+        throw new Error('Rejected overlay IPC from untrusted sender');
+      }
+      if (!win.controller.getDragState()?.active) return;
+      win.controller.updatePaneDrag(
+        asFiniteNumber(pointerX, 0),
+        asFiniteNumber(pointerY, 0),
+        shiftPressed === true,
+      );
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.overlay.endPaneDrag, (event, commit?: unknown) => {
+    const win = activeMainWindow;
+    if (!win) return;
+    const overlayWin = win.overlay.getWindow();
+    if (!overlayWin || event.sender !== overlayWin.webContents) {
+      throw new Error('Rejected overlay IPC from untrusted sender');
+    }
+    if (!win.controller.getDragState()?.active) return;
+    win.controller.endPaneDrag(commit === true);
   });
 }
 

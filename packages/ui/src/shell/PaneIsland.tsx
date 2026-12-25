@@ -11,6 +11,7 @@ export interface PaneIslandProps {
   mockMode: boolean;
   /** Titlebars hide and float over the page, which fills the pane. */
   autoHide: boolean;
+  dragActive?: boolean;
 }
 
 export function PaneIsland({
@@ -21,6 +22,7 @@ export function PaneIsland({
   onStopUrlEdit,
   mockMode,
   autoHide,
+  dragActive,
 }: PaneIslandProps) {
   const headerHeight = pane.headerRect.height || 28;
   const header = (
@@ -32,6 +34,7 @@ export function PaneIsland({
       onStopUrlEdit={onStopUrlEdit}
       headerHeight={headerHeight}
       autoHide={autoHide}
+      dragActive={dragActive}
     />
   );
 

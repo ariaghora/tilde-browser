@@ -108,6 +108,7 @@ export function App() {
             onStopUrlEdit={handleStopUrlEdit}
             mockMode={mockMode}
             autoHide={state.paneHeaderAutoHide}
+            dragActive={Boolean(state.dragActive)}
           />
         ))}
         {state.gutters.map((gutter) => (

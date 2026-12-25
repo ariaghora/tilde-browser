@@ -330,6 +330,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   }
 
   endPaneDrag(commit: boolean): boolean {
+    if (!this.dragSession && !this.dragSnapshot) return false;
     const session = this.dragSession;
     const drop = this.dragSnapshot?.activeDrop ?? null;
     this.dragSession = null;
