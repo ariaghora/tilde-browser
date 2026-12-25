@@ -15,6 +15,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildBrowserIdentityProfile } from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createExtensionManager, type ExtensionManager } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
@@ -162,6 +163,38 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
+      if (urlPath === '/identity-fetch') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ headers: req.headers }));
+        return;
+      }
+      if (urlPath === '/identity-iframe') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Identity Iframe</title>` +
+            `<script>window.__IDENTITY_IFRAME_HEADERS = ${JSON.stringify(req.headers)};` +
+            `window.__IDENTITY_INLINE_BRANDS = navigator.userAgentData ? Array.from(navigator.userAgentData.brands).map(function(b){return {brand:b.brand,version:b.version};}) : null;</script>` +
+            `</head><body><p>iframe</p></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/identity-check') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Accept-CH':
+            'Sec-CH-UA-Full-Version-List, Sec-CH-UA-Full-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Platform-Version, Sec-CH-UA-Model, Sec-CH-UA-WoW64, Sec-CH-UA-Form-Factors',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Identity Check</title>` +
+            `<script>window.__IDENTITY_DOC_HEADERS = ${JSON.stringify(req.headers)};` +
+            `window.__IDENTITY_INLINE_BRANDS = navigator.userAgentData ? Array.from(navigator.userAgentData.brands).map(function(b){return {brand:b.brand,version:b.version};}) : null;</script>` +
+            `</head><body><h1>Identity Check</h1><iframe id="identity-subframe" src="/identity-iframe"></iframe></body></html>`,
+        );
+        return;
+      }
       let title = 'Tilde Smoke Page';
       let body = '<h1>Tilde Smoke</h1>';
       if (urlPath === '/alpha') {
@@ -297,6 +330,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track2ReopenLastClosed = false;
   let track2WorkspaceSaveAndReload = false;
   let track2Report: Record<string, unknown> = {};
+  let browserIdentityHttpHeaders = false;
+  let browserIdentityJsConsistent = false;
+  let browserIdentityPopupConsistent = false;
+  let browserIdentityReport: Record<string, unknown> = {};
   let track3ExtensionLoadAndMetadata = false;
   let track3ContentScriptAndIsolation = false;
   let track3ExtensionPopupLifecycle = false;
@@ -2194,6 +2231,209 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
       track2ReopenLastClosed = reopenPaneOk && reopenTabOk;
 
+      // -----------------------------------------------------------------------
+      // Browser Identity verification (reduced Chrome UA + Sec-CH-UA* headers +
+      // Accept-CH high-entropy hints + main-world JS navigator.userAgentData +
+      // subframe & OAuth popup consistency + zero leaked Tilde globals)
+      // -----------------------------------------------------------------------
+      {
+        const expectedIdentity = buildBrowserIdentityProfile();
+        const identityUrl = `${baseUrl}/identity-check`;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.createTab(${JSON.stringify({ url: identityUrl, group: 'WORK' })})`,
+        );
+        const identityTabSnap = await getShellState();
+        const identityTabId = identityTabSnap.activeTabId;
+        const identityPane = identityTabSnap.panes[0];
+        const identityWc = identityPane
+          ? await waitForPaneWebContents(mainWindow, identityPane.id, 4000)
+          : null;
+
+        if (identityWc) {
+          await waitFor(
+            () =>
+              !identityWc.isLoading() &&
+              identityWc.getURL() === identityUrl &&
+              identityWc.getTitle() === 'Identity Check',
+            8000,
+            50,
+          );
+          await delay(100);
+
+          const probeExpr = `(async () => {
+            const fetchResp = await fetch('/identity-fetch').then((r) => r.json());
+            const uad = navigator.userAgentData;
+            const highEntropy = uad && typeof uad.getHighEntropyValues === 'function'
+              ? await uad.getHighEntropyValues([
+                  'brands', 'fullVersionList', 'platform', 'platformVersion',
+                  'architecture', 'bitness', 'model', 'uaFullVersion',
+                ])
+              : null;
+            const iframeEl = document.getElementById('identity-subframe');
+            const iframeInlineBrands = iframeEl && iframeEl.contentWindow
+              ? iframeEl.contentWindow.__IDENTITY_INLINE_BRANDS || null
+              : null;
+            return JSON.stringify({
+              docHeaders: window.__IDENTITY_DOC_HEADERS || {},
+              fetchHeaders: fetchResp.headers || {},
+              inlineBrands: window.__IDENTITY_INLINE_BRANDS || null,
+              iframeInlineBrands,
+              userAgent: navigator.userAgent,
+              webdriver: navigator.webdriver,
+              brands: uad ? Array.from(uad.brands).map((b) => ({ brand: b.brand, version: b.version })) : null,
+              platform: uad ? uad.platform : null,
+              mobile: uad ? uad.mobile : null,
+              highEntropy,
+              instanceofOk: Boolean(uad && typeof NavigatorUAData === 'function' && uad instanceof NavigatorUAData),
+              getHighNative: Boolean(
+                uad &&
+                  typeof uad.getHighEntropyValues === 'function' &&
+                  Function.prototype.toString.call(uad.getHighEntropyValues).includes('[native code]'),
+              ),
+              zeroLeakedGlobals:
+                typeof window.tilde === 'undefined' &&
+                typeof window.tildeOverlay === 'undefined' &&
+                typeof window.require === 'undefined' &&
+                typeof window.ipcRenderer === 'undefined' &&
+                typeof window.process === 'undefined',
+            });
+          })()`;
+
+          type IdentityProbePayload = {
+            docHeaders: Record<string, string>;
+            fetchHeaders: Record<string, string>;
+            inlineBrands: Array<{ brand: string; version: string }> | null;
+            iframeInlineBrands: Array<{ brand: string; version: string }> | null;
+            userAgent: string;
+            webdriver: boolean;
+            brands: Array<{ brand: string; version: string }> | null;
+            platform: string | null;
+            mobile: boolean | null;
+            highEntropy: {
+              brands?: Array<{ brand: string; version: string }>;
+              fullVersionList?: Array<{ brand: string; version: string }>;
+              platform?: string;
+              uaFullVersion?: string;
+            } | null;
+            instanceofOk: boolean;
+            getHighNative: boolean;
+            zeroLeakedGlobals: boolean;
+          };
+
+          const paneIdentityRaw = await evaluate<string>(identityWc, probeExpr);
+          const paneIdentity = JSON.parse(paneIdentityRaw) as IdentityProbePayload;
+
+          const expectedGoogleBrand = `"Google Chrome";v="${expectedIdentity.chromeMajor}"`;
+          const expectedChromiumBrand = `"Chromium";v="${expectedIdentity.chromeMajor}"`;
+          const expectedFullGoogleBrand = `"Google Chrome";v="${expectedIdentity.chromeVersion}"`;
+
+          const docUa = paneIdentity.docHeaders['user-agent'] ?? '';
+          const docSecChUa = paneIdentity.docHeaders['sec-ch-ua'] ?? '';
+          const docSecChPlatform = paneIdentity.docHeaders['sec-ch-ua-platform'] ?? '';
+          const docSecChMobile = paneIdentity.docHeaders['sec-ch-ua-mobile'] ?? '';
+          const fetchFullList = paneIdentity.fetchHeaders['sec-ch-ua-full-version-list'] ?? '';
+
+          browserIdentityHttpHeaders = Boolean(
+            docUa === expectedIdentity.userAgent &&
+              !docUa.includes('Electron') &&
+              !docUa.includes('Tilde') &&
+              docUa.includes(`Chrome/${expectedIdentity.chromeMajor}.0.0.0`) &&
+              docSecChUa.includes(expectedGoogleBrand) &&
+              docSecChUa.includes(expectedChromiumBrand) &&
+              docSecChPlatform === expectedIdentity.secChUaPlatform &&
+              docSecChMobile === '?0' &&
+              fetchFullList.includes(expectedFullGoogleBrand),
+          );
+
+          const hasGoogleBrand = (
+            list: Array<{ brand: string; version: string }> | null | undefined,
+            version: string,
+          ): boolean =>
+            Boolean(list?.some((entry) => entry.brand === 'Google Chrome' && entry.version === version));
+          const hasChromiumBrand = (
+            list: Array<{ brand: string; version: string }> | null | undefined,
+            version: string,
+          ): boolean =>
+            Boolean(list?.some((entry) => entry.brand === 'Chromium' && entry.version === version));
+
+          browserIdentityJsConsistent = Boolean(
+            paneIdentity.userAgent === docUa &&
+              paneIdentity.webdriver === false &&
+              hasGoogleBrand(paneIdentity.brands, expectedIdentity.chromeMajor) &&
+              hasChromiumBrand(paneIdentity.brands, expectedIdentity.chromeMajor) &&
+              hasGoogleBrand(paneIdentity.inlineBrands, expectedIdentity.chromeMajor) &&
+              hasGoogleBrand(paneIdentity.iframeInlineBrands, expectedIdentity.chromeMajor) &&
+              hasGoogleBrand(paneIdentity.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
+              paneIdentity.platform === expectedIdentity.platform &&
+              paneIdentity.highEntropy?.platform === expectedIdentity.platform &&
+              paneIdentity.instanceofOk &&
+              paneIdentity.getHighNative &&
+              paneIdentity.zeroLeakedGlobals,
+          );
+
+          // Verify setWindowOpenHandler OAuth-style popup inherits the exact same HTTP & JS identity.
+          let popupPayload: IdentityProbePayload | null = null;
+          const popupDone = new Promise<IdentityProbePayload | null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 6000);
+            identityWc.once('did-create-window', (childWin) => {
+              try {
+                childWin.hide();
+              } catch {
+                // ignore
+              }
+              const popupWc = childWin.webContents;
+              popupWc.once('did-finish-load', async () => {
+                try {
+                  const raw = await evaluate<string>(popupWc, probeExpr);
+                  clearTimeout(timer);
+                  resolve(JSON.parse(raw) as IdentityProbePayload);
+                } catch {
+                  clearTimeout(timer);
+                  resolve(null);
+                } finally {
+                  try {
+                    if (!childWin.isDestroyed()) childWin.destroy();
+                  } catch {
+                    // ignore
+                  }
+                }
+              });
+            });
+          });
+          await evaluate<boolean>(
+            identityWc,
+            `(() => { window.open(${JSON.stringify(identityUrl)}, 'oauth-smoke', 'width=500,height=600,popup=yes'); return true; })()`,
+          );
+          popupPayload = await popupDone;
+          browserIdentityPopupConsistent = Boolean(
+            popupPayload &&
+              popupPayload.docHeaders['user-agent'] === expectedIdentity.userAgent &&
+              (popupPayload.docHeaders['sec-ch-ua'] ?? '').includes(expectedGoogleBrand) &&
+              popupPayload.userAgent === expectedIdentity.userAgent &&
+              popupPayload.webdriver === false &&
+              hasGoogleBrand(popupPayload.brands, expectedIdentity.chromeMajor) &&
+              hasGoogleBrand(popupPayload.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
+              popupPayload.zeroLeakedGlobals,
+          );
+
+          browserIdentityReport = {
+            expectedUserAgent: expectedIdentity.userAgent,
+            expectedSecChUa: expectedIdentity.secChUa,
+            paneDocUserAgent: docUa,
+            paneDocSecChUa: docSecChUa,
+            paneDocSecChPlatform: docSecChPlatform,
+            paneFetchFullVersionList: fetchFullList,
+            paneJsBrands: paneIdentity.brands,
+            paneIframeBrands: paneIdentity.iframeInlineBrands,
+            paneWebdriver: paneIdentity.webdriver,
+            popupConsistent: browserIdentityPopupConsistent,
+          };
+        }
+
+        await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(identityTabId)})`);
+      }
+
       // 9. Workspace save + fresh controller/window reload restores full state
       // Switch back to the primary split tab, adjust split ratio, configure custom collapsed group,
       // add a floating pane, set tab-bar mode to 'side' + custom sidebar width, and pin headers.
@@ -3036,6 +3276,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track2PopupRouting,
     track2ReopenLastClosed,
     track2WorkspaceSaveAndReload,
+    browserIdentityHttpHeaders,
+    browserIdentityJsConsistent,
+    browserIdentityPopupConsistent,
     track3ExtensionLoadAndMetadata,
     track3ContentScriptAndIsolation,
     track3ExtensionPopupLifecycle,
@@ -3125,6 +3368,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     linkDrag: linkDragReport,
     track2: track2Report,
     track3: track3Report,
+    browserIdentity: browserIdentityReport,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
