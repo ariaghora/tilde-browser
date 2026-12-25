@@ -1,0 +1,724 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  WorkspaceEngine,
+  clearUrlFocusRequest,
+  closePane,
+  closeTab,
+  collectLeafIds,
+  computeDragOverlaySnapshot,
+  computeWorkspaceSnapshot,
+  createInitialWorkspace,
+  createTab,
+  focusPane,
+  focusPaneInDirection,
+  requestUrlFocus,
+  resizeGutter,
+  resizeSidebar,
+  selectTab,
+  setTabBarMode,
+  splitPane,
+  toggleTabBar,
+  toggleTabBarOrientation,
+  updatePaneMeta,
+} from '../src/index.ts';
+import type { WorkspaceSnapshot } from '../src/index.ts';
+
+const WINDOW = { width: 1440, height: 900 };
+const ZERO = { x: 0, y: 0, width: 0, height: 0 };
+
+function snapshotOf(state: ReturnType<typeof createInitialWorkspace>, focused = true): WorkspaceSnapshot {
+  return computeWorkspaceSnapshot(state, WINDOW, focused);
+}
+
+function paneById(snapshot: WorkspaceSnapshot, id: string) {
+  const pane = snapshot.panes.find((candidate) => candidate.id === id);
+  assert.ok(pane, `pane ${id} missing from snapshot`);
+  return pane;
+}
+
+test('createInitialWorkspace starts with an active 3-pane tiled tab across all 3 groups', () => {
+  const state = createInitialWorkspace();
+  assert.equal(state.tabBarMode, 'top');
+  assert.equal(state.lastVisibleTabBarMode, 'top');
+  assert.equal(state.sidebarWidth, 216);
+  assert.equal(state.tabs.length, 5);
+  assert.deepEqual(
+    [...new Set(state.tabs.map((tab) => tab.group))].sort(),
+    ['MEDIA', 'READING', 'WORK'],
+  );
+  assert.equal(state.activeTabId, 'tab-work-split-tree');
+  assert.equal(state.activePaneId, 'pane-docs');
+  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId);
+  assert.ok(activeTab);
+  assert.equal(activeTab.root.type, 'split');
+  assert.deepEqual(collectLeafIds(activeTab.root), ['pane-docs', 'pane-article', 'pane-video']);
+  for (const paneId of collectLeafIds(activeTab.root)) {
+    assert.ok(state.panes[paneId]);
+  }
+  assert.equal(state.tabs.find((tab) => tab.id === 'tab-media-lofi')?.group, 'MEDIA');
+  assert.equal(state.panes['pane-radio'].isAudible, true);
+});
+
+test('default top-mode snapshot matches the initial layout and summaries', () => {
+  const snapshot = snapshotOf(createInitialWorkspace(), true);
+  assert.equal(snapshot.tabBarMode, 'top');
+  assert.equal(snapshot.sidebarWidth, 216);
+  assert.equal(snapshot.windowFocused, true);
+  assert.deepEqual(snapshot.windowSize, WINDOW);
+  assert.deepEqual(snapshot.topBarRect, { x: 8, y: 8, width: 1424, height: 36 });
+  assert.deepEqual(snapshot.sidebarRect, ZERO);
+  assert.deepEqual(snapshot.workspaceRect, { x: 8, y: 52, width: 1424, height: 840 });
+  assert.equal(snapshot.activeTabId, 'tab-work-split-tree');
+  assert.equal(snapshot.activePaneId, 'pane-docs');
+  assert.equal(snapshot.panes.length, 3);
+
+  assert.deepEqual(snapshot.panes[0], {
+    id: 'pane-docs',
+    url: 'https://developer.apple.com/documentation/appkit/nssplitview',
+    title: 'NSSplitView',
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    isAudible: false,
+    isMuted: false,
+    isActive: true,
+    rect: { x: 8, y: 52, width: 800, height: 528 },
+    headerRect: { x: 8, y: 52, width: 800, height: 28 },
+    contentRect: { x: 8, y: 80, width: 800, height: 500 },
+    reservesTrafficLights: false,
+  });
+  assert.deepEqual(snapshot.panes[1].rect, { x: 8, y: 588, width: 800, height: 304 });
+  assert.deepEqual(snapshot.panes[1].headerRect, { x: 8, y: 588, width: 800, height: 28 });
+  assert.deepEqual(snapshot.panes[1].contentRect, { x: 8, y: 616, width: 800, height: 276 });
+  assert.equal(snapshot.panes[1].isActive, false);
+  assert.deepEqual(snapshot.panes[2].rect, { x: 816, y: 52, width: 616, height: 840 });
+  assert.deepEqual(snapshot.panes[2].contentRect, { x: 816, y: 80, width: 616, height: 812 });
+  assert.equal(snapshot.panes[2].isActive, false);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.reservesTrafficLights), [false, false, false]);
+
+  assert.deepEqual(snapshot.gutters, [
+    {
+      splitPath: '',
+      direction: 'horizontal',
+      rect: { x: 808, y: 52, width: 8, height: 840 },
+      hitRect: { x: 805, y: 52, width: 14, height: 840 },
+      ratio: 0.565,
+    },
+    {
+      splitPath: '0',
+      direction: 'vertical',
+      rect: { x: 8, y: 580, width: 800, height: 8 },
+      hitRect: { x: 8, y: 577, width: 800, height: 14 },
+      ratio: 0.635,
+    },
+  ]);
+
+  assert.equal(snapshot.tabs.length, 5);
+  const summaries = Object.fromEntries(snapshot.tabs.map((tab) => [tab.id, tab]));
+  assert.deepEqual(summaries['tab-work-split-tree'], {
+    id: 'tab-work-split-tree',
+    title: 'Split tree work',
+    group: 'WORK',
+    paneCount: 3,
+    isActive: true,
+    isAudible: false,
+  });
+  assert.deepEqual(summaries['tab-work-pr-review'], {
+    id: 'tab-work-pr-review',
+    title: 'PR review',
+    group: 'WORK',
+    paneCount: 1,
+    isActive: false,
+    isAudible: false,
+  });
+  assert.deepEqual(summaries['tab-reading-return'].group, 'READING');
+  assert.deepEqual(summaries['tab-reading-docking'].group, 'READING');
+  assert.deepEqual(summaries['tab-media-lofi'], {
+    id: 'tab-media-lofi',
+    title: 'Lo-fi radio',
+    group: 'MEDIA',
+    paneCount: 1,
+    isActive: false,
+    isAudible: true,
+  });
+  assert.equal(snapshot.urlFocusRequestId, undefined);
+  assert.equal('urlFocusRequestId' in snapshot, false);
+});
+
+test('hidden-mode snapshot puts traffic lights on the top-left pane header', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  const snapshot = snapshotOf(hidden, false);
+  assert.equal(snapshot.tabBarMode, 'hidden');
+  assert.equal(snapshot.windowFocused, false);
+  assert.deepEqual(snapshot.topBarRect, ZERO);
+  assert.deepEqual(snapshot.sidebarRect, ZERO);
+  assert.deepEqual(snapshot.workspaceRect, { x: 8, y: 8, width: 1424, height: 884 });
+  assert.deepEqual(paneById(snapshot, 'pane-docs').rect, { x: 8, y: 8, width: 800, height: 556 });
+  assert.deepEqual(paneById(snapshot, 'pane-article').rect, { x: 8, y: 572, width: 800, height: 320 });
+  assert.deepEqual(paneById(snapshot, 'pane-video').rect, { x: 816, y: 8, width: 616, height: 884 });
+  assert.deepEqual(snapshot.panes.map((pane) => pane.reservesTrafficLights), [true, false, false]);
+  assert.deepEqual(snapshot.gutters[0], {
+    splitPath: '',
+    direction: 'horizontal',
+    rect: { x: 808, y: 8, width: 8, height: 884 },
+    hitRect: { x: 805, y: 8, width: 14, height: 884 },
+    ratio: 0.565,
+  });
+  assert.deepEqual(snapshot.gutters[1], {
+    splitPath: '0',
+    direction: 'vertical',
+    rect: { x: 8, y: 564, width: 800, height: 8 },
+    hitRect: { x: 8, y: 561, width: 800, height: 14 },
+    ratio: 0.635,
+  });
+});
+
+test('side-mode snapshot reserves the sidebar and drops traffic-light pane insets', () => {
+  const side = setTabBarMode(createInitialWorkspace(), 'side');
+  const snapshot = snapshotOf(side, true);
+  assert.equal(snapshot.tabBarMode, 'side');
+  assert.deepEqual(snapshot.topBarRect, ZERO);
+  assert.deepEqual(snapshot.sidebarRect, { x: 8, y: 8, width: 216, height: 884 });
+  assert.deepEqual(snapshot.workspaceRect, { x: 232, y: 8, width: 1200, height: 884 });
+  assert.deepEqual(paneById(snapshot, 'pane-docs').rect, { x: 232, y: 8, width: 673, height: 556 });
+  assert.deepEqual(paneById(snapshot, 'pane-video').rect, { x: 913, y: 8, width: 519, height: 884 });
+  assert.deepEqual(snapshot.panes.map((pane) => pane.reservesTrafficLights), [false, false, false]);
+  assert.deepEqual(snapshot.gutters[0].rect, { x: 905, y: 8, width: 8, height: 884 });
+});
+
+test('createTab appends, activates and seeds a single-pane tab', () => {
+  const initial = createInitialWorkspace();
+  const next = createTab(initial, {
+    url: 'https://example.com',
+    title: 'Example',
+    group: 'READING',
+  });
+  assert.equal(next.tabs.length, 6);
+  assert.equal(next.activeTabId, 'tab-1');
+  assert.equal(next.activePaneId, 'pane-1');
+  assert.equal(next.nextTabSeq, 2);
+  assert.equal(next.nextPaneSeq, 2);
+  assert.deepEqual(next.tabs.at(-1), {
+    id: 'tab-1',
+    title: 'Example',
+    group: 'READING',
+    root: { type: 'leaf', paneId: 'pane-1' },
+    activePaneId: 'pane-1',
+  });
+  assert.equal(next.panes['pane-1'].url, 'https://example.com');
+  assert.equal(next.panes['pane-1'].title, 'Example');
+  assert.equal(initial.tabs.length, 5);
+
+  const snapshot = snapshotOf(next, true);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.id), ['pane-1']);
+  assert.equal(snapshot.panes[0].isActive, true);
+  assert.equal(snapshot.gutters.length, 0);
+  assert.equal(snapshot.tabs.at(-1)?.isActive, true);
+  assert.equal(snapshot.tabs.at(-1)?.group, 'READING');
+  assert.equal(snapshot.tabs.at(-1)?.paneCount, 1);
+
+  const background = createTab(initial, { url: 'https://example.org', activate: false });
+  assert.equal(background.tabs.length, 6);
+  assert.equal(background.activeTabId, 'tab-work-split-tree');
+  assert.equal(background.activePaneId, 'pane-docs');
+  assert.equal(background.tabs.at(-1)?.id, 'tab-1');
+  assert.equal(background.tabs.at(-1)?.group, 'WORK');
+  assert.equal(background.tabs.at(-1)?.title, 'New Tab');
+  assert.equal(background.panes['pane-1'].url, 'https://example.org');
+});
+
+test('selectTab switches tabs and remembers each tab active pane', () => {
+  let state = focusPane(createInitialWorkspace(), 'pane-video');
+  assert.equal(state.activePaneId, 'pane-video');
+  state = selectTab(state, 'tab-work-pr-review');
+  assert.equal(state.activeTabId, 'tab-work-pr-review');
+  assert.equal(state.activePaneId, 'pane-pr');
+  assert.equal(selectTab(state, 'tab-work-pr-review'), state);
+  assert.equal(selectTab(state, 'missing-tab'), state);
+  state = selectTab(state, 'tab-work-split-tree');
+  assert.equal(state.activeTabId, 'tab-work-split-tree');
+  assert.equal(state.activePaneId, 'pane-video');
+
+  const prSnapshot = snapshotOf(selectTab(createInitialWorkspace(), 'tab-work-pr-review'), true);
+  assert.deepEqual(prSnapshot.panes.map((pane) => pane.id), ['pane-pr']);
+  assert.equal(prSnapshot.panes[0].isActive, true);
+  assert.equal(prSnapshot.gutters.length, 0);
+  assert.equal(prSnapshot.tabs.find((tab) => tab.id === 'tab-work-pr-review')?.isActive, true);
+  assert.equal(prSnapshot.tabs.find((tab) => tab.id === 'tab-work-split-tree')?.isActive, false);
+});
+
+test('closeTab activates a neighbor, cleans up panes, and keeps inactive tabs unaffected', () => {
+  const initial = createInitialWorkspace();
+  const closed = closeTab(initial, 'tab-work-split-tree');
+  assert.equal(closed.tabs.length, 4);
+  assert.equal(closed.activeTabId, 'tab-work-pr-review');
+  assert.equal(closed.activePaneId, 'pane-pr');
+  for (const paneId of ['pane-docs', 'pane-article', 'pane-video']) {
+    assert.equal(closed.panes[paneId], undefined);
+  }
+  assert.equal(closed.panes['pane-pr'].id, 'pane-pr');
+  assert.equal(initial.panes['pane-docs'].id, 'pane-docs');
+  assert.equal(closeTab(initial, 'missing-tab'), initial);
+
+  const inactive = closeTab(initial, 'tab-reading-return');
+  assert.equal(inactive.tabs.length, 4);
+  assert.equal(inactive.activeTabId, 'tab-work-split-tree');
+  assert.equal(inactive.activePaneId, 'pane-docs');
+  assert.equal(inactive.panes['pane-reading'], undefined);
+});
+
+test('closeTab auto-creates a fresh tab when the last tab closes', () => {
+  let state = createInitialWorkspace();
+  for (const tab of [...state.tabs]) {
+    state = closeTab(state, tab.id);
+  }
+  assert.equal(state.tabs.length, 1);
+  assert.equal(state.tabs[0].id, 'tab-1');
+  assert.equal(state.tabs[0].group, 'MEDIA');
+  assert.equal(state.tabs[0].title, 'New Tab');
+  assert.deepEqual(state.tabs[0].root, { type: 'leaf', paneId: 'pane-1' });
+  assert.equal(state.activeTabId, 'tab-1');
+  assert.equal(state.activePaneId, 'pane-1');
+  assert.deepEqual(Object.keys(state.panes), ['pane-1']);
+  assert.equal(state.nextTabSeq, 2);
+  assert.equal(state.nextPaneSeq, 2);
+});
+
+test('toggleTabBar hides to the last visible mode and toggleTabBarOrientation flips top/side', () => {
+  const top = createInitialWorkspace();
+  const hiddenFromTop = toggleTabBar(top);
+  assert.equal(hiddenFromTop.tabBarMode, 'hidden');
+  assert.equal(hiddenFromTop.lastVisibleTabBarMode, 'top');
+  assert.equal(toggleTabBar(hiddenFromTop).tabBarMode, 'top');
+
+  const side = setTabBarMode(top, 'side');
+  assert.equal(side.lastVisibleTabBarMode, 'side');
+  const hiddenFromSide = toggleTabBar(side);
+  assert.equal(hiddenFromSide.tabBarMode, 'hidden');
+  assert.equal(hiddenFromSide.lastVisibleTabBarMode, 'side');
+  assert.equal(toggleTabBar(hiddenFromSide).tabBarMode, 'side');
+  assert.equal(setTabBarMode(side, 'side'), side);
+
+  const topToSide = toggleTabBarOrientation(top);
+  assert.equal(topToSide.tabBarMode, 'side');
+  assert.equal(topToSide.lastVisibleTabBarMode, 'side');
+  const sideToTop = toggleTabBarOrientation(topToSide);
+  assert.equal(sideToTop.tabBarMode, 'top');
+  assert.equal(sideToTop.lastVisibleTabBarMode, 'top');
+
+  const hiddenTopFlip = toggleTabBarOrientation(hiddenFromTop);
+  assert.equal(hiddenTopFlip.tabBarMode, 'hidden');
+  assert.equal(hiddenTopFlip.lastVisibleTabBarMode, 'side');
+  assert.equal(toggleTabBar(hiddenTopFlip).tabBarMode, 'side');
+
+  const hiddenSideFlip = toggleTabBarOrientation(hiddenFromSide);
+  assert.equal(hiddenSideFlip.tabBarMode, 'hidden');
+  assert.equal(hiddenSideFlip.lastVisibleTabBarMode, 'top');
+  assert.equal(toggleTabBar(hiddenSideFlip).tabBarMode, 'top');
+
+  const hiddenViaSet = setTabBarMode(side, 'hidden');
+  assert.equal(hiddenViaSet.tabBarMode, 'hidden');
+  assert.equal(hiddenViaSet.lastVisibleTabBarMode, 'side');
+});
+
+test('resizeSidebar rounds and clamps to 180..280 immutably', () => {
+  const initial = createInitialWorkspace();
+  assert.equal(resizeSidebar(initial, 150).sidebarWidth, 180);
+  assert.equal(resizeSidebar(initial, 500).sidebarWidth, 280);
+  assert.equal(resizeSidebar(initial, 240.6).sidebarWidth, 241);
+  assert.equal(resizeSidebar(initial, 216), initial);
+  assert.equal(resizeSidebar(initial, Number.NaN), initial);
+  assert.equal(initial.sidebarWidth, 216);
+  const wide = resizeSidebar(setTabBarMode(initial, 'side'), 280);
+  assert.deepEqual(snapshotOf(wide, true).workspaceRect, {
+    x: 296,
+    y: 8,
+    width: 1136,
+    height: 884,
+  });
+});
+
+test('splitPane creates a new pane, splits at 0.5 and focuses the new pane', () => {
+  const initial = createInitialWorkspace();
+  const split = splitPane(initial, 'pane-docs', 'horizontal', 'https://example.com/split');
+  assert.equal(split.tabs.length, 5);
+  assert.equal(split.nextPaneSeq, 2);
+  assert.equal(split.activePaneId, 'pane-1');
+  assert.equal(split.tabs[0].activePaneId, 'pane-1');
+  assert.equal(split.panes['pane-1'].url, 'https://example.com/split');
+  assert.equal(split.panes['pane-1'].title, 'New Tab');
+  assert.equal(JSON.stringify(initial), JSON.stringify(createInitialWorkspace()));
+
+  const snapshot = snapshotOf(split, true);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.id), [
+    'pane-docs',
+    'pane-1',
+    'pane-article',
+    'pane-video',
+  ]);
+  assert.deepEqual(paneById(snapshot, 'pane-docs').rect, { x: 8, y: 52, width: 396, height: 528 });
+  assert.deepEqual(paneById(snapshot, 'pane-1').rect, { x: 412, y: 52, width: 396, height: 528 });
+  assert.equal(paneById(snapshot, 'pane-1').isActive, true);
+  assert.equal(paneById(snapshot, 'pane-docs').isActive, false);
+  assert.deepEqual(paneById(snapshot, 'pane-article').rect, { x: 8, y: 588, width: 800, height: 304 });
+  assert.deepEqual(paneById(snapshot, 'pane-video').rect, { x: 816, y: 52, width: 616, height: 840 });
+  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), ['', '0', '0.0']);
+  assert.deepEqual(snapshot.gutters[2], {
+    splitPath: '0.0',
+    direction: 'horizontal',
+    rect: { x: 404, y: 52, width: 8, height: 528 },
+    hitRect: { x: 401, y: 52, width: 14, height: 528 },
+    ratio: 0.5,
+  });
+  assert.equal(splitPane(initial, 'missing', 'horizontal'), initial);
+
+  const oneTab = createTab(createInitialWorkspace());
+  const vertical = splitPane(oneTab, 'pane-1', 'vertical');
+  assert.equal(vertical.nextPaneSeq, 3);
+  assert.equal(vertical.activePaneId, 'pane-2');
+  assert.deepEqual(vertical.tabs.at(-1)?.root, {
+    type: 'split',
+    direction: 'vertical',
+    ratio: 0.5,
+    first: { type: 'leaf', paneId: 'pane-1' },
+    second: { type: 'leaf', paneId: 'pane-2' },
+  });
+});
+
+test('closePane collapses the parent split so the sibling reflows', () => {
+  const snapshot = snapshotOf(closePane(createInitialWorkspace(), 'pane-docs'), true);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.id), ['pane-article', 'pane-video']);
+  assert.deepEqual(snapshot.panes[0].rect, { x: 8, y: 52, width: 800, height: 840 });
+  assert.deepEqual(snapshot.panes[1].rect, { x: 816, y: 52, width: 616, height: 840 });
+  assert.equal(snapshot.activePaneId, 'pane-article');
+  assert.equal(snapshot.panes[0].isActive, true);
+  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), ['']);
+
+  const focused = focusPane(createInitialWorkspace(), 'pane-video');
+  const closedDocs = closePane(focused, 'pane-docs');
+  assert.equal(closedDocs.activePaneId, 'pane-video');
+  assert.deepEqual(collectLeafIds(closedDocs.tabs[0].root), ['pane-article', 'pane-video']);
+
+  const inactiveTabPane = closePane(createInitialWorkspace(), 'pane-pr');
+  assert.equal(inactiveTabPane.tabs.length, 4);
+  assert.equal(
+    inactiveTabPane.tabs.some((tab) => tab.id === 'tab-work-pr-review'),
+    false,
+  );
+  assert.equal(inactiveTabPane.panes['pane-pr'], undefined);
+  assert.equal(inactiveTabPane.activeTabId, 'tab-work-split-tree');
+  assert.equal(closePane(createInitialWorkspace(), 'missing'), createInitialWorkspace());
+});
+
+test('closing the last pane in the last tab replaces it with a fresh tab', () => {
+  let state = createInitialWorkspace();
+  for (const tab of [...state.tabs]) {
+    if (tab.id !== 'tab-work-split-tree') state = closeTab(state, tab.id);
+  }
+  assert.equal(state.tabs.length, 1);
+  state = closePane(state, 'pane-docs');
+  assert.deepEqual(collectLeafIds(state.tabs[0].root), ['pane-article', 'pane-video']);
+  state = closePane(state, 'pane-article');
+  assert.deepEqual(collectLeafIds(state.tabs[0].root), ['pane-video']);
+  state = closePane(state, 'pane-video');
+  assert.equal(state.tabs.length, 1);
+  assert.equal(state.tabs[0].id, 'tab-1');
+  assert.equal(state.activeTabId, 'tab-1');
+  assert.equal(state.activePaneId, 'pane-1');
+  assert.deepEqual(Object.keys(state.panes), ['pane-1']);
+  assert.equal(state.nextTabSeq, 2);
+  assert.equal(state.nextPaneSeq, 2);
+});
+
+test('focusPane switches tabs when needed and no-ops for invalid or already active panes', () => {
+  const initial = createInitialWorkspace();
+  const focused = focusPane(initial, 'pane-pr');
+  assert.equal(focused.activeTabId, 'tab-work-pr-review');
+  assert.equal(focused.activePaneId, 'pane-pr');
+  assert.equal(
+    focused.tabs.find((tab) => tab.id === 'tab-work-pr-review')?.activePaneId,
+    'pane-pr',
+  );
+  assert.equal(focusPane(initial, 'pane-docs'), initial);
+  assert.equal(focusPane(initial, 'missing'), initial);
+});
+
+test('focusPaneInDirection moves geometrically across the split tree', () => {
+  const initial = createInitialWorkspace();
+  assert.equal(focusPaneInDirection(initial, 'right', WINDOW).activePaneId, 'pane-video');
+  assert.equal(focusPaneInDirection(initial, 'bottom', WINDOW).activePaneId, 'pane-article');
+  assert.equal(focusPaneInDirection(initial, 'left', WINDOW), initial);
+  assert.equal(focusPaneInDirection(initial, 'top', WINDOW), initial);
+
+  const article = focusPane(initial, 'pane-article');
+  assert.equal(focusPaneInDirection(article, 'top', WINDOW).activePaneId, 'pane-docs');
+  assert.equal(focusPaneInDirection(article, 'right', WINDOW).activePaneId, 'pane-video');
+
+  const video = focusPane(initial, 'pane-video');
+  assert.equal(video.activePaneId, 'pane-video');
+  assert.equal(focusPaneInDirection(video, 'left', WINDOW).activePaneId, 'pane-docs');
+  assert.equal(focusPaneInDirection(video, 'top', WINDOW).activePaneId, 'pane-docs');
+  assert.equal(focusPaneInDirection(video, 'bottom', WINDOW).activePaneId, 'pane-article');
+  assert.equal(focusPaneInDirection(video, 'right', WINDOW), video);
+});
+
+test('updatePaneMeta patches url, title, favicon, loading, history and audio immutably', () => {
+  const initial = createInitialWorkspace();
+  const updated = updatePaneMeta(initial, 'pane-docs', {
+    url: 'https://example.com/docs',
+    title: 'Docs Updated',
+    faviconUrl: 'https://example.com/favicon.ico',
+    isLoading: true,
+    canGoBack: true,
+    canGoForward: true,
+    isAudible: true,
+    isMuted: true,
+  });
+  const pane = updated.panes['pane-docs'];
+  assert.equal(pane.url, 'https://example.com/docs');
+  assert.equal(pane.title, 'Docs Updated');
+  assert.equal(pane.faviconUrl, 'https://example.com/favicon.ico');
+  assert.equal(pane.isLoading, true);
+  assert.equal(pane.canGoBack, true);
+  assert.equal(pane.canGoForward, true);
+  assert.equal(pane.isAudible, true);
+  assert.equal(pane.isMuted, true);
+  assert.equal(initial.panes['pane-docs'].title, 'NSSplitView');
+
+  const snapshot = snapshotOf(updated, true);
+  const docs = paneById(snapshot, 'pane-docs');
+  assert.equal(docs.url, 'https://example.com/docs');
+  assert.equal(docs.title, 'Docs Updated');
+  assert.equal(docs.faviconUrl, 'https://example.com/favicon.ico');
+  assert.equal(docs.isLoading, true);
+  assert.equal(docs.canGoBack, true);
+  assert.equal(docs.canGoForward, true);
+  assert.equal(docs.isAudible, true);
+  assert.equal(docs.isMuted, true);
+  assert.equal(snapshot.tabs[0].faviconUrl, 'https://example.com/favicon.ico');
+  assert.equal(snapshot.tabs[0].isAudible, true);
+
+  const cleared = updatePaneMeta(updated, 'pane-docs', { faviconUrl: null });
+  assert.equal(cleared.panes['pane-docs'].faviconUrl, undefined);
+  assert.equal(snapshotOf(cleared, true).panes[0].faviconUrl, undefined);
+  assert.equal(snapshotOf(cleared, true).tabs[0].faviconUrl, undefined);
+  assert.equal(updatePaneMeta(initial, 'pane-docs', { title: 'NSSplitView' }), initial);
+  assert.equal(updatePaneMeta(initial, 'missing', { title: 'x' }), initial);
+  const radioOff = updatePaneMeta(initial, 'pane-radio', { isAudible: false });
+  assert.equal(
+    snapshotOf(radioOff, true).tabs.find((tab) => tab.id === 'tab-media-lofi')?.isAudible,
+    false,
+  );
+});
+
+test('resizeGutter moves the root split by pixel delta and clamps to minimum pane widths', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  const moved = resizeGutter(hidden, '', 100, WINDOW);
+  assert.ok(Math.abs(moved.tabs[0].root.ratio - (0.565 + 100 / 1416)) < 1e-9);
+  assert.equal(hidden.tabs[0].root.ratio, 0.565);
+  const movedSnap = snapshotOf(moved, true);
+  assert.deepEqual(paneById(movedSnap, 'pane-docs').rect, { x: 8, y: 8, width: 900, height: 556 });
+  assert.deepEqual(paneById(movedSnap, 'pane-video').rect, { x: 916, y: 8, width: 516, height: 884 });
+  assert.deepEqual(movedSnap.gutters[0].rect, { x: 908, y: 8, width: 8, height: 884 });
+
+  const minSnap = snapshotOf(resizeGutter(hidden, '', -5000, WINDOW), true);
+  assert.equal(paneById(minSnap, 'pane-docs').rect.width, 220);
+  assert.equal(paneById(minSnap, 'pane-article').rect.width, 220);
+  assert.deepEqual(paneById(minSnap, 'pane-video').rect, { x: 236, y: 8, width: 1188, height: 884 });
+  assert.ok(Math.abs(minSnap.gutters[0].ratio - 220 / 1416) < 1e-9);
+  assert.equal(minSnap.gutters[0].rect.x, 228);
+
+  const maxSnap = snapshotOf(resizeGutter(hidden, '', 5000, WINDOW), true);
+  assert.equal(paneById(maxSnap, 'pane-docs').rect.width, 1188);
+  assert.equal(paneById(maxSnap, 'pane-video').rect.width, 220);
+  assert.ok(Math.abs(maxSnap.gutters[0].ratio - (1 - 220 / 1416)) < 1e-9);
+});
+
+test('resizeGutter clamps a vertical gutter to minimum pane heights', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  const normal = snapshotOf(resizeGutter(hidden, '0', 100, WINDOW), true);
+  assert.equal(paneById(normal, 'pane-docs').rect.height, 656);
+  assert.equal(paneById(normal, 'pane-article').rect.height, 220);
+  assert.deepEqual(paneById(normal, 'pane-article').rect, { x: 8, y: 672, width: 800, height: 220 });
+  assert.deepEqual(normal.gutters[1].rect, { x: 8, y: 664, width: 800, height: 8 });
+
+  const minSnap = snapshotOf(resizeGutter(hidden, '0', -5000, WINDOW), true);
+  assert.equal(paneById(minSnap, 'pane-docs').rect.height, 140);
+  assert.equal(paneById(minSnap, 'pane-article').rect.height, 736);
+  assert.deepEqual(paneById(minSnap, 'pane-article').rect, { x: 8, y: 156, width: 800, height: 736 });
+
+  const maxSnap = snapshotOf(resizeGutter(hidden, '0', 5000, WINDOW), true);
+  assert.equal(paneById(maxSnap, 'pane-docs').rect.height, 736);
+  assert.equal(paneById(maxSnap, 'pane-article').rect.height, 140);
+});
+
+test('resizeGutter respects nested split minimum extents', () => {
+  let nested = setTabBarMode(createInitialWorkspace(), 'hidden');
+  nested = createTab(nested, { url: 'https://nested.example', title: 'Nested' });
+  nested = splitPane(nested, 'pane-1', 'horizontal');
+  nested = splitPane(nested, 'pane-1', 'horizontal');
+  const snapshot = snapshotOf(resizeGutter(nested, '', -5000, WINDOW), true);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.id), ['pane-1', 'pane-3', 'pane-2']);
+  assert.deepEqual(snapshot.panes.map((pane) => pane.rect.width), [220, 220, 968]);
+  assert.ok(Math.abs(snapshot.gutters[0].ratio - 448 / 1416) < 1e-9);
+});
+
+test('resizeGutter rejects invalid paths, zero delta, single panes and impossible windows', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  assert.equal(resizeGutter(hidden, 'bad', 50, WINDOW), hidden);
+  assert.equal(resizeGutter(hidden, '0.1', 50, WINDOW), hidden);
+  assert.equal(resizeGutter(hidden, '1', 50, WINDOW), hidden);
+  assert.equal(resizeGutter(hidden, '', Number.NaN, WINDOW), hidden);
+  assert.equal(resizeGutter(hidden, '', 0, WINDOW), hidden);
+  assert.equal(resizeGutter(hidden, '', 50, { width: 200, height: 200 }), hidden);
+  const singlePane = createTab(hidden);
+  assert.equal(resizeGutter(singlePane, '', 50, WINDOW), singlePane);
+});
+
+test('requestUrlFocus increments a monotonically increasing request id and can be cleared', () => {
+  const initial = createInitialWorkspace();
+  assert.equal(snapshotOf(initial, true).urlFocusRequestId, undefined);
+  const first = requestUrlFocus(initial);
+  assert.equal(first.urlFocusRequestId, 1);
+  const firstSnapshot = snapshotOf(first, true);
+  assert.equal(firstSnapshot.urlFocusRequestId, 1);
+  assert.equal('urlFocusRequestId' in firstSnapshot, true);
+  const second = requestUrlFocus(first);
+  assert.equal(second.urlFocusRequestId, 2);
+  assert.equal(snapshotOf(second, true).urlFocusRequestId, 2);
+  const cleared = clearUrlFocusRequest(second);
+  assert.equal(cleared.urlFocusRequestId, undefined);
+  assert.equal('urlFocusRequestId' in snapshotOf(cleared, true), false);
+  assert.equal(clearUrlFocusRequest(cleared), cleared);
+});
+
+test('computeDragOverlaySnapshot builds the design overlay with target cluster and edge targets', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  assert.equal(computeDragOverlaySnapshot(hidden, WINDOW, true, null), null);
+
+  const overlay = computeDragOverlaySnapshot(hidden, WINDOW, true, {
+    draggedPaneId: 'pane-video',
+    pointer: { x: 100, y: 100 },
+  });
+  assert.ok(overlay);
+  assert.equal(overlay.active, true);
+  assert.equal(overlay.draggedPaneId, 'pane-video');
+  assert.equal(overlay.draggedTitle, 'Night Harbor · S1:E4');
+  assert.equal(overlay.draggedFaviconUrl, undefined);
+  assert.deepEqual(overlay.sourceRect, { x: 816, y: 8, width: 616, height: 884 });
+  assert.equal(overlay.sourceReflowLabel, '2 panes reflow to 1424 × 884');
+  assert.deepEqual(overlay.pointer, { x: 100, y: 100 });
+  assert.equal(overlay.hoveredPaneId, 'pane-docs');
+  assert.equal(overlay.targets.length, 9);
+  assert.equal(overlay.shiftPressed, false);
+  assert.deepEqual(overlay.activeDrop, {
+    kind: 'pane-left',
+    targetPaneId: 'pane-docs',
+    previewRect: { x: 8, y: 8, width: 708, height: 556 },
+    remainderRect: { x: 724, y: 8, width: 708, height: 556 },
+    label: 'Split left · 708 × 556',
+  });
+  assert.equal(overlay.targets.filter((target) => target.active).length, 1);
+  assert.equal(overlay.targets.find((target) => target.kind === 'pane-left')?.active, true);
+  assert.equal(
+    overlay.targets.find((target) => target.kind === 'pane-left')?.targetPaneId,
+    'pane-docs',
+  );
+
+  const shifted = computeDragOverlaySnapshot(hidden, WINDOW, true, {
+    draggedPaneId: 'pane-video',
+    pointer: { x: 100, y: 100 },
+    shiftPressed: true,
+  });
+  assert.ok(shifted);
+  assert.equal(shifted.shiftPressed, true);
+  assert.deepEqual(shifted.activeDrop, {
+    kind: 'pane-swap',
+    targetPaneId: 'pane-docs',
+    previewRect: { x: 8, y: 8, width: 800, height: 556 },
+    label: 'Swap pane',
+  });
+  assert.equal(shifted.activeDrop?.remainderRect, undefined);
+  assert.equal(shifted.targets.find((target) => target.kind === 'pane-swap')?.active, true);
+});
+
+test('computeDragOverlaySnapshot reflects sibling reflow and single-pane safety', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  const docsOverlay = computeDragOverlaySnapshot(hidden, WINDOW, true, {
+    draggedPaneId: 'pane-docs',
+    pointer: { x: 700, y: 800 },
+  });
+  assert.ok(docsOverlay);
+  assert.equal(docsOverlay.draggedTitle, 'NSSplitView');
+  assert.deepEqual(docsOverlay.sourceRect, { x: 8, y: 8, width: 800, height: 556 });
+  assert.equal(
+    docsOverlay.sourceReflowLabel,
+    'The Quiet Return of the Tiling Window reflows to 800 × 884',
+  );
+  assert.equal(docsOverlay.hoveredPaneId, 'pane-article');
+  assert.deepEqual(docsOverlay.activeDrop, {
+    kind: 'pane-right',
+    targetPaneId: 'pane-article',
+    previewRect: { x: 412, y: 8, width: 396, height: 884 },
+    remainderRect: { x: 8, y: 8, width: 396, height: 884 },
+    label: 'Split right · 396 × 884',
+  });
+
+  const prActive = selectTab(hidden, 'tab-work-pr-review');
+  assert.equal(
+    computeDragOverlaySnapshot(prActive, WINDOW, true, {
+      draggedPaneId: 'pane-docs',
+      pointer: { x: 100, y: 100 },
+    }),
+    null,
+  );
+  assert.equal(
+    computeDragOverlaySnapshot(hidden, WINDOW, true, {
+      draggedPaneId: 'missing',
+      pointer: { x: 100, y: 100 },
+    }),
+    null,
+  );
+
+  const single = createTab(hidden, { url: 'https://solo.example', title: 'Solo' });
+  const soloOverlay = computeDragOverlaySnapshot(single, WINDOW, true, {
+    draggedPaneId: 'pane-1',
+    pointer: { x: 100, y: 100 },
+  });
+  assert.ok(soloOverlay);
+  assert.equal(soloOverlay.active, true);
+  assert.equal(soloOverlay.draggedTitle, 'Solo');
+  assert.deepEqual(soloOverlay.targets, []);
+  assert.equal(soloOverlay.activeDrop, null);
+  assert.equal(soloOverlay.hoveredPaneId, null);
+  assert.equal(soloOverlay.sourceReflowLabel, 'No reflow');
+  assert.deepEqual(soloOverlay.sourceRect, { x: 8, y: 8, width: 1424, height: 884 });
+});
+
+test('computeDragOverlaySnapshot carries dragged pane favicon metadata', () => {
+  const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
+  const withFavicon = updatePaneMeta(hidden, 'pane-video', {
+    faviconUrl: 'https://tilde.browser/favicon.png',
+  });
+  const overlay = computeDragOverlaySnapshot(withFavicon, WINDOW, true, {
+    draggedPaneId: 'pane-video',
+    pointer: { x: 100, y: 100 },
+  });
+  assert.ok(overlay);
+  assert.equal(overlay.draggedFaviconUrl, 'https://tilde.browser/favicon.png');
+});
+
+test('WorkspaceEngine namespace exposes all state operations', () => {
+  const state = WorkspaceEngine.createInitial();
+  assert.equal(state.tabBarMode, 'top');
+  assert.equal(
+    WorkspaceEngine.computeWorkspaceSnapshot(state, WINDOW, true).activeTabId,
+    state.activeTabId,
+  );
+  assert.equal(WorkspaceEngine.toggleTabBar(state).tabBarMode, 'hidden');
+  assert.equal(typeof WorkspaceEngine.splitPane, 'function');
+  assert.equal(typeof WorkspaceEngine.closePane, 'function');
+  assert.equal(typeof WorkspaceEngine.resizeGutter, 'function');
+  assert.equal(typeof WorkspaceEngine.computeDragOverlaySnapshot, 'function');
+});
