@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { applyEarlyBrowserIdentity } from './browser-identity';
 import { getDrmStatus, initDrm } from './drm';
+import { runDrmVerify } from './drm-verify';
 import type { WorkspaceController } from './engine-adapter';
 import { createExtensionManager, type ExtensionManager } from './extensions';
 import { resolveDockIconPath } from './paths';
@@ -32,6 +33,7 @@ import {
 } from './window-manager';
 
 const SMOKE_CHECK = process.argv.includes('--smoke-check');
+const VERIFY_DRM = process.argv.includes('--verify-drm');
 
 app.setName('Tilde');
 // Apply reduced Chrome User-Agent fallback and Chromium flags before app.whenReady()
@@ -46,6 +48,32 @@ let extensionManager: ExtensionManager | null = null;
 let restoredWorkspace: RestoredWorkspaceResult | null = null;
 let latestWorkspaceExtras: PersistedWorkspaceExtras = {};
 let quitFlushed = false;
+const pendingExternalUrls: string[] = [];
+
+function isOpenableExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function handleExternalUrl(rawUrl: string): void {
+  if (!isOpenableExternalUrl(rawUrl)) return;
+  if (!mainWindow || mainWindow.window.isDestroyed()) {
+    pendingExternalUrls.push(rawUrl);
+    return;
+  }
+  ensureController().createTab({ url: rawUrl });
+  mainWindow.window.show();
+  mainWindow.window.focus();
+}
+
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  handleExternalUrl(url);
+});
 
 function shellPreloadPath(): string {
   return path.join(__dirname, '../preload/shell-preload.js');
@@ -201,6 +229,12 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
+  if (VERIFY_DRM) {
+    const ok = await runDrmVerify({ drmStatus });
+    app.exit(ok ? 0 : 1);
+    return;
+  }
+
   // Load persisted Chrome extensions into the persistent browsing session after
   // Widevine CDM initialization so DRM and extension runtimes coexist cleanly.
   extensionManager = createExtensionManager({
@@ -218,6 +252,15 @@ async function bootstrap(): Promise<void> {
   registerShellIpcHandlers();
   createMainWindow();
   buildApplicationMenu(() => mainWindow);
+
+  if (pendingExternalUrls.length > 0 && mainWindow) {
+    const urls = pendingExternalUrls.splice(0, pendingExternalUrls.length);
+    for (const url of urls) {
+      ensureController().createTab({ url });
+    }
+    mainWindow.window.show();
+    mainWindow.window.focus();
+  }
 
   app.on('second-instance', () => {
     if (!mainWindow) return;
@@ -246,7 +289,7 @@ async function bootstrap(): Promise<void> {
   });
 }
 
-const gotLock = SMOKE_CHECK || app.requestSingleInstanceLock();
+const gotLock = SMOKE_CHECK || VERIFY_DRM || app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {

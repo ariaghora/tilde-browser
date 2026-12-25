@@ -11,7 +11,14 @@
     "test": "tsc -p tsconfig.json && node --test test/*.test.mts",
     "start": "electron .",
     "smoke": "electron --no-sandbox . --smoke-check",
-    "evs:sign": "bash scripts/evs-sign.sh"
+    "evs:sign": "bash scripts/evs-sign.sh",
+    "package:mac": "bash scripts/package-mac.sh",
+    "package:mac:universal": "bash scripts/package-mac.sh --arch universal",
+    "release:mac": "bash scripts/release-mac.sh",
+    "release:mac:unsigned": "bash scripts/release-mac.sh --unsigned",
+    "release:mac:dry-run": "bash scripts/release-mac.sh --dry-run",
+    "verify:drm": "bash scripts/verify-drm.sh",
+    "verify:drm:dev": "bash scripts/verify-drm.sh --dev --no-sandbox"
   },
   "dependencies": {
     "@tilde/tiling-core": "workspace:*"

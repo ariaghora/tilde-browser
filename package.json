@@ -10,7 +10,11 @@
     "typecheck": "pnpm --dir packages/tiling-core build && pnpm --dir packages/tiling-core typecheck && pnpm --dir packages/ui typecheck && pnpm --dir apps/desktop typecheck",
     "smoke": "pnpm build && pnpm --dir apps/desktop smoke",
     "start": "pnpm build && pnpm --dir apps/desktop start",
-    "icons": "/usr/bin/swift assets/icons/generate-icons.swift"
+    "icons": "/usr/bin/swift assets/icons/generate-icons.swift",
+    "package:mac": "pnpm --dir apps/desktop package:mac",
+    "release:mac": "pnpm --dir apps/desktop release:mac",
+    "release:mac:unsigned": "pnpm --dir apps/desktop release:mac:unsigned",
+    "verify:drm": "pnpm --dir apps/desktop verify:drm"
   },
   "devDependencies": {
     "typescript": "^5.9.3"
