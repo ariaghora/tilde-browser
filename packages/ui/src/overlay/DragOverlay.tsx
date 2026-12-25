@@ -85,47 +85,38 @@ export function DragOverlay() {
   useEffect(() => {
     let alive = true;
     const bridge = getOverlayBridge();
+    const applyState = (next: DragOverlaySnapshot | null): void => {
+      if (!alive) return;
+      const nextActive = Boolean(next && next.active);
+      const nextSessionKey = next
+        ? `${next.dragKind ?? 'pane'}:${next.draggedPaneId}:${next.draggedUrl ?? ''}`
+        : null;
+      stateRef.current = next;
+      if (nextActive) {
+        if (sessionKeyRef.current !== nextSessionKey) {
+          sessionKeyRef.current = nextSessionKey;
+          finishedRef.current = false;
+        }
+      } else {
+        sessionKeyRef.current = null;
+        finishedRef.current = false;
+      }
+      setDragState(next);
+    };
     bridge
       .getDragState()
-      .then((next) => {
-        if (alive) {
-          setDragState(next);
-        }
-      })
+      .then(applyState)
       .catch((error) => {
         console.error('[tilde] failed to read drag state', error);
       });
-    const unsubscribe = bridge.onDragStateChange((next) => {
-      if (alive) {
-        setDragState(next);
-      }
-    });
+    const unsubscribe = bridge.onDragStateChange(applyState);
     return () => {
       alive = false;
       unsubscribe();
     };
   }, []);
 
-  const isActive = Boolean(dragState && dragState.active);
-  const isLinkDrag = dragState?.dragKind === 'link';
-  const sessionKey = dragState
-    ? `${dragState.dragKind ?? 'pane'}:${dragState.draggedPaneId}:${dragState.draggedUrl ?? ''}`
-    : null;
-  stateRef.current = dragState;
-  if (isActive) {
-    if (sessionKeyRef.current !== sessionKey) {
-      sessionKeyRef.current = sessionKey;
-      finishedRef.current = false;
-    }
-  } else {
-    sessionKeyRef.current = null;
-    finishedRef.current = false;
-  }
-
   useEffect(() => {
-    if (!isActive) {
-      return;
-    }
     const bridge = getOverlayBridge();
     let dragLeaveTimer: number | null = null;
     const clearDragLeaveTimer = (): void => {
@@ -292,6 +283,8 @@ export function DragOverlay() {
     };
 
     const handleContextMenu = (event: MouseEvent): void => {
+      const current = stateRef.current;
+      if (!current || !current.active) return;
       event.preventDefault();
     };
 
@@ -318,7 +311,7 @@ export function DragOverlay() {
       window.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('contextmenu', handleContextMenu);
     };
-  }, [isActive, isLinkDrag]);
+  }, []);
 
   if (!dragState || !dragState.active) {
     return null;

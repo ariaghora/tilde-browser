@@ -269,6 +269,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let linkDragSplitCreatesTargetUrl = false;
   let linkDragCenterNavigatesPane = false;
   let linkDragAltFloatCreatesFloatingPane = false;
+  let linkDragAltDomDropAndRace = false;
   let linkDragTabBarOpensNewTab = false;
   let linkDragUnsafeUrlsRejected = false;
   let linkOptionClickSplitsAndFloats = false;
@@ -1329,9 +1330,28 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const createdFloat = afterFloatLink.floatingPanes.find(
           (p) => p.url === 'https://example.com/link-float',
         );
+        const floatLinkWebView = createdFloat ? mainWindow.paneViews.getView(createdFloat.id) : null;
+        const floatLinkChromeView = createdFloat
+          ? mainWindow.floatingChrome.getView(createdFloat.id)
+          : null;
+        const floatLinkChildren = win.contentView.children;
+        const maxTiledFloatIdx = Math.max(
+          ...afterFloatLink.panes.map((pane) => {
+            const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+            return v ? floatLinkChildren.indexOf(v) : -1;
+          }),
+        );
+        const floatLinkMountedAbove = Boolean(
+          floatLinkWebView &&
+            floatLinkChromeView &&
+            floatLinkChildren.indexOf(floatLinkChromeView) > maxTiledFloatIdx &&
+            floatLinkChildren.indexOf(floatLinkWebView) >
+              floatLinkChildren.indexOf(floatLinkChromeView),
+        );
         linkDragAltFloatCreatesFloatingPane = Boolean(
           floatDragState?.activeDrop?.kind === 'float-detach' &&
             createdFloat &&
+            floatLinkMountedAbove &&
             afterFloatLink.panes.length === beforeFloatLink.panes.length &&
             mainWindow.overlay.isClickThrough() === true,
         );
@@ -1342,6 +1362,131 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           await delay(30);
         }
+
+        // 4b. Regression: real DOM ⌥-dragover (dropEffect === 'copy'), spurious interior
+        // dragleave immunity, dragend-vs-drop cross-process race, plain-text anchor fallback,
+        // and Esc cancel check.
+        const beforeAltDom = await getShellState();
+        mainWindow.handlePaneLinkDragStart(srcPane.id, {
+          url: 'https://example.com/alt-dom-float',
+          title: 'Alt DOM Float',
+          clientX: interiorClientX,
+          clientY: interiorClientY,
+          altKey: false,
+        });
+        await delay(30);
+        // Press ⌥ mid-drag inside source pane interior -> wakes overlay with float-detach preview
+        mainWindow.handlePaneLinkDragMove(srcPane.id, {
+          clientX: interiorClientX + 10,
+          clientY: interiorClientY + 10,
+          altKey: true,
+          source: 'drag',
+        });
+        const altOverlayAwake = await waitForAsync(
+          async () =>
+            evaluate<boolean>(
+              overlayWcForLink,
+              "Boolean(document.querySelector('.drop-preview--float') && document.querySelector('.link-pill--float'))",
+            ),
+          2500,
+          40,
+        );
+        // Dispatch real DOM dragover with altKey: true and verify dropEffect === 'copy'
+        const domDragOverRes = await evaluate<{ prevented: boolean; dropEffect: string }>(
+          overlayWcForLink,
+          `(() => {
+            const dt = new DataTransfer();
+            dt.effectAllowed = 'all';
+            const ev = new DragEvent('dragover', {
+              bubbles: true,
+              cancelable: true,
+              clientX: 660,
+              clientY: 360,
+              altKey: true,
+              dataTransfer: dt,
+            });
+            window.dispatchEvent(ev);
+            return { prevented: ev.defaultPrevented, dropEffect: dt.dropEffect };
+          })()`,
+        );
+        // Simulate cross-process race: source pane dragend arrives immediately before overlay drop,
+        // AND an interior dragleave fires right before drop, AND dataTransfer has only plain anchor text.
+        mainWindow.handlePaneLinkDragEnd(srcPane.id, { dropEffect: 'copy', altKey: true });
+        await evaluate<void>(
+          overlayWcForLink,
+          `(() => {
+            const leave = new DragEvent('dragleave', {
+              bubbles: true,
+              cancelable: true,
+              clientX: 660,
+              clientY: 360,
+            });
+            window.dispatchEvent(leave);
+            const dt = new DataTransfer();
+            dt.setData('text/plain', 'Alt DOM Float');
+            const drop = new DragEvent('drop', {
+              bubbles: true,
+              cancelable: true,
+              clientX: 660,
+              clientY: 360,
+              altKey: true,
+              dataTransfer: dt,
+            });
+            window.dispatchEvent(drop);
+          })()`,
+        );
+        const altDomFloatCreated = await waitForAsync(
+          async () =>
+            (await getShellState()).floatingPanes.some(
+              (p) => p.url === 'https://example.com/alt-dom-float',
+            ),
+          2000,
+          30,
+        );
+        const afterAltDom = await getShellState();
+        const createdAltDomFloat = afterAltDom.floatingPanes.find(
+          (p) => p.url === 'https://example.com/alt-dom-float',
+        );
+        const altDomViewsMounted = Boolean(
+          createdAltDomFloat &&
+            mainWindow.paneViews.getView(createdAltDomFloat.id) &&
+            mainWindow.floatingChrome.getView(createdAltDomFloat.id) &&
+            mainWindow.overlay.isClickThrough() === true,
+        );
+        if (createdAltDomFloat) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closePane(${JSON.stringify(createdAltDomFloat.id)})`,
+          );
+          await delay(30);
+        }
+        // Esc/canceled dragend must NOT create a floating pane
+        const beforeEscCancel = await getShellState();
+        mainWindow.handlePaneLinkDragStart(srcPane.id, {
+          url: 'https://example.com/alt-esc-cancel',
+          title: 'Esc Cancel',
+          clientX: interiorClientX,
+          clientY: interiorClientY,
+          altKey: true,
+        });
+        await delay(40);
+        mainWindow.handlePaneLinkDragEnd(srcPane.id, { canceled: true });
+        await delay(100);
+        const afterEscCancel = await getShellState();
+        const escCanceledCleanly = Boolean(
+          mainWindow.controller.getDragState() === null &&
+            mainWindow.overlay.isClickThrough() === true &&
+            afterEscCancel.floatingPanes.length === beforeEscCancel.floatingPanes.length,
+        );
+        linkDragAltDomDropAndRace = Boolean(
+          altOverlayAwake &&
+            domDragOverRes.prevented &&
+            domDragOverRes.dropEffect === 'copy' &&
+            altDomFloatCreated &&
+            altDomViewsMounted &&
+            afterAltDom.panes.length === beforeAltDom.panes.length &&
+            escCanceledCleanly,
+        );
 
         // 5. Tab bar drop opens URL in a new tab
         const modeBeforeTabDrop = (await getShellState()).tabBarMode;
@@ -1526,6 +1671,73 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               `window.tilde.closePane(${JSON.stringify(optSplitPane.id)})`,
             );
           }
+          await delay(40);
+
+          // Mid-drag fallback: when overlay is awake and AppKit routes dragover/drop to the
+          // source pane WebContentsView instead of the child overlay window, pane-preload accepts
+          // dropEffect === 'copy' and commits the floating pane.
+          mainWindow.handlePaneLinkDragStart(emePaneId, {
+            url: 'https://example.com/pane-fallback-float',
+            title: 'Pane Fallback Float',
+            clientX: 120,
+            clientY: 120,
+            altKey: true,
+          });
+          await delay(60);
+          const paneFallbackRes = await evaluate<{ prevented: boolean; dropEffect: string }>(
+            paneWc,
+            `(() => {
+              const dt = new DataTransfer();
+              dt.effectAllowed = 'all';
+              dt.setData('text/uri-list', 'https://example.com/pane-fallback-float');
+              const over = new DragEvent('dragover', {
+                bubbles: true,
+                cancelable: true,
+                clientX: 140,
+                clientY: 140,
+                altKey: true,
+                dataTransfer: dt,
+              });
+              window.dispatchEvent(over);
+              const drop = new DragEvent('drop', {
+                bubbles: true,
+                cancelable: true,
+                clientX: 140,
+                clientY: 140,
+                altKey: true,
+                dataTransfer: dt,
+              });
+              window.dispatchEvent(drop);
+              return { prevented: over.defaultPrevented && drop.defaultPrevented, dropEffect: dt.dropEffect };
+            })()`,
+          );
+          const paneFallbackCreated = await waitForAsync(
+            async () =>
+              (await getShellState()).floatingPanes.some(
+                (p) => p.url === 'https://example.com/pane-fallback-float',
+              ),
+            2000,
+            30,
+          );
+          const afterPaneFallback = await getShellState();
+          const fallbackFloatPane = afterPaneFallback.floatingPanes.find(
+            (p) => p.url === 'https://example.com/pane-fallback-float',
+          );
+          linkDragAltDomDropAndRace = Boolean(
+            linkDragAltDomDropAndRace &&
+              paneFallbackRes.prevented &&
+              paneFallbackRes.dropEffect === 'copy' &&
+              paneFallbackCreated &&
+              fallbackFloatPane &&
+              mainWindow.overlay.isClickThrough() === true,
+          );
+          if (fallbackFloatPane) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(fallbackFloatPane.id)})`,
+            );
+            await delay(30);
+          }
         }
         emeResult = loaded
           ? await requestWidevine(paneWc)
@@ -1543,6 +1755,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       splitCreatesTargetUrl: linkDragSplitCreatesTargetUrl,
       centerNavigatesPane: linkDragCenterNavigatesPane,
       altFloatCreatesFloatingPane: linkDragAltFloatCreatesFloatingPane,
+      altDomDropAndRace: linkDragAltDomDropAndRace,
       tabBarOpensNewTab: linkDragTabBarOpensNewTab,
       unsafeUrlsRejected: linkDragUnsafeUrlsRejected,
       optionClickSplitsAndFloats: linkOptionClickSplitsAndFloats,
@@ -2325,6 +2538,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     linkDragSplitCreatesTargetUrl,
     linkDragCenterNavigatesPane,
     linkDragAltFloatCreatesFloatingPane,
+    linkDragAltDomDropAndRace,
     linkDragTabBarOpensNewTab,
     linkDragUnsafeUrlsRejected,
     linkOptionClickSplitsAndFloats,
