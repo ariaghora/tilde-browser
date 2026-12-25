@@ -8,6 +8,7 @@ import { SideTabBar } from './SideTabBar';
 import { PaneIsland } from './PaneIsland';
 import { FloatingPaneIsland } from './FloatingPaneIsland';
 import { Gutter } from './Gutter';
+import { FindInPageBar, findBarStyleForPane } from './FindInPageBar';
 
 export function App() {
   const bridge = getShellBridge();
@@ -96,6 +97,17 @@ export function App() {
   }
 
   const floatingPanes = state.floatingPanes ?? [];
+  const findState = state.findInPage?.open ? state.findInPage : null;
+  const findTargetTiled = findState
+    ? state.panes.find((pane) => pane.id === findState.paneId) ?? null
+    : null;
+  const findTargetFloating = findState
+    ? floatingPanes.find((pane) => pane.id === findState.paneId) ?? null
+    : null;
+  const findTargetPane = findTargetTiled ?? findTargetFloating;
+  const showShellFindBar = Boolean(
+    findState && findTargetPane && (mockMode || !state.paneHeaderAutoHide),
+  );
 
   return (
     <div
@@ -111,6 +123,7 @@ export function App() {
             key={pane.id}
             pane={pane}
             bridge={bridge}
+            workspace={state}
             editingUrl={editingPaneId === pane.id}
             onStartUrlEdit={handleStartUrlEdit}
             onStopUrlEdit={handleStopUrlEdit}
@@ -130,6 +143,7 @@ export function App() {
               key={pane.id}
               pane={pane}
               bridge={bridge}
+              workspace={state}
               editingUrl={editingPaneId === pane.id}
               onStartUrlEdit={handleStartUrlEdit}
               onStopUrlEdit={handleStopUrlEdit}
@@ -137,6 +151,18 @@ export function App() {
             />
           ))}
         </div>
+      ) : null}
+      {showShellFindBar && findState && findTargetPane ? (
+        <FindInPageBar
+          find={findState}
+          bridge={bridge}
+          style={findBarStyleForPane(
+            findTargetPane,
+            state.paneHeaderAutoHide,
+            state.windowSize.width,
+            Boolean(findTargetFloating),
+          )}
+        />
       ) : null}
       {mockMode ? <CommandBar /> : null}
     </div>

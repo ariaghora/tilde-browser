@@ -3,9 +3,14 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
-import type { PaneSnapshot, TildeShellBridge } from '../bridge-types';
+import type {
+  PaneSnapshot,
+  TildeShellBridge,
+  UrlSuggestion,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { invoke } from '../bridge';
-import { compactDomain, displayTitle } from '../shared/format';
+import { compactDomain, displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
   ChevronLeftIcon,
@@ -17,12 +22,20 @@ import {
   PinOffIcon,
   ReloadIcon,
   Rows2Icon,
+  StarIcon,
+  Volume2Icon,
+  VolumeXIcon,
   XIcon,
 } from '../shared/icons';
+import {
+  UrlAutocompletePopover,
+  useUrlSuggestions,
+} from './UrlAutocompletePopover';
 
 export interface PaneHeaderProps {
   pane: PaneSnapshot;
   bridge: TildeShellBridge;
+  workspace?: WorkspaceSnapshot | null;
   editingUrl: boolean;
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
@@ -46,6 +59,7 @@ interface DragSession {
 export function PaneHeader({
   pane,
   bridge,
+  workspace,
   editingUrl,
   onStartUrlEdit,
   onStopUrlEdit,
@@ -54,24 +68,43 @@ export function PaneHeader({
   dragActive,
 }: PaneHeaderProps) {
   const headerRef = useRef<HTMLDivElement | null>(null);
+  const urlFieldRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
   const [draft, setDraft] = useState(pane.url);
+  const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isDragging, setIsDragging] = useState(false);
+
+  const suggestions = useUrlSuggestions({
+    open: editingUrl,
+    query: draft,
+    currentUrl: pane.url,
+    paneId: pane.id,
+    workspace,
+    bridge,
+  });
 
   useEffect(() => {
     if (!editingUrl) {
+      setSelectedSuggestionIndex(-1);
       return;
     }
     setDraft(pane.url);
+    setSelectedSuggestionIndex(-1);
     const input = inputRef.current;
     if (input) {
       input.focus();
       input.select();
     }
   }, [editingUrl, pane.url]);
+
+  useEffect(() => {
+    if (selectedSuggestionIndex >= suggestions.length) {
+      setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
+    }
+  }, [selectedSuggestionIndex, suggestions.length]);
 
   const removeWindowListeners = (): void => {
     if (cleanupRef.current) {
@@ -134,15 +167,59 @@ export function PaneHeader({
     onStopUrlEdit();
   };
 
+  const activateSuggestion = (suggestion: UrlSuggestion): void => {
+    if (suggestion.kind === 'pane' && suggestion.paneId) {
+      invoke(bridge.focusPane(suggestion.paneId));
+    } else if (suggestion.kind === 'tab' && suggestion.tabId) {
+      invoke(bridge.selectTab(suggestion.tabId));
+    } else if (suggestion.url) {
+      invoke(bridge.navigatePane(pane.id, suggestion.url));
+    }
+    onStopUrlEdit();
+  };
+
   const cancelUrl = (): void => {
     setDraft(pane.url);
+    setSelectedSuggestionIndex(-1);
     onStopUrlEdit();
   };
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (suggestions.length > 0) {
+        setSelectedSuggestionIndex((prev) => (prev + 1) % suggestions.length);
+      }
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (suggestions.length > 0) {
+        setSelectedSuggestionIndex((prev) =>
+          prev <= 0 ? suggestions.length - 1 : prev - 1,
+        );
+      }
+      return;
+    }
+    if (event.key === 'Tab' && suggestions.length > 0) {
+      const target =
+        selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
+      if (target && target.kind !== 'tab') {
+        event.preventDefault();
+        event.stopPropagation();
+        setDraft(target.url);
+      }
+      return;
+    }
     if (event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
+      if (selectedSuggestionIndex >= 0 && suggestions[selectedSuggestionIndex]) {
+        activateSuggestion(suggestions[selectedSuggestionIndex]);
+        return;
+      }
       commitUrl();
     } else if (event.key === 'Escape') {
       event.preventDefault();
@@ -305,6 +382,9 @@ export function PaneHeader({
   const title = displayTitle(pane);
   const host = compactDomain(pane.url);
   const showDomainPill = !editingUrl && pane.isActive && Boolean(host) && pane.rect.width >= 380;
+  const showAudioBadge = !editingUrl && (pane.isAudible || pane.isMuted);
+  const showZoomPill =
+    !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
 
   return (
     <div
@@ -316,24 +396,55 @@ export function PaneHeader({
       <Favicon faviconUrl={pane.faviconUrl} title={title} url={pane.url} size={16} />
 
       {editingUrl ? (
-        <div className="pane-url-field" data-no-drag>
-          <LockIcon size={12} className="pane-url-field__icon" />
-          <input
-            ref={inputRef}
-            className="pane-url-input"
-            type="text"
-            value={draft}
-            spellCheck={false}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            aria-label="Pane URL"
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={handleInputKeyDown}
-            onBlur={cancelUrl}
-            onPointerDown={(event) => event.stopPropagation()}
+        <>
+          <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
+            <LockIcon size={12} className="pane-url-field__icon" />
+            <input
+              ref={inputRef}
+              className="pane-url-input"
+              type="text"
+              value={draft}
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              aria-label="Pane URL"
+              aria-autocomplete="list"
+              aria-expanded={suggestions.length > 0}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSelectedSuggestionIndex(-1);
+              }}
+              onKeyDown={handleInputKeyDown}
+              onBlur={cancelUrl}
+              onPointerDown={(event) => event.stopPropagation()}
+            />
+            <button
+              type="button"
+              className={`pane-url-star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
+              title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+              aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+              aria-pressed={Boolean(pane.isBookmarked)}
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
+            >
+              <StarIcon size={12} filled={Boolean(pane.isBookmarked)} />
+            </button>
+          </div>
+          <UrlAutocompletePopover
+            open={editingUrl}
+            anchorRef={urlFieldRef}
+            query={draft}
+            currentUrl={pane.url}
+            suggestions={suggestions}
+            selectedIndex={selectedSuggestionIndex}
+            onSelectIndex={setSelectedSuggestionIndex}
+            onActivate={activateSuggestion}
           />
-        </div>
+        </>
       ) : (
         <>
           <div
@@ -368,11 +479,46 @@ export function PaneHeader({
               <span>{host}</span>
             </button>
           ) : null}
+          {showAudioBadge ? (
+            <button
+              type="button"
+              className={`pane-audio-badge${pane.isMuted ? ' is-muted' : ''}`}
+              data-no-drag
+              title={pane.isMuted ? 'Unmute pane' : 'Mute pane'}
+              aria-label={pane.isMuted ? 'Unmute pane' : 'Mute pane'}
+              aria-pressed={pane.isMuted}
+              onClick={() => invoke(bridge.togglePaneMute?.(pane.id))}
+            >
+              {pane.isMuted ? <VolumeXIcon size={13} /> : <Volume2Icon size={13} />}
+            </button>
+          ) : null}
+          {showZoomPill ? (
+            <button
+              type="button"
+              className="pane-zoom-pill"
+              data-no-drag
+              title="Reset zoom to 100% (⌘0)"
+              aria-label={`Zoom ${formatZoomPercent(pane.zoomLevel ?? 1)}, click to reset`}
+              onClick={() => invoke(bridge.resetPaneZoom?.(pane.id))}
+            >
+              {formatZoomPercent(pane.zoomLevel ?? 1)}
+            </button>
+          ) : null}
         </>
       )}
 
       {!editingUrl ? (
         <div className="pane-actions" data-no-drag>
+          <button
+            type="button"
+            className={`pane-action pane-action--star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
+            title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+            aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+            aria-pressed={Boolean(pane.isBookmarked)}
+            onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
+          >
+            <StarIcon size={14} filled={Boolean(pane.isBookmarked)} />
+          </button>
           <button
             type="button"
             className={`pane-action${autoHide ? '' : ' is-on'}`}

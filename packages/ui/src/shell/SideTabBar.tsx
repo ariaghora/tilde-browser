@@ -1,15 +1,31 @@
-import { useRef, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent } from 'react';
-import type { TabSummary, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
+import { useEffect, useRef, useState } from 'react';
+import type {
+  DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
+import type {
+  TabGroupSummary,
+  TabSummary,
+  TildeShellBridge,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { invoke } from '../bridge';
 import { clamp } from '../shared/format';
 import {
+  ChevronDownIcon,
+  ChevronRightIcon,
   CircleUserIcon,
   CommandIcon,
+  FolderPlusIcon,
+  MoreHorizontalIcon,
   PanelLeftCloseIcon,
   PanelTopIcon,
+  PencilIcon,
   PlusIcon,
+  Trash2Icon,
 } from '../shared/icons';
+import { DownloadsControl } from './DownloadsControl';
 import { TabItem } from './TabItem';
 
 export interface SideTabBarProps {
@@ -19,14 +35,40 @@ export interface SideTabBarProps {
 
 interface TabSection {
   key: string;
+  name: string;
   label: string;
+  collapsed: boolean;
   tabs: TabSummary[];
 }
 
-function buildTabSections(tabs: TabSummary[]): TabSection[] {
+function buildTabSections(
+  tabs: TabSummary[],
+  tabGroups: TabGroupSummary[] | undefined,
+  localCollapsed: Record<string, boolean>,
+): TabSection[] {
   const preferredOrder = ['work', 'reading', 'media'];
-  const grouped = new Map<string, { label: string; tabs: TabSummary[] }>();
+  const groupOrder: string[] = [];
+  const grouped = new Map<
+    string,
+    { name: string; collapsed: boolean; tabs: TabSummary[] }
+  >();
   const ungrouped: TabSummary[] = [];
+
+  for (const group of tabGroups ?? []) {
+    const rawName = group.name.trim();
+    if (!rawName) {
+      continue;
+    }
+    const key = rawName.toLowerCase();
+    if (!grouped.has(key)) {
+      groupOrder.push(key);
+      grouped.set(key, {
+        name: rawName,
+        collapsed: group.collapsed ?? Boolean(localCollapsed[key]),
+        tabs: [],
+      });
+    }
+  }
 
   for (const tab of tabs) {
     const rawGroup = tab.group.trim();
@@ -39,33 +81,50 @@ function buildTabSections(tabs: TabSummary[]): TabSection[] {
     if (existing) {
       existing.tabs.push(tab);
     } else {
-      grouped.set(key, { label: rawGroup.toUpperCase(), tabs: [tab] });
+      groupOrder.push(key);
+      grouped.set(key, {
+        name: rawGroup,
+        collapsed: Boolean(localCollapsed[key]),
+        tabs: [tab],
+      });
     }
   }
 
-  const keys = [...grouped.keys()].sort((a, b) => {
-    const orderA = preferredOrder.indexOf(a);
-    const orderB = preferredOrder.indexOf(b);
-    if (orderA !== -1 || orderB !== -1) {
-      return (
-        (orderA === -1 ? Number.MAX_SAFE_INTEGER : orderA) -
-        (orderB === -1 ? Number.MAX_SAFE_INTEGER : orderB)
-      );
-    }
-    return a.localeCompare(b);
-  });
+  const keys =
+    tabGroups && tabGroups.length > 0
+      ? groupOrder
+      : [...grouped.keys()].sort((a, b) => {
+          const orderA = preferredOrder.indexOf(a);
+          const orderB = preferredOrder.indexOf(b);
+          if (orderA !== -1 || orderB !== -1) {
+            return (
+              (orderA === -1 ? Number.MAX_SAFE_INTEGER : orderA) -
+              (orderB === -1 ? Number.MAX_SAFE_INTEGER : orderB)
+            );
+          }
+          return a.localeCompare(b);
+        });
 
   const sections: TabSection[] = keys.map((key) => {
     const group = grouped.get(key);
+    const name = group ? group.name : key;
     return {
       key,
-      label: group ? group.label : key.toUpperCase(),
+      name,
+      label: name.toUpperCase(),
+      collapsed: group ? group.collapsed : false,
       tabs: group ? group.tabs : [],
     };
   });
 
   if (ungrouped.length > 0) {
-    sections.push({ key: '__ungrouped', label: '', tabs: ungrouped });
+    sections.push({
+      key: '__ungrouped',
+      name: '',
+      label: '',
+      collapsed: false,
+      tabs: ungrouped,
+    });
   }
 
   return sections;
@@ -74,14 +133,68 @@ function buildTabSections(tabs: TabSummary[]): TabSection[] {
 export function SideTabBar({ state, bridge }: SideTabBarProps) {
   const { sidebarRect } = state;
   const width = sidebarRect.width || state.sidebarWidth;
-  const sections = buildTabSections(state.tabs);
+  const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
+  const sections = buildTabSections(state.tabs, state.tabGroups, localCollapsed);
   const [resizing, setResizing] = useState(false);
+
+  // Inline group creation, renaming, and context menu state.
+  const [addingGroup, setAddingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [renamingGroupKey, setRenamingGroupKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+
+  // Drag-and-drop reorder / cross-group move state.
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [dropTargetGroupKey, setDropTargetGroupKey] = useState<string | null>(null);
+  const [dropBeforeTabId, setDropBeforeTabId] = useState<string | null>(null);
+
+  const addInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   const resizeRef = useRef<{
     pointerId: number;
     startX: number;
     startWidth: number;
     latestWidth: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (addingGroup) {
+      addInputRef.current?.focus();
+    }
+  }, [addingGroup]);
+
+  useEffect(() => {
+    if (renamingGroupKey) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [renamingGroupKey]);
+
+  useEffect(() => {
+    if (!openMenuKey) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent): void => {
+      if (menuRef.current?.contains(event.target as Node)) {
+        return;
+      }
+      setOpenMenuKey(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        setOpenMenuKey(null);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [openMenuKey]);
 
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) {
@@ -118,6 +231,131 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
     }
   };
 
+  const commitNewGroup = (): void => {
+    const trimmed = newGroupName.trim();
+    if (trimmed) {
+      invoke(bridge.createTabGroup?.(trimmed));
+    }
+    setNewGroupName('');
+    setAddingGroup(false);
+  };
+
+  const cancelNewGroup = (): void => {
+    setNewGroupName('');
+    setAddingGroup(false);
+  };
+
+  const handleAddKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commitNewGroup();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      cancelNewGroup();
+    }
+  };
+
+  const startRename = (section: TabSection): void => {
+    setOpenMenuKey(null);
+    setRenamingGroupKey(section.key);
+    setRenameDraft(section.name);
+  };
+
+  const commitRename = (section: TabSection): void => {
+    const trimmed = renameDraft.trim();
+    if (trimmed && trimmed !== section.name) {
+      invoke(bridge.renameTabGroup?.(section.name, trimmed));
+    }
+    setRenamingGroupKey(null);
+    setRenameDraft('');
+  };
+
+  const cancelRename = (): void => {
+    setRenamingGroupKey(null);
+    setRenameDraft('');
+  };
+
+  const toggleGroupCollapse = (section: TabSection): void => {
+    const nextCollapsed = !section.collapsed;
+    setLocalCollapsed((prev) => ({ ...prev, [section.key]: nextCollapsed }));
+    invoke(bridge.toggleTabGroupCollapsed?.(section.name, nextCollapsed));
+  };
+
+  const clearDragState = (): void => {
+    setDraggingTabId(null);
+    setDropTargetGroupKey(null);
+    setDropBeforeTabId(null);
+  };
+
+  const handleTabDragStart = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {
+    setDraggingTabId(tabId);
+    event.dataTransfer.effectAllowed = 'move';
+    try {
+      event.dataTransfer.setData('text/tilde-tab-id', tabId);
+      event.dataTransfer.setData('text/plain', tabId);
+    } catch {
+      // Ignore synthetic drag environments without full dataTransfer support.
+    }
+  };
+
+  const readDraggedTabId = (event: ReactDragEvent): string | null => {
+    if (draggingTabId) {
+      return draggingTabId;
+    }
+    try {
+      return (
+        event.dataTransfer.getData('text/tilde-tab-id') ||
+        event.dataTransfer.getData('text/plain') ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const handleGroupDragOver = (sectionKey: string, event: ReactDragEvent): void => {
+    if (!draggingTabId) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    if (dropTargetGroupKey !== sectionKey) {
+      setDropTargetGroupKey(sectionKey);
+    }
+  };
+
+  const handleTabDragOver = (
+    sectionKey: string,
+    tabId: string,
+    event: ReactDragEvent<HTMLDivElement>,
+  ): void => {
+    if (!draggingTabId || draggingTabId === tabId) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'move';
+    setDropTargetGroupKey(sectionKey);
+    setDropBeforeTabId(tabId);
+  };
+
+  const handleDropIntoGroup = (
+    targetGroupName: string,
+    beforeTabId: string | undefined,
+    event: ReactDragEvent,
+  ): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    const tabId = readDraggedTabId(event);
+    clearDragState();
+    if (!tabId || tabId === beforeTabId) {
+      return;
+    }
+    invoke(bridge.moveTabToGroup?.(tabId, targetGroupName, beforeTabId));
+  };
+
+  const hasUngroupedSection = sections.some((section) => section.key === '__ungrouped');
+
   return (
     <aside
       className="side-tab-bar"
@@ -133,6 +371,15 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
         <div className="side-top__spacer" />
         <button
           type="button"
+          className={`icon-button${addingGroup ? ' is-active' : ''}`}
+          title="New tab group"
+          aria-label="New tab group"
+          onClick={() => setAddingGroup((prev) => !prev)}
+        >
+          <FolderPlusIcon />
+        </button>
+        <button
+          type="button"
           className="icon-button"
           title="New tab (⌘T)"
           aria-label="New tab"
@@ -143,26 +390,237 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
       </div>
 
       <div className="side-tabs">
-        {sections.map((section) => (
-          <section key={section.key} className="side-group">
-            {section.label ? <div className="side-group__header">{section.label}</div> : null}
-            <div
-              className="side-group__tabs"
-              role="tablist"
-              aria-label={section.label ? `${section.label} tabs` : 'Tabs'}
+        {addingGroup ? (
+          <div className="side-group-new">
+            <input
+              ref={addInputRef}
+              type="text"
+              className="side-group-input"
+              placeholder="Group name…"
+              aria-label="New group name"
+              value={newGroupName}
+              onChange={(event) => setNewGroupName(event.target.value)}
+              onKeyDown={handleAddKeyDown}
+              onBlur={commitNewGroup}
+            />
+          </div>
+        ) : null}
+
+        {sections.map((section) => {
+          const isNamed = Boolean(section.name);
+          const isRenaming = renamingGroupKey === section.key;
+          const isDropTarget = dropTargetGroupKey === section.key && !dropBeforeTabId;
+          const isMenuOpen = openMenuKey === section.key;
+
+          return (
+            <section
+              key={section.key}
+              className={`side-group${section.collapsed ? ' is-collapsed' : ''}${isDropTarget ? ' is-drop-target' : ''}`}
+              onDragOver={(event) => handleGroupDragOver(section.key, event)}
+              onDragLeave={(event) => {
+                if (
+                  event.currentTarget.contains(event.relatedTarget as Node | null)
+                ) {
+                  return;
+                }
+                if (dropTargetGroupKey === section.key) {
+                  setDropTargetGroupKey(null);
+                  setDropBeforeTabId(null);
+                }
+              }}
+              onDrop={(event) => handleDropIntoGroup(section.name, undefined, event)}
             >
-              {section.tabs.map((tab) => (
-                <TabItem
-                  key={tab.id}
-                  tab={tab}
-                  variant="side"
-                  onSelect={(tabId) => invoke(bridge.selectTab(tabId))}
-                  onClose={(tabId) => invoke(bridge.closeTab(tabId))}
-                />
-              ))}
-            </div>
-          </section>
-        ))}
+              {isNamed ? (
+                <div className="side-group__header">
+                  <button
+                    type="button"
+                    className="side-group__collapse"
+                    aria-label={
+                      section.collapsed
+                        ? `Expand ${section.name} group`
+                        : `Collapse ${section.name} group`
+                    }
+                    aria-expanded={!section.collapsed}
+                    onClick={() => toggleGroupCollapse(section)}
+                  >
+                    {section.collapsed ? (
+                      <ChevronRightIcon size={12} />
+                    ) : (
+                      <ChevronDownIcon size={12} />
+                    )}
+                  </button>
+
+                  {isRenaming ? (
+                    <input
+                      ref={renameInputRef}
+                      type="text"
+                      className="side-group__rename-input"
+                      aria-label={`Rename ${section.name} group`}
+                      value={renameDraft}
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onBlur={() => commitRename(section)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          commitRename(section);
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault();
+                          cancelRename();
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className="side-group__label"
+                      title="Double-click to rename group"
+                      onDoubleClick={() => startRename(section)}
+                    >
+                      {section.label}
+                    </span>
+                  )}
+
+                  {section.collapsed && section.tabs.length > 0 ? (
+                    <span className="side-group__count">{section.tabs.length}</span>
+                  ) : null}
+
+                  <div className="side-group__actions">
+                    <button
+                      type="button"
+                      className="side-group__action"
+                      title={`New tab in ${section.name}`}
+                      aria-label={`New tab in ${section.name}`}
+                      onClick={() => invoke(bridge.createTab({ group: section.name }))}
+                    >
+                      <PlusIcon size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="side-group__action"
+                      title={`${section.name} group actions`}
+                      aria-label={`${section.name} group actions`}
+                      aria-expanded={isMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setOpenMenuKey(isMenuOpen ? null : section.key);
+                      }}
+                    >
+                      <MoreHorizontalIcon size={12} />
+                    </button>
+                  </div>
+
+                  {isMenuOpen ? (
+                    <div
+                      ref={menuRef}
+                      className="side-group__menu"
+                      role="menu"
+                      aria-label={`${section.name} group menu`}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="side-group__menu-item"
+                        onClick={() => startRename(section)}
+                      >
+                        <PencilIcon size={12} />
+                        <span>Rename group</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="side-group__menu-item"
+                        onClick={() => {
+                          setOpenMenuKey(null);
+                          invoke(bridge.createTab({ group: section.name }));
+                        }}
+                      >
+                        <PlusIcon size={12} />
+                        <span>New tab in group</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="side-group__menu-item"
+                        onClick={() => {
+                          setOpenMenuKey(null);
+                          toggleGroupCollapse(section);
+                        }}
+                      >
+                        {section.collapsed ? (
+                          <ChevronDownIcon size={12} />
+                        ) : (
+                          <ChevronRightIcon size={12} />
+                        )}
+                        <span>{section.collapsed ? 'Expand group' : 'Collapse group'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="side-group__menu-item side-group__menu-item--danger"
+                        onClick={() => {
+                          setOpenMenuKey(null);
+                          invoke(bridge.deleteTabGroup?.(section.name));
+                        }}
+                      >
+                        <Trash2Icon size={12} />
+                        <span>Delete group</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {!section.collapsed ? (
+                <div
+                  className="side-group__tabs"
+                  role="tablist"
+                  aria-label={section.label ? `${section.label} tabs` : 'Tabs'}
+                >
+                  {section.tabs.length > 0 ? (
+                    section.tabs.map((tab) => (
+                      <TabItem
+                        key={tab.id}
+                        tab={tab}
+                        variant="side"
+                        draggable
+                        isDragging={draggingTabId === tab.id}
+                        isDropBefore={dropBeforeTabId === tab.id}
+                        onSelect={(tabId) => invoke(bridge.selectTab(tabId))}
+                        onClose={(tabId) => invoke(bridge.closeTab(tabId))}
+                        onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
+                        onDragStart={handleTabDragStart}
+                        onDragOver={(tabId, event) =>
+                          handleTabDragOver(section.key, tabId, event)
+                        }
+                        onDragLeave={(tabId) => {
+                          if (dropBeforeTabId === tabId) {
+                            setDropBeforeTabId(null);
+                          }
+                        }}
+                        onDrop={(tabId, event) =>
+                          handleDropIntoGroup(section.name, tabId, event)
+                        }
+                        onDragEnd={clearDragState}
+                      />
+                    ))
+                  ) : (
+                    <div className="side-group__empty">Drop tabs here</div>
+                  )}
+                </div>
+              ) : null}
+            </section>
+          );
+        })}
+
+        {draggingTabId && !hasUngroupedSection ? (
+          <div
+            className={`side-group__ungroup-drop${dropTargetGroupKey === '__ungrouped' ? ' is-active' : ''}`}
+            onDragOver={(event) => handleGroupDragOver('__ungrouped', event)}
+            onDrop={(event) => handleDropIntoGroup('', undefined, event)}
+          >
+            Drop to ungroup
+          </div>
+        ) : null}
       </div>
 
       <div className="side-footer">
@@ -172,6 +630,7 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
           <span className="side-footer__sync" title="Synced" aria-label="Synced" />
         </div>
         <div className="side-footer__spacer" />
+        <DownloadsControl downloads={state.downloads} bridge={bridge} placement="side" />
         <button
           type="button"
           className="icon-button"

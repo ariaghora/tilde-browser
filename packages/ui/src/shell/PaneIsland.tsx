@@ -1,10 +1,11 @@
-import type { PaneSnapshot, TildeShellBridge } from '../bridge-types';
+import type { PaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { PaneHeader } from './PaneHeader';
 import { MockPage } from './MockPage';
 
 export interface PaneIslandProps {
   pane: PaneSnapshot;
   bridge: TildeShellBridge;
+  workspace?: WorkspaceSnapshot | null;
   editingUrl: boolean;
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
@@ -17,6 +18,7 @@ export interface PaneIslandProps {
 export function PaneIsland({
   pane,
   bridge,
+  workspace,
   editingUrl,
   onStartUrlEdit,
   onStopUrlEdit,
@@ -29,6 +31,7 @@ export function PaneIsland({
     <PaneHeader
       pane={pane}
       bridge={bridge}
+      workspace={workspace}
       editingUrl={editingUrl}
       onStartUrlEdit={onStartUrlEdit}
       onStopUrlEdit={onStopUrlEdit}

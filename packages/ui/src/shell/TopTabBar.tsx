@@ -8,6 +8,7 @@ import {
   PanelLeftIcon,
   PlusIcon,
 } from '../shared/icons';
+import { DownloadsControl } from './DownloadsControl';
 import { TabItem } from './TabItem';
 
 export interface TopTabBarProps {
@@ -47,11 +48,13 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
             variant="top"
             onSelect={(tabId) => invoke(bridge.selectTab(tabId))}
             onClose={(tabId) => invoke(bridge.closeTab(tabId))}
+            onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
           />
         ))}
       </div>
 
       <div className="top-tab-bar__actions">
+        <DownloadsControl downloads={state.downloads} bridge={bridge} placement="top" />
         <button
           type="button"
           className="icon-button"

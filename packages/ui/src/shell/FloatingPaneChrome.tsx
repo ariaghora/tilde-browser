@@ -108,6 +108,7 @@ export function FloatingPaneChromeApp() {
       <FloatingPaneIsland
         pane={pane}
         bridge={windowBridge}
+        workspace={state}
         editingUrl={editingUrl}
         onStartUrlEdit={() => setEditingUrl(true)}
         onStopUrlEdit={() => setEditingUrl(false)}

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { FindInPageBar } from './FindInPageBar';
 import { PaneHeader } from './PaneHeader';
 
 /**
@@ -81,6 +82,10 @@ export function FloatingPaneHeaderApp() {
   const visible = Boolean(floating?.visible && livePane && !dragging);
   const floatingPaneId = floating?.paneId ?? null;
   const urlFocusRequestId = state?.urlFocusRequestId;
+  const findState = state?.findInPage ?? null;
+  const showFindBar = Boolean(
+    findState?.open && pane && findState.paneId === pane.id && !dragging,
+  );
 
   useEffect(() => {
     if (!visible) {
@@ -99,32 +104,40 @@ export function FloatingPaneHeaderApp() {
     }
   }, [urlFocusRequestId, floatingPaneId]);
 
-  // The titlebar must not hide under the user while the URL is being typed.
+  // Keep the floating titlebar mounted while editing the URL or searching in page.
   useEffect(() => {
-    invoke(bridge.holdPaneHeader(editing));
-  }, [bridge, editing]);
+    invoke(bridge.holdPaneHeader(editing || showFindBar));
+  }, [bridge, editing, showFindBar]);
 
   return (
-    <div
-      className={`floating-header${visible ? ' is-visible' : ''}${dragging ? ' is-drag-hidden' : ''}${pane?.isActive ? ' is-active' : ''}`}
-      onPointerDown={() => {
-        if (pane && !pane.isActive) {
-          invoke(bridge.focusPane(pane.id));
-        }
-      }}
-    >
-      {pane ? (
-        <PaneHeader
-          key={pane.id}
-          pane={pane}
-          bridge={dragBridge}
-          editingUrl={editing && visible}
-          onStartUrlEdit={() => setEditing(true)}
-          onStopUrlEdit={() => setEditing(false)}
-          headerHeight={floating?.rect.height ?? pane.headerRect.height}
-          autoHide
-          dragActive={dragging}
-        />
+    <div className="floating-header-stack">
+      <div
+        className={`floating-header${visible ? ' is-visible' : ''}${dragging ? ' is-drag-hidden' : ''}${pane?.isActive ? ' is-active' : ''}`}
+        onPointerDown={() => {
+          if (pane && !pane.isActive) {
+            invoke(bridge.focusPane(pane.id));
+          }
+        }}
+      >
+        {pane ? (
+          <PaneHeader
+            key={pane.id}
+            pane={pane}
+            bridge={dragBridge}
+            workspace={state}
+            editingUrl={editing && visible}
+            onStartUrlEdit={() => setEditing(true)}
+            onStopUrlEdit={() => setEditing(false)}
+            headerHeight={floating?.rect.height ?? pane.headerRect.height}
+            autoHide
+            dragActive={dragging}
+          />
+        ) : null}
+      </div>
+      {showFindBar && findState ? (
+        <div className="floating-header-find">
+          <FindInPageBar find={findState} bridge={dragBridge} />
+        </div>
       ) : null}
     </div>
   );
