@@ -483,6 +483,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
     }
 
+    // Wait briefly for newly split `about:blank` pane metadata (`isLoading` /
+    // `pageBackground`) to settle so drag-cancel snapshot equality is deterministic.
+    await waitForAsync(async () => {
+      const current = await getShellState();
+      return current.panes.every((pane) => !pane.isLoading);
+    }, 2000, 50);
+    await delay(50);
+    afterResize = await getShellState();
     const stateBeforeDrag = afterResize;
     const draggedPane =
       stateBeforeDrag.panes.find((pane) => pane.id === stateBeforeDrag.activePaneId) ??
@@ -570,6 +578,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const afterCancel = await getShellState();
       ipcDragCancelPreserves =
         JSON.stringify(afterCancel) === JSON.stringify(stateBeforeDrag);
+      if (!ipcDragCancelPreserves) {
+        notes.push(
+          `dragCancelPreserves diff: before=${JSON.stringify(stateBeforeDrag)} after=${JSON.stringify(afterCancel)}`,
+        );
+      }
       const clickThroughRestored = mainWindow.overlay.isClickThrough() === true;
       paneViewsMountedDuringDrag = mountedDuringDrag;
       overlayInputShieldToggles = shieldActiveDuringDrag && clickThroughRestored;
@@ -678,6 +691,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
 
       if (floated) {
+        // Verify the dedicated floating chrome view finishes loading and renders React UI.
+        if (floatingChromeView && !floatingChromeView.webContents.isDestroyed()) {
+          await waitForAsync(
+            async () =>
+              evaluate<boolean>(
+                floatingChromeView.webContents,
+                "Boolean(document.querySelector('.floating-chrome-root'))",
+              ),
+            3000,
+            50,
+          );
+        }
+
         // Move floating pane
         const targetMoveX = floated.rect.x > 160 ? floated.rect.x - 60 : floated.rect.x + 60;
         const targetMoveY = floated.rect.y > 140 ? floated.rect.y - 40 : floated.rect.y + 40;
@@ -754,6 +780,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const fp1Chrome = mainWindow.floatingChrome.getView(floatTargetPane.id);
           const fp1Web = mainWindow.paneViews.getView(floatTargetPane.id);
           const fp2Chrome = mainWindow.floatingChrome.getView(secondFloatCandidate.id);
+          if (fp2Chrome && !fp2Chrome.webContents.isDestroyed()) {
+            await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  fp2Chrome.webContents,
+                  "Boolean(document.querySelector('.floating-chrome-root'))",
+                ),
+              3000,
+              50,
+            );
+          }
           const fp2Web = mainWindow.paneViews.getView(secondFloatCandidate.id);
           const maxTiledNow = Math.max(
             ...afterFocusFp.panes.map((pane) => {
