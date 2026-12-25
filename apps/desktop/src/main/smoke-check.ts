@@ -15,7 +15,7 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createFallbackWorkspaceController } from './engine-adapter';
-import { MainWindow } from './window-manager';
+import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -156,6 +156,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       show: false,
       log,
     });
+    setActiveMainWindow(mainWindow);
+    registerShellIpcHandlers();
 
     const win = mainWindow.window;
     baseWindowCreated = win instanceof BaseWindow;
@@ -251,6 +253,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       gpuFeatureStatus = null;
     }
   } finally {
+    setActiveMainWindow(null);
     try {
       if (mainWindow) {
         const windowToDestroy = mainWindow.window;
