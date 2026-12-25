@@ -27,6 +27,7 @@
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
 #   --skip-notarize                Sign locally with Developer ID but skip Apple notarization
 #   --skip-verify                  Skip post-build verify-drm.sh check
+#   --no-sandbox                   Pass --no-sandbox to verify-drm.sh (for CI/sandboxed runners)
 #   --arm64-app <path>             Pre-fetched arm64 castLabs Electron.app
 #   --x64-app <path>               Pre-fetched x64 castLabs Electron.app
 #   -h, --help                     Show this help message
@@ -67,6 +68,7 @@ SKIP_BUILD=0
 SKIP_EVS=0
 SKIP_NOTARIZE=0
 SKIP_VERIFY=0
+NO_SANDBOX=0
 ARM64_APP_OVERRIDE="${CASTLABS_ELECTRON_ARM64_APP:-}"
 X64_APP_OVERRIDE="${CASTLABS_ELECTRON_X64_APP:-}"
 
@@ -118,6 +120,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-verify)
       SKIP_VERIFY=1
+      shift
+      ;;
+    --no-sandbox)
+      NO_SANDBOX=1
       shift
       ;;
     --arm64-app)
@@ -447,6 +453,9 @@ if [[ "${SKIP_VERIFY}" -eq 1 ]]; then
   echo "    skipped (--skip-verify)"
 else
   VERIFY_ARGS=(--app "${APP_PATH}")
+  if [[ "${NO_SANDBOX}" -eq 1 ]]; then
+    VERIFY_ARGS+=(--no-sandbox)
+  fi
   if [[ "${UNSIGNED}" -eq 0 ]]; then
     VERIFY_ARGS+=(--require-signed)
     if [[ "${SKIP_EVS}" -eq 0 ]]; then
