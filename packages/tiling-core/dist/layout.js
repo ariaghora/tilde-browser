@@ -1,0 +1,358 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_WINDOW_SIZE = exports.TRAFFIC_LIGHT_LEADING_INSET = exports.TRAFFIC_LIGHT_GAP = exports.TRAFFIC_LIGHT_DIAMETER = exports.GUTTER_HIT_SIZE = exports.MIN_PANE_HEIGHT = exports.MIN_PANE_WIDTH = exports.SIDEBAR_MAX_WIDTH = exports.SIDEBAR_MIN_WIDTH = exports.DEFAULT_SIDEBAR_WIDTH = exports.HEADER_HEIGHT = exports.TAB_BAR_HEIGHT = exports.GUTTER_SIZE = exports.WINDOW_INSET = void 0;
+exports.normalizeRect = normalizeRect;
+exports.clampSidebarWidth = clampSidebarWidth;
+exports.computeWindowLayout = computeWindowLayout;
+exports.getTrafficLightPosition = getTrafficLightPosition;
+exports.splitLengths = splitLengths;
+exports.computeSplitRects = computeSplitRects;
+exports.layoutSplitTree = layoutSplitTree;
+exports.minimumExtent = minimumExtent;
+exports.collectLeafIds = collectLeafIds;
+exports.countLeaves = countLeaves;
+exports.findLeafNode = findLeafNode;
+exports.containsPane = containsPane;
+exports.replaceLeaf = replaceLeaf;
+exports.removeLeaf = removeLeaf;
+exports.findSplitAtPath = findSplitAtPath;
+exports.updateSplitRatioAtPath = updateSplitRatioAtPath;
+const tokens_ts_1 = require("./tokens.js");
+exports.WINDOW_INSET = tokens_ts_1.TILDE_TOKENS.space.windowInset;
+exports.GUTTER_SIZE = tokens_ts_1.TILDE_TOKENS.space.gutter;
+exports.TAB_BAR_HEIGHT = tokens_ts_1.TILDE_TOKENS.size.tabBar;
+exports.HEADER_HEIGHT = tokens_ts_1.TILDE_TOKENS.size.header;
+exports.DEFAULT_SIDEBAR_WIDTH = tokens_ts_1.TILDE_TOKENS.size.sidebar;
+exports.SIDEBAR_MIN_WIDTH = 180;
+exports.SIDEBAR_MAX_WIDTH = 280;
+exports.MIN_PANE_WIDTH = 220;
+exports.MIN_PANE_HEIGHT = 140;
+exports.GUTTER_HIT_SIZE = 14;
+exports.TRAFFIC_LIGHT_DIAMETER = 12;
+exports.TRAFFIC_LIGHT_GAP = 8;
+/** Leading padding from the island edge to the first traffic light. */
+exports.TRAFFIC_LIGHT_LEADING_INSET = 12;
+exports.DEFAULT_WINDOW_SIZE = { width: 1440, height: 900 };
+function zeroRect() {
+    return { x: 0, y: 0, width: 0, height: 0 };
+}
+/** Round a rect to integer window coordinates, never producing negative sizes. */
+function normalizeRect(rect) {
+    return {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.max(0, Math.round(rect.width)),
+        height: Math.max(0, Math.round(rect.height)),
+    };
+}
+function clampSidebarWidth(width) {
+    if (!Number.isFinite(width))
+        return exports.DEFAULT_SIDEBAR_WIDTH;
+    return Math.min(exports.SIDEBAR_MAX_WIDTH, Math.max(exports.SIDEBAR_MIN_WIDTH, Math.round(width)));
+}
+/**
+ * Computes the window chrome rects for a tab bar mode. The top bar and side
+ * bar are mutually exclusive; inactive rects are `{0,0,0,0}`.
+ */
+function computeWindowLayout(windowSize, tabBarMode, sidebarWidth = exports.DEFAULT_SIDEBAR_WIDTH) {
+    const width = Math.max(0, Math.round(Number.isFinite(windowSize.width) ? windowSize.width : 0));
+    const height = Math.max(0, Math.round(Number.isFinite(windowSize.height) ? windowSize.height : 0));
+    const clampedSidebar = clampSidebarWidth(sidebarWidth);
+    const contentWidth = Math.max(0, width - exports.WINDOW_INSET * 2);
+    const contentHeight = Math.max(0, height - exports.WINDOW_INSET * 2);
+    if (tabBarMode === 'top') {
+        const barHeight = Math.min(exports.TAB_BAR_HEIGHT, contentHeight);
+        const topBarRect = {
+            x: exports.WINDOW_INSET,
+            y: exports.WINDOW_INSET,
+            width: contentWidth,
+            height: barHeight,
+        };
+        const workspaceY = exports.WINDOW_INSET + barHeight + exports.GUTTER_SIZE;
+        const workspaceRect = {
+            x: exports.WINDOW_INSET,
+            y: workspaceY,
+            width: contentWidth,
+            height: Math.max(0, height - workspaceY - exports.WINDOW_INSET),
+        };
+        return {
+            tabBarMode,
+            sidebarWidth: clampedSidebar,
+            topBarRect,
+            sidebarRect: zeroRect(),
+            workspaceRect,
+        };
+    }
+    if (tabBarMode === 'side') {
+        const sidebarRectWidth = Math.min(clampedSidebar, contentWidth);
+        const sidebarRect = {
+            x: exports.WINDOW_INSET,
+            y: exports.WINDOW_INSET,
+            width: sidebarRectWidth,
+            height: contentHeight,
+        };
+        const workspaceX = sidebarRect.x + sidebarRect.width + exports.GUTTER_SIZE;
+        const workspaceRect = {
+            x: workspaceX,
+            y: exports.WINDOW_INSET,
+            width: Math.max(0, width - workspaceX - exports.WINDOW_INSET),
+            height: contentHeight,
+        };
+        return {
+            tabBarMode,
+            sidebarWidth: clampedSidebar,
+            topBarRect: zeroRect(),
+            sidebarRect,
+            workspaceRect,
+        };
+    }
+    return {
+        tabBarMode,
+        sidebarWidth: clampedSidebar,
+        topBarRect: zeroRect(),
+        sidebarRect: zeroRect(),
+        workspaceRect: {
+            x: exports.WINDOW_INSET,
+            y: exports.WINDOW_INSET,
+            width: contentWidth,
+            height: contentHeight,
+        },
+    };
+}
+/**
+ * Centre point of the close (first) macOS traffic light, aligned inside the
+ * top-left pane header (`hidden`), the top bar (`top`), or the sidebar top
+ * row (`side`). Matches the design mockups: (26, 22), (26, 26), (26, 22).
+ */
+function getTrafficLightPosition(tabBarMode) {
+    const x = exports.WINDOW_INSET + exports.TRAFFIC_LIGHT_LEADING_INSET + exports.TRAFFIC_LIGHT_DIAMETER / 2;
+    if (tabBarMode === 'top') {
+        return { x, y: exports.WINDOW_INSET + exports.TAB_BAR_HEIGHT / 2 };
+    }
+    return { x, y: exports.WINDOW_INSET + exports.HEADER_HEIGHT / 2 };
+}
+/** Splits a length minus the 8 pt gutter into two snapped integers. */
+function splitLengths(total, ratio) {
+    const safeTotal = Math.max(0, Math.round(total));
+    const usable = Math.max(0, safeTotal - exports.GUTTER_SIZE);
+    if (usable === 0)
+        return { first: 0, second: 0 };
+    const safeRatio = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0.5;
+    const first = Math.min(usable, Math.max(0, Math.round(usable * safeRatio)));
+    return { first, second: usable - first };
+}
+/**
+ * Computes the two child rects and the visual gutter rect of a split.
+ * All coordinates are integers and children plus gutter exactly fill `rect`.
+ */
+function computeSplitRects(rect, direction, ratio) {
+    const base = normalizeRect(rect);
+    if (direction === 'horizontal') {
+        const { first, second } = splitLengths(base.width, ratio);
+        const firstRect = { x: base.x, y: base.y, width: first, height: base.height };
+        const gutterRect = { x: base.x + first, y: base.y, width: exports.GUTTER_SIZE, height: base.height };
+        const secondRect = {
+            x: base.x + first + exports.GUTTER_SIZE,
+            y: base.y,
+            width: second,
+            height: base.height,
+        };
+        return { first: firstRect, second: secondRect, gutter: gutterRect, firstLength: first, secondLength: second };
+    }
+    const { first, second } = splitLengths(base.height, ratio);
+    const firstRect = { x: base.x, y: base.y, width: base.width, height: first };
+    const gutterRect = { x: base.x, y: base.y + first, width: base.width, height: exports.GUTTER_SIZE };
+    const secondRect = {
+        x: base.x,
+        y: base.y + first + exports.GUTTER_SIZE,
+        width: base.width,
+        height: second,
+    };
+    return { first: firstRect, second: secondRect, gutter: gutterRect, firstLength: first, secondLength: second };
+}
+function childSplitPath(parentPath, branch) {
+    return parentPath === '' ? branch : `${parentPath}.${branch}`;
+}
+function gutterHitRect(gutter, direction) {
+    const pad = (exports.GUTTER_HIT_SIZE - exports.GUTTER_SIZE) / 2;
+    if (direction === 'horizontal') {
+        return {
+            x: gutter.x - pad,
+            y: gutter.y,
+            width: exports.GUTTER_HIT_SIZE,
+            height: gutter.height,
+        };
+    }
+    return {
+        x: gutter.x,
+        y: gutter.y - pad,
+        width: gutter.width,
+        height: exports.GUTTER_HIT_SIZE,
+    };
+}
+/**
+ * Lays out a split tree into panes and gutters in pre-order DFS order.
+ * The first leaf (top-left-most) reserves traffic lights only when requested.
+ */
+function layoutSplitTree(root, workspaceRect, options = {}) {
+    const panes = [];
+    const gutters = [];
+    const base = normalizeRect(workspaceRect);
+    const reserve = options.reservesTrafficLights === true;
+    let isFirstLeaf = true;
+    const visit = (node, rect, path) => {
+        if (node.type === 'leaf') {
+            const headerRect = {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: exports.HEADER_HEIGHT,
+            };
+            const contentRect = {
+                x: rect.x,
+                y: rect.y + exports.HEADER_HEIGHT,
+                width: rect.width,
+                height: Math.max(0, rect.height - exports.HEADER_HEIGHT),
+            };
+            const reservesTrafficLights = isFirstLeaf && reserve;
+            isFirstLeaf = false;
+            panes.push({
+                paneId: node.paneId,
+                rect,
+                headerRect,
+                contentRect,
+                reservesTrafficLights,
+            });
+            return;
+        }
+        const split = computeSplitRects(rect, node.direction, node.ratio);
+        gutters.push({
+            splitPath: path,
+            direction: node.direction,
+            rect: split.gutter,
+            hitRect: gutterHitRect(split.gutter, node.direction),
+            ratio: node.ratio,
+        });
+        visit(node.first, split.first, childSplitPath(path, '0'));
+        visit(node.second, split.second, childSplitPath(path, '1'));
+    };
+    visit(root, base, '');
+    return { panes, gutters };
+}
+/** Minimum extent of a subtree along an axis, accounting for nested splits. */
+function minimumExtent(node, axis) {
+    if (node.type === 'leaf') {
+        return axis === 'horizontal' ? exports.MIN_PANE_WIDTH : exports.MIN_PANE_HEIGHT;
+    }
+    if (node.direction === axis) {
+        return minimumExtent(node.first, axis) + exports.GUTTER_SIZE + minimumExtent(node.second, axis);
+    }
+    return Math.max(minimumExtent(node.first, axis), minimumExtent(node.second, axis));
+}
+function collectLeafIds(node) {
+    const ids = [];
+    const visit = (current) => {
+        if (current.type === 'leaf') {
+            ids.push(current.paneId);
+            return;
+        }
+        visit(current.first);
+        visit(current.second);
+    };
+    visit(node);
+    return ids;
+}
+function countLeaves(node) {
+    if (node.type === 'leaf')
+        return 1;
+    return countLeaves(node.first) + countLeaves(node.second);
+}
+function findLeafNode(node, paneId) {
+    if (node.type === 'leaf')
+        return node.paneId === paneId ? node : null;
+    return findLeafNode(node.first, paneId) ?? findLeafNode(node.second, paneId);
+}
+function containsPane(node, paneId) {
+    return findLeafNode(node, paneId) !== null;
+}
+/** Immutably replaces the leaf for `paneId`; returns the same node if absent. */
+function replaceLeaf(node, paneId, replacement) {
+    if (node.type === 'leaf') {
+        return node.paneId === paneId ? replacement : node;
+    }
+    const first = replaceLeaf(node.first, paneId, replacement);
+    const second = replaceLeaf(node.second, paneId, replacement);
+    if (first === node.first && second === node.second)
+        return node;
+    return { ...node, first, second };
+}
+/**
+ * Immutably removes a leaf, collapsing its parent split so the sibling reflows
+ * into the vacated slot. Returns null when the root itself was the leaf.
+ */
+function removeLeaf(node, paneId) {
+    if (node.type === 'leaf') {
+        return node.paneId === paneId ? null : node;
+    }
+    const first = removeLeaf(node.first, paneId);
+    const second = removeLeaf(node.second, paneId);
+    if (first === node.first && second === node.second)
+        return node;
+    if (first === null)
+        return second;
+    if (second === null)
+        return first;
+    return { ...node, first, second };
+}
+function parseSplitPath(splitPath) {
+    if (splitPath === '')
+        return [];
+    if (!/^(?:0|1)(?:\.(?:0|1))*$/.test(splitPath))
+        return null;
+    return splitPath.split('.');
+}
+/** Finds the split node at a split path and its rect in the current layout. */
+function findSplitAtPath(root, splitPath, workspaceRect) {
+    const segments = parseSplitPath(splitPath);
+    if (segments === null)
+        return null;
+    let node = root;
+    let rect = normalizeRect(workspaceRect);
+    for (const segment of segments) {
+        if (node.type !== 'split')
+            return null;
+        const split = computeSplitRects(rect, node.direction, node.ratio);
+        if (segment === '0') {
+            node = node.first;
+            rect = split.first;
+        }
+        else {
+            node = node.second;
+            rect = split.second;
+        }
+    }
+    return node.type === 'split' ? { node, rect } : null;
+}
+/** Immutably updates the ratio of the split at `splitPath`. */
+function updateSplitRatioAtPath(root, splitPath, ratio) {
+    const segments = parseSplitPath(splitPath);
+    if (segments === null)
+        return null;
+    const update = (node, index) => {
+        if (index === segments.length) {
+            if (node.type !== 'split')
+                return null;
+            return { ...node, ratio };
+        }
+        if (node.type !== 'split')
+            return null;
+        const segment = segments[index];
+        if (segment === '0') {
+            const first = update(node.first, index + 1);
+            return first === null ? null : { ...node, first };
+        }
+        const second = update(node.second, index + 1);
+        return second === null ? null : { ...node, second };
+    };
+    return update(root, 0);
+}

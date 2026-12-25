@@ -1,0 +1,619 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.WorkspaceEngine = void 0;
+exports.createInitialWorkspace = createInitialWorkspace;
+exports.createTab = createTab;
+exports.selectTab = selectTab;
+exports.closeTab = closeTab;
+exports.setTabBarMode = setTabBarMode;
+exports.toggleTabBar = toggleTabBar;
+exports.toggleTabBarOrientation = toggleTabBarOrientation;
+exports.resizeSidebar = resizeSidebar;
+exports.splitPane = splitPane;
+exports.closePane = closePane;
+exports.focusPane = focusPane;
+exports.focusPaneInDirection = focusPaneInDirection;
+exports.updatePaneMeta = updatePaneMeta;
+exports.resizeGutter = resizeGutter;
+exports.requestUrlFocus = requestUrlFocus;
+exports.clearUrlFocusRequest = clearUrlFocusRequest;
+exports.computeWorkspaceSnapshot = computeWorkspaceSnapshot;
+exports.computeDragOverlaySnapshot = computeDragOverlaySnapshot;
+const layout_ts_1 = require("./layout.js");
+const docking_ts_1 = require("./docking.js");
+function findTab(state, tabId) {
+    return state.tabs.find((tab) => tab.id === tabId) ?? null;
+}
+function findTabByPane(state, paneId) {
+    for (const tab of state.tabs) {
+        if ((0, layout_ts_1.containsPane)(tab.root, paneId))
+            return tab;
+    }
+    return null;
+}
+function makePane(id, url, title, overrides = {}) {
+    return {
+        id,
+        url,
+        title,
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        isAudible: false,
+        isMuted: false,
+        ...overrides,
+    };
+}
+function makeSplitLeaf(paneId) {
+    return { type: 'leaf', paneId };
+}
+/** Initial Slice 1 workspace: an active 3-pane tiled tab plus tabs in all 3 groups. */
+function createInitialWorkspace() {
+    const docs = makePane('pane-docs', 'https://developer.apple.com/documentation/appkit/nssplitview', 'NSSplitView');
+    const article = makePane('pane-article', 'https://en.wikipedia.org/wiki/Tiling_window_manager', 'The Quiet Return of the Tiling Window');
+    const video = makePane('pane-video', 'https://www.youtube.com/watch?v=aqz-KE-bpKQ', 'Night Harbor · S1:E4');
+    const pr = makePane('pane-pr', 'https://github.com/electron/electron/pulls', 'Add n-ary split tree with floating layer');
+    const reading = makePane('pane-reading', 'https://en.wikipedia.org/wiki/Tiling_window_manager', 'The Quiet Return of the Tiling Window');
+    const dockingNotes = makePane('pane-docking', 'https://developer.mozilla.org/en-US/docs/Web/API/Pointer_events', 'Docking notes');
+    const radio = makePane('pane-radio', 'https://somafm.com/groovesalad/', 'Lo-fi radio', { isAudible: true });
+    const tileTree = {
+        type: 'split',
+        direction: 'horizontal',
+        ratio: 0.565,
+        first: {
+            type: 'split',
+            direction: 'vertical',
+            ratio: 0.635,
+            first: makeSplitLeaf('pane-docs'),
+            second: makeSplitLeaf('pane-article'),
+        },
+        second: makeSplitLeaf('pane-video'),
+    };
+    const tabs = [
+        {
+            id: 'tab-work-split-tree',
+            title: 'Split tree work',
+            group: 'WORK',
+            root: tileTree,
+            activePaneId: 'pane-docs',
+        },
+        {
+            id: 'tab-work-pr-review',
+            title: 'PR review',
+            group: 'WORK',
+            root: makeSplitLeaf('pane-pr'),
+            activePaneId: 'pane-pr',
+        },
+        {
+            id: 'tab-reading-return',
+            title: 'Return of Tiling',
+            group: 'READING',
+            root: makeSplitLeaf('pane-reading'),
+            activePaneId: 'pane-reading',
+        },
+        {
+            id: 'tab-reading-docking',
+            title: 'Docking notes',
+            group: 'READING',
+            root: makeSplitLeaf('pane-docking'),
+            activePaneId: 'pane-docking',
+        },
+        {
+            id: 'tab-media-lofi',
+            title: 'Lo-fi radio',
+            group: 'MEDIA',
+            root: makeSplitLeaf('pane-radio'),
+            activePaneId: 'pane-radio',
+        },
+    ];
+    return {
+        tabBarMode: 'top',
+        lastVisibleTabBarMode: 'top',
+        sidebarWidth: 216,
+        tabs,
+        activeTabId: 'tab-work-split-tree',
+        panes: {
+            'pane-docs': docs,
+            'pane-article': article,
+            'pane-video': video,
+            'pane-pr': pr,
+            'pane-reading': reading,
+            'pane-docking': dockingNotes,
+            'pane-radio': radio,
+        },
+        activePaneId: 'pane-docs',
+        nextTabSeq: 1,
+        nextPaneSeq: 1,
+    };
+}
+function createTab(state, options = {}) {
+    const tabSeq = state.nextTabSeq;
+    const paneSeq = state.nextPaneSeq;
+    const tabId = `tab-${tabSeq}`;
+    const paneId = `pane-${paneSeq}`;
+    const url = options.url ?? 'about:blank';
+    const title = options.title ?? 'New Tab';
+    const group = options.group ?? findTab(state, state.activeTabId)?.group ?? 'WORK';
+    const pane = makePane(paneId, url, title);
+    const tab = {
+        id: tabId,
+        title,
+        group,
+        root: makeSplitLeaf(paneId),
+        activePaneId: paneId,
+    };
+    const hasActiveTab = findTab(state, state.activeTabId) !== null;
+    const activate = options.activate !== false || !hasActiveTab;
+    return {
+        ...state,
+        tabs: [...state.tabs, tab],
+        panes: { ...state.panes, [paneId]: pane },
+        nextTabSeq: tabSeq + 1,
+        nextPaneSeq: paneSeq + 1,
+        activeTabId: activate ? tabId : state.activeTabId,
+        activePaneId: activate ? paneId : state.activePaneId,
+    };
+}
+function selectTab(state, tabId) {
+    const tab = findTab(state, tabId);
+    if (!tab)
+        return state;
+    const firstLeafId = (0, layout_ts_1.collectLeafIds)(tab.root)[0] ?? '';
+    const activePane = tab.activePaneId && state.panes[tab.activePaneId] ? tab.activePaneId : firstLeafId;
+    if (state.activeTabId === tab.id &&
+        state.activePaneId === activePane &&
+        tab.activePaneId === activePane) {
+        return state;
+    }
+    const tabs = tab.activePaneId === activePane
+        ? state.tabs
+        : state.tabs.map((current) => current.id === tab.id ? { ...current, activePaneId: activePane } : current);
+    return { ...state, tabs, activeTabId: tab.id, activePaneId: activePane };
+}
+function closeTab(state, tabId) {
+    const index = state.tabs.findIndex((tab) => tab.id === tabId);
+    if (index === -1)
+        return state;
+    const closed = state.tabs[index];
+    if (!closed)
+        return state;
+    const panes = { ...state.panes };
+    for (const paneId of (0, layout_ts_1.collectLeafIds)(closed.root)) {
+        delete panes[paneId];
+    }
+    const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+    if (tabs.length === 0) {
+        const base = {
+            ...state,
+            tabs: [],
+            panes,
+            activeTabId: '',
+            activePaneId: '',
+        };
+        return createTab(base, {
+            url: 'about:blank',
+            title: 'New Tab',
+            group: closed.group,
+            activate: true,
+        });
+    }
+    let { activeTabId, activePaneId } = state;
+    if (state.activeTabId === tabId) {
+        const next = tabs[Math.min(index, tabs.length - 1)];
+        if (next) {
+            activeTabId = next.id;
+            activePaneId = next.activePaneId;
+        }
+    }
+    return { ...state, tabs, panes, activeTabId, activePaneId };
+}
+function setTabBarMode(state, mode) {
+    if (mode !== 'hidden' && mode !== 'top' && mode !== 'side')
+        return state;
+    if (state.tabBarMode === mode)
+        return state;
+    if (mode === 'hidden') {
+        return { ...state, tabBarMode: 'hidden' };
+    }
+    const visible = mode;
+    return { ...state, tabBarMode: visible, lastVisibleTabBarMode: visible };
+}
+/** `⌘/`: hidden ↔ last visible mode (top or side). */
+function toggleTabBar(state) {
+    if (state.tabBarMode === 'hidden') {
+        return { ...state, tabBarMode: state.lastVisibleTabBarMode };
+    }
+    return {
+        ...state,
+        tabBarMode: 'hidden',
+        lastVisibleTabBarMode: state.tabBarMode,
+    };
+}
+/**
+ * `⌥⌘/`: flips top ↔ side. While hidden, flips the remembered visible mode
+ * without revealing the bar.
+ */
+function toggleTabBarOrientation(state) {
+    const currentVisible = state.tabBarMode === 'hidden' ? state.lastVisibleTabBarMode : state.tabBarMode;
+    const flipped = currentVisible === 'top' ? 'side' : 'top';
+    if (state.tabBarMode === 'hidden') {
+        if (state.lastVisibleTabBarMode === flipped)
+            return state;
+        return { ...state, lastVisibleTabBarMode: flipped };
+    }
+    if (state.tabBarMode === flipped)
+        return state;
+    return { ...state, tabBarMode: flipped, lastVisibleTabBarMode: flipped };
+}
+function resizeSidebar(state, width) {
+    const nextWidth = (0, layout_ts_1.clampSidebarWidth)(width);
+    if (nextWidth === state.sidebarWidth)
+        return state;
+    return { ...state, sidebarWidth: nextWidth };
+}
+function splitPane(state, paneId, direction, initialUrl) {
+    const tab = findTabByPane(state, paneId);
+    if (!tab)
+        return state;
+    const newPaneId = `pane-${state.nextPaneSeq}`;
+    const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
+    const replacement = {
+        type: 'split',
+        direction,
+        ratio: 0.5,
+        first: makeSplitLeaf(paneId),
+        second: makeSplitLeaf(newPaneId),
+    };
+    const root = (0, layout_ts_1.replaceLeaf)(tab.root, paneId, replacement);
+    const isActiveTab = tab.id === state.activeTabId;
+    const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root, activePaneId: newPaneId } : current);
+    return {
+        ...state,
+        tabs,
+        panes: { ...state.panes, [newPaneId]: newPane },
+        nextPaneSeq: state.nextPaneSeq + 1,
+        activePaneId: isActiveTab ? newPaneId : state.activePaneId,
+    };
+}
+function closePane(state, paneId) {
+    if (!state.panes[paneId])
+        return state;
+    const tab = findTabByPane(state, paneId);
+    if (!tab)
+        return state;
+    const root = (0, layout_ts_1.removeLeaf)(tab.root, paneId);
+    if (root === null) {
+        return closeTab(state, tab.id);
+    }
+    const panes = { ...state.panes };
+    delete panes[paneId];
+    const remaining = (0, layout_ts_1.collectLeafIds)(root);
+    const replacementActive = tab.activePaneId !== paneId && (0, layout_ts_1.containsPane)(root, tab.activePaneId)
+        ? tab.activePaneId
+        : (remaining[0] ?? '');
+    const nextTab = { ...tab, root, activePaneId: replacementActive };
+    const tabs = state.tabs.map((current) => (current.id === tab.id ? nextTab : current));
+    const isActiveTab = tab.id === state.activeTabId;
+    return {
+        ...state,
+        tabs,
+        panes,
+        activePaneId: isActiveTab ? replacementActive : state.activePaneId,
+    };
+}
+function focusPane(state, paneId) {
+    if (!state.panes[paneId])
+        return state;
+    const tab = findTabByPane(state, paneId);
+    if (!tab)
+        return state;
+    if (state.activeTabId === tab.id &&
+        state.activePaneId === paneId &&
+        tab.activePaneId === paneId) {
+        return state;
+    }
+    const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, activePaneId: paneId } : current);
+    return { ...state, tabs, activeTabId: tab.id, activePaneId: paneId };
+}
+function intervalOverlap(aStart, aEnd, bStart, bEnd) {
+    return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
+}
+/** Moves focus to the geometrically nearest pane in a direction. */
+function focusPaneInDirection(state, direction, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    const tab = findTab(state, state.activeTabId);
+    if (!tab)
+        return state;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const { panes } = (0, layout_ts_1.layoutSplitTree)(tab.root, windowLayout.workspaceRect, {
+        reservesTrafficLights: false,
+    });
+    const currentId = (0, layout_ts_1.containsPane)(tab.root, state.activePaneId)
+        ? state.activePaneId
+        : tab.activePaneId;
+    const current = panes.find((pane) => pane.paneId === currentId);
+    if (!current)
+        return state;
+    const currentRect = current.rect;
+    const currentCx = currentRect.x + currentRect.width / 2;
+    const currentCy = currentRect.y + currentRect.height / 2;
+    let bestId = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const candidate of panes) {
+        if (candidate.paneId === current.paneId)
+            continue;
+        const rect = candidate.rect;
+        const cx = rect.x + rect.width / 2;
+        const cy = rect.y + rect.height / 2;
+        let forward = false;
+        switch (direction) {
+            case 'left':
+                forward = cx < currentCx - 0.5;
+                break;
+            case 'right':
+                forward = cx > currentCx + 0.5;
+                break;
+            case 'top':
+                forward = cy < currentCy - 0.5;
+                break;
+            case 'bottom':
+                forward = cy > currentCy + 0.5;
+                break;
+        }
+        if (!forward)
+            continue;
+        let primary;
+        let orthogonal;
+        let overlap;
+        if (direction === 'left' || direction === 'right') {
+            primary = Math.abs(cx - currentCx);
+            orthogonal = Math.abs(cy - currentCy);
+            overlap = intervalOverlap(currentRect.y, currentRect.y + currentRect.height, rect.y, rect.y + rect.height);
+        }
+        else {
+            primary = Math.abs(cy - currentCy);
+            orthogonal = Math.abs(cx - currentCx);
+            overlap = intervalOverlap(currentRect.x, currentRect.x + currentRect.width, rect.x, rect.x + rect.width);
+        }
+        const score = (overlap > 0 ? 0 : 1_000_000) + primary + orthogonal * 2;
+        if (score < bestScore) {
+            bestScore = score;
+            bestId = candidate.paneId;
+        }
+    }
+    return bestId ? focusPane(state, bestId) : state;
+}
+function updatePaneMeta(state, paneId, patch) {
+    const pane = state.panes[paneId];
+    if (!pane)
+        return state;
+    const next = { ...pane };
+    let changed = false;
+    if (patch.url !== undefined && patch.url !== pane.url) {
+        next.url = patch.url;
+        changed = true;
+    }
+    if (patch.title !== undefined && patch.title !== pane.title) {
+        next.title = patch.title;
+        changed = true;
+    }
+    if (patch.isLoading !== undefined && patch.isLoading !== pane.isLoading) {
+        next.isLoading = patch.isLoading;
+        changed = true;
+    }
+    if (patch.canGoBack !== undefined && patch.canGoBack !== pane.canGoBack) {
+        next.canGoBack = patch.canGoBack;
+        changed = true;
+    }
+    if (patch.canGoForward !== undefined && patch.canGoForward !== pane.canGoForward) {
+        next.canGoForward = patch.canGoForward;
+        changed = true;
+    }
+    if (patch.isAudible !== undefined && patch.isAudible !== pane.isAudible) {
+        next.isAudible = patch.isAudible;
+        changed = true;
+    }
+    if (patch.isMuted !== undefined && patch.isMuted !== pane.isMuted) {
+        next.isMuted = patch.isMuted;
+        changed = true;
+    }
+    if (patch.faviconUrl !== undefined) {
+        if (patch.faviconUrl === null) {
+            if (pane.faviconUrl !== undefined) {
+                delete next.faviconUrl;
+                changed = true;
+            }
+        }
+        else if (pane.faviconUrl !== patch.faviconUrl) {
+            next.faviconUrl = patch.faviconUrl;
+            changed = true;
+        }
+    }
+    if (!changed)
+        return state;
+    return { ...state, panes: { ...state.panes, [paneId]: next } };
+}
+/**
+ * Resizes the split gutter at `splitPath` by `deltaPx` (positive moves it
+ * right/down), clamping the ratio so every pane keeps its minimum size.
+ */
+function resizeGutter(state, splitPath, deltaPx, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
+    if (!Number.isFinite(deltaPx))
+        return state;
+    const tab = findTab(state, state.activeTabId);
+    if (!tab)
+        return state;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const target = (0, layout_ts_1.findSplitAtPath)(tab.root, splitPath, windowLayout.workspaceRect);
+    if (!target)
+        return state;
+    const { node, rect } = target;
+    const axis = node.direction;
+    const containerExtent = axis === 'horizontal' ? rect.width : rect.height;
+    const available = containerExtent - layout_ts_1.GUTTER_SIZE;
+    if (available <= 0)
+        return state;
+    const minFirst = (0, layout_ts_1.minimumExtent)(node.first, axis);
+    const minSecond = (0, layout_ts_1.minimumExtent)(node.second, axis);
+    if (minFirst + minSecond > available)
+        return state;
+    const minRatio = minFirst / available;
+    const maxRatio = 1 - minSecond / available;
+    const rawRatio = node.ratio + deltaPx / available;
+    const clamped = Math.min(maxRatio, Math.max(minRatio, rawRatio));
+    if (!Number.isFinite(clamped))
+        return state;
+    if (Math.abs(clamped - node.ratio) < 1e-12)
+        return state;
+    const root = (0, layout_ts_1.updateSplitRatioAtPath)(tab.root, splitPath, clamped);
+    if (!root)
+        return state;
+    const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root } : current);
+    return { ...state, tabs };
+}
+function requestUrlFocus(state) {
+    return { ...state, urlFocusRequestId: (state.urlFocusRequestId ?? 0) + 1 };
+}
+function clearUrlFocusRequest(state) {
+    if (state.urlFocusRequestId === undefined)
+        return state;
+    const next = { ...state };
+    delete next.urlFocusRequestId;
+    return next;
+}
+/** Builds the render-ready snapshot of the active tab and window chrome. */
+function computeWorkspaceSnapshot(state, windowSize, windowFocused) {
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const activeTab = findTab(state, state.activeTabId);
+    const activePaneId = state.activePaneId;
+    const tabLayout = activeTab
+        ? (0, layout_ts_1.layoutSplitTree)(activeTab.root, windowLayout.workspaceRect, {
+            reservesTrafficLights: state.tabBarMode === 'hidden',
+        })
+        : { panes: [], gutters: [] };
+    const panes = [];
+    for (const geometry of tabLayout.panes) {
+        const meta = state.panes[geometry.paneId];
+        if (!meta)
+            continue;
+        const snapshot = {
+            id: meta.id,
+            url: meta.url,
+            title: meta.title,
+            ...(meta.faviconUrl !== undefined ? { faviconUrl: meta.faviconUrl } : {}),
+            isLoading: meta.isLoading,
+            canGoBack: meta.canGoBack,
+            canGoForward: meta.canGoForward,
+            isAudible: meta.isAudible,
+            isMuted: meta.isMuted,
+            isActive: geometry.paneId === activePaneId,
+            rect: geometry.rect,
+            headerRect: geometry.headerRect,
+            contentRect: geometry.contentRect,
+            reservesTrafficLights: geometry.reservesTrafficLights,
+        };
+        panes.push(snapshot);
+    }
+    const tabs = state.tabs.map((tab) => {
+        const paneIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+        const activePane = state.panes[tab.activePaneId];
+        const faviconUrl = tab.faviconUrl ?? activePane?.faviconUrl;
+        return {
+            id: tab.id,
+            title: tab.title,
+            group: tab.group,
+            ...(faviconUrl !== undefined ? { faviconUrl } : {}),
+            paneCount: paneIds.length,
+            isActive: tab.id === state.activeTabId,
+            isAudible: paneIds.some((paneId) => state.panes[paneId]?.isAudible === true),
+        };
+    });
+    const snapshot = {
+        tabBarMode: state.tabBarMode,
+        sidebarWidth: windowLayout.sidebarWidth,
+        windowFocused,
+        windowSize: { width: windowSize.width, height: windowSize.height },
+        workspaceRect: windowLayout.workspaceRect,
+        topBarRect: windowLayout.topBarRect,
+        sidebarRect: windowLayout.sidebarRect,
+        activeTabId: state.activeTabId,
+        tabs,
+        panes,
+        gutters: tabLayout.gutters,
+        activePaneId,
+    };
+    if (state.urlFocusRequestId !== undefined) {
+        snapshot.urlFocusRequestId = state.urlFocusRequestId;
+    }
+    return snapshot;
+}
+/**
+ * Builds the drag & docking overlay snapshot for the active tab. Returns null
+ * when no drag session is provided or the dragged pane is not in the active
+ * tab's layout.
+ */
+function computeDragOverlaySnapshot(state, windowSize, _windowFocused, drag) {
+    if (!drag)
+        return null;
+    const activeTab = findTab(state, state.activeTabId);
+    if (!activeTab)
+        return null;
+    const windowLayout = (0, layout_ts_1.computeWindowLayout)(windowSize, state.tabBarMode, state.sidebarWidth);
+    const tabLayout = (0, layout_ts_1.layoutSplitTree)(activeTab.root, windowLayout.workspaceRect, {
+        reservesTrafficLights: state.tabBarMode === 'hidden',
+    });
+    const draggedGeometry = tabLayout.panes.find((pane) => pane.paneId === drag.draggedPaneId);
+    const draggedPane = state.panes[drag.draggedPaneId];
+    if (!draggedGeometry || !draggedPane)
+        return null;
+    const paneTitles = {};
+    for (const paneId of (0, layout_ts_1.collectLeafIds)(activeTab.root)) {
+        paneTitles[paneId] = state.panes[paneId]?.title ?? 'Pane';
+    }
+    const shiftPressed = drag.shiftPressed === true;
+    const resolution = (0, docking_ts_1.resolveDocking)({
+        workspaceRect: windowLayout.workspaceRect,
+        panes: tabLayout.panes,
+        root: activeTab.root,
+        draggedPaneId: drag.draggedPaneId,
+        pointer: drag.pointer,
+        shiftPressed,
+        paneTitles,
+    });
+    const overlay = {
+        active: true,
+        draggedPaneId: drag.draggedPaneId,
+        draggedTitle: draggedPane.title.trim() || 'Untitled',
+        ...(draggedPane.faviconUrl !== undefined
+            ? { draggedFaviconUrl: draggedPane.faviconUrl }
+            : {}),
+        sourceRect: draggedGeometry.rect,
+        sourceReflowLabel: resolution.sourceReflowLabel,
+        pointer: { x: drag.pointer.x, y: drag.pointer.y },
+        hoveredPaneId: resolution.hoveredPaneId,
+        targets: resolution.targets,
+        activeDrop: resolution.activeDrop,
+        shiftPressed,
+    };
+    return overlay;
+}
+/** Aggregate object for consumers that prefer a single engine namespace. */
+exports.WorkspaceEngine = {
+    createInitial: createInitialWorkspace,
+    createTab,
+    selectTab,
+    closeTab,
+    setTabBarMode,
+    toggleTabBar,
+    toggleTabBarOrientation,
+    resizeSidebar,
+    splitPane,
+    closePane,
+    focusPane,
+    focusPaneInDirection,
+    updatePaneMeta,
+    resizeGutter,
+    requestUrlFocus,
+    clearUrlFocusRequest,
+    computeWorkspaceSnapshot,
+    computeDragOverlaySnapshot,
+};
