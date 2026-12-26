@@ -640,6 +640,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverTopLayerOverlays = false;
   let dailyDriverTabNamingAndRename = false;
   let pointerFocusAndHoverZeroOcclusion = false;
+  let keyboardNavigationE2e = false;
+  let keyboardNavigationE2eReport: Record<string, unknown> = {};
   let dailyDriverReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{
     mode: string;
@@ -4830,6 +4832,359 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             duplicatePaneOk &&
             duplicateTabOk;
 
+          // 5b. Real sendInputEvent E2E keyboard navigation:
+          //   - Ctrl+Tab / Ctrl+Shift+Tab tab cycling (with wrap-around) from live web pane
+          //   - Cmd+1 / Cmd+2 / Cmd+9 tab jump (and out-of-range digit no-op)
+          //   - Opt+Cmd+Left/Right/Up/Down directional pane focus in an asymmetric 3-pane split
+          //     proving closest + most overlapping selection & real native WebContents focus transfer
+          log('daily-driver: 5b keyboard navigation E2E (sendInputEvent)');
+          const navSavedTabId = (await getShellState()).activeTabId;
+          const navSavedTabBarMode = (await getShellState()).tabBarMode;
+          await evaluate<void>(chromeWc, "window.tilde.setTabBarMode('top')");
+          await delay(40);
+          const navTempTabs: string[] = [];
+          try {
+            // Ensure at least 3 tabs exist in top-bar order for wrap-around and Cmd+1/2/9 checks.
+            const snapBeforeNavTabs = await getShellState();
+            const neededTabs = Math.max(2, 3 - snapBeforeNavTabs.tabs.length);
+            for (let i = 0; i < neededTabs; i += 1) {
+              const beforeIds = new Set((await getShellState()).tabs.map((t) => t.id));
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.createTab(${JSON.stringify({ url: i % 2 === 0 ? alphaUrl : betaUrl })})`,
+              );
+              await delay(40);
+              const afterSnap = await getShellState();
+              const created = afterSnap.tabs.find((t) => !beforeIds.has(t.id));
+              if (created) navTempTabs.push(created.id);
+            }
+            const navTabSnap = await getShellState();
+            const navTabIds = navTabSnap.tabs.map((t) => t.id);
+
+            const sendShortcut = (
+              targetWc: WebContents,
+              keyCode: string,
+              modifiers: Array<'control' | 'shift' | 'meta' | 'alt'>,
+            ): void => {
+              targetWc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+              targetWc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+            };
+
+            const activeLivePaneWc = async (): Promise<{
+              paneId: string;
+              wc: WebContents | null;
+            }> => {
+              const s = await getShellState();
+              const paneId = s.activePaneId;
+              const wc = paneId ? await waitForPaneWebContents(mainWindow!, paneId, 3000) : null;
+              return { paneId, wc };
+            };
+
+            // Start on first tab with live web pane focused.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.selectTab(${JSON.stringify(navTabIds[0])})`,
+            );
+            await delay(60);
+            let cur = await activeLivePaneWc();
+            if (cur.paneId) mainWindow.paneViews.focusPaneView(cur.paneId);
+            await delay(40);
+
+            // Ctrl+Tab: tab[0] -> tab[1]
+            let ctrlTabForwardOk = false;
+            let ctrlTabWrapForwardOk = false;
+            let ctrlShiftTabWrapBackOk = false;
+            let ctrlShiftTabBackOk = false;
+            let cmd1Ok = false;
+            let cmd2Ok = false;
+            let cmd9LastOk = false;
+            let cmdOutOfRangeNoopOk = false;
+            let tabSwitchFocusOk = false;
+
+            if (cur.wc && navTabIds.length >= 3) {
+              sendShortcut(cur.wc, 'Tab', ['control']);
+              ctrlTabForwardOk = await waitForAsync(
+                async () => (await getShellState()).activeTabId === navTabIds[1],
+                2000,
+                30,
+              );
+              const tab1State = await getShellState();
+              tabSwitchFocusOk = Boolean(
+                tab1State.activePaneId &&
+                  mainWindow.paneViews.getPaneActivity(tab1State.activePaneId)?.isFocused === true,
+              );
+
+              // Jump to last tab via Cmd+9 from live web pane
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, '9', ['meta']);
+                cmd9LastOk = await waitForAsync(
+                  async () =>
+                    (await getShellState()).activeTabId === navTabIds[navTabIds.length - 1],
+                  2000,
+                  30,
+                );
+              }
+
+              // Ctrl+Tab from last tab wraps to first tab
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, 'Tab', ['control']);
+                ctrlTabWrapForwardOk = await waitForAsync(
+                  async () => (await getShellState()).activeTabId === navTabIds[0],
+                  2000,
+                  30,
+                );
+              }
+
+              // Ctrl+Shift+Tab from first tab wraps back to last tab
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, 'Tab', ['control', 'shift']);
+                ctrlShiftTabWrapBackOk = await waitForAsync(
+                  async () =>
+                    (await getShellState()).activeTabId === navTabIds[navTabIds.length - 1],
+                  2000,
+                  30,
+                );
+              }
+
+              // Ctrl+Shift+Tab from last tab moves to second-to-last tab
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, 'Tab', ['control', 'shift']);
+                ctrlShiftTabBackOk = await waitForAsync(
+                  async () =>
+                    (await getShellState()).activeTabId === navTabIds[navTabIds.length - 2],
+                  2000,
+                  30,
+                );
+              }
+
+              // Cmd+1 jumps to 1st tab
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, '1', ['meta']);
+                cmd1Ok = await waitForAsync(
+                  async () => (await getShellState()).activeTabId === navTabIds[0],
+                  2000,
+                  30,
+                );
+              }
+
+              // Cmd+2 jumps to 2nd tab
+              cur = await activeLivePaneWc();
+              if (cur.wc) {
+                sendShortcut(cur.wc, '2', ['meta']);
+                cmd2Ok = await waitForAsync(
+                  async () => (await getShellState()).activeTabId === navTabIds[1],
+                  2000,
+                  30,
+                );
+              }
+
+              // Out-of-range digit (when < 8 tabs) is a clean no-op
+              cur = await activeLivePaneWc();
+              if (cur.wc && navTabIds.length < 8) {
+                const outOfRangeDigit = String(navTabIds.length + 1);
+                sendShortcut(cur.wc, outOfRangeDigit, ['meta']);
+                await delay(100);
+                cmdOutOfRangeNoopOk = (await getShellState()).activeTabId === navTabIds[1];
+              } else {
+                cmdOutOfRangeNoopOk = true;
+              }
+            }
+
+            // Directional pane focus (Opt+Cmd+Arrow) in an asymmetric 3-pane split layout:
+            // Left pane (full height) bordering Top-Right (~70% height) and Bottom-Right (~30% height).
+            let asymmetricLayoutOk = false;
+            let optCmdRightPicksLargerOverlapOk = false;
+            let optCmdDownOk = false;
+            let optCmdUpOk = false;
+            let optCmdLeftOk = false;
+            let nativeFocusTransferOk = false;
+            const focusDiagnostics: Record<string, unknown> = {};
+
+            const beforeSplitTabIds = new Set((await getShellState()).tabs.map((t) => t.id));
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.createTab(${JSON.stringify({ url: alphaUrl })})`,
+            );
+            await delay(60);
+            const splitTabSnap0 = await getShellState();
+            const navSplitTabId = splitTabSnap0.tabs.find((t) => !beforeSplitTabIds.has(t.id))?.id;
+            if (navSplitTabId) navTempTabs.push(navSplitTabId);
+            const paneLeft = splitTabSnap0.panes[0];
+
+            if (paneLeft) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.splitPane(${JSON.stringify(paneLeft.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+              );
+              await delay(60);
+              const snap2 = await getShellState();
+              const paneTopRight = snap2.panes.find((p) => p.id !== paneLeft.id);
+              if (paneTopRight) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.splitPane(${JSON.stringify(paneTopRight.id)}, 'bottom', ${JSON.stringify(alphaUrl)})`,
+                );
+                await delay(60);
+                const snap3 = await getShellState();
+                const paneBotRight = snap3.panes.find(
+                  (p) => p.id !== paneLeft.id && p.id !== paneTopRight.id,
+                );
+                const verticalGutter = snap3.gutters.find((g) => g.direction === 'vertical');
+                if (paneBotRight && verticalGutter) {
+                  // Resize vertical gutter downward so Top-Right is much taller (~70%) than Bottom-Right (~30%).
+                  await evaluate<void>(
+                    chromeWc,
+                    `window.tilde.resizeGutter(${JSON.stringify(verticalGutter.splitPath)}, 140)`,
+                  );
+                  await delay(60);
+                  const asymSnap = await getShellState();
+                  const asymLeft = asymSnap.panes.find((p) => p.id === paneLeft.id);
+                  const asymTopR = asymSnap.panes.find((p) => p.id === paneTopRight.id);
+                  const asymBotR = asymSnap.panes.find((p) => p.id === paneBotRight.id);
+                  asymmetricLayoutOk = Boolean(
+                    asymLeft &&
+                      asymTopR &&
+                      asymBotR &&
+                      asymTopR.rect.height > asymBotR.rect.height + 60,
+                  );
+
+                  const leftWc = await waitForPaneWebContents(mainWindow, paneLeft.id, 3000);
+                  const topRWc = await waitForPaneWebContents(mainWindow, paneTopRight.id, 3000);
+                  const botRWc = await waitForPaneWebContents(mainWindow, paneBotRight.id, 3000);
+
+                  if (leftWc && topRWc && botRWc) {
+                    // Focus Bottom-Right first so it is more recently focused than Top-Right,
+                    // then focus Left so Opt+Cmd+Right must prove larger-overlap beats MRU.
+                    await evaluate<void>(
+                      chromeWc,
+                      `window.tilde.focusPane(${JSON.stringify(paneBotRight.id)})`,
+                    );
+                    mainWindow.paneViews.focusPaneView(paneBotRight.id);
+                    await delay(30);
+                    await evaluate<void>(
+                      chromeWc,
+                      `window.tilde.focusPane(${JSON.stringify(paneLeft.id)})`,
+                    );
+                    mainWindow.paneViews.focusPaneView(paneLeft.id);
+                    await delay(50);
+
+                    // Opt+Cmd+Right from Left -> picks Top-Right (larger overlap, even though Bot-Right was MRU)
+                    sendShortcut(leftWc, 'Right', ['meta', 'alt']);
+                    optCmdRightPicksLargerOverlapOk = await waitForAsync(
+                      async () => (await getShellState()).activePaneId === paneTopRight.id,
+                      2000,
+                      30,
+                    );
+                    const focusAfterRight = Boolean(
+                      mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
+                        mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === false &&
+                        mainWindow.paneViews.getWebContents(paneTopRight.id) === topRWc,
+                    );
+                    focusDiagnostics.afterRight = {
+                      activityFocused:
+                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused,
+                      wcFocused: mainWindow.paneViews.isPaneFocused(paneTopRight.id),
+                    };
+
+                    // Opt+Cmd+Down from Top-Right -> moves to Bottom-Right
+                    sendShortcut(topRWc, 'Down', ['meta', 'alt']);
+                    optCmdDownOk = await waitForAsync(
+                      async () => (await getShellState()).activePaneId === paneBotRight.id,
+                      2000,
+                      30,
+                    );
+                    const focusAfterDown = Boolean(
+                      mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === true &&
+                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false,
+                    );
+
+                    // Opt+Cmd+Up from Bottom-Right -> moves back to Top-Right
+                    sendShortcut(botRWc, 'Up', ['meta', 'alt']);
+                    optCmdUpOk = await waitForAsync(
+                      async () => (await getShellState()).activePaneId === paneTopRight.id,
+                      2000,
+                      30,
+                    );
+                    const focusAfterUp = Boolean(
+                      mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
+                        mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === false,
+                    );
+
+                    // Opt+Cmd+Left from Top-Right -> moves back to Left
+                    sendShortcut(topRWc, 'Left', ['meta', 'alt']);
+                    optCmdLeftOk = await waitForAsync(
+                      async () => (await getShellState()).activePaneId === paneLeft.id,
+                      2000,
+                      30,
+                    );
+                    const focusAfterLeft = Boolean(
+                      mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === true &&
+                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false,
+                    );
+
+                    nativeFocusTransferOk =
+                      focusAfterRight && focusAfterDown && focusAfterUp && focusAfterLeft;
+                  }
+                }
+              }
+            }
+
+            keyboardNavigationE2e = Boolean(
+              ctrlTabForwardOk &&
+                ctrlTabWrapForwardOk &&
+                ctrlShiftTabWrapBackOk &&
+                ctrlShiftTabBackOk &&
+                cmd1Ok &&
+                cmd2Ok &&
+                cmd9LastOk &&
+                cmdOutOfRangeNoopOk &&
+                tabSwitchFocusOk &&
+                asymmetricLayoutOk &&
+                optCmdRightPicksLargerOverlapOk &&
+                optCmdDownOk &&
+                optCmdUpOk &&
+                optCmdLeftOk &&
+                nativeFocusTransferOk,
+            );
+            keyboardNavigationE2eReport = {
+              ok: keyboardNavigationE2e,
+              ctrlTabForwardOk,
+              ctrlTabWrapForwardOk,
+              ctrlShiftTabWrapBackOk,
+              ctrlShiftTabBackOk,
+              cmd1Ok,
+              cmd2Ok,
+              cmd9LastOk,
+              cmdOutOfRangeNoopOk,
+              tabSwitchFocusOk,
+              asymmetricLayoutOk,
+              optCmdRightPicksLargerOverlapOk,
+              optCmdDownOk,
+              optCmdUpOk,
+              optCmdLeftOk,
+              nativeFocusTransferOk,
+              focusDiagnostics,
+            };
+          } finally {
+            for (const tempId of navTempTabs) {
+              await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(tempId)})`);
+            }
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.setTabBarMode(${JSON.stringify(navSavedTabBarMode)})`,
+            );
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.selectTab(${JSON.stringify(navSavedTabId)})`,
+            );
+            await delay(40);
+          }
+
           // 6. Memory Saver: sleepPane discards WebContentsView, wakePane restores cleanly
           log('daily-driver: 6/7 memory saver sleepPane & wakePane');
           await evaluate<void>(
@@ -5747,6 +6102,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               duplicatePaneOk,
               duplicateTabOk,
             },
+            keyboardNavigationE2e: keyboardNavigationE2eReport,
             memorySaver: {
               ok: dailyDriverMemorySaver,
               sleptOk,
@@ -6285,6 +6641,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriverTopLayerOverlays,
     dailyDriverTabNamingAndRename,
     pointerFocusAndHoverZeroOcclusion,
+    keyboardNavigationE2e,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,

@@ -593,6 +593,27 @@ test('TilingCoreWorkspaceController delegates ergonomics, sleep state, snapshot 
     const paneBAfterSwap = controller.getSnapshot().panes.find((p) => p.id === paneB)!.rect;
     assert.ok(paneAAfterSwap.x > paneBAfterSwap.x);
 
+    // Directional pane navigation & tab cycling / index selection delegate cleanly.
+    controller.focusPane(paneB);
+    assert.equal(controller.getSnapshot().activePaneId, paneB);
+    controller.focusPaneInDirection('right');
+    assert.equal(controller.getSnapshot().activePaneId, paneA);
+    controller.focusPaneInDirection('left');
+    assert.equal(controller.getSnapshot().activePaneId, paneB);
+
+    const tabsBeforeCycle = controller.getSnapshot().tabs.map((t) => t.id);
+    assert.ok(tabsBeforeCycle.length >= 2);
+    controller.selectTabByIndex(1);
+    assert.equal(controller.getSnapshot().activeTabId, tabsBeforeCycle[0]);
+    controller.cycleTab(1);
+    assert.equal(controller.getSnapshot().activeTabId, tabsBeforeCycle[1]);
+    controller.selectTabByIndex(9);
+    assert.equal(
+      controller.getSnapshot().activeTabId,
+      tabsBeforeCycle[tabsBeforeCycle.length - 1],
+    );
+    controller.selectTab(newTabId);
+
     // Zoom pane -> zoomedPaneId & pane.isZoomed surfaced, gutters hidden.
     controller.toggleZoomPane(paneA);
     const zoomedSnap = controller.getSnapshot();
