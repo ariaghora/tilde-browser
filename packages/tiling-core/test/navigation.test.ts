@@ -12,7 +12,6 @@ import {
   selectTab,
   selectTabByIndex,
   setTabBarMode,
-  setTabGroup,
   splitPane,
   togglePinTab,
   toggleZoomPane,
@@ -53,7 +52,6 @@ function makeCustomTabState(
       {
         id: 'tab-custom',
         title: 'Custom',
-        group: 'WORK',
         root,
         activePaneId,
         paneFocusOrder,
@@ -321,56 +319,38 @@ test('selectTabByIndex supports Cmd+1..8, Cmd+9 last-tab, and out-of-range no-op
   assert.equal(selectTabByIndex(state, 9).activeTabId, elevenIds[10]);
 });
 
-test('getVisibleTabOrder aligns with TopTabBar (pinned-first array order) and SideTabBar (group section order)', () => {
+test('getVisibleTabOrder uses flat pinned-first tab order across top, side, and hidden modes', () => {
   let state = createInitialWorkspace();
-  // Create a new tab in WORK: appended to end of state.tabs after MEDIA.
-  state = createTab(state, { url: 'https://example.com/new-work', group: 'WORK' });
-  const newWorkId = state.activeTabId;
-  // Pin the last tab (or a READING tab) to verify pinned-first order in top bar
+  state = createTab(state, { url: 'https://example.com/new-tab' });
+  const newTabId = state.activeTabId;
+  // Pin a later tab to verify pinned-first ordering
   state = togglePinTab(state, 'tab-media-lofi', true);
 
-  // Top bar mode: matches state.tabs order directly (pinned tab is first, newWorkId is last)
-  state = setTabBarMode(state, 'top');
-  const topOrder = getVisibleTabOrder(state);
-  assert.deepEqual(
-    topOrder,
-    state.tabs.map((t) => t.id),
-  );
-  assert.equal(topOrder[0], 'tab-media-lofi');
-  assert.equal(topOrder[topOrder.length - 1], newWorkId);
-  assert.equal(WorkspaceEngine.selectTabByIndex(state, 1).activeTabId, 'tab-media-lofi');
-  assert.equal(WorkspaceEngine.selectTabByIndex(state, 9).activeTabId, newWorkId);
-
-  // Side bar mode: groups render in group order (WORK, READING, MEDIA), so WORK tabs come first
-  // (including newWorkId before READING tabs) and MEDIA comes last.
-  state = setTabBarMode(state, 'side');
-  const sideOrder = getVisibleTabOrder(state);
-  assert.deepEqual(sideOrder, [
+  const expectedFlatOrder = [
+    'tab-media-lofi',
     'tab-work-split-tree',
     'tab-work-pr-review',
-    newWorkId,
     'tab-reading-return',
     'tab-reading-docking',
-    'tab-media-lofi',
-  ]);
-  assert.equal(WorkspaceEngine.selectTabByIndex(state, 3).activeTabId, newWorkId);
-  assert.equal(WorkspaceEngine.selectTabByIndex(state, 9).activeTabId, 'tab-media-lofi');
+    newTabId,
+  ];
 
-  // Cycling from tab-work-pr-review forward in side mode goes to newWorkId (not reading)
-  const fromPr = selectTab(state, 'tab-work-pr-review');
-  assert.equal(WorkspaceEngine.cycleTab(fromPr, 1).activeTabId, newWorkId);
-  // And moving a tab to ungrouped puts it at the end of side order
-  const withUngrouped: WorkspaceState = {
-    ...state,
-    tabs: state.tabs.map((t) => (t.id === 'tab-work-pr-review' ? { ...t, group: '' } : t)),
-  };
-  const sideWithUngrouped = getVisibleTabOrder(withUngrouped);
-  assert.equal(sideWithUngrouped[sideWithUngrouped.length - 1], 'tab-work-pr-review');
+  for (const mode of ['top', 'side', 'hidden'] as const) {
+    const inMode = setTabBarMode(state, mode);
+    const order = getVisibleTabOrder(inMode);
+    assert.deepEqual(order, expectedFlatOrder);
+    assert.equal(WorkspaceEngine.selectTabByIndex(inMode, 1).activeTabId, 'tab-media-lofi');
+    assert.equal(WorkspaceEngine.selectTabByIndex(inMode, 9).activeTabId, newTabId);
+  }
+
+  // Cycling forward from tab-work-pr-review in side mode follows flat tab order
+  const sideState = setTabBarMode(state, 'side');
+  const fromPr = selectTab(sideState, 'tab-work-pr-review');
+  assert.equal(WorkspaceEngine.cycleTab(fromPr, 1).activeTabId, 'tab-reading-return');
+
   // Explicit orderedTabIds override is respected when provided
   assert.equal(
-    selectTabByIndex(state, 1, ['tab-reading-docking', 'tab-work-split-tree']).activeTabId,
+    selectTabByIndex(sideState, 1, ['tab-reading-docking', 'tab-work-split-tree']).activeTabId,
     'tab-reading-docking',
   );
-  // Unused import guard for setTabGroup
-  assert.equal(typeof setTabGroup, 'function');
 });

@@ -126,30 +126,12 @@ export interface GutterSnapshot {
     /** Local pair ratio `weights[i] / (weights[i] + weights[i + 1])` between the two adjacent siblings. */
     ratio: number;
 }
-/**
- * User-defined tab group identifier (defaults to `'WORK'`, `'READING'`, `'MEDIA'`,
- * plus any dynamically created groups).
- */
-export type TabGroup = string;
-/** Ordered sidebar tab group entry. */
-export interface TabGroupState {
-    id: TabGroup;
-    name: string;
-    collapsed: boolean;
-}
-export interface TabGroupSummary {
-    id: TabGroup;
-    name: string;
-    collapsed: boolean;
-    tabCount: number;
-}
-/** Window-level tab. `title` and `group` belong to the tab, not to a pane. */
+/** Window-level tab. `title` belongs to the tab, not to a pane. */
 export interface TabState {
     id: string;
     title: string;
     /** Explicit user-assigned tab title; when absent, `title` tracks the tab's panes automatically. */
     customTitle?: string;
-    group: TabGroup;
     faviconUrl?: string;
     root: SplitTreeNode | null;
     activePaneId: string;
@@ -167,7 +149,6 @@ export interface TabSummary {
     title: string;
     /** True when the tab has an explicit user-assigned custom title. */
     hasCustomTitle?: boolean;
-    group: TabGroup;
     faviconUrl?: string;
     paneCount: number;
     isActive: boolean;
@@ -195,7 +176,6 @@ export interface ClosedTabEntry {
     tabId: string;
     title: string;
     customTitle?: string;
-    group: TabGroup;
     faviconUrl?: string;
     tabIndex: number;
     root: SplitTreeNode | null;
@@ -211,7 +191,6 @@ export interface ClosedPaneEntry {
     kind: 'pane';
     paneId: string;
     tabId: string;
-    tabGroup: TabGroup;
     pane: ClosedPaneSnapshot;
     wasFloating: boolean;
     floatingRect?: Rect;
@@ -229,8 +208,6 @@ export interface WorkspaceState {
     sidebarWidth: number;
     /** True when pane titlebars auto-hide and float over pages; false when pinned (defaults to true). */
     paneHeaderAutoHide?: boolean;
-    /** Ordered user-defined sidebar tab groups (defaults to WORK, READING, MEDIA). */
-    groups?: readonly TabGroupState[];
     tabs: readonly TabState[];
     activeTabId: string;
     panes: Readonly<Record<string, PaneState>>;
@@ -239,7 +216,6 @@ export interface WorkspaceState {
     activePaneId: string;
     nextTabSeq: number;
     nextPaneSeq: number;
-    nextGroupSeq?: number;
     /** LIFO stack of recently closed tabs & panes (index 0 is most recent), bounded to 25. */
     closedHistory?: readonly ClosedHistoryEntry[];
     /** Temporary full-workspace zoom target (a tiled pane ID in the active tab), or `null`. */
@@ -257,9 +233,6 @@ export interface WorkspaceSnapshot {
     topBarRect: Rect;
     sidebarRect: Rect;
     activeTabId: string;
-    groups: TabGroupSummary[];
-    /** Alias of `groups` for renderer bridge compatibility (`SideTabBar`). */
-    tabGroups: TabGroupSummary[];
     tabs: TabSummary[];
     panes: PaneSnapshot[];
     /** Floating pane islands visible in the active workspace, sorted by ascending `zIndex`. */

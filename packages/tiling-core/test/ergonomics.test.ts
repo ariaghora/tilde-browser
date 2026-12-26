@@ -347,7 +347,6 @@ test('duplicateTab clones split layout and URLs into an adjacent new tab and res
   assert.equal(dup.activeTabId, clonedTab.id);
   assert.notEqual(clonedTab.id, 'tab-work-split-tree');
   assert.equal(clonedTab.title, 'Split tree work');
-  assert.equal(clonedTab.group, 'WORK');
   assert.equal(clonedTab.isPinned, false);
 
   const origLeaves = collectLeafIds(originalRoot);

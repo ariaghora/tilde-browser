@@ -2,7 +2,7 @@
  * Versioned workspace persistence (serialization & defensive deserialization
  * with migration/recovery fallback).
  */
-import type { Rect, SplitTreeNode, TabBarMode, TabGroup, VisibleTabBarMode, WorkspaceState } from './types.js';
+import type { Rect, SplitTreeNode, TabBarMode, VisibleTabBarMode, WorkspaceState } from './types.js';
 export declare const WORKSPACE_SCHEMA_VERSION: 1;
 export interface SerializedPane {
     id: string;
@@ -22,17 +22,11 @@ export interface SerializedTab {
     id: string;
     title: string;
     customTitle?: string;
-    group: TabGroup;
     faviconUrl?: string;
     root: SplitTreeNode | null;
     activePaneId: string;
     paneFocusOrder?: string[];
     isPinned?: boolean;
-}
-export interface SerializedTabGroup {
-    id: TabGroup;
-    name: string;
-    collapsed: boolean;
 }
 export interface SerializedWorkspaceV1 {
     schemaVersion: typeof WORKSPACE_SCHEMA_VERSION;
@@ -40,7 +34,6 @@ export interface SerializedWorkspaceV1 {
     lastVisibleTabBarMode: VisibleTabBarMode;
     sidebarWidth: number;
     paneHeaderAutoHide: boolean;
-    groups: SerializedTabGroup[];
     tabs: SerializedTab[];
     activeTabId: string;
     panes: Record<string, SerializedPane>;
@@ -48,13 +41,12 @@ export interface SerializedWorkspaceV1 {
     activePaneId: string;
     nextTabSeq: number;
     nextPaneSeq: number;
-    nextGroupSeq: number;
 }
 export type SerializedWorkspace = SerializedWorkspaceV1;
 /**
  * Serializes a `WorkspaceState` into a versioned (`schemaVersion: 1`),
  * JSON-safe snapshot preserving layout trees, split ratios, floating panes,
- * active IDs, chrome settings, and dynamic tab groups.
+ * active IDs, and chrome settings.
  */
 export declare function serializeWorkspace(state: WorkspaceState): SerializedWorkspace;
 /**

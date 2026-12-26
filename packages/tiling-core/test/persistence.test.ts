@@ -4,13 +4,10 @@ import {
   WORKSPACE_SCHEMA_VERSION,
   collectLeafIds,
   computeWorkspaceSnapshot,
-  createGroup,
   createInitialWorkspace,
   createTab,
   deserializeWorkspace,
   floatPane,
-  renameGroup,
-  reorderGroups,
   resizeGutter,
   resizeSidebar,
   selectTab,
@@ -19,9 +16,7 @@ import {
   setPaneHeaderAutoHide,
   setPaneSleeping,
   setTabBarMode,
-  setTabGroup,
   splitPane,
-  toggleGroupCollapsed,
   togglePinTab,
   toggleZoomPane,
   updatePaneMeta,
@@ -35,15 +30,10 @@ test('serializeWorkspace / deserializeWorkspace round-trips full workspace state
   state = setTabBarMode(state, 'side');
   state = resizeSidebar(state, 248);
   state = setPaneHeaderAutoHide(state, false);
-  state = createGroup(state, 'Research');
-  state = toggleGroupCollapsed(state, 'MEDIA', true);
-  state = reorderGroups(state, ['Research', 'WORK', 'READING', 'MEDIA']);
-  state = renameGroup(state, 'READING', 'Docs');
 
   state = createTab(state, {
     url: 'https://tilde.browser/research',
     title: 'Research Workspace',
-    group: 'Research',
   });
   const researchTabId = state.activeTabId;
   const firstPaneId = state.activePaneId;
@@ -73,15 +63,9 @@ test('serializeWorkspace / deserializeWorkspace round-trips full workspace state
   assert.equal(serialized.lastVisibleTabBarMode, 'side');
   assert.equal(serialized.sidebarWidth, 248);
   assert.equal(serialized.paneHeaderAutoHide, false);
-  assert.deepEqual(
-    serialized.groups.map((g) => ({ id: g.id, name: g.name, collapsed: g.collapsed })),
-    [
-      { id: 'Research', name: 'Research', collapsed: false },
-      { id: 'WORK', name: 'WORK', collapsed: false },
-      { id: 'Docs', name: 'Docs', collapsed: false },
-      { id: 'MEDIA', name: 'MEDIA', collapsed: true },
-    ],
-  );
+  assert.equal('groups' in serialized, false);
+  assert.equal('nextGroupSeq' in serialized, false);
+  assert.equal(serialized.tabs.every((t) => !('group' in t)), true);
 
   // Round-trip both as parsed object and as JSON string
   for (const input of [serialized, JSON.stringify(serialized)]) {
@@ -92,14 +76,13 @@ test('serializeWorkspace / deserializeWorkspace round-trips full workspace state
     assert.equal(restored.paneHeaderAutoHide, false);
     assert.equal(restored.activeTabId, researchTabId);
     assert.equal(restored.activePaneId, secondPaneId);
-    assert.deepEqual(restored.groups, state.groups);
+    assert.equal('groups' in restored, false);
     assert.equal(restored.tabs.length, state.tabs.length);
 
     const restoredResearch = restored.tabs.find((t) => t.id === researchTabId);
     const originalResearch = state.tabs.find((t) => t.id === researchTabId);
     assert.ok(restoredResearch && originalResearch);
     assert.deepEqual(restoredResearch.root, originalResearch.root);
-    assert.equal(restoredResearch.group, 'Research');
 
     // Persistent pane fields kept, transient runtime fields reset
     const restoredFirst = restored.panes[firstPaneId]!;
@@ -124,8 +107,8 @@ test('serializeWorkspace / deserializeWorkspace round-trips full workspace state
     // Snapshot builds cleanly from restored state
     const snap = computeWorkspaceSnapshot(restored, WINDOW, true);
     assert.equal(snap.paneHeaderAutoHide, false);
-    assert.equal(snap.groups.length, 4);
-    assert.equal(snap.tabGroups.length, 4);
+    assert.equal('groups' in snap, false);
+    assert.equal('tabGroups' in snap, false);
     assert.equal(snap.activeTabId, researchTabId);
 
     // Subsequent mutations never collide with restored IDs
@@ -193,10 +176,6 @@ test('deserializeWorkspace gracefully falls back on invalid JSON, primitives, em
     assert.equal(recovered.activePaneId, baseline.activePaneId);
     assert.equal(recovered.tabBarMode, 'top');
     assert.equal(recovered.paneHeaderAutoHide, true);
-    assert.deepEqual(
-      recovered.groups?.map((g) => g.id),
-      ['WORK', 'READING', 'MEDIA'],
-    );
   }
 });
 
@@ -212,9 +191,8 @@ test('deserializeWorkspace recovers valid settings from partial v1 and unversion
   assert.equal(partialV1.lastVisibleTabBarMode, 'side');
   assert.equal(partialV1.sidebarWidth, 280);
   assert.equal(partialV1.paneHeaderAutoHide, false);
-  assert.deepEqual(partialV1.groups, [{ id: 'CUSTOM', name: 'Custom Group', collapsed: true }]);
+  assert.equal('groups' in partialV1, false);
   assert.equal(partialV1.tabs.length, 1);
-  assert.equal(partialV1.tabs[0]!.group, 'CUSTOM');
   assert.ok(partialV1.panes[partialV1.activePaneId]);
 
   const unversioned = deserializeWorkspace({
@@ -327,8 +305,8 @@ test('deserializeWorkspace sanitizes corrupt split trees, duplicate panes, bad r
     ['tab-valid', 'tab-float-only'],
   );
 
-  // Unlisted group was auto-registered
-  assert.equal(state.groups?.some((g) => g.id === 'UNLISTED'), true);
+  // Legacy group metadata is ignored
+  assert.equal('groups' in state, false);
 
   // Corrupt nested split collapsed to (pane-a | pane-b) with clamped ratio 0.95
   const validTab = state.tabs[0]!;
@@ -375,10 +353,7 @@ test('serializeWorkspace tolerates legacy WorkspaceState objects missing optiona
   const payload = serializeWorkspace(legacy);
   assert.equal(payload.schemaVersion, 1);
   assert.equal(payload.paneHeaderAutoHide, true);
-  assert.deepEqual(
-    payload.groups.map((g) => g.id),
-    ['WORK', 'READING', 'MEDIA'],
-  );
+  assert.equal('groups' in payload, false);
   const restored = deserializeWorkspace(payload);
   assert.equal(restored.tabs.length, initial.tabs.length);
   assert.equal(restored.paneHeaderAutoHide, true);
@@ -511,4 +486,90 @@ test('deserializeWorkspace migrates legacy binary split trees (first/second/rati
   const reserialized = serializeWorkspace(migrated);
   assert.equal(reserialized.schemaVersion, 1);
   assert.deepEqual(reserialized.tabs[0]!.root, root);
+});
+
+test('deserializeWorkspace gracefully ignores legacy workspace.json groups, nextGroupSeq, and tab.group into a flat tab list', () => {
+  const legacyWorkspaceJson = JSON.stringify({
+    schemaVersion: 1,
+    tabBarMode: 'side',
+    lastVisibleTabBarMode: 'side',
+    sidebarWidth: 232,
+    paneHeaderAutoHide: false,
+    groups: [
+      { id: 'WORK', name: 'WORK', collapsed: false },
+      { id: 'READING', name: 'READING', collapsed: true },
+      { id: 'Research', name: 'Research', collapsed: false },
+    ],
+    nextGroupSeq: 4,
+    tabs: [
+      {
+        id: 'tab-1',
+        title: 'Pinned Docs',
+        customTitle: 'Pinned Docs',
+        group: 'WORK',
+        root: { type: 'leaf', paneId: 'pane-1' },
+        activePaneId: 'pane-1',
+        isPinned: true,
+      },
+      {
+        id: 'tab-2',
+        title: 'Collapsed Group Tab',
+        group: 'READING',
+        root: {
+          type: 'split',
+          direction: 'horizontal',
+          weights: [0.6, 0.4],
+          children: [
+            { type: 'leaf', paneId: 'pane-2' },
+            { type: 'leaf', paneId: 'pane-3' },
+          ],
+        },
+        activePaneId: 'pane-2',
+        isPinned: false,
+      },
+      {
+        id: 'tab-3',
+        title: 'Custom Group Tab',
+        group: 'Research',
+        root: { type: 'leaf', paneId: 'pane-4' },
+        activePaneId: 'pane-4',
+        isPinned: false,
+      },
+    ],
+    panes: {
+      'pane-1': { id: 'pane-1', url: 'https://docs.example', title: 'Docs', isMuted: false },
+      'pane-2': { id: 'pane-2', url: 'https://a.example', title: 'A', isMuted: false },
+      'pane-3': { id: 'pane-3', url: 'https://b.example', title: 'B', isMuted: true },
+      'pane-4': { id: 'pane-4', url: 'https://research.example', title: 'Research', isMuted: false },
+    },
+    floatingPanes: [],
+    activeTabId: 'tab-2',
+    activePaneId: 'pane-2',
+    nextTabSeq: 4,
+    nextPaneSeq: 5,
+  });
+
+  const restored = deserializeWorkspace(legacyWorkspaceJson);
+  assert.equal(restored.tabBarMode, 'side');
+  assert.equal(restored.sidebarWidth, 232);
+  assert.equal(restored.paneHeaderAutoHide, false);
+  assert.equal(restored.activeTabId, 'tab-2');
+  assert.equal(restored.activePaneId, 'pane-2');
+  assert.deepEqual(
+    restored.tabs.map((t) => ({ id: t.id, isPinned: t.isPinned })),
+    [
+      { id: 'tab-1', isPinned: true },
+      { id: 'tab-2', isPinned: false },
+      { id: 'tab-3', isPinned: false },
+    ],
+  );
+  assert.equal('groups' in restored, false);
+  assert.equal('nextGroupSeq' in restored, false);
+  assert.equal(restored.tabs.every((t) => !('group' in t)), true);
+
+  const reserialized = serializeWorkspace(restored);
+  assert.equal('groups' in reserialized, false);
+  assert.equal('nextGroupSeq' in reserialized, false);
+  assert.equal(reserialized.tabs.every((t) => !('group' in t)), true);
+  assert.equal(reserialized.tabs.length, 3);
 });

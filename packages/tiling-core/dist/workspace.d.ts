@@ -1,19 +1,12 @@
 /**
  * Pure/immutable workspace state model and snapshot builders.
  */
-import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, PaneState, Point, Rect, Size, SplitDirection, SwapDirection, TabBarMode, TabGroup, TabGroupState, TabState, WorkspaceSnapshot, WorkspaceState } from './types.js';
-export declare const DEFAULT_TAB_GROUPS: readonly TabGroup[];
+import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, PaneState, Point, Rect, Size, SplitDirection, SwapDirection, TabBarMode, TabState, WorkspaceSnapshot, WorkspaceState } from './types.js';
 /** Maximum number of closed tab/pane entries retained for `reopenLastClosed`. */
 export declare const MAX_CLOSED_HISTORY = 25;
-export declare function createDefaultTabGroups(): TabGroupState[];
-export interface CreateGroupOptions {
-    id?: TabGroup;
-    collapsed?: boolean;
-}
 export interface CreateTabOptions {
     url?: string;
     title?: string;
-    group?: TabGroup;
     /** Defaults to true. */
     activate?: boolean;
 }
@@ -84,27 +77,8 @@ export declare function deriveTabTitle(tab: Pick<TabState, 'id' | 'customTitle' 
  * If `raisePaneId` is provided, that pane is moved to the top of its layer.
  */
 export declare function normalizeFloatingZOrder(floatingPanes: readonly FloatingPaneState[], raisePaneId?: string): FloatingPaneState[];
-/** Initial Slice 1 workspace: an active 3-pane tiled tab plus tabs in all 3 groups. */
+/** Initial Slice 1 workspace: an active 3-pane tiled tab plus additional tabs. */
 export declare function createInitialWorkspace(): WorkspaceState;
-/** Creates a new ordered tab group. No-ops on empty or duplicate names/IDs. */
-export declare function createGroup(state: WorkspaceState, name: string, options?: CreateGroupOptions): WorkspaceState;
-/**
- * Renames an existing tab group. When the group's ID matches its name (the
- * default for built-in and name-created groups), updates both `id` and `name`
- * along with all tab and closed-history references so `tab.group` stays in sync.
- */
-export declare function renameGroup(state: WorkspaceState, groupId: TabGroup, newName: string): WorkspaceState;
-/**
- * Deletes a tab group and reassigns its tabs to `fallbackGroupId` (or the first
- * remaining group). Preserves at least one group at all times.
- */
-export declare function deleteGroup(state: WorkspaceState, groupId: TabGroup, fallbackGroupId?: TabGroup): WorkspaceState;
-/** Reorders tab groups according to `orderedIds`; omitted groups stay appended in order. */
-export declare function reorderGroups(state: WorkspaceState, orderedIds: readonly TabGroup[]): WorkspaceState;
-/** Assigns an existing tab to an existing group. */
-export declare function setTabGroup(state: WorkspaceState, tabId: string, groupId: TabGroup): WorkspaceState;
-/** Toggles (or explicitly sets) the collapsed state of a sidebar tab group. */
-export declare function toggleGroupCollapsed(state: WorkspaceState, groupId: TabGroup, collapsed?: boolean): WorkspaceState;
 export declare function setPaneHeaderAutoHide(state: WorkspaceState, enabled: boolean): WorkspaceState;
 export declare function togglePaneHeaderAutoHide(state: WorkspaceState): WorkspaceState;
 export declare function createTab(state: WorkspaceState, options?: CreateTabOptions): WorkspaceState;
@@ -118,12 +92,8 @@ export declare function createTab(state: WorkspaceState, options?: CreateTabOpti
 export declare function renameTab(state: WorkspaceState, tabId: string, title: string): WorkspaceState;
 export declare function selectTab(state: WorkspaceState, tabId: string, now?: number): WorkspaceState;
 /**
- * Returns tab IDs ordered to match the visible tab bar:
- * - Top tab bar (or hidden remembering top): `state.tabs` order (which keeps
- *   pinned tabs ordered before unpinned tabs).
- * - Side tab bar (or hidden remembering side): grouped by `groupsOf(state)`
- *   order matching `SideTabBar.buildTabSections`, preserving `state.tabs`
- *   relative order within each group, followed by any ungrouped tabs.
+ * Returns tab IDs in flat visible order (pinned tabs first, then unpinned tabs)
+ * across top, side, and hidden tab-bar modes.
  */
 export declare function getVisibleTabOrder(state: WorkspaceState): string[];
 /**
@@ -305,12 +275,6 @@ export declare const WorkspaceEngine: {
     readonly cycleTab: typeof cycleTab;
     readonly selectTabByIndex: typeof selectTabByIndex;
     readonly closeTab: typeof closeTab;
-    readonly createGroup: typeof createGroup;
-    readonly renameGroup: typeof renameGroup;
-    readonly deleteGroup: typeof deleteGroup;
-    readonly reorderGroups: typeof reorderGroups;
-    readonly setTabGroup: typeof setTabGroup;
-    readonly toggleGroupCollapsed: typeof toggleGroupCollapsed;
     readonly setPaneHeaderAutoHide: typeof setPaneHeaderAutoHide;
     readonly togglePaneHeaderAutoHide: typeof togglePaneHeaderAutoHide;
     readonly setTabBarMode: typeof setTabBarMode;

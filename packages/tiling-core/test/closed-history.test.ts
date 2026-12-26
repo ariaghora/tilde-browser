@@ -9,7 +9,6 @@ import {
   computeWorkspaceSnapshot,
   createInitialWorkspace,
   createTab,
-  deleteGroup,
   floatPane,
   focusPane,
   reopenLastClosed,
@@ -113,7 +112,7 @@ test('closing the sole floating pane of a floating-only tab records a single Clo
   );
 });
 
-test('closing and reopening a multi-pane tab preserves split tree, ratios, floating panes, index, and group fallback', () => {
+test('closing and reopening a multi-pane tab preserves split tree, ratios, floating panes, and index', () => {
   let state = createInitialWorkspace();
   state = resizeGutter(state, '', 90, WINDOW);
   const originalRatio =
@@ -128,13 +127,10 @@ test('closing and reopening a multi-pane tab preserves split tree, ratios, float
   assert.equal(closed.closedHistory?.length, 1);
   assert.equal(closed.closedHistory?.[0]?.kind, 'tab');
 
-  // Even if original group WORK was deleted before reopening, fallback group works
-  const withoutWork = deleteGroup(closed, 'WORK');
-  const reopened = reopenLastClosed(withoutWork, WINDOW);
+  const reopened = reopenLastClosed(closed, WINDOW);
   assert.equal(reopened.tabs.length, 5);
   assert.equal(reopened.tabs[0]!.id, reopened.activeTabId);
   assert.equal(reopened.tabs[0]!.title, 'Split tree work');
-  assert.equal(reopened.tabs[0]!.group, 'READING');
 
   // Tiled split tree & ratio preserved (pane-docs / pane-article vertical split)
   const restoredRoot = reopened.tabs[0]!.root;
@@ -192,7 +188,6 @@ test('closing a pane then its tab restores in strict LIFO order, and orphaned pa
   };
   const restoredAsTab = reopenLastClosed(orphanScenario, WINDOW);
   assert.equal(restoredAsTab.tabs.at(-1)?.id, restoredAsTab.activeTabId);
-  assert.equal(restoredAsTab.tabs.at(-1)?.group, 'WORK');
   assert.equal(
     restoredAsTab.panes[restoredAsTab.activePaneId]?.title,
     'NSSplitView',
@@ -219,7 +214,6 @@ test('closedHistory is bounded to MAX_CLOSED_HISTORY (25) entries and drops olde
     state = createTab(state, {
       url: `https://tab-${i}.example`,
       title: `Tab ${i}`,
-      group: 'WORK',
     });
     state = closeTab(state, state.activeTabId);
   }

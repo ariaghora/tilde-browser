@@ -449,21 +449,22 @@ function rankCommandItems(state, query, history = [], options = {}) {
                 .filter((entry) => entry.tabId === tab.id)
                 .map((entry) => entry.paneId);
             const paneCount = tiledIds.length + floatingIds.length;
-            const titleMatch = scoreFuzzyMatch(normalizedQuery, tab.title);
-            const groupMatch = !titleMatch ? scoreFuzzyMatch(normalizedQuery, tab.group) : null;
-            if (normalizedQuery && !titleMatch && !groupMatch)
-                continue;
             const activeTabPane = state.panes[tab.activePaneId];
+            const host = activeTabPane ? compactDomain(activeTabPane.url) : '';
+            const titleMatch = scoreFuzzyMatch(normalizedQuery, tab.title);
+            const hostMatch = !titleMatch && host ? scoreFuzzyMatch(normalizedQuery, host) : null;
+            if (normalizedQuery && !titleMatch && !hostMatch)
+                continue;
             const faviconUrl = tab.faviconUrl ?? activeTabPane?.faviconUrl;
             openItems.push({
                 id: `tab-${tab.id}`,
                 group: 'open',
                 title: tab.title,
-                subtitle: tab.group,
+                ...(host ? { subtitle: host } : {}),
                 meta: paneCount > 1 ? `Tab · ${paneCount} panes` : 'Tab',
                 ...(faviconUrl !== undefined ? { faviconUrl } : {}),
                 matchIndices: titleMatch?.indices ?? [],
-                score: (titleMatch?.score ?? (groupMatch ? groupMatch.score * 0.75 : 0)) + 1,
+                score: (titleMatch?.score ?? (hostMatch ? hostMatch.score * 0.75 : 0)) + 1,
                 request: { kind: 'tab', tabId: tab.id },
             });
         }

@@ -143,7 +143,6 @@ function sanitizeRect(rawRect, workspaceRect, cascadeIndex) {
 function hasRecognizableWorkspaceField(record) {
     return ('tabs' in record ||
         'panes' in record ||
-        'groups' in record ||
         'tabBarMode' in record ||
         'sidebarWidth' in record ||
         'paneHeaderAutoHide' in record ||
@@ -152,7 +151,7 @@ function hasRecognizableWorkspaceField(record) {
 /**
  * Serializes a `WorkspaceState` into a versioned (`schemaVersion: 1`),
  * JSON-safe snapshot preserving layout trees, split ratios, floating panes,
- * active IDs, chrome settings, and dynamic tab groups.
+ * active IDs, and chrome settings.
  */
 function serializeWorkspace(state) {
     const tabBarMode = state.tabBarMode === 'hidden' || state.tabBarMode === 'top' || state.tabBarMode === 'side'
@@ -163,13 +162,6 @@ function serializeWorkspace(state) {
         : state.lastVisibleTabBarMode === 'side'
             ? 'side'
             : 'top';
-    const groups = state.groups && state.groups.length > 0
-        ? state.groups.map((group) => ({
-            id: group.id,
-            name: group.name,
-            collapsed: group.collapsed === true,
-        }))
-        : (0, workspace_ts_1.createDefaultTabGroups)();
     const livePaneIds = new Set();
     for (const tab of state.tabs) {
         for (const paneId of (0, layout_ts_1.collectLeafIds)(tab.root)) {
@@ -209,7 +201,6 @@ function serializeWorkspace(state) {
             ...(typeof tab.customTitle === 'string' && tab.customTitle.trim().length > 0
                 ? { customTitle: tab.customTitle.trim() }
                 : {}),
-            group: tab.group,
             ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
             root: cloneSplitTree(tab.root),
             activePaneId: tab.activePaneId,
@@ -237,7 +228,6 @@ function serializeWorkspace(state) {
         lastVisibleTabBarMode,
         sidebarWidth: (0, layout_ts_1.clampSidebarWidth)(state.sidebarWidth),
         paneHeaderAutoHide: state.paneHeaderAutoHide !== false,
-        groups,
         tabs,
         activeTabId: state.activeTabId,
         panes,
@@ -245,7 +235,6 @@ function serializeWorkspace(state) {
         activePaneId: state.activePaneId,
         nextTabSeq: positiveInt(state.nextTabSeq, 1),
         nextPaneSeq: positiveInt(state.nextPaneSeq, 1),
-        nextGroupSeq: positiveInt(state.nextGroupSeq, 1),
     };
 }
 /**
@@ -292,36 +281,7 @@ function deserializeWorkspace(raw) {
     const sidebarWidth = rawSidebarWidth !== null ? (0, layout_ts_1.clampSidebarWidth)(rawSidebarWidth) : layout_ts_1.DEFAULT_SIDEBAR_WIDTH;
     const paneHeaderAutoHide = typeof parsed.paneHeaderAutoHide === 'boolean' ? parsed.paneHeaderAutoHide : true;
     const workspaceRect = (0, layout_ts_1.computeWindowLayout)(layout_ts_1.DEFAULT_WINDOW_SIZE, tabBarMode, sidebarWidth).workspaceRect;
-    // 2. Dynamic tab groups
-    const groups = [];
-    const seenGroupIds = new Set();
-    const groupIdByLower = new Map();
-    if (Array.isArray(parsed.groups)) {
-        for (const rawGroup of parsed.groups) {
-            if (!isRecord(rawGroup))
-                continue;
-            const id = nonEmptyString(rawGroup.id) ?? nonEmptyString(rawGroup.name);
-            if (!id || seenGroupIds.has(id) || groupIdByLower.has(id.toLowerCase()))
-                continue;
-            const name = nonEmptyString(rawGroup.name) ?? id;
-            seenGroupIds.add(id);
-            groupIdByLower.set(id.toLowerCase(), id);
-            groupIdByLower.set(name.toLowerCase(), id);
-            groups.push({
-                id,
-                name,
-                collapsed: rawGroup.collapsed === true,
-            });
-        }
-    }
-    if (groups.length === 0) {
-        for (const fallbackGroup of (0, workspace_ts_1.createDefaultTabGroups)()) {
-            groups.push(fallbackGroup);
-            seenGroupIds.add(fallbackGroup.id);
-            groupIdByLower.set(fallbackGroup.id.toLowerCase(), fallbackGroup.id);
-        }
-    }
-    // 3. Panes map (all candidate panes; pruned to live panes at the end)
+    // 2. Panes map (all candidate panes; pruned to live panes at the end)
     const now = Date.now();
     const candidatePanes = {};
     if (isRecord(parsed.panes)) {
@@ -349,7 +309,7 @@ function deserializeWorkspace(raw) {
             };
         }
     }
-    // 4. Tabs and their split trees
+    // 3. Tabs and their split trees (legacy `groups`, `nextGroupSeq`, and `tab.group` fields are ignored)
     const usedPaneIds = new Set();
     const rawValidatedTabs = [];
     const seenTabIds = new Set();
@@ -363,23 +323,6 @@ function deserializeWorkspace(raw) {
             const title = typeof rawTab.title === 'string' && rawTab.title.trim().length > 0
                 ? rawTab.title
                 : 'New Tab';
-            const rawGroup = nonEmptyString(rawTab.group);
-            let group;
-            if (rawGroup) {
-                const matched = groupIdByLower.get(rawGroup.toLowerCase());
-                if (matched) {
-                    group = matched;
-                }
-                else {
-                    group = rawGroup;
-                    seenGroupIds.add(group);
-                    groupIdByLower.set(group.toLowerCase(), group);
-                    groups.push({ id: group, name: group, collapsed: false });
-                }
-            }
-            else {
-                group = groups[0].id;
-            }
             const faviconUrl = nonEmptyString(rawTab.faviconUrl) ?? undefined;
             const customTitle = nonEmptyString(rawTab.customTitle) ?? undefined;
             const root = sanitizeSplitTree(rawTab.root, candidatePanes, usedPaneIds);
@@ -394,7 +337,6 @@ function deserializeWorkspace(raw) {
                 id,
                 title: customTitle ?? title,
                 ...(customTitle !== undefined ? { customTitle } : {}),
-                group,
                 ...(faviconUrl !== undefined ? { faviconUrl } : {}),
                 root,
                 activePaneId,
@@ -403,7 +345,7 @@ function deserializeWorkspace(raw) {
             });
         }
     }
-    // 5. Floating panes
+    // 4. Floating panes
     const rawFloating = [];
     if (Array.isArray(parsed.floatingPanes)) {
         for (let i = 0; i < parsed.floatingPanes.length; i += 1) {
@@ -450,7 +392,6 @@ function deserializeWorkspace(raw) {
             {
                 id: tabId,
                 title: 'New Tab',
-                group: groups[0].id,
                 root: { type: 'leaf', paneId },
                 activePaneId: paneId,
                 paneFocusOrder: [paneId],
@@ -524,13 +465,11 @@ function deserializeWorkspace(raw) {
             '';
     const nextTabSeq = Math.max(positiveInt(parsed.nextTabSeq, 1), maxNumericSuffix(finalTabs.map((tab) => tab.id), 'tab-') + 1);
     const nextPaneSeq = Math.max(positiveInt(parsed.nextPaneSeq, 1), maxNumericSuffix(Object.keys(livePanes), 'pane-') + 1);
-    const nextGroupSeq = Math.max(positiveInt(parsed.nextGroupSeq, 1), maxNumericSuffix(groups.map((group) => group.id), 'group-') + 1);
     return {
         tabBarMode,
         lastVisibleTabBarMode,
         sidebarWidth,
         paneHeaderAutoHide,
-        groups,
         tabs: finalTabs,
         activeTabId: activeTab.id,
         panes: livePanes,
@@ -538,7 +477,6 @@ function deserializeWorkspace(raw) {
         activePaneId,
         nextTabSeq,
         nextPaneSeq,
-        nextGroupSeq,
         closedHistory: [],
         zoomedPaneId: null,
     };

@@ -24,8 +24,10 @@ import {
   resizeSidebar,
   selectTab,
   serializeWorkspace,
+  setPaneHeaderAutoHide,
   setTabBarMode,
   splitPane,
+  togglePaneHeaderAutoHide,
   toggleTabBar,
   toggleTabBarOrientation,
   updatePaneMeta,
@@ -45,16 +47,12 @@ function paneById(snapshot: WorkspaceSnapshot, id: string) {
   return pane;
 }
 
-test('createInitialWorkspace starts with an active 3-pane tiled tab across all 3 groups', () => {
+test('createInitialWorkspace starts with an active 3-pane tiled tab and 5 flat tabs', () => {
   const state = createInitialWorkspace();
   assert.equal(state.tabBarMode, 'top');
   assert.equal(state.lastVisibleTabBarMode, 'top');
   assert.equal(state.sidebarWidth, 216);
   assert.equal(state.tabs.length, 5);
-  assert.deepEqual(
-    [...new Set(state.tabs.map((tab) => tab.group))].sort(),
-    ['MEDIA', 'READING', 'WORK'],
-  );
   assert.equal(state.activeTabId, 'tab-work-split-tree');
   assert.equal(state.activePaneId, 'pane-docs');
   const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId);
@@ -64,7 +62,6 @@ test('createInitialWorkspace starts with an active 3-pane tiled tab across all 3
   for (const paneId of collectLeafIds(activeTab.root)) {
     assert.ok(state.panes[paneId]);
   }
-  assert.equal(state.tabs.find((tab) => tab.id === 'tab-media-lofi')?.group, 'MEDIA');
   assert.equal(state.panes['pane-radio'].isAudible, true);
 });
 
@@ -133,7 +130,6 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     id: 'tab-work-split-tree',
     title: 'Split tree work',
     hasCustomTitle: true,
-    group: 'WORK',
     paneCount: 3,
     isActive: true,
     isAudible: false,
@@ -143,18 +139,14 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     id: 'tab-work-pr-review',
     title: 'PR review',
     hasCustomTitle: true,
-    group: 'WORK',
     paneCount: 1,
     isActive: false,
     isAudible: false,
     isPinned: false,
   });
-  assert.deepEqual(summaries['tab-reading-return'].group, 'READING');
-  assert.deepEqual(summaries['tab-reading-docking'].group, 'READING');
   assert.deepEqual(summaries['tab-media-lofi'], {
     id: 'tab-media-lofi',
     title: 'Lo-fi radio',
-    group: 'MEDIA',
     paneCount: 1,
     isActive: false,
     isAudible: true,
@@ -162,6 +154,19 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
   });
   assert.equal(snapshot.urlFocusRequestId, undefined);
   assert.equal('urlFocusRequestId' in snapshot, false);
+  assert.equal('groups' in snapshot, false);
+  assert.equal('tabGroups' in snapshot, false);
+});
+
+test('paneHeaderAutoHide toggles cleanly and reflects in snapshots', () => {
+  const initial = createInitialWorkspace();
+  assert.equal(initial.paneHeaderAutoHide, true);
+  assert.equal(setPaneHeaderAutoHide(initial, true), initial);
+
+  const pinned = setPaneHeaderAutoHide(initial, false);
+  assert.equal(pinned.paneHeaderAutoHide, false);
+  assert.equal(snapshotOf(pinned, true).paneHeaderAutoHide, false);
+  assert.equal(togglePaneHeaderAutoHide(pinned).paneHeaderAutoHide, true);
 });
 
 test('hidden-mode snapshot puts traffic lights on the top-left pane header', () => {
@@ -210,7 +215,6 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
   const next = createTab(initial, {
     url: 'https://example.com',
     title: 'Example',
-    group: 'READING',
   });
   assert.equal(next.tabs.length, 6);
   assert.equal(next.activeTabId, 'tab-1');
@@ -220,7 +224,6 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
   assert.deepEqual(next.tabs.at(-1), {
     id: 'tab-1',
     title: 'Example',
-    group: 'READING',
     root: { type: 'leaf', paneId: 'pane-1' },
     activePaneId: 'pane-1',
     paneFocusOrder: ['pane-1'],
@@ -235,7 +238,6 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
   assert.equal(snapshot.panes[0].isActive, true);
   assert.equal(snapshot.gutters.length, 0);
   assert.equal(snapshot.tabs.at(-1)?.isActive, true);
-  assert.equal(snapshot.tabs.at(-1)?.group, 'READING');
   assert.equal(snapshot.tabs.at(-1)?.paneCount, 1);
 
   const background = createTab(initial, { url: 'https://example.org', activate: false });
@@ -243,7 +245,6 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
   assert.equal(background.activeTabId, 'tab-work-split-tree');
   assert.equal(background.activePaneId, 'pane-docs');
   assert.equal(background.tabs.at(-1)?.id, 'tab-1');
-  assert.equal(background.tabs.at(-1)?.group, 'WORK');
   assert.equal(background.tabs.at(-1)?.title, 'example.org');
   assert.equal(background.panes['pane-1'].url, 'https://example.org');
 
@@ -298,7 +299,6 @@ test('closeTab auto-creates a fresh tab when the last tab closes', () => {
   }
   assert.equal(state.tabs.length, 1);
   assert.equal(state.tabs[0].id, 'tab-1');
-  assert.equal(state.tabs[0].group, 'MEDIA');
   assert.equal(state.tabs[0].title, 'New Tab');
   assert.deepEqual(state.tabs[0].root, { type: 'leaf', paneId: 'pane-1' });
   assert.equal(state.activeTabId, 'tab-1');
