@@ -480,9 +480,13 @@ test('focusPaneInDirection moves geometrically across the split tree', () => {
 
   const video = focusPane(initial, 'pane-video');
   assert.equal(video.activePaneId, 'pane-video');
+  // pane-video spans the full right edge: left picks pane-docs (63.5% > 36.5% overlap);
+  // nothing lies strictly above, below, or right of pane-video.
   assert.equal(focusPaneInDirection(video, 'left', WINDOW).activePaneId, 'pane-docs');
-  assert.equal(focusPaneInDirection(video, 'top', WINDOW).activePaneId, 'pane-docs');
-  assert.equal(focusPaneInDirection(video, 'bottom', WINDOW).activePaneId, 'pane-article');
+  assert.equal(focusPaneInDirection(video, 'top', WINDOW), video);
+  assert.equal(focusPaneInDirection(video, 'up', WINDOW), video);
+  assert.equal(focusPaneInDirection(video, 'bottom', WINDOW), video);
+  assert.equal(focusPaneInDirection(video, 'down', WINDOW), video);
   assert.equal(focusPaneInDirection(video, 'right', WINDOW), video);
 });
 

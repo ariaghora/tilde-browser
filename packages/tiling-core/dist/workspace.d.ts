@@ -117,6 +117,26 @@ export declare function createTab(state: WorkspaceState, options?: CreateTabOpti
  */
 export declare function renameTab(state: WorkspaceState, tabId: string, title: string): WorkspaceState;
 export declare function selectTab(state: WorkspaceState, tabId: string, now?: number): WorkspaceState;
+/**
+ * Returns tab IDs ordered to match the visible tab bar:
+ * - Top tab bar (or hidden remembering top): `state.tabs` order (which keeps
+ *   pinned tabs ordered before unpinned tabs).
+ * - Side tab bar (or hidden remembering side): grouped by `groupsOf(state)`
+ *   order matching `SideTabBar.buildTabSections`, preserving `state.tabs`
+ *   relative order within each group, followed by any ungrouped tabs.
+ */
+export declare function getVisibleTabOrder(state: WorkspaceState): string[];
+/**
+ * Cycles the active tab forward (`delta = 1`, `Ctrl+Tab`) or backward
+ * (`delta = -1`, `Ctrl+Shift+Tab`) in visible tab order with wrap-around.
+ */
+export declare function cycleTab(state: WorkspaceState, delta: 1 | -1, orderedTabIds?: readonly string[], now?: number): WorkspaceState;
+/**
+ * Selects a tab by 1-based shortcut slot (`⌘1`–`⌘9`) in visible tab order:
+ * - `1`–`8`: jumps to the 1st through 8th tab (no-op if fewer tabs exist).
+ * - `9`: jumps to the last tab (standard macOS browser behavior).
+ */
+export declare function selectTabByIndex(state: WorkspaceState, index: number, orderedTabIds?: readonly string[], now?: number): WorkspaceState;
 export declare function closeTab(state: WorkspaceState, tabId: string, options?: CloseTabOptions | boolean): WorkspaceState;
 export declare function setTabBarMode(state: WorkspaceState, mode: TabBarMode): WorkspaceState;
 /** `⌘/`: hidden ↔ last visible mode (top or side). */
@@ -238,8 +258,20 @@ export declare function setPaneSleeping(state: WorkspaceState, paneId: string, s
  */
 export declare function touchPaneActivity(state: WorkspaceState, paneId: string, now?: number): WorkspaceState;
 export declare function setCommandBarOpen(state: WorkspaceState, open: boolean): WorkspaceState;
-/** Moves focus to the geometrically nearest pane in a direction. */
-export declare function focusPaneInDirection(state: WorkspaceState, direction: DockDirection, windowSize?: Size): WorkspaceState;
+/**
+ * Moves focus to the closest and most overlapping pane in `direction` within
+ * the active tab using exact edge-to-edge geometry:
+ *
+ * 1. Zoomed pane guard: no-op if a tiled pane is zoomed (siblings are hidden).
+ * 2. In-direction filter: strictly in the requested direction along the primary
+ *    axis (edge-to-edge for tiled panes; center + non-behind for floating panes).
+ * 3. Positive perpendicular overlap strictly preferred over non-overlapping.
+ * 4. Closest primary-axis edge gap first (grouping candidates within 2px).
+ * 5. Largest perpendicular overlap length among closest candidates (within 1px).
+ * 6. Tie-breakers: most recently focused (`tab.paneFocusOrder`), smallest
+ *    perpendicular center distance, exact gap/overlap, then deterministic order.
+ */
+export declare function focusPaneInDirection(state: WorkspaceState, direction: DockDirection | SwapDirection, windowSize?: Size, now?: number): WorkspaceState;
 export declare function updatePaneMeta(state: WorkspaceState, paneId: string, patch: PaneMetaPatch): WorkspaceState;
 /**
  * Resizes the split gutter at `splitPath` by `deltaPx` (positive moves it
@@ -269,6 +301,9 @@ export declare const WorkspaceEngine: {
     readonly createTab: typeof createTab;
     readonly renameTab: typeof renameTab;
     readonly selectTab: typeof selectTab;
+    readonly getVisibleTabOrder: typeof getVisibleTabOrder;
+    readonly cycleTab: typeof cycleTab;
+    readonly selectTabByIndex: typeof selectTabByIndex;
     readonly closeTab: typeof closeTab;
     readonly createGroup: typeof createGroup;
     readonly renameGroup: typeof renameGroup;

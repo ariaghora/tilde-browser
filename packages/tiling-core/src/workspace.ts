@@ -1132,6 +1132,126 @@ export function selectTab(
   };
 }
 
+/**
+ * Returns tab IDs ordered to match the visible tab bar:
+ * - Top tab bar (or hidden remembering top): `state.tabs` order (which keeps
+ *   pinned tabs ordered before unpinned tabs).
+ * - Side tab bar (or hidden remembering side): grouped by `groupsOf(state)`
+ *   order matching `SideTabBar.buildTabSections`, preserving `state.tabs`
+ *   relative order within each group, followed by any ungrouped tabs.
+ */
+export function getVisibleTabOrder(state: WorkspaceState): string[] {
+  const effectiveOrientation: VisibleTabBarMode =
+    state.tabBarMode === 'hidden' ? state.lastVisibleTabBarMode : state.tabBarMode;
+  if (effectiveOrientation !== 'side') {
+    return state.tabs.map((tab) => tab.id);
+  }
+
+  const currentGroups = groupsOf(state);
+  const groupOrder: string[] = [];
+  const buckets = new Map<string, string[]>();
+  const keyAlias = new Map<string, string>();
+
+  for (const group of currentGroups) {
+    const nameKey = group.name.trim().toLowerCase();
+    const idKey = group.id.trim().toLowerCase();
+    const key = nameKey || idKey;
+    if (!key) continue;
+    if (!buckets.has(key)) {
+      groupOrder.push(key);
+      buckets.set(key, []);
+    }
+    if (idKey) keyAlias.set(idKey, key);
+    if (nameKey) keyAlias.set(nameKey, key);
+  }
+
+  const ungrouped: string[] = [];
+  for (const tab of state.tabs) {
+    const raw = tab.group.trim();
+    if (!raw) {
+      ungrouped.push(tab.id);
+      continue;
+    }
+    const lower = raw.toLowerCase();
+    const resolvedKey = keyAlias.get(lower) ?? lower;
+    const existing = buckets.get(resolvedKey);
+    if (existing) {
+      existing.push(tab.id);
+    } else {
+      groupOrder.push(resolvedKey);
+      buckets.set(resolvedKey, [tab.id]);
+      keyAlias.set(resolvedKey, resolvedKey);
+    }
+  }
+
+  const ordered: string[] = [];
+  for (const key of groupOrder) {
+    const ids = buckets.get(key);
+    if (ids && ids.length > 0) ordered.push(...ids);
+  }
+  if (ungrouped.length > 0) ordered.push(...ungrouped);
+  return ordered;
+}
+
+function resolveNavigationTabOrder(
+  state: WorkspaceState,
+  orderedTabIds?: readonly string[],
+): string[] {
+  if (!orderedTabIds) return getVisibleTabOrder(state);
+  const validIds = new Set(state.tabs.map((tab) => tab.id));
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const id of orderedTabIds) {
+    if (!validIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+/**
+ * Cycles the active tab forward (`delta = 1`, `Ctrl+Tab`) or backward
+ * (`delta = -1`, `Ctrl+Shift+Tab`) in visible tab order with wrap-around.
+ */
+export function cycleTab(
+  state: WorkspaceState,
+  delta: 1 | -1,
+  orderedTabIds?: readonly string[],
+  now: number = Date.now(),
+): WorkspaceState {
+  const order = resolveNavigationTabOrder(state, orderedTabIds);
+  if (order.length <= 1) return state;
+  const currentIndex = order.indexOf(state.activeTabId);
+  const step = delta >= 0 ? 1 : -1;
+  const nextIndex =
+    currentIndex === -1
+      ? step > 0
+        ? 0
+        : order.length - 1
+      : (currentIndex + step + order.length) % order.length;
+  const targetId = order[nextIndex];
+  return targetId ? selectTab(state, targetId, now) : state;
+}
+
+/**
+ * Selects a tab by 1-based shortcut slot (`⌘1`–`⌘9`) in visible tab order:
+ * - `1`–`8`: jumps to the 1st through 8th tab (no-op if fewer tabs exist).
+ * - `9`: jumps to the last tab (standard macOS browser behavior).
+ */
+export function selectTabByIndex(
+  state: WorkspaceState,
+  index: number,
+  orderedTabIds?: readonly string[],
+  now: number = Date.now(),
+): WorkspaceState {
+  if (!Number.isInteger(index) || index < 1 || index > 9) return state;
+  const order = resolveNavigationTabOrder(state, orderedTabIds);
+  if (order.length === 0) return state;
+  const targetId = index === 9 ? order[order.length - 1] : order[index - 1];
+  if (!targetId) return state;
+  return selectTab(state, targetId, now);
+}
+
 export function closeTab(
   state: WorkspaceState,
   tabId: string,
@@ -3063,79 +3183,232 @@ function intervalOverlap(aStart: number, aEnd: number, bStart: number, bEnd: num
   return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
 }
 
-/** Moves focus to the geometrically nearest pane in a direction. */
+function normalizeFocusDirection(direction: DockDirection | SwapDirection): DockDirection {
+  if (direction === 'up') return 'top';
+  if (direction === 'down') return 'bottom';
+  return direction;
+}
+
+/**
+ * Moves focus to the closest and most overlapping pane in `direction` within
+ * the active tab using exact edge-to-edge geometry:
+ *
+ * 1. Zoomed pane guard: no-op if a tiled pane is zoomed (siblings are hidden).
+ * 2. In-direction filter: strictly in the requested direction along the primary
+ *    axis (edge-to-edge for tiled panes; center + non-behind for floating panes).
+ * 3. Positive perpendicular overlap strictly preferred over non-overlapping.
+ * 4. Closest primary-axis edge gap first (grouping candidates within 2px).
+ * 5. Largest perpendicular overlap length among closest candidates (within 1px).
+ * 6. Tie-breakers: most recently focused (`tab.paneFocusOrder`), smallest
+ *    perpendicular center distance, exact gap/overlap, then deterministic order.
+ */
 export function focusPaneInDirection(
   state: WorkspaceState,
-  direction: DockDirection,
+  direction: DockDirection | SwapDirection,
   windowSize: Size = DEFAULT_WINDOW_SIZE,
+  now: number = Date.now(),
 ): WorkspaceState {
   const tab = findTab(state, state.activeTabId);
   if (!tab) return state;
+  if (state.zoomedPaneId && containsPane(tab.root, state.zoomedPaneId)) {
+    return state;
+  }
+
+  const dir = normalizeFocusDirection(direction);
   const windowLayout = computeWindowLayout(windowSize, state.tabBarMode, state.sidebarWidth);
-  const { panes } = layoutSplitTree(tab.root, windowLayout.workspaceRect, {
+  const { panes: tiledPanes } = layoutSplitTree(tab.root, windowLayout.workspaceRect, {
     reservesTrafficLights: false,
   });
-  const currentId = containsPane(tab.root, state.activePaneId)
-    ? state.activePaneId
-    : tab.activePaneId;
-  const current = panes.find((pane) => pane.paneId === currentId);
-  if (!current) return state;
-  const currentRect = current.rect;
+  const visibleFloating = state.floatingPanes.filter(
+    (entry) => isFloatingVisibleInTab(entry, tab.id) && Boolean(state.panes[entry.paneId]),
+  );
+  const activeFloating =
+    visibleFloating.find((entry) => entry.paneId === state.activePaneId) ?? null;
+
+  let currentId: string;
+  let currentRect: Rect;
+  let candidateEntries: Array<{ paneId: string; rect: Rect }>;
+  const isFloatingSource = activeFloating !== null;
+
+  if (activeFloating) {
+    currentId = activeFloating.paneId;
+    currentRect = clampFloatingRect(activeFloating.rect, windowLayout.workspaceRect);
+    candidateEntries = [
+      ...tiledPanes.map((pane) => ({ paneId: pane.paneId, rect: pane.rect })),
+      ...visibleFloating
+        .filter((entry) => entry.paneId !== activeFloating.paneId)
+        .map((entry) => ({
+          paneId: entry.paneId,
+          rect: clampFloatingRect(entry.rect, windowLayout.workspaceRect),
+        })),
+    ];
+  } else {
+    currentId = containsPane(tab.root, state.activePaneId)
+      ? state.activePaneId
+      : tab.activePaneId;
+    const current = tiledPanes.find((pane) => pane.paneId === currentId);
+    if (!current || tiledPanes.length <= 1) return state;
+    currentRect = current.rect;
+    candidateEntries = tiledPanes
+      .filter((pane) => pane.paneId !== current.paneId)
+      .map((pane) => ({ paneId: pane.paneId, rect: pane.rect }));
+  }
+
+  if (candidateEntries.length === 0) return state;
+
   const currentCx = currentRect.x + currentRect.width / 2;
   const currentCy = currentRect.y + currentRect.height / 2;
-
-  let bestId: string | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (const candidate of panes) {
-    if (candidate.paneId === current.paneId) continue;
-    const rect = candidate.rect;
-    const cx = rect.x + rect.width / 2;
-    const cy = rect.y + rect.height / 2;
-    let forward = false;
-    switch (direction) {
-      case 'left':
-        forward = cx < currentCx - 0.5;
-        break;
-      case 'right':
-        forward = cx > currentCx + 0.5;
-        break;
-      case 'top':
-        forward = cy < currentCy - 0.5;
-        break;
-      case 'bottom':
-        forward = cy > currentCy + 0.5;
-        break;
-    }
-    if (!forward) continue;
-    let primary: number;
-    let orthogonal: number;
-    let overlap: number;
-    if (direction === 'left' || direction === 'right') {
-      primary = Math.abs(cx - currentCx);
-      orthogonal = Math.abs(cy - currentCy);
-      overlap = intervalOverlap(
-        currentRect.y,
-        currentRect.y + currentRect.height,
-        rect.y,
-        rect.y + rect.height,
-      );
-    } else {
-      primary = Math.abs(cy - currentCy);
-      orthogonal = Math.abs(cx - currentCx);
-      overlap = intervalOverlap(
-        currentRect.x,
-        currentRect.x + currentRect.width,
-        rect.x,
-        rect.x + rect.width,
-      );
-    }
-    const score = (overlap > 0 ? 0 : 1_000_000) + primary + orthogonal * 2;
-    if (score < bestScore) {
-      bestScore = score;
-      bestId = candidate.paneId;
+  const mruIndex = new Map<string, number>();
+  if (tab.paneFocusOrder) {
+    for (let i = 0; i < tab.paneFocusOrder.length; i += 1) {
+      const id = tab.paneFocusOrder[i]!;
+      if (!mruIndex.has(id)) mruIndex.set(id, i);
     }
   }
-  return bestId ? focusPane(state, bestId) : state;
+
+  const EDGE_EPSILON_PX = 1;
+  const GAP_TOLERANCE_PX = 2;
+  const OVERLAP_TOLERANCE_PX = 1;
+
+  interface ScoredCandidate {
+    paneId: string;
+    primaryGap: number;
+    overlap: number;
+    perpCenterDist: number;
+    mruRank: number;
+    orderIndex: number;
+  }
+
+  const candidates: ScoredCandidate[] = [];
+  for (let orderIndex = 0; orderIndex < candidateEntries.length; orderIndex += 1) {
+    const entry = candidateEntries[orderIndex]!;
+    if (entry.paneId === currentId) continue;
+    const rect = entry.rect;
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+
+    let rawGap = 0;
+    if (!isFloatingSource) {
+      switch (dir) {
+        case 'left':
+          rawGap = currentRect.x - (rect.x + rect.width);
+          break;
+        case 'right':
+          rawGap = rect.x - (currentRect.x + currentRect.width);
+          break;
+        case 'top':
+          rawGap = currentRect.y - (rect.y + rect.height);
+          break;
+        case 'bottom':
+          rawGap = rect.y - (currentRect.y + currentRect.height);
+          break;
+      }
+      if (rawGap < -EDGE_EPSILON_PX) continue;
+    } else {
+      let forward = false;
+      switch (dir) {
+        case 'left':
+          forward =
+            cx < currentCx - 0.5 &&
+            rect.x < currentRect.x - 0.5 &&
+            rect.x + rect.width <= currentRect.x + currentRect.width + EDGE_EPSILON_PX;
+          rawGap = currentRect.x - (rect.x + rect.width);
+          break;
+        case 'right':
+          forward =
+            cx > currentCx + 0.5 &&
+            rect.x + rect.width > currentRect.x + currentRect.width + 0.5 &&
+            rect.x >= currentRect.x - EDGE_EPSILON_PX;
+          rawGap = rect.x - (currentRect.x + currentRect.width);
+          break;
+        case 'top':
+          forward =
+            cy < currentCy - 0.5 &&
+            rect.y < currentRect.y - 0.5 &&
+            rect.y + rect.height <= currentRect.y + currentRect.height + EDGE_EPSILON_PX;
+          rawGap = currentRect.y - (rect.y + rect.height);
+          break;
+        case 'bottom':
+          forward =
+            cy > currentCy + 0.5 &&
+            rect.y + rect.height > currentRect.y + currentRect.height + 0.5 &&
+            rect.y >= currentRect.y - EDGE_EPSILON_PX;
+          rawGap = rect.y - (currentRect.y + currentRect.height);
+          break;
+      }
+      if (!forward) continue;
+    }
+
+    const isHorizontal = dir === 'left' || dir === 'right';
+    const overlap = isHorizontal
+      ? intervalOverlap(
+          currentRect.y,
+          currentRect.y + currentRect.height,
+          rect.y,
+          rect.y + rect.height,
+        )
+      : intervalOverlap(
+          currentRect.x,
+          currentRect.x + currentRect.width,
+          rect.x,
+          rect.x + rect.width,
+        );
+    const perpCenterDist = isHorizontal
+      ? Math.abs(cy - currentCy)
+      : Math.abs(cx - currentCx);
+
+    candidates.push({
+      paneId: entry.paneId,
+      primaryGap: Math.max(0, rawGap),
+      overlap,
+      perpCenterDist,
+      mruRank: mruIndex.get(entry.paneId) ?? Number.POSITIVE_INFINITY,
+      orderIndex,
+    });
+  }
+
+  if (candidates.length === 0) return state;
+
+  const overlapping = candidates.filter((candidate) => candidate.overlap > 0);
+  const pool = overlapping.length > 0 ? overlapping : candidates;
+
+  let minGap = Number.POSITIVE_INFINITY;
+  for (const candidate of pool) {
+    if (candidate.primaryGap < minGap) minGap = candidate.primaryGap;
+  }
+  const closest = pool.filter((candidate) => candidate.primaryGap <= minGap + GAP_TOLERANCE_PX);
+
+  let maxOverlap = -1;
+  for (const candidate of closest) {
+    if (candidate.overlap > maxOverlap) maxOverlap = candidate.overlap;
+  }
+  const bestOverlap = closest.filter(
+    (candidate) => candidate.overlap >= maxOverlap - OVERLAP_TOLERANCE_PX,
+  );
+
+  bestOverlap.sort((a, b) => {
+    if (overlapping.length > 0) {
+      if (a.mruRank !== b.mruRank) return a.mruRank < b.mruRank ? -1 : 1;
+      if (Math.abs(a.perpCenterDist - b.perpCenterDist) > 1e-6) {
+        return a.perpCenterDist - b.perpCenterDist;
+      }
+    } else {
+      if (Math.abs(a.perpCenterDist - b.perpCenterDist) > 1e-6) {
+        return a.perpCenterDist - b.perpCenterDist;
+      }
+      if (a.mruRank !== b.mruRank) return a.mruRank < b.mruRank ? -1 : 1;
+    }
+    if (Math.abs(a.primaryGap - b.primaryGap) > 1e-6) {
+      return a.primaryGap - b.primaryGap;
+    }
+    if (Math.abs(a.overlap - b.overlap) > 1e-6) {
+      return b.overlap - a.overlap;
+    }
+    return a.orderIndex - b.orderIndex;
+  });
+
+  const winner = bestOverlap[0];
+  return winner ? focusPane(state, winner.paneId, now) : state;
 }
 
 export function updatePaneMeta(
@@ -3559,6 +3832,9 @@ export const WorkspaceEngine = {
   createTab,
   renameTab,
   selectTab,
+  getVisibleTabOrder,
+  cycleTab,
+  selectTabByIndex,
   closeTab,
   createGroup,
   renameGroup,
