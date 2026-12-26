@@ -571,6 +571,7 @@ export function normalizeRequestHeaders(
 }
 
 function resolveAcceptLanguages(): string {
+  if (!process.versions.electron) return DEFAULT_ACCEPT_LANGUAGES;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electron = require('electron') as {
@@ -664,7 +665,7 @@ function attachScopedGoogleAuthListeners(
 }
 
 function ensureWebContentsCreatedHook(log: (message: string) => void): void {
-  if (webContentsCreatedHookInstalled) return;
+  if (webContentsCreatedHookInstalled || !process.versions.electron) return;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electron = require('electron') as {
@@ -734,6 +735,7 @@ export function applyEarlyBrowserIdentity(
   const log = options.log ?? defaultLog;
   const profile = buildBrowserIdentityProfile(options.env);
 
+  if (!process.versions.electron) return profile;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electron = require('electron') as {
