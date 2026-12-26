@@ -548,6 +548,9 @@ function installApplicationMenu(): void {
       duplicateTab: withFocusedWindow((win) => {
         win.duplicateTab();
       }),
+      renameTab: withFocusedWindow((win) => {
+        win.beginRenameActiveTab();
+      }),
       duplicatePane: withFocusedWindow((win) => {
         win.duplicatePane();
       }),

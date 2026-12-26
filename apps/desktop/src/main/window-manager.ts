@@ -572,6 +572,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   ) => void;
   private findState: FindInPageSnapshot | null = null;
   private findFocusCounter = 0;
+  private tabRenameRequestSeq = 0;
+  private tabRenameRequestId: number | undefined;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
@@ -2261,6 +2263,28 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.paneViews.setTabPinned(tabId, pinned);
   }
 
+  renameTab(tabId: string, title: string): void {
+    if (!tabId) return;
+    this.controller.renameTab(tabId, title);
+  }
+
+  beginRenameActiveTab(): void {
+    if (this.disposed) return;
+    const snapshot = this.controller.getSnapshot();
+    if (!snapshot.activeTabId) return;
+    if (snapshot.tabBarMode === 'hidden') {
+      this.controller.toggleTabBar();
+    }
+    this.tabRenameRequestSeq += 1;
+    this.tabRenameRequestId = this.tabRenameRequestSeq;
+    this.refresh(false);
+    try {
+      this.chromeView.webContents.focus();
+    } catch {
+      // ignore
+    }
+  }
+
   togglePinActiveTab(): void {
     const snapshot = this.controller.getSnapshot();
     const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
@@ -3324,6 +3348,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         duplicateTab: () => {
           this.duplicateTab(snapshot.activeTabId || undefined);
         },
+        renameTab: () => {
+          this.beginRenameActiveTab();
+        },
         togglePinTab: () => this.togglePinActiveTab(),
         printPane: () => {
           void this.printPane(activeId || undefined);
@@ -4382,6 +4409,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
+      ...(this.tabRenameRequestId !== undefined
+        ? { tabRenameRequestId: this.tabRenameRequestId }
+        : {}),
       isFullScreen: this.isFullScreen,
       ...(this.htmlFullScreenPaneId ? { htmlFullScreenPaneId: this.htmlFullScreenPaneId } : {}),
       panes,
@@ -6013,6 +6043,13 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    S.renameTab,
+    shellHandler((win, tabId: unknown, title: unknown) => {
+      win.renameTab(asString(tabId), asString(title));
+    }),
+  );
+
+  ipcMain.handle(
     S.duplicateTab,
     shellHandler((win, tabId?: unknown) => {
       win.duplicateTab(asOptionalString(tabId));
@@ -6293,6 +6330,9 @@ export function buildApplicationMenu(
       newTab: withWindow((win) => win.createTab()),
       duplicateTab: withWindow((win) => {
         win.duplicateTab();
+      }),
+      renameTab: withWindow((win) => {
+        win.beginRenameActiveTab();
       }),
       duplicatePane: withWindow((win) => {
         win.duplicatePane();

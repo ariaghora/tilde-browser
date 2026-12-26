@@ -12,17 +12,18 @@
  */
 
 import * as path from 'node:path';
-import type {
-  FloatingPaneState,
-  PaneState,
-  Rect,
-  SplitTreeNode,
-  TabBarMode,
-  TabGroup,
-  TabGroupState,
-  TabState,
-  VisibleTabBarMode,
-  WorkspaceState,
+import {
+  deriveTabTitle,
+  type FloatingPaneState,
+  type PaneState,
+  type Rect,
+  type SplitTreeNode,
+  type TabBarMode,
+  type TabGroup,
+  type TabGroupState,
+  type TabState,
+  type VisibleTabBarMode,
+  type WorkspaceState,
 } from '@tilde/tiling-core';
 import {
   bindBeforeQuit,
@@ -56,6 +57,7 @@ export interface PersistedPaneState {
 export interface PersistedTabState {
   id: string;
   title: string;
+  customTitle?: string;
   group: TabGroup;
   faviconUrl?: string;
   root: SplitTreeNode | null;
@@ -279,6 +281,9 @@ export function serializeWorkspaceState(
       root: cloneSplitTree(tab.root),
       activePaneId: tab.activePaneId,
     };
+    if (typeof tab.customTitle === 'string' && tab.customTitle.trim().length > 0) {
+      persisted.customTitle = tab.customTitle.trim();
+    }
     if (tab.faviconUrl) {
       persisted.faviconUrl = tab.faviconUrl;
     }
@@ -418,6 +423,7 @@ export function deserializeWorkspacePayload(
     if (!isRecord(entry)) return null;
     if (!isNonEmptyString(entry.id) || validTabIds.has(entry.id)) return null;
     if (typeof entry.title !== 'string') return null;
+    if (entry.customTitle !== undefined && typeof entry.customTitle !== 'string') return null;
     if (typeof entry.group !== 'string') return null;
     if (entry.faviconUrl !== undefined && typeof entry.faviconUrl !== 'string') return null;
     if (entry.isPinned !== undefined && typeof entry.isPinned !== 'boolean') return null;
@@ -432,9 +438,14 @@ export function deserializeWorkspacePayload(
 
     const isPinned =
       entry.isPinned === true || (entry.isPinned === undefined && entry.pinned === true);
+    const customTitle =
+      typeof entry.customTitle === 'string' && entry.customTitle.trim().length > 0
+        ? entry.customTitle.trim()
+        : undefined;
     const tab: TabState = {
       id: entry.id,
-      title: entry.title,
+      title: customTitle ?? entry.title,
+      ...(customTitle !== undefined ? { customTitle } : {}),
       group: entry.group as TabGroup,
       root,
       activePaneId: entry.activePaneId,
@@ -496,6 +507,7 @@ export function deserializeWorkspacePayload(
     if (!referencedPanes.has(tab.activePaneId)) {
       tab.activePaneId = fallbackPaneId;
     }
+    tab.title = deriveTabTitle(tab, panes, normalizedFloating);
   }
 
   // Prune any orphaned pane entries not referenced by any tab or floating pane.

@@ -123,6 +123,37 @@ function safeWebContentsTitle(wc: WebContents): string {
   }
 }
 
+function isPlaceholderPageTitle(title: string, url: string): boolean {
+  const normalized = title.replace(/\s+/g, ' ').trim();
+  if (!normalized) return true;
+  const lower = normalized.toLowerCase();
+  if (lower === 'about:blank' || lower === 'new tab') return true;
+  const trimmedUrl = url.trim();
+  if (trimmedUrl) {
+    if (normalized === trimmedUrl) return true;
+    const withoutScheme = trimmedUrl.replace(/^https?:\/\//i, '');
+    if (normalized === withoutScheme || normalized === withoutScheme.replace(/\/+$/, '')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveLivePageTitle(
+  wc: WebContents,
+  url: string,
+  fallbackToHost: boolean,
+): string | undefined {
+  const raw = safeWebContentsTitle(wc).replace(/\s+/g, ' ').trim();
+  if (raw && !isPlaceholderPageTitle(raw, url)) {
+    return raw;
+  }
+  if (!fallbackToHost) return undefined;
+  const trimmedUrl = url.trim();
+  if (!trimmedUrl || trimmedUrl.toLowerCase() === 'about:blank') return 'New Tab';
+  return hostnameOf(trimmedUrl) || undefined;
+}
+
 function safeOriginOf(rawUrl: string | null | undefined): string {
   if (!rawUrl) return '';
   const trimmed = rawUrl.trim();
@@ -2189,8 +2220,13 @@ export class PaneViewManager {
       const activity = this.ensureActivityState(paneId);
       activity.url = url;
       activity.lastActiveAt = this.now();
-      this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
-      const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      const liveTitle = resolveLivePageTitle(wc, url, true);
+      const navMeta: PaneMetadataPatch = { ...this.navigationPatch(record), url };
+      if (liveTitle) {
+        navMeta.title = liveTitle;
+      }
+      this.callbacks.onMetadata(paneId, navMeta);
+      const currentTitle = liveTitle || hostnameOf(url) || url;
       record.lastTitle = currentTitle;
       activity.title = currentTitle;
       this.callbacks.onNavigationEvent?.({
@@ -2218,8 +2254,13 @@ export class PaneViewManager {
       const activity = this.ensureActivityState(paneId);
       activity.url = url;
       activity.lastActiveAt = this.now();
-      this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
-      const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      const liveTitle = resolveLivePageTitle(wc, url, false);
+      const navMeta: PaneMetadataPatch = { ...this.navigationPatch(record), url };
+      if (liveTitle) {
+        navMeta.title = liveTitle;
+      }
+      this.callbacks.onMetadata(paneId, navMeta);
+      const currentTitle = liveTitle || record.lastTitle || hostnameOf(url) || url;
       record.lastTitle = currentTitle;
       activity.title = currentTitle;
       this.callbacks.onNavigationEvent?.({
@@ -2233,7 +2274,9 @@ export class PaneViewManager {
     wc.on('page-title-updated', (_event, title) => {
       const currentUrl = safeWebContentsUrl(wc);
       const fallback = hostnameOf(currentUrl) || 'New Tab';
-      const cleanTitle = title.trim() ? title : fallback;
+      const trimmed = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
+      const cleanTitle =
+        trimmed && !isPlaceholderPageTitle(trimmed, currentUrl) ? trimmed : fallback;
       record.lastTitle = cleanTitle;
       const activity = this.ensureActivityState(paneId);
       activity.title = cleanTitle;
@@ -2302,6 +2345,31 @@ export class PaneViewManager {
 
     wc.on('did-finish-load', () => {
       this.resilience.setLoadProgress(paneId, 1.0);
+      const finishedUrl = safeWebContentsUrl(wc) || record.requestedUrl || '';
+      const liveTitle = resolveLivePageTitle(wc, finishedUrl, false);
+      if (liveTitle) {
+        if (record.lastTitle !== liveTitle) {
+          record.lastTitle = liveTitle;
+          const activity = this.ensureActivityState(paneId);
+          activity.title = liveTitle;
+          this.callbacks.onMetadata(paneId, {
+            title: liveTitle,
+            ...(finishedUrl ? { url: finishedUrl } : {}),
+          });
+        }
+      } else if (
+        finishedUrl &&
+        finishedUrl.toLowerCase() !== 'about:blank' &&
+        (!record.lastTitle || isPlaceholderPageTitle(record.lastTitle, finishedUrl))
+      ) {
+        const fallback = hostnameOf(finishedUrl);
+        if (fallback) {
+          record.lastTitle = fallback;
+          const activity = this.ensureActivityState(paneId);
+          activity.title = fallback;
+          this.callbacks.onMetadata(paneId, { title: fallback, url: finishedUrl });
+        }
+      }
     });
 
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {

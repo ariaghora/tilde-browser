@@ -64,6 +64,7 @@ export type CommandBarActionId =
   | 'swap-pane-down'
   | 'duplicate-pane'
   | 'duplicate-tab'
+  | 'rename-tab'
   | 'toggle-pin-tab'
   | 'print-pane'
   | 'view-source'
@@ -102,6 +103,7 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'swap-pane-down',
   'duplicate-pane',
   'duplicate-tab',
+  'rename-tab',
   'toggle-pin-tab',
   'print-pane',
   'view-source',
@@ -138,6 +140,7 @@ export interface CommandBarActionHandlers {
   swapPane?: (direction: SwapDirection) => void;
   duplicatePane?: () => void;
   duplicateTab?: () => void;
+  renameTab?: () => void;
   togglePinTab?: () => void;
   printPane?: () => void;
   viewSource?: () => void;
@@ -248,6 +251,9 @@ export function executeCommandBarAction(
       return { handled: true, restoreFocus: false };
     case 'duplicate-tab':
       handlers.duplicateTab?.();
+      return { handled: true, restoreFocus: false };
+    case 'rename-tab':
+      handlers.renameTab?.();
       return { handled: true, restoreFocus: false };
     case 'toggle-pin-tab':
       handlers.togglePinTab?.();

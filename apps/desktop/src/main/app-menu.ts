@@ -19,6 +19,7 @@ export interface AppMenuCallbacks {
   newWindow?: () => void;
   newTab?: () => void;
   duplicateTab?: () => void;
+  renameTab?: () => void;
   duplicatePane?: () => void;
   toggleCommandBar?: () => void;
   printPane?: () => void;
@@ -143,6 +144,12 @@ export function buildAppMenuTemplate(
           label: 'Duplicate Tab',
           click: () => {
             callbacks.duplicateTab?.();
+          },
+        },
+        {
+          label: 'Rename Tab…',
+          click: () => {
+            callbacks.renameTab?.();
           },
         },
         {

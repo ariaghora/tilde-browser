@@ -112,6 +112,7 @@ export interface TransferredFloatingPaneEntry {
 
 export interface TransferredTabPayload {
   title: string;
+  customTitle?: string;
   group: string;
   faviconUrl?: string;
   root: SplitTreeNode | null;
@@ -170,6 +171,7 @@ export interface WorkspaceController {
   closeTab(tabId?: string, options?: { force?: boolean } | boolean): void;
   reopenLastClosed(): boolean;
   setTabPinned(tabId: string, pinned: boolean): void;
+  renameTab(tabId: string, title: string): void;
   duplicateTab(tabId?: string): string | null;
   toggleTabBar(): void;
   toggleTabBarOrientation(): void;
@@ -288,6 +290,7 @@ type LayoutNode =
 
 interface TabState {
   id: string;
+  customTitle?: string;
   group: string;
   layout: LayoutNode;
   activePaneId: string;
@@ -756,6 +759,18 @@ class FallbackWorkspaceController implements WorkspaceController {
     const contentArea = this.contentAreaFor(workspaceRect, sidebarWidth);
 
     const activeTab = this.activeTab();
+    const derivePaneTitle = (pane: PaneState | undefined): string | null => {
+      if (!pane) return null;
+      const trimmed = pane.title.replace(/\s+/g, ' ').trim();
+      if (trimmed && trimmed.toLowerCase() !== 'about:blank' && trimmed.toLowerCase() !== 'new tab') {
+        return trimmed;
+      }
+      if (pane.url && pane.url.toLowerCase() !== 'about:blank') {
+        const host = hostnameOf(pane.url);
+        if (host) return host;
+      }
+      return null;
+    };
     const tabs: TabSummary[] = this.tabs.map((tab) => {
       const ids = collectLeafIds(tab.layout);
       const activePane = this.panes.get(tab.activePaneId) ?? this.panes.get(ids[0] ?? '');
@@ -764,9 +779,25 @@ class FallbackWorkspaceController implements WorkspaceController {
         (count, id) => count + (this.panes.get(id)?.isSleeping === true ? 1 : 0),
         0,
       );
+      const customTitle = tab.customTitle?.trim() || '';
+      let title = customTitle;
+      if (!title) {
+        title = derivePaneTitle(activePane) ?? '';
+        if (!title) {
+          for (const id of ids) {
+            const candidate = derivePaneTitle(this.panes.get(id));
+            if (candidate) {
+              title = candidate;
+              break;
+            }
+          }
+        }
+        if (!title) title = 'New Tab';
+      }
       const summary: TabSummary = {
         id: tab.id,
-        title: activePane?.title ?? 'New Tab',
+        title,
+        ...(customTitle ? { hasCustomTitle: true } : {}),
         group: tab.group,
         paneCount: ids.length,
         isActive: tab.id === this.activeTabId,
@@ -1000,6 +1031,20 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.emit();
   }
 
+  renameTab(tabId: string, title: string): void {
+    const tab = this.tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return;
+    const trimmed = title.trim();
+    if (trimmed.length > 0) {
+      if (tab.customTitle === trimmed) return;
+      tab.customTitle = trimmed;
+    } else {
+      if (tab.customTitle === undefined) return;
+      delete tab.customTitle;
+    }
+    this.emit();
+  }
+
   duplicateTab(tabId?: string): string | null {
     const targetId = tabId ?? this.activeTabId;
     const sourceIndex = this.tabs.findIndex((candidate) => candidate.id === targetId);
@@ -1017,6 +1062,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     const clonedActive = idMap.get(sourceTab.activePaneId) ?? firstLeafId(clonedLayout);
     const newTab: TabState = {
       id: this.nextTabId(),
+      ...(sourceTab.customTitle ? { customTitle: sourceTab.customTitle } : {}),
       group: sourceTab.group,
       layout: clonedLayout,
       activePaneId: clonedActive,

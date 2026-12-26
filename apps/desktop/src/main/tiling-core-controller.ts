@@ -5,6 +5,7 @@ import {
   WorkspaceEngine,
   applyDrop,
   collectLeafIds,
+  deriveTabTitle,
   parseDroppedLinkUrl,
   sanitizeHttpUrl,
   type ActiveDrop as CoreActiveDrop,
@@ -171,22 +172,27 @@ export function createWorkspaceStateFromTabTransfer(
     })
     .filter((entry): entry is FloatingPaneState => entry !== null);
 
+  const customTitle = payload.customTitle?.trim() || undefined;
+  const tabBase = {
+    id: tabId,
+    title: customTitle || payload.title || panes[mappedActivePaneId]?.title || 'New Tab',
+    ...(customTitle ? { customTitle } : {}),
+    group: (payload.group || 'WORK') as TabGroup,
+    ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+    root: mappedRoot,
+    activePaneId: mappedActivePaneId,
+  };
+  const tab = {
+    ...tabBase,
+    title: deriveTabTitle(tabBase, panes, floatingPanes),
+  };
   return {
     ...base,
     tabBarMode: options.tabBarMode ?? base.tabBarMode,
     ...(typeof options.paneHeaderAutoHide === 'boolean'
       ? { paneHeaderAutoHide: options.paneHeaderAutoHide }
       : {}),
-    tabs: [
-      {
-        id: tabId,
-        title: payload.title || panes[mappedActivePaneId]?.title || 'New Tab',
-        group: (payload.group || 'WORK') as TabGroup,
-        ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
-        root: mappedRoot,
-        activePaneId: mappedActivePaneId,
-      },
-    ],
+    tabs: [tab],
     activeTabId: tabId,
     activePaneId: mappedActivePaneId,
     panes,
@@ -493,6 +499,10 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.apply(WorkspaceEngine.togglePinTab(this.state, tabId, pinned));
   }
 
+  renameTab(tabId: string, title: string): void {
+    this.apply(WorkspaceEngine.renameTab(this.state, tabId, title));
+  }
+
   duplicateTab(tabId?: string): string | null {
     const beforeIds = new Set(this.state.tabs.map((tab) => tab.id));
     const next = WorkspaceEngine.duplicateTab(this.state, tabId);
@@ -630,7 +640,11 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     if (!pane) return;
     const normalized = this.normalizeAddress(input);
     const patch: PaneMetaPatch = { url: normalized };
-    if (normalized === 'about:blank') patch.title = 'New Tab';
+    if (normalized === 'about:blank') {
+      patch.title = 'New Tab';
+    } else if (pane.url !== normalized) {
+      patch.title = paneTitleForUrl(normalized);
+    }
     let next = WorkspaceEngine.updatePaneMeta(this.state, paneId, patch);
     if (pane.isSleeping) {
       next = WorkspaceEngine.setPaneSleeping(next, paneId, false);
@@ -1093,6 +1107,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
     return {
       title: tab.title,
+      ...(tab.customTitle ? { customTitle: tab.customTitle } : {}),
       group: tab.group,
       ...(tab.faviconUrl ? { faviconUrl: tab.faviconUrl } : {}),
       root: cloneSplitTree(tab.root),
@@ -1150,27 +1165,6 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       options.groupName !== undefined ? options.groupName.trim() : payload.group || 'WORK'
     ) as TabGroup;
 
-    const newTab = {
-      id: newTabId,
-      title: payload.title || nextPanes[mappedActivePaneId]?.title || 'New Tab',
-      group: resolvedGroup,
-      ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
-      root: mappedRoot,
-      activePaneId: mappedActivePaneId,
-    };
-
-    const tabs = [...this.state.tabs];
-    if (options.beforeTabId) {
-      const idx = tabs.findIndex((t) => t.id === options.beforeTabId);
-      if (idx !== -1) {
-        tabs.splice(idx, 0, newTab);
-      } else {
-        tabs.push(newTab);
-      }
-    } else {
-      tabs.push(newTab);
-    }
-
     let maxZ = this.state.floatingPanes.reduce((acc, fp) => Math.max(acc, fp.zIndex), 0);
     const importedFloating: FloatingPaneState[] = payload.floatingPanes
       .map((fp) => {
@@ -1187,11 +1181,39 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       })
       .filter((entry): entry is FloatingPaneState => entry !== null);
 
+    const nextFloatingPanes = [...this.state.floatingPanes, ...importedFloating];
+    const customTitle = payload.customTitle?.trim() || undefined;
+    const newTabBase = {
+      id: newTabId,
+      title: customTitle || payload.title || nextPanes[mappedActivePaneId]?.title || 'New Tab',
+      ...(customTitle ? { customTitle } : {}),
+      group: resolvedGroup,
+      ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
+      root: mappedRoot,
+      activePaneId: mappedActivePaneId,
+    };
+    const newTab = {
+      ...newTabBase,
+      title: deriveTabTitle(newTabBase, nextPanes, nextFloatingPanes),
+    };
+
+    const tabs = [...this.state.tabs];
+    if (options.beforeTabId) {
+      const idx = tabs.findIndex((t) => t.id === options.beforeTabId);
+      if (idx !== -1) {
+        tabs.splice(idx, 0, newTab);
+      } else {
+        tabs.push(newTab);
+      }
+    } else {
+      tabs.push(newTab);
+    }
+
     const nextState: WorkspaceState = {
       ...this.state,
       tabs,
       panes: nextPanes,
-      floatingPanes: [...this.state.floatingPanes, ...importedFloating],
+      floatingPanes: nextFloatingPanes,
       activeTabId: newTabId,
       activePaneId: mappedActivePaneId,
       nextTabSeq,

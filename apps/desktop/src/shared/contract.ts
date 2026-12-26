@@ -133,6 +133,8 @@ export interface GutterSnapshot {
 export interface TabSummary {
   id: string;
   title: string;
+  /** True when the tab has an explicit user-assigned custom title. */
+  hasCustomTitle?: boolean;
   group: string;
   faviconUrl?: string;
   paneCount: number;
@@ -434,6 +436,8 @@ export interface WorkspaceSnapshot {
   activePaneId: string;
   /** Monotonic request id that asks the UI to focus the inline URL bar for the active pane. */
   urlFocusRequestId?: string | number;
+  /** Monotonic request id that asks the UI to start inline tab renaming on the active tab. */
+  tabRenameRequestId?: string | number;
   /**
    * True when pane titlebars hide and float over the page, which then fills
    * the whole pane. Set by the window layer; absent means pinned.
@@ -734,6 +738,7 @@ export interface TildeShellBridge {
   rotateSplit?(paneId?: string): Promise<void>;
   swapPane?(direction: SwapDirection, paneId?: string): Promise<void>;
   setTabPinned?(tabId: string, pinned: boolean): Promise<void>;
+  renameTab?(tabId: string, title: string): Promise<void>;
   duplicateTab?(tabId?: string): Promise<void>;
   duplicatePane?(paneId?: string): Promise<void>;
   sleepPane?(paneId: string): Promise<void>;
@@ -875,6 +880,7 @@ export const IPC_CHANNELS = {
     rotateSplit: 'tilde:rotate-split',
     swapPane: 'tilde:swap-pane',
     setTabPinned: 'tilde:set-tab-pinned',
+    renameTab: 'tilde:rename-tab',
     duplicateTab: 'tilde:duplicate-tab',
     duplicatePane: 'tilde:duplicate-pane',
     sleepPane: 'tilde:sleep-pane',
