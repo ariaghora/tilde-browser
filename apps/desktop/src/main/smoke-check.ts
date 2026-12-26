@@ -4305,7 +4305,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (!topPopoverView || !win.contentView.children.includes(topPopoverView)),
           );
 
-          // Verify migrated shell menus (tab-context-menu, tab-group-menu, pane-devtools-menu)
+          // Verify migrated shell menus (tab-context-menu, tab-group-menu, pane-devtools-menu, pane-overflow-menu, tabbar-overflow-menu)
           // mount strictly ABOVE all tiled and floating pane WebContentsViews and detach cleanly.
           const verifyTopMenuPopover = async (
             payload: Record<string, unknown>,
@@ -4368,6 +4368,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               placement: 'below',
             },
             'pane-devtools-menu',
+          );
+          const topPaneOverflowMenuOk = await verifyTopMenuPopover(
+            {
+              kind: 'pane-overflow-menu',
+              paneId: ddPaneA.id,
+              anchorRect: { x: 448, y: 48, width: 24, height: 24 },
+              placement: 'below',
+            },
+            'pane-overflow-menu',
+          );
+          const topTabBarOverflowMenuOk = await verifyTopMenuPopover(
+            {
+              kind: 'tabbar-overflow-menu',
+              anchorRect: { x: 1120, y: 8, width: 24, height: 24 },
+              placement: 'top',
+            },
+            'tabbar-overflow-menu',
           );
 
           // Live URL autocomplete verification:
@@ -4635,6 +4652,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topTabContextMenuOk &&
               topTabGroupMenuOk &&
               topPaneDevToolsMenuOk &&
+              topPaneOverflowMenuOk &&
+              topTabBarOverflowMenuOk &&
               topUrlAutocompleteOk &&
               settingsIdleDetached &&
               settingsOpenSnap.settingsOpen === true &&
@@ -4811,6 +4830,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topPopoverUrlOk,
               topPopoverRendered,
               topPopoverDetachedOnClose,
+              topTabContextMenuOk,
+              topTabGroupMenuOk,
+              topPaneDevToolsMenuOk,
+              topPaneOverflowMenuOk,
+              topTabBarOverflowMenuOk,
               settingsIdleDetached,
               settingsAboveAllPanes,
               settingsUrlOk,

@@ -1,6 +1,7 @@
 import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../tokens.css';
+import '../primitives/primitives.css';
 import '../shared/shared.css';
 import './shell.css';
 import type {
@@ -283,6 +284,7 @@ function SettingsHostApp() {
       onPickDownloadDir={handlePickDownloadDir}
       clearDataSlot={
         <ClearBrowsingDataPanel
+          embedded
           initialHost={activeSite.host ?? undefined}
           busy={clearBusy}
           lastResult={clearResult}

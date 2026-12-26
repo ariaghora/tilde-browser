@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../tokens.css';
+import '../primitives/primitives.css';
 import '../shared/shared.css';
 import './command.css';
 import { CommandBar } from './CommandBar';

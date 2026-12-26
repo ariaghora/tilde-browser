@@ -29,6 +29,7 @@ export interface ClearBrowsingDataResult {
 }
 
 export interface ClearBrowsingDataPanelProps {
+  embedded?: boolean;
   initialHost?: string;
   busy?: boolean;
   lastResult?: ClearBrowsingDataResult | null;
@@ -144,6 +145,7 @@ function formatResultSummary(result: ClearBrowsingDataResult): string {
 }
 
 export function ClearBrowsingDataPanel({
+  embedded = false,
   initialHost,
   busy = false,
   lastResult = null,
@@ -245,7 +247,11 @@ export function ClearBrowsingDataPanel({
 
   return (
     <section
-      className="tilde-sheet tilde-sheet-surface tilde-clear-data-panel"
+      className={
+        embedded
+          ? 'tilde-clear-data-panel is-embedded'
+          : 'tilde-sheet tilde-sheet-surface tilde-clear-data-panel'
+      }
       aria-labelledby={headingId}
     >
       <div className="tilde-clear-data-header">

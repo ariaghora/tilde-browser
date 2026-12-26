@@ -512,6 +512,7 @@ export function App() {
           onPickDownloadDir={handlePickDownloadDir}
           clearDataSlot={
             <ClearBrowsingDataPanel
+              embedded
               initialHost={activeSite.host ?? undefined}
               busy={mockClearBusy}
               lastResult={mockClearResult}

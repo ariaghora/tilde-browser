@@ -83,7 +83,7 @@ export function MockPage({ pane }: { pane: PaneSnapshot }) {
           <span className="mock-pr-num">#412</span>
         </div>
         <div className="mock-pr-meta">
-          6 commits into main from split-tree &nbsp;·&nbsp; +482 −117 &nbsp;·&nbsp; All checks passed
+          6 commits into main from split-tree, +482 −117, All checks passed
         </div>
         <div className="mock-diff">
           {DIFF_LINES.map(([tone, text], index) => (
@@ -99,7 +99,7 @@ export function MockPage({ pane }: { pane: PaneSnapshot }) {
   if (kind === 'article') {
     return (
       <div className="mock-page mock-page--article" aria-hidden="true">
-        <div className="mock-article-kicker">ESSAY&nbsp; ·&nbsp; 9 MIN READ</div>
+        <div className="mock-article-kicker">Essay, 9 min read</div>
         <div className="mock-article-title">The Quiet Return of the Tiling Window</div>
         <div className="mock-article-sub">Field notes on layout, focus and the cost of chrome</div>
         <p className="mock-article-p">
@@ -120,7 +120,7 @@ export function MockPage({ pane }: { pane: PaneSnapshot }) {
       <div className="mock-page mock-page--video" aria-hidden="true">
         <div className="mock-player">
           <div className="mock-player-now">Night Harbor</div>
-          <div className="mock-player-ep">S1 · E4&nbsp; —&nbsp; Low Tide</div>
+          <div className="mock-player-ep">S1 E4: Low Tide</div>
           <div className="mock-progress">
             <div className="mock-progress-fill" />
           </div>
@@ -142,7 +142,7 @@ export function MockPage({ pane }: { pane: PaneSnapshot }) {
           ))}
         </div>
         <div className="mock-radio-title">Lo-fi radio</div>
-        <div className="mock-radio-sub">Night Harbor · S1:E4 — lives in the media group</div>
+        <div className="mock-radio-sub">Night Harbor S1:E4, lives in the media group</div>
       </div>
     );
   }

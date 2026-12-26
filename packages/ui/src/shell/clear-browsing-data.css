@@ -20,14 +20,13 @@
 }
 
 /* Seamless embedded mode inside SettingsModal: zero nested card/glass/shadow/duplicate heading */
-.tilde-settings-slot .tilde-clear-data-panel {
+.tilde-settings-slot .tilde-clear-data-panel,
+.tilde-clear-data-panel.is-embedded {
   max-width: none;
   padding: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
 }
 
 .tilde-settings-slot .tilde-clear-data-header {

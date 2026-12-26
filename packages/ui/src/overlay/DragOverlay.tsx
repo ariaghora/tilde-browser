@@ -396,7 +396,7 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
 
       {activeDrop ? (
         <div
-          className={`drop-preview${isFloatDetach ? ' drop-preview--float' : ''}${isTabBarDrop ? ' drop-preview--tab' : ''}`}
+          className={`drop-preview${isFloatDetach ? ' drop-preview--float tilde-popover-surface' : ''}${isTabBarDrop ? ' drop-preview--tab' : ''}`}
           style={rectStyle(activeDrop.previewRect)}
         >
           <div className="drop-preview__label">{dropLabelForKind(activeDrop)}</div>
@@ -414,7 +414,7 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
 
       {isLinkDrag ? (
         <div
-          className={`link-pill${isFloatDetach ? ' link-pill--float' : ''}`}
+          className={`link-pill tilde-popover-surface${isFloatDetach ? ' link-pill--float' : ''}`}
           style={{ left: pillLeft, top: pillTop }}
         >
           <svg

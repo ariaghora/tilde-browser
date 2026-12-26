@@ -1,5 +1,3 @@
-import './primitives.css';
-
 export { PopoverSurface, SheetSurface, HudPill } from './Surface';
 export type {
   PopoverSurfaceProps,
