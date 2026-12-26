@@ -51,6 +51,7 @@ bash apps/desktop/scripts/release-mac.sh --arch universal
 
 ### 4. Build & Install to `/Applications/Tilde.app` (1 Command)
 
+<!-- dowel:claim key=doc-install-mac kind=derived_fact supports=entity-7804142eb604e3e7,entity-c96738c227bf55c1,entity-7cc9d8b056baab9a,entity-b14c7ceb4f895e57 -->
 Builds a local host-arch `Tilde.app` via `apps/desktop/scripts/package-mac.sh --no-dmg`, gracefully quits any running target instance, stages the bundle with `ditto` (preserving symlinks and code signatures), and atomically installs it into `/Applications/Tilde.app`:
 
 ```bash
