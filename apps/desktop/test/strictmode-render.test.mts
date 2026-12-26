@@ -58,7 +58,7 @@ import '/src/primitives/primitives.css';
 import '/src/shared/shared.css';
 import '/src/shell/shell.css';
 import '/src/command/command.css';
-import { getShellBridge } from '/src/bridge';
+import { getCommandBridge, getShellBridge } from '/src/bridge';
 import { App } from '/src/shell/App';
 import { SettingsModal, type SettingsSectionId } from '/src/shell/SettingsModal';
 import { ClearBrowsingDataPanel } from '/src/shell/ClearBrowsingDataPanel';
@@ -396,10 +396,11 @@ async function runAll(): Promise<void> {
   let commandBarOk = false;
   let resultsRendered = 0;
   {
+    const commandBridge = getCommandBridge();
     const { root, cleanup } = mountHost();
     root.render(
       <StrictMode>
-        <CommandBar bridge={bridge} standalone />
+        <CommandBar bridge={commandBridge} standalone />
       </StrictMode>,
     );
     await bridge.openCommandBar?.('');
