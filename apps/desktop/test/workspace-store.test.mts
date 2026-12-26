@@ -8,10 +8,12 @@ import { createRequire } from 'node:module';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import type * as AtomicFsModule from '../src/main/storage/atomic-fs';
 import type * as WorkspaceStoreModule from '../src/main/storage/workspace-store';
+import type * as TilingCoreControllerModule from '../src/main/tiling-core-controller';
 
 const require = createRequire(import.meta.url);
 const atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
 const workspaceMod = require('../dist/main/storage/workspace-store.js') as typeof WorkspaceStoreModule;
+const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingCoreControllerModule;
 const storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
 
 const { resolveDataDir, writeFileAtomicSync, writeJsonAtomicSync, TILDE_DATA_DIR_ENV } = atomicFs;
@@ -386,6 +388,270 @@ test('writeFileAtomicSync cleans up sibling temp file when rename fails and barr
     ]) {
       assert.equal(typeof storageBarrel[key], 'function', `expected barrel export: ${key}`);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkspaceStore round-trips pinned tabs, sleeping pane metadata, and zoomedPaneId while preserving legacy v1 compatibility', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      autoBindBeforeQuit: false,
+    });
+
+    // 1. Legacy v1 payload lacking isPinned / isSleeping / sleptAt / lastActiveAt / zoomedPaneId.
+    const legacyPayload = {
+      tabBarMode: 'top',
+      lastVisibleTabBarMode: 'top',
+      sidebarWidth: 220,
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'Legacy',
+          group: 'WORK',
+          root: { type: 'leaf', paneId: 'pane-1' },
+          activePaneId: 'pane-1',
+        },
+      ],
+      activeTabId: 'tab-1',
+      panes: {
+        'pane-1': {
+          id: 'pane-1',
+          url: 'https://example.com',
+          title: 'Example',
+        },
+      },
+      floatingPanes: [],
+      activePaneId: 'pane-1',
+      nextTabSeq: 2,
+      nextPaneSeq: 2,
+    };
+    writeJsonAtomicSync(store.filePath, {
+      version: WORKSPACE_SCHEMA_VERSION,
+      savedAt: 1_700_000_000_000,
+      workspace: legacyPayload,
+    });
+    const restoredLegacy = store.load();
+    assert.ok(restoredLegacy);
+    assert.equal(restoredLegacy.state.tabs[0]!.isPinned, false);
+    assert.equal(restoredLegacy.state.panes['pane-1']!.isSleeping, false);
+    assert.equal(restoredLegacy.state.panes['pane-1']!.sleptAt, undefined);
+    assert.equal(restoredLegacy.state.zoomedPaneId, null);
+
+    // 2. Round-trip new core fields (pinned tab ordering, sleeping pane metadata, zoomedPaneId).
+    const state = makeSampleWorkspaceState();
+    const enrichedState: WorkspaceState = {
+      ...state,
+      zoomedPaneId: 'pane-2',
+      tabs: state.tabs.map((tab) =>
+        tab.id === 'tab-2' ? { ...tab, isPinned: true } : { ...tab, isPinned: false },
+      ),
+      panes: {
+        ...state.panes,
+        'pane-3': {
+          ...state.panes['pane-3']!,
+          isSleeping: true,
+          sleptAt: 1_700_000_123_456,
+          lastActiveAt: 1_700_000_000_111,
+        },
+        'pane-1': {
+          ...state.panes['pane-1']!,
+          isSleeping: false,
+          lastActiveAt: 1_700_000_120_000,
+        },
+      },
+    };
+
+    assert.equal(store.saveNow(enrichedState), true);
+    const reloaded = store.load();
+    assert.ok(reloaded);
+    // Pinned tab-2 is ordered before unpinned tab-1 while preserving activeTabId.
+    assert.equal(reloaded.state.tabs[0]!.id, 'tab-2');
+    assert.equal(reloaded.state.tabs[0]!.isPinned, true);
+    assert.equal(reloaded.state.tabs[1]!.id, 'tab-1');
+    assert.equal(reloaded.state.tabs[1]!.isPinned, false);
+    assert.equal(reloaded.state.activeTabId, 'tab-1');
+    // Zoomed pane in active tab round-trips cleanly.
+    assert.equal(reloaded.state.zoomedPaneId, 'pane-2');
+    // Sleeping metadata & lastActiveAt round-trip cleanly.
+    assert.equal(reloaded.state.panes['pane-3']!.isSleeping, true);
+    assert.equal(reloaded.state.panes['pane-3']!.sleptAt, 1_700_000_123_456);
+    assert.equal(reloaded.state.panes['pane-3']!.lastActiveAt, 1_700_000_000_111);
+    assert.equal(reloaded.state.panes['pane-1']!.isSleeping, false);
+    assert.equal(reloaded.state.panes['pane-1']!.sleptAt, undefined);
+    assert.equal(reloaded.state.panes['pane-1']!.lastActiveAt, 1_700_000_120_000);
+
+    // 3. Stale zoomedPaneId not in active tab sanitizes to null; malformed types are rejected.
+    const staleZoom = serializeWorkspaceState(enrichedState);
+    staleZoom.zoomedPaneId = 'pane-4'; // floating pane in tab-2, not tiled in tab-1
+    const restoredStaleZoom = deserializeWorkspacePayload(staleZoom);
+    assert.ok(restoredStaleZoom);
+    assert.equal(restoredStaleZoom.state.zoomedPaneId, null);
+
+    const badSleep = serializeWorkspaceState(enrichedState) as unknown as Record<string, unknown>;
+    (badSleep.panes as Record<string, Record<string, unknown>>)['pane-3']!.sleptAt = -5;
+    assert.equal(deserializeWorkspacePayload(badSleep), null);
+
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TilingCoreWorkspaceController delegates ergonomics, sleep state, snapshot fields, and configurable search settings', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      debounceMs: 0,
+      autoBindBeforeQuit: false,
+    });
+
+    const controller = controllerMod.createTilingCoreWorkspaceController({
+      onStatePersist: (state) => store.save(state),
+    });
+    controller.setWindowSize({ width: 1440, height: 900 });
+
+    // 1. Search settings: built-in engine, custom search template, newPaneUrl, blankLinkTarget.
+    controller.setSearchSettings({
+      searchEngine: 'duckduckgo',
+      customSearchUrl: 'https://search.example.org/?q=%s',
+      newPaneUrl: 'https://start.tilde.dev',
+      blankLinkTarget: 'tab',
+    });
+    assert.deepEqual(controller.getSearchSettings?.(), {
+      searchEngine: 'duckduckgo',
+      customSearchUrl: 'https://search.example.org/?q=%s',
+      newPaneUrl: 'https://start.tilde.dev',
+      blankLinkTarget: 'tab',
+    });
+
+    const newTabId = controller.createTab();
+    const tabSnap = controller.getSnapshot();
+    const paneA = tabSnap.activePaneId;
+    assert.equal(tabSnap.panes.find((p) => p.id === paneA)?.url, 'https://start.tilde.dev');
+
+    controller.navigatePane(paneA, 'tilde browser');
+    assert.equal(
+      controller.getSnapshot().panes.find((p) => p.id === paneA)?.url,
+      'https://duckduckgo.com/?q=tilde%20browser',
+    );
+
+    controller.setSearchSettings({ searchEngine: 'custom' });
+    controller.navigatePane(paneA, 'custom query');
+    assert.equal(
+      controller.getSnapshot().panes.find((p) => p.id === paneA)?.url,
+      'https://search.example.org/?q=custom%20query',
+    );
+
+    // splitPane without explicit url uses configured newPaneUrl.
+    const paneB = controller.splitPane(paneA, 'right');
+    assert.ok(paneB);
+    assert.equal(
+      controller.getSnapshot().panes.find((p) => p.id === paneB)?.url,
+      'https://start.tilde.dev',
+    );
+
+    // 2. Ergonomics: resize -> equalize, rotate, swap, zoom, duplicatePane, duplicateTab, pin.
+    const beforeResize = controller.getSnapshot();
+    assert.equal(beforeResize.gutters.length, 1);
+    assert.equal(beforeResize.gutters[0]!.direction, 'horizontal');
+    controller.resizeGutter(beforeResize.gutters[0]!.splitPath, 180);
+    assert.ok(controller.getSnapshot().gutters[0]!.ratio > 0.55);
+
+    controller.equalizeSplits();
+    assert.ok(Math.abs(controller.getSnapshot().gutters[0]!.ratio - 0.5) < 0.01);
+
+    controller.rotateSplit(paneA);
+    assert.equal(controller.getSnapshot().gutters[0]!.direction, 'vertical');
+    controller.rotateSplit(paneA);
+    assert.equal(controller.getSnapshot().gutters[0]!.direction, 'horizontal');
+
+    const paneABeforeSwap = controller.getSnapshot().panes.find((p) => p.id === paneA)!.rect;
+    const paneBBeforeSwap = controller.getSnapshot().panes.find((p) => p.id === paneB)!.rect;
+    assert.ok(paneABeforeSwap.x < paneBBeforeSwap.x);
+    controller.swapPane('right', paneA);
+    const paneAAfterSwap = controller.getSnapshot().panes.find((p) => p.id === paneA)!.rect;
+    const paneBAfterSwap = controller.getSnapshot().panes.find((p) => p.id === paneB)!.rect;
+    assert.ok(paneAAfterSwap.x > paneBAfterSwap.x);
+
+    // Zoom pane -> zoomedPaneId & pane.isZoomed surfaced, gutters hidden.
+    controller.toggleZoomPane(paneA);
+    const zoomedSnap = controller.getSnapshot();
+    assert.equal(zoomedSnap.zoomedPaneId, paneA);
+    assert.equal(zoomedSnap.gutters.length, 0);
+    assert.equal(zoomedSnap.panes.length, 1);
+    assert.equal(zoomedSnap.panes[0]!.id, paneA);
+    assert.equal(zoomedSnap.panes[0]!.isZoomed, true);
+
+    controller.toggleZoomPane();
+    const unzoomedSnap = controller.getSnapshot();
+    assert.equal(unzoomedSnap.zoomedPaneId, null);
+    assert.equal(unzoomedSnap.panes.length, 2);
+    assert.equal(unzoomedSnap.panes.every((p) => p.isZoomed === false), true);
+
+    // Duplicate pane & duplicate tab.
+    const dupPaneId = controller.duplicatePane(paneA);
+    assert.ok(dupPaneId);
+    assert.equal(
+      controller.getSnapshot().panes.find((p) => p.id === dupPaneId)?.url,
+      'https://search.example.org/?q=custom%20query',
+    );
+
+    // Pin tab -> pinned surfaced in TabSummary & ordered first.
+    controller.setTabPinned(newTabId, true);
+    const pinnedSnap = controller.getSnapshot();
+    assert.equal(pinnedSnap.tabs[0]!.id, newTabId);
+    assert.equal(pinnedSnap.tabs[0]!.pinned, true);
+
+    const dupTabId = controller.duplicateTab(newTabId);
+    assert.ok(dupTabId);
+    assert.notEqual(dupTabId, newTabId);
+    assert.equal(
+      controller.getSnapshot().tabs.find((t) => t.id === dupTabId)?.pinned,
+      false,
+    );
+
+    // 3. Sleep & wake pane -> isSleeping, sleptAt, sleepingPaneCount surfaced and persisted.
+    controller.selectTab(newTabId);
+    controller.sleepPane(paneB);
+    const sleepingSnap = controller.getSnapshot();
+    const sleepingPaneSnap = sleepingSnap.panes.find((p) => p.id === paneB);
+    assert.ok(sleepingPaneSnap);
+    assert.equal(sleepingPaneSnap.isSleeping, true);
+    assert.equal(typeof sleepingPaneSnap.sleptAt, 'number');
+    assert.equal(
+      sleepingSnap.tabs.find((t) => t.id === newTabId)?.sleepingPaneCount,
+      1,
+    );
+
+    // Persist & hydrate into a fresh controller to verify quit/relaunch fidelity.
+    const restored = store.load();
+    assert.ok(restored);
+    const hydrated = controllerMod.createTilingCoreWorkspaceController({
+      initialState: restored.state,
+    });
+    const hydratedSnap = hydrated.getSnapshot();
+    assert.equal(hydratedSnap.tabs[0]!.id, newTabId);
+    assert.equal(hydratedSnap.tabs[0]!.pinned, true);
+    assert.equal(hydratedSnap.tabs[0]!.sleepingPaneCount, 1);
+    const hydratedSleepingPane = hydratedSnap.panes.find((p) => p.id === paneB);
+    assert.ok(hydratedSleepingPane);
+    assert.equal(hydratedSleepingPane.isSleeping, true);
+    assert.equal(hydratedSleepingPane.sleptAt, sleepingPaneSnap.sleptAt);
+
+    // Wake clears sleeping state.
+    hydrated.wakePane(paneB);
+    const awakeSnap = hydrated.getSnapshot();
+    const awakePane = awakeSnap.panes.find((p) => p.id === paneB);
+    assert.ok(awakePane);
+    assert.equal(awakePane.isSleeping, false);
+    assert.equal(awakePane.sleptAt, undefined);
+    assert.equal(awakeSnap.tabs[0]!.sleepingPaneCount, 0);
+
+    store.dispose();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
