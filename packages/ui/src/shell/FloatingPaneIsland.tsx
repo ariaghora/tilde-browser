@@ -81,11 +81,21 @@ export function FloatingPaneIsland({
   const cleanupRef = useRef<(() => void) | null>(null);
   const rafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const blurTimerRef = useRef<number | null>(null);
+  const prevEditingRef = useRef(false);
   const [draft, setDraft] = useState(pane.url);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isMoving, setIsMoving] = useState(false);
   const [resizingDir, setResizingDir] = useState<ResizeDirection | null>(null);
   const [busyAction, setBusyAction] = useState<'reload' | 'clear-site-data' | null>(null);
+  const useTopLayerAutocomplete = typeof bridge.openTopPopover === 'function';
+
+  const clearBlurTimer = (): void => {
+    if (blurTimerRef.current !== null) {
+      window.clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -108,16 +118,22 @@ export function FloatingPaneIsland({
   });
 
   useEffect(() => {
+    const wasEditing = prevEditingRef.current;
+    prevEditingRef.current = editingUrl;
     if (!editingUrl) {
+      clearBlurTimer();
       setSelectedSuggestionIndex(-1);
       return;
     }
-    setDraft(pane.url);
-    setSelectedSuggestionIndex(-1);
-    const input = inputRef.current;
-    if (input) {
-      input.focus();
-      input.select();
+    if (!wasEditing) {
+      clearBlurTimer();
+      setDraft(pane.url);
+      setSelectedSuggestionIndex(-1);
+      const input = inputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
     }
   }, [editingUrl, pane.url]);
 
@@ -136,6 +152,7 @@ export function FloatingPaneIsland({
 
   useEffect(() => {
     return () => {
+      clearBlurTimer();
       cancelScheduledFrame();
       if (cleanupRef.current) {
         cleanupRef.current();
@@ -164,6 +181,7 @@ export function FloatingPaneIsland({
   };
 
   const commitUrl = (): void => {
+    clearBlurTimer();
     const value = draft.trim();
     if (value) {
       invoke(bridge.navigatePane(pane.id, value));
@@ -175,6 +193,7 @@ export function FloatingPaneIsland({
   };
 
   const activateSuggestion = (suggestion: UrlSuggestion): void => {
+    clearBlurTimer();
     if (suggestion.kind === 'pane' && suggestion.paneId) {
       invoke(bridge.focusPane(suggestion.paneId));
     } else if (suggestion.kind === 'tab' && suggestion.tabId) {
@@ -189,6 +208,7 @@ export function FloatingPaneIsland({
   };
 
   const cancelUrl = (immediateClose = false): void => {
+    clearBlurTimer();
     setDraft(pane.url);
     setSelectedSuggestionIndex(-1);
     if (immediateClose && workspace?.topPopover?.kind === 'url-autocomplete') {
@@ -197,12 +217,26 @@ export function FloatingPaneIsland({
     onStopUrlEdit();
   };
 
+  const handleInputBlur = (): void => {
+    if (!useTopLayerAutocomplete) {
+      cancelUrl(false);
+      return;
+    }
+    clearBlurTimer();
+    blurTimerRef.current = window.setTimeout(() => {
+      blurTimerRef.current = null;
+      cancelUrl(false);
+    }, 180);
+  };
+
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
       if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) => (prev + 1) % suggestions.length);
+        setSelectedSuggestionIndex((prev) =>
+          prev < 0 ? 0 : (prev + 1) % suggestions.length,
+        );
       }
       return;
     }
@@ -219,10 +253,11 @@ export function FloatingPaneIsland({
     if (event.key === 'Tab' && suggestions.length > 0) {
       const target =
         selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
-      if (target && target.kind !== 'tab') {
+      if (target && target.kind !== 'tab' && target.kind !== 'search' && target.url) {
         event.preventDefault();
         event.stopPropagation();
         setDraft(target.url);
+        setSelectedSuggestionIndex(-1);
       }
       return;
     }
@@ -704,59 +739,44 @@ export function FloatingPaneIsland({
         <Favicon faviconUrl={pane.faviconUrl} title={title} url={pane.url} size={16} />
 
         {editingUrl ? (
-          <>
-            <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
-              <LockIcon size={12} className="pane-url-field__icon" />
-              <input
-                ref={inputRef}
-                className="pane-url-input"
-                type="text"
-                value={draft}
-                spellCheck={false}
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
-                aria-label="Floating pane URL"
-                aria-autocomplete="list"
-                aria-expanded={suggestions.length > 0}
-                onChange={(event) => {
-                  setDraft(event.target.value);
-                  setSelectedSuggestionIndex(-1);
-                }}
-                onKeyDown={handleInputKeyDown}
-                onBlur={() => cancelUrl(false)}
-                onPointerDown={(event) => event.stopPropagation()}
-              />
-              <button
-                type="button"
-                className={`pane-url-star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
-                title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-                aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-                aria-pressed={Boolean(pane.isBookmarked)}
-                onPointerDown={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                }}
-                onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
-              >
-                <StarIcon size={12} filled={Boolean(pane.isBookmarked)} />
-              </button>
-            </div>
-            <UrlAutocompletePopover
-              open={editingUrl}
-              anchorRef={urlFieldRef}
-              query={draft}
-              currentUrl={pane.url}
-              suggestions={suggestions}
-              selectedIndex={selectedSuggestionIndex}
-              onSelectIndex={setSelectedSuggestionIndex}
-              onActivate={activateSuggestion}
-              paneId={pane.id}
-              bridge={bridge}
-              mockMode={mockMode}
-              activeTopPopover={workspace?.topPopover}
+          <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
+            <LockIcon size={12} className="pane-url-field__icon" />
+            <input
+              ref={inputRef}
+              className="pane-url-input"
+              type="text"
+              value={draft}
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              aria-label="Floating pane URL"
+              aria-autocomplete="list"
+              aria-expanded={suggestions.length > 0}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSelectedSuggestionIndex(-1);
+              }}
+              onFocus={clearBlurTimer}
+              onKeyDown={handleInputKeyDown}
+              onBlur={handleInputBlur}
+              onPointerDown={(event) => event.stopPropagation()}
             />
-          </>
+            <button
+              type="button"
+              className={`pane-url-star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
+              title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+              aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+              aria-pressed={Boolean(pane.isBookmarked)}
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
+            >
+              <StarIcon size={12} filled={Boolean(pane.isBookmarked)} />
+            </button>
+          </div>
         ) : (
           <>
             <div
@@ -805,6 +825,22 @@ export function FloatingPaneIsland({
             ) : null}
           </>
         )}
+
+        <UrlAutocompletePopover
+          open={editingUrl}
+          anchorRef={urlFieldRef}
+          query={draft}
+          currentUrl={pane.url}
+          suggestions={suggestions}
+          selectedIndex={selectedSuggestionIndex}
+          onSelectIndex={setSelectedSuggestionIndex}
+          onActivate={activateSuggestion}
+          paneId={pane.id}
+          bridge={bridge}
+          mockMode={mockMode}
+          activeTopPopover={workspace?.topPopover}
+          onExternalClose={() => cancelUrl(false)}
+        />
 
         {!editingUrl ? (
           <div className="floating-pane__actions" data-no-drag>

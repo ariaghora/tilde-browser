@@ -230,6 +230,8 @@ export function PaneHeader({
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
+  const blurTimerRef = useRef<number | null>(null);
+  const prevEditingRef = useRef(false);
   const [draft, setDraft] = useState(pane.url);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isDragging, setIsDragging] = useState(false);
@@ -249,17 +251,30 @@ export function PaneHeader({
     bridge,
   });
 
+  const clearBlurTimer = (): void => {
+    if (blurTimerRef.current !== null) {
+      window.clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
+    const wasEditing = prevEditingRef.current;
+    prevEditingRef.current = editingUrl;
     if (!editingUrl) {
+      clearBlurTimer();
       setSelectedSuggestionIndex(-1);
       return;
     }
-    setDraft(pane.url);
-    setSelectedSuggestionIndex(-1);
-    const input = inputRef.current;
-    if (input) {
-      input.focus();
-      input.select();
+    if (!wasEditing) {
+      clearBlurTimer();
+      setDraft(pane.url);
+      setSelectedSuggestionIndex(-1);
+      const input = inputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
     }
   }, [editingUrl, pane.url]);
 
@@ -354,6 +369,7 @@ export function PaneHeader({
 
   useEffect(() => {
     return () => {
+      clearBlurTimer();
       const session = sessionRef.current;
       if (session && session.active) {
         session.active = false;
@@ -382,6 +398,7 @@ export function PaneHeader({
   };
 
   const commitUrl = (): void => {
+    clearBlurTimer();
     const value = draft.trim();
     if (value) {
       invoke(bridge.navigatePane(pane.id, value));
@@ -391,6 +408,7 @@ export function PaneHeader({
   };
 
   const activateSuggestion = (suggestion: UrlSuggestion): void => {
+    clearBlurTimer();
     if (suggestion.kind === 'pane' && suggestion.paneId) {
       invoke(bridge.focusPane(suggestion.paneId));
     } else if (suggestion.kind === 'tab' && suggestion.tabId) {
@@ -403,6 +421,7 @@ export function PaneHeader({
   };
 
   const cancelUrl = (immediateClose = false): void => {
+    clearBlurTimer();
     setDraft(pane.url);
     setSelectedSuggestionIndex(-1);
     if (immediateClose) {
@@ -411,12 +430,29 @@ export function PaneHeader({
     onStopUrlEdit();
   };
 
+  const handleInputBlur = (): void => {
+    if (!useTopLayerAutocomplete) {
+      cancelUrl(false);
+      return;
+    }
+    // Clicking a suggestion in `#top-popover` blurs this input on `mousedown`
+    // before `#top-popover` handles `pointerdown`. Defer local edit exit so
+    // `#top-popover` activates the suggestion or dismisses cleanly first.
+    clearBlurTimer();
+    blurTimerRef.current = window.setTimeout(() => {
+      blurTimerRef.current = null;
+      cancelUrl(false);
+    }, 180);
+  };
+
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
       if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) => (prev + 1) % suggestions.length);
+        setSelectedSuggestionIndex((prev) =>
+          prev < 0 ? 0 : (prev + 1) % suggestions.length,
+        );
       }
       return;
     }
@@ -433,10 +469,11 @@ export function PaneHeader({
     if (event.key === 'Tab' && suggestions.length > 0) {
       const target =
         selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
-      if (target && target.kind !== 'tab') {
+      if (target && target.kind !== 'tab' && target.kind !== 'search' && target.url) {
         event.preventDefault();
         event.stopPropagation();
         setDraft(target.url);
+        setSelectedSuggestionIndex(-1);
       }
       return;
     }
@@ -657,74 +694,59 @@ export function PaneHeader({
       <Favicon faviconUrl={pane.faviconUrl} title={title} url={pane.url} size={16} />
 
       {editingUrl ? (
-        <>
-          <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
-            <button
-              type="button"
-              className={`pane-security-btn pane-security-btn--field is-${securityState}${isSiteInfoOpen ? ' is-open' : ''}`}
-              title={securityLabel}
-              aria-label={securityLabel}
-              aria-expanded={isSiteInfoOpen}
-              aria-haspopup="dialog"
-              data-no-drag
-              onPointerDown={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-              }}
-              onClick={handleSiteInfoClick}
-            >
-              {renderSecurityIcon(securityState, 12)}
-            </button>
-            <input
-              ref={inputRef}
-              className="pane-url-input"
-              type="text"
-              value={draft}
-              spellCheck={false}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              aria-label="Pane URL"
-              aria-autocomplete="list"
-              aria-expanded={suggestions.length > 0}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                setSelectedSuggestionIndex(-1);
-              }}
-              onKeyDown={handleInputKeyDown}
-              onBlur={() => cancelUrl(false)}
-              onPointerDown={(event) => event.stopPropagation()}
-            />
-            <button
-              type="button"
-              className={`pane-url-star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
-              title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-              aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-              aria-pressed={Boolean(pane.isBookmarked)}
-              onPointerDown={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-              }}
-              onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
-            >
-              <StarIcon size={12} filled={Boolean(pane.isBookmarked)} />
-            </button>
-          </div>
-          <UrlAutocompletePopover
-            open={editingUrl}
-            anchorRef={urlFieldRef}
-            query={draft}
-            currentUrl={pane.url}
-            suggestions={suggestions}
-            selectedIndex={selectedSuggestionIndex}
-            onSelectIndex={setSelectedSuggestionIndex}
-            onActivate={activateSuggestion}
-            paneId={pane.id}
-            bridge={bridge}
-            mockMode={mockMode}
-            activeTopPopover={workspace?.topPopover}
+        <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
+          <button
+            type="button"
+            className={`pane-security-btn pane-security-btn--field is-${securityState}${isSiteInfoOpen ? ' is-open' : ''}`}
+            title={securityLabel}
+            aria-label={securityLabel}
+            aria-expanded={isSiteInfoOpen}
+            aria-haspopup="dialog"
+            data-no-drag
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={handleSiteInfoClick}
+          >
+            {renderSecurityIcon(securityState, 12)}
+          </button>
+          <input
+            ref={inputRef}
+            className="pane-url-input"
+            type="text"
+            value={draft}
+            spellCheck={false}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            aria-label="Pane URL"
+            aria-autocomplete="list"
+            aria-expanded={suggestions.length > 0}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setSelectedSuggestionIndex(-1);
+            }}
+            onFocus={clearBlurTimer}
+            onKeyDown={handleInputKeyDown}
+            onBlur={handleInputBlur}
+            onPointerDown={(event) => event.stopPropagation()}
           />
-        </>
+          <button
+            type="button"
+            className={`pane-url-star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
+            title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+            aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+            aria-pressed={Boolean(pane.isBookmarked)}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
+          >
+            <StarIcon size={12} filled={Boolean(pane.isBookmarked)} />
+          </button>
+        </div>
       ) : (
         <>
           <button
@@ -824,6 +846,22 @@ export function PaneHeader({
           ) : null}
         </>
       )}
+
+      <UrlAutocompletePopover
+        open={editingUrl}
+        anchorRef={urlFieldRef}
+        query={draft}
+        currentUrl={pane.url}
+        suggestions={suggestions}
+        selectedIndex={selectedSuggestionIndex}
+        onSelectIndex={setSelectedSuggestionIndex}
+        onActivate={activateSuggestion}
+        paneId={pane.id}
+        bridge={bridge}
+        mockMode={mockMode}
+        activeTopPopover={workspace?.topPopover}
+        onExternalClose={() => cancelUrl(false)}
+      />
 
       {!editingUrl ? (
         <div className={`pane-actions${devToolsMenuOpen ? ' is-menu-open' : ''}`} data-no-drag>

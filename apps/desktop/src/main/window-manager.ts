@@ -1181,6 +1181,26 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
+  navigatePane(paneId: string, input: string): void {
+    if (this.disposed) return;
+    const wasAutocomplete = this.topPopoverState.kind === 'url-autocomplete';
+    if (wasAutocomplete) {
+      this.topPopoverState = { kind: 'none' };
+    }
+    this.controller.navigatePane(paneId, input);
+    if (wasAutocomplete) {
+      this.refresh(false);
+    }
+    if (
+      this.controller.getSnapshot().activePaneId === paneId &&
+      !this.commandBar.isOpen() &&
+      !this.settingsOverlay.isOpen() &&
+      !this.extensionsManagerState?.open
+    ) {
+      this.paneViews.focusPaneView(paneId);
+    }
+  }
+
   closeTab(tabId?: string): void {
     this.controller.closeTab(tabId);
   }
@@ -1771,6 +1791,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     if (this.extensionsManagerState?.open) {
       this.extensionsManagerState = null;
+    }
+    if (
+      state.kind === 'url-autocomplete' &&
+      state.paneId &&
+      this.controller.getSnapshot().activePaneId !== state.paneId
+    ) {
+      // Keep active pane metadata aligned without stealing native focus from the URL input.
+      this.controller.focusPane(state.paneId);
     }
     this.topPopoverState = { ...state };
     this.refresh(false);
@@ -5226,7 +5254,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         }
         if (this.topPopoverState.kind !== 'none') {
           event.preventDefault();
+          const closingKind = this.topPopoverState.kind;
+          const closingPaneId = this.topPopoverState.paneId;
           this.closeTopPopover();
+          if (closingKind === 'url-autocomplete') {
+            const targetPaneId = closingPaneId || this.controller.getSnapshot().activePaneId;
+            if (targetPaneId) {
+              this.paneViews.focusPaneView(targetPaneId);
+            }
+          }
           return;
         }
         if (this.findState?.open) {
@@ -5441,6 +5477,40 @@ export function registerShellIpcHandlers(): void {
     return { x: record.x, y: record.y, width: record.width, height: record.height };
   };
 
+  const sanitizeOptionalUrlSuggestions = (value: unknown): UrlSuggestion[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const validKinds = new Set<UrlSuggestion['kind']>([
+      'pane',
+      'tab',
+      'bookmark',
+      'history',
+      'url',
+      'search',
+    ]);
+    const out: UrlSuggestion[] = [];
+    for (const raw of value.slice(0, 16)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const id = asOptionalString(rec.id);
+      const kind = rec.kind as UrlSuggestion['kind'];
+      const title = asOptionalString(rec.title);
+      const url = asOptionalString(rec.url);
+      if (!id || !validKinds.has(kind) || title === undefined || url === undefined) continue;
+      out.push({
+        id,
+        kind,
+        title,
+        url,
+        ...(asOptionalString(rec.faviconUrl) ? { faviconUrl: asOptionalString(rec.faviconUrl) } : {}),
+        ...(asOptionalString(rec.badge) ? { badge: asOptionalString(rec.badge) } : {}),
+        ...(asOptionalString(rec.paneId) ? { paneId: asOptionalString(rec.paneId) } : {}),
+        ...(asOptionalString(rec.tabId) ? { tabId: asOptionalString(rec.tabId) } : {}),
+        ...(typeof rec.score === 'number' && Number.isFinite(rec.score) ? { score: rec.score } : {}),
+      });
+    }
+    return out;
+  };
+
   const S = IPC_CHANNELS.shell;
 
   ipcMain.handle(
@@ -5460,6 +5530,9 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.selectTab,
     shellHandler((win, tabId: unknown) => {
+      if (win.getTopPopoverState().kind === 'url-autocomplete') {
+        win.closeTopPopover();
+      }
       win.selectTab(asString(tabId));
     }),
   );
@@ -5507,9 +5580,22 @@ export function registerShellIpcHandlers(): void {
     S.focusPane,
     shellHandler((win, paneId: unknown) => {
       const id = asString(paneId);
+      const topPopover = win.getTopPopoverState();
+      const editingSamePaneUrl =
+        topPopover.kind === 'url-autocomplete' && topPopover.paneId === id;
+      const closingAutocomplete =
+        topPopover.kind === 'url-autocomplete' && !editingSamePaneUrl;
+      if (closingAutocomplete) {
+        win.closeTopPopover();
+      }
       win.controller.focusPane(id);
-      // A click in the floating titlebar or floating chrome must keep keyboard focus there.
-      if (!win.isPaneHeaderFocused() && !win.isFloatingChromeFocused()) {
+      // A click in the floating titlebar, floating chrome, or while editing this
+      // pane's URL must keep keyboard focus in the shell view; activating a
+      // suggestion to jump to another pane focuses that pane's web view.
+      if (
+        closingAutocomplete ||
+        (!editingSamePaneUrl && !win.isPaneHeaderFocused() && !win.isFloatingChromeFocused())
+      ) {
         win.paneViews.focusPaneView(id);
       }
     }),
@@ -5518,7 +5604,7 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.navigatePane,
     shellHandler((win, paneId: unknown, input: unknown) => {
-      win.controller.navigatePane(asString(paneId), asString(input));
+      win.navigatePane(asString(paneId), asString(input));
     }),
   );
 
@@ -6347,6 +6433,11 @@ export function registerShellIpcHandlers(): void {
         record.placement === 'top' || record.placement === 'side' || record.placement === 'below'
           ? record.placement
           : undefined;
+      const selectedIndex =
+        typeof record.selectedIndex === 'number' && Number.isFinite(record.selectedIndex)
+          ? Math.trunc(record.selectedIndex)
+          : undefined;
+      const suggestions = sanitizeOptionalUrlSuggestions(record.suggestions);
       win.openTopPopover({
         kind,
         ...(asOptionalString(record.paneId) ? { paneId: asOptionalString(record.paneId) } : {}),
@@ -6359,6 +6450,8 @@ export function registerShellIpcHandlers(): void {
         ...(asOptionalString(record.query) !== undefined
           ? { query: asOptionalString(record.query) }
           : {}),
+        ...(selectedIndex !== undefined ? { selectedIndex } : {}),
+        ...(suggestions !== undefined ? { suggestions } : {}),
       });
     }),
   );

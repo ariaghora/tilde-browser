@@ -310,9 +310,6 @@ export function App() {
 
   const handleStartUrlEdit = (paneId: string): void => {
     setEditingPaneId(paneId);
-    if (state && state.activePaneId !== paneId) {
-      invoke(bridge.focusPane(paneId));
-    }
   };
 
   const handleStopUrlEdit = (): void => {

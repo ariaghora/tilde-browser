@@ -165,7 +165,11 @@ export function PaneIsland({
           : undefined),
       }}
       aria-label={`${pane.title || 'Untitled'} pane`}
-      onPointerDown={() => {
+      onPointerDown={(event) => {
+        const target = event.target as Element | null;
+        if (target?.closest('.pane-title, .pane-domain-pill, .pane-url-field')) {
+          return;
+        }
         if (!pane.isActive) {
           invokeFocus(bridge, pane.id);
         }

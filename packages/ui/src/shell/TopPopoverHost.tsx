@@ -354,9 +354,9 @@ function computeAutocompleteStyle(
   workspaceRect: Rect | undefined,
   viewport: ViewportSize,
 ): CSSProperties {
-  const anchorGap = 6;
-  const desiredWidth = anchorRect ? Math.max(anchorRect.width, 280) : 440;
-  const width = Math.min(desiredWidth, Math.min(540, Math.max(240, viewport.width - EDGE_MARGIN * 2)));
+  const anchorGap = 4;
+  const desiredWidth = anchorRect ? Math.max(anchorRect.width, 320) : 460;
+  const width = Math.min(desiredWidth, Math.min(680, Math.max(240, viewport.width - EDGE_MARGIN * 2)));
 
   if (!anchorRect) {
     const left = Math.max(EDGE_MARGIN, Math.round((viewport.width - width) / 2));
@@ -703,6 +703,8 @@ function TopUrlAutocompletePopover({
   const targetPane = findPaneById(workspace, paneId);
   const currentUrl = targetPane?.url ?? '';
   const query = topPopover.query ?? '';
+  const hasSyncedSuggestions = Array.isArray(topPopover.suggestions);
+  const hasSyncedSelection = typeof topPopover.selectedIndex === 'number';
 
   const localSuggestions = useMemo(
     () => buildLocalUrlSuggestions(query, currentUrl, paneId, workspace),
@@ -710,12 +712,14 @@ function TopUrlAutocompletePopover({
   );
   const [remoteSuggestions, setRemoteSuggestions] = useState<UrlSuggestion[] | null>(null);
   const requestSeqRef = useRef(0);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedIndex, setSelectedIndex] = useState<number>(() =>
+    hasSyncedSelection ? topPopover.selectedIndex! : -1,
+  );
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [lensRef, lens] = useLiquidGlassLens();
+  const activatedByPointerRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!bridge.queryUrlSuggestions) {
+    if (hasSyncedSuggestions || !bridge.queryUrlSuggestions) {
       setRemoteSuggestions(null);
       return;
     }
@@ -735,21 +739,32 @@ function TopUrlAutocompletePopover({
           setRemoteSuggestions(null);
         }
       });
-  }, [query, currentUrl, paneId, bridge]);
+  }, [hasSyncedSuggestions, query, currentUrl, paneId, bridge]);
 
-  const suggestions =
-    remoteSuggestions && remoteSuggestions.length > 0 ? remoteSuggestions : localSuggestions;
+  const suggestions = hasSyncedSuggestions
+    ? topPopover.suggestions!
+    : remoteSuggestions && remoteSuggestions.length > 0
+      ? remoteSuggestions
+      : localSuggestions;
 
   useEffect(() => {
-    setSelectedIndex(0);
-  }, [query, paneId]);
+    if (typeof topPopover.selectedIndex === 'number') {
+      setSelectedIndex(topPopover.selectedIndex);
+    }
+  }, [topPopover.selectedIndex]);
 
   useEffect(() => {
-    if (suggestions.length === 0) {
+    if (!hasSyncedSelection) {
+      setSelectedIndex(-1);
+    }
+  }, [hasSyncedSelection, query, paneId]);
+
+  useEffect(() => {
+    if (suggestions.length === 0 || selectedIndex < 0) {
       return;
     }
     setSelectedIndex((prev) => clamp(prev, 0, suggestions.length - 1));
-  }, [suggestions.length]);
+  }, [suggestions.length, selectedIndex]);
 
   useEffect(() => {
     if (selectedIndex < 0 || selectedIndex >= suggestions.length) {
@@ -764,12 +779,27 @@ function TopUrlAutocompletePopover({
         invoke(bridge.focusPane(suggestion.paneId));
       } else if (suggestion.kind === 'tab' && suggestion.tabId) {
         invoke(bridge.selectTab(suggestion.tabId));
-      } else if (paneId) {
+      } else if (paneId && suggestion.url) {
         invoke(bridge.navigatePane(paneId, suggestion.url));
       }
       onClose();
     },
     [bridge, paneId, onClose],
+  );
+
+  const handleItemMouseEnter = useCallback(
+    (index: number): void => {
+      setSelectedIndex(index);
+      if (bridge.openTopPopover && topPopover.selectedIndex !== index) {
+        invoke(
+          bridge.openTopPopover({
+            ...topPopover,
+            selectedIndex: index,
+          }),
+        );
+      }
+    },
+    [bridge, topPopover],
   );
 
   useEffect(() => {
@@ -783,18 +813,18 @@ function TopUrlAutocompletePopover({
         }
         event.preventDefault();
         event.stopPropagation();
-        setSelectedIndex((prev) => (prev + 1) % suggestions.length);
+        setSelectedIndex((prev) => (prev < 0 ? 0 : (prev + 1) % suggestions.length));
       } else if (event.key === 'ArrowUp') {
         if (suggestions.length === 0) {
           return;
         }
         event.preventDefault();
         event.stopPropagation();
-        setSelectedIndex((prev) => (prev - 1 + suggestions.length) % suggestions.length);
+        setSelectedIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
       } else if (event.key === 'Enter') {
         event.preventDefault();
         event.stopPropagation();
-        const active = suggestions[selectedIndex] ?? suggestions[0];
+        const active = selectedIndex >= 0 ? suggestions[selectedIndex] : undefined;
         if (active) {
           activateSuggestion(active);
         } else if (paneId && query.trim()) {
@@ -827,30 +857,26 @@ function TopUrlAutocompletePopover({
 
   return (
     <div
-      ref={lensRef}
-      className={`url-ac tilde-top-popover-ac${lens ? ' has-lens' : ''}`}
-      style={{
-        ...boxStyle,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
+      className="url-ac tilde-top-popover-ac"
+      style={boxStyle}
       role="listbox"
       aria-label="URL suggestions"
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => {
+        event.preventDefault();
         event.stopPropagation();
       }}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
       <div className="url-ac__list">
         {suggestions.map((item, index) => {
           const isSelected = index === selectedIndex;
           const displayUrl =
-            item.kind === 'tab'
-              ? item.url
-              : item.kind === 'search'
-                ? searchEngineLabel
-                : compactDomain(item.url) || item.url;
+            item.kind === 'search'
+              ? searchEngineLabel
+              : compactDomain(item.url) || item.url;
+          const showDisplayUrl =
+            Boolean(displayUrl) &&
+            displayUrl.toLowerCase() !== item.title.trim().toLowerCase();
           return (
             <button
               key={item.id}
@@ -861,15 +887,32 @@ function TopUrlAutocompletePopover({
               role="option"
               aria-selected={isSelected}
               className={`url-ac__item${isSelected ? ' is-selected' : ''}`}
-              onMouseEnter={() => setSelectedIndex(index)}
-              onClick={() => activateSuggestion(item)}
+              onMouseEnter={() => handleItemMouseEnter(index)}
+              onPointerDown={(event) => {
+                if (event.button !== 0) {
+                  return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                activatedByPointerRef.current = item.id;
+                activateSuggestion(item);
+              }}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (activatedByPointerRef.current === item.id) {
+                  activatedByPointerRef.current = null;
+                  return;
+                }
+                activateSuggestion(item);
+              }}
             >
               <span className={`url-ac__icon url-ac__icon--${item.kind}`}>
                 {item.kind === 'search' ? (
                   <SearchIcon size={14} />
                 ) : item.kind === 'url' ? (
                   <GlobeIcon size={14} />
-                ) : item.kind === 'bookmark' ? (
+                ) : item.kind === 'bookmark' && !item.faviconUrl ? (
                   <StarIcon size={14} filled />
                 ) : item.kind === 'history' && !item.faviconUrl ? (
                   <HistoryIcon size={14} />
@@ -877,8 +920,8 @@ function TopUrlAutocompletePopover({
                   <Favicon
                     faviconUrl={item.faviconUrl}
                     title={item.title}
-                    url={item.kind === 'tab' ? undefined : item.url}
-                    size={15}
+                    url={item.url}
+                    size={16}
                   />
                 )}
               </span>
@@ -886,23 +929,30 @@ function TopUrlAutocompletePopover({
                 <span className="url-ac__title">
                   <HighlightedText text={item.title} query={highlightQuery} />
                 </span>
-                <span className="url-ac__url">
-                  <HighlightedText text={displayUrl} query={highlightQuery} />
-                </span>
+                {showDisplayUrl ? (
+                  <span className="url-ac__url">
+                    <HighlightedText text={displayUrl} query={highlightQuery} />
+                  </span>
+                ) : null}
               </span>
-              {item.badge ? (
-                <span className={`url-ac__badge url-ac__badge--${item.kind}`}>
-                  {item.badge}
+              {item.kind === 'tab' ? (
+                <span className="url-ac__meta">
+                  <span>Switch to Tab</span>
+                  <ArrowUpRightIcon size={11} />
+                </span>
+              ) : item.kind === 'pane' ? (
+                <span className="url-ac__meta">
+                  <span>{item.badge === 'Floating' ? 'Floating Pane' : 'Switch to Pane'}</span>
+                  <ArrowUpRightIcon size={11} />
+                </span>
+              ) : item.kind === 'bookmark' ? (
+                <span className="url-ac__meta url-ac__meta--bookmark" aria-label="Bookmark">
+                  <StarIcon size={12} filled />
                 </span>
               ) : null}
             </button>
           );
         })}
-      </div>
-      <div className="url-ac__footer" aria-hidden="true">
-        <span>↑↓ select</span>
-        <span>↵ open</span>
-        <span>esc close</span>
       </div>
     </div>
   );

@@ -233,6 +233,8 @@ export interface UrlAutocompletePopoverProps {
   mockMode?: boolean;
   /** Current workspace top-popover state so closing autocomplete never clobbers another popover. */
   activeTopPopover?: TopPopoverState | null;
+  /** Called when `#top-popover` closes externally (Escape, backdrop click, or suggestion click). */
+  onExternalClose?: () => void;
 }
 
 /**
@@ -244,16 +246,27 @@ export function UrlAutocompletePopover({
   open,
   anchorRef,
   query,
+  suggestions,
+  selectedIndex,
+  onSelectIndex,
   paneId,
   bridge,
   activeTopPopover,
+  onExternalClose,
 }: UrlAutocompletePopoverProps) {
   const openedTopPopoverRef = useRef(false);
+  const observedOpenRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
   const activeTopPopoverRef = useRef(activeTopPopover);
   activeTopPopoverRef.current = activeTopPopover;
+  const paneIdRef = useRef(paneId);
+  paneIdRef.current = paneId;
   const bridgeRef = useRef(bridge);
   bridgeRef.current = bridge;
+  const onExternalCloseRef = useRef(onExternalClose);
+  onExternalCloseRef.current = onExternalClose;
+  const lastSyncedSelectionRef = useRef<number>(selectedIndex);
+  const lastPayloadSigRef = useRef<string>('');
 
   const useTopLayer = Boolean(paneId) && typeof bridge?.openTopPopover === 'function';
 
@@ -266,17 +279,67 @@ export function UrlAutocompletePopover({
 
   const closeTopPopoverIfAutocomplete = (): void => {
     const current = activeTopPopoverRef.current;
-    if (current && current.kind !== 'none' && current.kind !== 'url-autocomplete') {
+    if (!current || current.kind !== 'url-autocomplete') {
+      return;
+    }
+    if (paneIdRef.current && current.paneId && current.paneId !== paneIdRef.current) {
       return;
     }
     invoke(bridgeRef.current?.closeTopPopover?.());
   };
+
+  // Sync hover/selection updates from `#top-popover` back to the URL input so
+  // hovering a row and then pressing ArrowDown/Enter stays 100% in sync.
+  useEffect(() => {
+    if (!useTopLayer || !open || !paneId) {
+      return;
+    }
+    if (
+      activeTopPopover?.kind === 'url-autocomplete' &&
+      activeTopPopover.paneId === paneId
+    ) {
+      observedOpenRef.current = true;
+      if (
+        typeof activeTopPopover.selectedIndex === 'number' &&
+        activeTopPopover.selectedIndex !== lastSyncedSelectionRef.current &&
+        activeTopPopover.selectedIndex !== selectedIndex
+      ) {
+        lastSyncedSelectionRef.current = activeTopPopover.selectedIndex;
+        onSelectIndex(activeTopPopover.selectedIndex);
+      }
+    }
+  }, [useTopLayer, open, paneId, activeTopPopover, selectedIndex, onSelectIndex]);
+
+  // Exit local URL edit mode whenever `#top-popover` closes externally
+  // (e.g. Escape handled in main process, backdrop click, or suggestion click).
+  useEffect(() => {
+    if (!useTopLayer || !open) {
+      observedOpenRef.current = false;
+      return;
+    }
+    const matchesThisAutocomplete =
+      activeTopPopover?.kind === 'url-autocomplete' &&
+      activeTopPopover.paneId === paneId;
+    if (matchesThisAutocomplete) {
+      observedOpenRef.current = true;
+      return;
+    }
+    if (observedOpenRef.current) {
+      observedOpenRef.current = false;
+      openedTopPopoverRef.current = false;
+      lastPayloadSigRef.current = '';
+      clearPendingTopClose();
+      onExternalCloseRef.current?.();
+    }
+  }, [useTopLayer, open, paneId, activeTopPopover?.kind, activeTopPopover?.paneId]);
 
   useLayoutEffect(() => {
     if (!useTopLayer || !paneId || !bridge?.openTopPopover) {
       return;
     }
     if (!open) {
+      observedOpenRef.current = false;
+      lastPayloadSigRef.current = '';
       if (openedTopPopoverRef.current) {
         openedTopPopoverRef.current = false;
         clearPendingTopClose();
@@ -285,7 +348,7 @@ export function UrlAutocompletePopover({
         closeTimerRef.current = window.setTimeout(() => {
           closeTimerRef.current = null;
           closeTopPopoverIfAutocomplete();
-        }, 150);
+        }, 180);
       }
       return;
     }
@@ -304,6 +367,20 @@ export function UrlAutocompletePopover({
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       };
+      const suggestionSig = suggestions
+        .map((s) => `${s.id}|${s.kind}|${s.title}|${s.url}|${s.badge ?? ''}|${s.paneId ?? ''}|${s.tabId ?? ''}`)
+        .join('\n');
+      const payloadSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${selectedIndex}|${suggestionSig}`;
+      if (
+        openedTopPopoverRef.current &&
+        payloadSig === lastPayloadSigRef.current &&
+        activeTopPopoverRef.current?.kind === 'url-autocomplete' &&
+        activeTopPopoverRef.current?.paneId === paneId
+      ) {
+        return;
+      }
+      lastPayloadSigRef.current = payloadSig;
+      lastSyncedSelectionRef.current = selectedIndex;
       openedTopPopoverRef.current = true;
       invoke(
         bridge.openTopPopover({
@@ -312,6 +389,8 @@ export function UrlAutocompletePopover({
           anchorRect,
           placement: 'below',
           query,
+          selectedIndex,
+          suggestions,
         }),
       );
     };
@@ -321,7 +400,7 @@ export function UrlAutocompletePopover({
     return () => {
       window.removeEventListener('resize', syncTopPopover);
     };
-  }, [useTopLayer, open, paneId, query, anchorRef, bridge]);
+  }, [useTopLayer, open, paneId, query, selectedIndex, suggestions, anchorRef, bridge]);
 
   useEffect(() => {
     return () => {

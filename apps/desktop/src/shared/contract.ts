@@ -418,6 +418,10 @@ export interface TopPopoverState {
   anchorRect?: Rect;
   placement?: 'top' | 'side' | 'below';
   query?: string;
+  /** Highlighted suggestion index for `url-autocomplete` (`-1` means none). */
+  selectedIndex?: number;
+  /** Authoritative suggestion list synced from the URL bar editor. */
+  suggestions?: UrlSuggestion[];
   siteInfo?: SiteInfoSnapshot | null;
 }
 
