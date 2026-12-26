@@ -342,7 +342,11 @@ function computeDownloadsStyle(
   }
 
   if (placement === 'side') {
-    const left = clamp(anchorRect.x, EDGE_MARGIN, viewport.width - width - EDGE_MARGIN);
+    const left = clamp(
+      anchorRect.x,
+      EDGE_MARGIN,
+      Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+    );
     const openAbove = anchorRect.y > viewport.height / 2;
     if (openAbove) {
       const bottom = Math.max(EDGE_MARGIN, viewport.height - anchorRect.y + anchorGap);
@@ -365,7 +369,11 @@ function computeDownloadsStyle(
   }
 
   const preferredLeft = anchorRect.x + anchorRect.width - width;
-  const left = clamp(preferredLeft, EDGE_MARGIN, viewport.width - width - EDGE_MARGIN);
+  const left = clamp(
+    preferredLeft,
+    EDGE_MARGIN,
+    Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+  );
   const belowTop = anchorRect.y + anchorRect.height + anchorGap;
   const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
   const spaceAbove = anchorRect.y - anchorGap - EDGE_MARGIN;
@@ -411,7 +419,11 @@ function computeAutocompleteStyle(
     };
   }
 
-  const left = clamp(anchorRect.x, EDGE_MARGIN, viewport.width - width - EDGE_MARGIN);
+  const left = clamp(
+    anchorRect.x,
+    EDGE_MARGIN,
+    Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+  );
   const belowTop = anchorRect.y + anchorRect.height + anchorGap;
   const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
   const spaceAbove = anchorRect.y - anchorGap - EDGE_MARGIN;
@@ -1069,7 +1081,11 @@ function computeAnchoredMenuStyle(
     align === 'right' && !isPointAnchor
       ? anchorRect.x + anchorRect.width - width
       : anchorRect.x;
-  const left = clamp(preferredLeft, EDGE_MARGIN, viewport.width - width - EDGE_MARGIN);
+  const left = clamp(
+    preferredLeft,
+    EDGE_MARGIN,
+    Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+  );
   const belowTop = anchorRect.y + anchorRect.height + anchorGap;
   const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
 
@@ -1877,8 +1893,8 @@ export function TopPopoverHost({
   const bridge = useMemo(() => providedBridge ?? getShellBridge(), [providedBridge]);
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [viewport, setViewport] = useState<ViewportSize>(() => ({
-    width: typeof window !== 'undefined' ? window.innerWidth : 1200,
-    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+    width: typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1200,
+    height: typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800,
   }));
   const [fetchedSiteInfo, setFetchedSiteInfo] = useState<{
     paneId: string;
@@ -1911,8 +1927,8 @@ export function TopPopoverHost({
 
     const handleResize = (): void => {
       setViewport({
-        width: window.innerWidth || 1200,
-        height: window.innerHeight || 800,
+        width: window.innerWidth > 0 ? window.innerWidth : 1200,
+        height: window.innerHeight > 0 ? window.innerHeight : 800,
       });
     };
     window.addEventListener('resize', handleResize);
@@ -1922,6 +1938,24 @@ export function TopPopoverHost({
       window.removeEventListener('resize', handleResize);
     };
   }, [bridge]);
+
+  // Read live viewport dimensions synchronously so freshly-mounted `#top-popover`
+  // views (which preload detached at 0x0) never position menus offscreen before
+  // a `resize` event fires.
+  const effectiveViewport: ViewportSize = {
+    width:
+      typeof window !== 'undefined' && window.innerWidth > 0
+        ? window.innerWidth
+        : viewport.width > 0
+          ? viewport.width
+          : 1200,
+    height:
+      typeof window !== 'undefined' && window.innerHeight > 0
+        ? window.innerHeight
+        : viewport.height > 0
+          ? viewport.height
+          : 800,
+  };
 
   const topPopover = state?.topPopover;
   const popoverKind = topPopover?.kind ?? 'none';
@@ -2189,7 +2223,7 @@ export function TopPopoverHost({
           downloads={state?.downloads ?? []}
           topPopover={topPopover}
           workspaceRect={state?.workspaceRect}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
@@ -2199,7 +2233,7 @@ export function TopPopoverHost({
         <TopUrlAutocompletePopover
           workspace={state}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           keyboardDisabled={Boolean(state.pendingHttpAuth) || !standalone}
           onClose={handleCloseTopPopover}
@@ -2223,7 +2257,7 @@ export function TopPopoverHost({
         <TopTabContextMenu
           tab={contextMenuTab}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
@@ -2233,7 +2267,7 @@ export function TopPopoverHost({
         <TopPaneDevToolsMenu
           pane={devToolsPane}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
@@ -2244,7 +2278,7 @@ export function TopPopoverHost({
           pane={overflowPane}
           workspace={state}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
@@ -2254,7 +2288,7 @@ export function TopPopoverHost({
         <TopTabBarOverflowMenu
           workspace={state}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
@@ -2264,7 +2298,7 @@ export function TopPopoverHost({
         <TopProfileSwitcherMenu
           workspace={state}
           topPopover={topPopover}
-          viewport={viewport}
+          viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
         />
