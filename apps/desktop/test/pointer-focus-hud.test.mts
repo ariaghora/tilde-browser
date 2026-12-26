@@ -217,6 +217,7 @@ const electronMock = {
   app: {
     isPackaged: false,
     getPath: () => '/tmp',
+    getAppPath: () => process.cwd(),
   },
 };
 
