@@ -2237,6 +2237,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   toggleZoomPane(paneId?: string): void {
     this.controller.toggleZoomPane(paneId);
+    const zoomedId = this.controller.getSnapshot().zoomedPaneId;
+    if (zoomedId) {
+      this.paneViews.focusPaneView(zoomedId);
+    }
   }
 
   equalizeSplits(tabId?: string): void {

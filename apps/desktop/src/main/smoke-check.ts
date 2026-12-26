@@ -3176,7 +3176,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const ddOriginB = baseUrl.replace('127.0.0.1', 'localhost');
         const ddSiteDataUrlA = `${ddOriginA}/site-data`;
         const ddSiteDataUrlB = `${ddOriginB}/site-data`;
-        const ddFlakyUrl = `${ddOriginA}/flaky-recover`;
         const ddHoverUrl = `${ddOriginA}/hover-page`;
         const ddHoverDestUrl = `${ddOriginA}/hover-destination`;
         const ddOldHistoryUrl = `${ddOriginA}/old-history-entry`;

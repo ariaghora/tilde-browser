@@ -2007,6 +2007,7 @@ export class PaneViewManager {
     this.records.set(paneId, record);
     if (isDevToolsHost) {
       wc.on('focus', () => {
+        if (!record.mounted || record.disposing) return;
         this.callbacks.onFocus(paneId);
       });
       wc.on('render-process-gone', (_event, details) => {
@@ -2362,6 +2363,7 @@ export class PaneViewManager {
     );
 
     wc.on('focus', () => {
+      if (!record.mounted || record.disposing) return;
       this.recordFocusActivity(paneId, true);
       this.resilience.setActivePane(paneId);
       this.callbacks.onFocus(paneId);
