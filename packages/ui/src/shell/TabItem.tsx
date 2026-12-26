@@ -5,18 +5,16 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
 } from 'react';
-import { createPortal } from 'react-dom';
-import type { TabSummary } from '../bridge-types';
+import type { Rect, TabSummary, TildeShellBridge } from '../bridge-types';
+import { invoke } from '../bridge';
 import { Favicon } from '../shared/Favicon';
 import {
   Columns2Icon,
   CopyIcon,
   MoonIcon,
   MoreHorizontalIcon,
-  PencilIcon,
   PinIcon,
   PinOffIcon,
-  RefreshCwIcon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
@@ -27,6 +25,8 @@ import './tabbar-milestone.css';
 export interface TabItemProps {
   tab: TabSummary;
   variant: 'top' | 'side';
+  bridge?: TildeShellBridge;
+  isContextMenuOpen?: boolean;
   onSelect: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onToggleMute?: (tabId: string) => void;
@@ -46,14 +46,11 @@ export interface TabItemProps {
   onDragEnd?: (event: ReactDragEvent<HTMLDivElement>) => void;
 }
 
-interface TabMenuPosition {
-  left: number;
-  top: number;
-}
-
 export function TabItem({
   tab,
   variant,
+  bridge,
+  isContextMenuOpen,
   onSelect,
   onClose,
   onToggleMute,
@@ -80,18 +77,15 @@ export function TabItem({
   const showAudioBadge = tab.isAudible || Boolean(tab.isMuted);
   const [lensRef, lens] = useLiquidGlassLens();
   const tabNodeRef = useRef<HTMLDivElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameDoneRef = useRef(false);
-  const [menuPosition, setMenuPosition] = useState<TabMenuPosition | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
 
-  const menuOpen = menuPosition !== null;
+  const menuOpen = Boolean(isContextMenuOpen);
 
   const startRename = (): void => {
     if (!onRename) return;
-    setMenuPosition(null);
     renameDoneRef.current = false;
     setDraft(tab.title);
     setEditing(true);
@@ -136,73 +130,31 @@ export function TabItem({
     }
   }, [editing]);
 
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    const handlePointerDown = (event: PointerEvent): void => {
-      const target = event.target as Node | null;
-      if (!target) {
-        return;
-      }
-      if (menuRef.current?.contains(target)) {
-        return;
-      }
-      setMenuPosition(null);
-    };
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setMenuPosition(null);
-      }
-    };
-    const handleWindowBlur = (): void => {
-      setMenuPosition(null);
-    };
-    window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [menuOpen]);
-
   const setTabNode = (node: HTMLDivElement | null): void => {
     tabNodeRef.current = node;
     lensRef(node);
   };
 
-  const computeMenuPosition = (anchorX: number, anchorY: number): TabMenuPosition => {
-    const vw = window.innerWidth || 1200;
-    const vh = window.innerHeight || 800;
-    const menuWidth = 172;
-    const extraRenameRows = (onRename ? 1 : 0) + (onRename && tab.hasCustomTitle ? 1 : 0);
-    const menuHeight = (showAudioBadge && onToggleMute ? 132 : 104) + extraRenameRows * 28;
-    let maxRight = vw - 8;
-    if (variant === 'side') {
-      const sidebar = tabNodeRef.current?.closest('.side-tab-bar');
-      if (sidebar) {
-        const sidebarRect = sidebar.getBoundingClientRect();
-        if (sidebarRect.width > menuWidth + 8) {
-          maxRight = Math.min(maxRight, sidebarRect.right - 4);
-        }
-      }
-    }
-    const left = Math.max(8, Math.min(anchorX, maxRight - menuWidth));
-    const top = Math.max(8, Math.min(anchorY, vh - menuHeight - 8));
-    return { left: Math.round(left), top: Math.round(top) };
-  };
-
-  const openContextMenuAt = (x: number, y: number): void => {
-    setMenuPosition(computeMenuPosition(x, y));
+  const openTopContextMenu = (anchorRect: Rect): void => {
+    invoke(
+      bridge?.openTopPopover?.({
+        kind: 'tab-context-menu',
+        tabId: tab.id,
+        anchorRect,
+        placement: variant,
+      }),
+    );
   };
 
   const handleContextMenu = (event: ReactMouseEvent<HTMLDivElement>): void => {
     event.preventDefault();
     event.stopPropagation();
-    openContextMenuAt(event.clientX, event.clientY);
+    openTopContextMenu({
+      x: Math.round(event.clientX),
+      y: Math.round(event.clientY),
+      width: 1,
+      height: 1,
+    });
   };
 
   const handleDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
@@ -217,11 +169,16 @@ export function TabItem({
   const handleToggleMenuButton = (event: ReactMouseEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
     if (menuOpen) {
-      setMenuPosition(null);
+      invoke(bridge?.closeTopPopover?.());
       return;
     }
     const rect = event.currentTarget.getBoundingClientRect();
-    openContextMenuAt(rect.left, rect.bottom + 4);
+    openTopContextMenu({
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    });
   };
 
   const sleepLabel =
@@ -238,8 +195,7 @@ export function TabItem({
     .join(' · ');
 
   return (
-    <>
-      <div
+    <div
         ref={setTabNode}
         role="tab"
         aria-selected={tab.isActive}
@@ -428,107 +384,5 @@ export function TabItem({
           )}
         </span>
       </div>
-
-      {menuPosition && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-              ref={menuRef}
-              className="tab-context-menu"
-              style={{ left: menuPosition.left, top: menuPosition.top }}
-              role="menu"
-              aria-label={`${title} tab menu`}
-              onClick={(event) => event.stopPropagation()}
-              onContextMenu={(event) => event.preventDefault()}
-            >
-              {onRename ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tab-context-menu__item"
-                  onClick={() => startRename()}
-                >
-                  <PencilIcon size={12} />
-                  <span>Rename Tab…</span>
-                </button>
-              ) : null}
-              {onRename && tab.hasCustomTitle ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tab-context-menu__item"
-                  onClick={() => {
-                    setMenuPosition(null);
-                    onRename(tab.id, '');
-                  }}
-                >
-                  <RefreshCwIcon size={12} />
-                  <span>Reset Tab Name</span>
-                </button>
-              ) : null}
-              {onRename && (onTogglePin || onDuplicate || (showAudioBadge && onToggleMute)) ? (
-                <div className="tab-context-menu__divider" role="separator" />
-              ) : null}
-              {onTogglePin ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tab-context-menu__item"
-                  onClick={() => {
-                    setMenuPosition(null);
-                    onTogglePin(tab.id, !isPinned);
-                  }}
-                >
-                  {isPinned ? <PinOffIcon size={12} /> : <PinIcon size={12} />}
-                  <span>{isPinned ? 'Unpin tab' : 'Pin tab'}</span>
-                </button>
-              ) : null}
-              {onDuplicate ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tab-context-menu__item"
-                  onClick={() => {
-                    setMenuPosition(null);
-                    onDuplicate(tab.id);
-                  }}
-                >
-                  <CopyIcon size={12} />
-                  <span>Duplicate tab</span>
-                </button>
-              ) : null}
-              {showAudioBadge && onToggleMute ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tab-context-menu__item"
-                  onClick={() => {
-                    setMenuPosition(null);
-                    onToggleMute(tab.id);
-                  }}
-                >
-                  {tab.isMuted ? <Volume2Icon size={12} /> : <VolumeXIcon size={12} />}
-                  <span>{tab.isMuted ? 'Unmute tab' : 'Mute tab'}</span>
-                </button>
-              ) : null}
-              {onRename || onTogglePin || onDuplicate || (showAudioBadge && onToggleMute) ? (
-                <div className="tab-context-menu__divider" role="separator" />
-              ) : null}
-              <button
-                type="button"
-                role="menuitem"
-                className="tab-context-menu__item tab-context-menu__item--danger"
-                onClick={() => {
-                  setMenuPosition(null);
-                  onClose(tab.id);
-                }}
-              >
-                <XIcon size={12} />
-                <span>Close tab</span>
-              </button>
-            </div>,
-            document.body,
-          )
-        : null}
-    </>
   );
 }

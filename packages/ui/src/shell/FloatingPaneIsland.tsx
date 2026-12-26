@@ -168,6 +168,9 @@ export function FloatingPaneIsland({
     if (value) {
       invoke(bridge.navigatePane(pane.id, value));
     }
+    if (workspace?.topPopover?.kind === 'url-autocomplete') {
+      invoke(bridge.closeTopPopover?.());
+    }
     onStopUrlEdit();
   };
 
@@ -179,12 +182,18 @@ export function FloatingPaneIsland({
     } else if (suggestion.url) {
       invoke(bridge.navigatePane(pane.id, suggestion.url));
     }
+    if (workspace?.topPopover?.kind === 'url-autocomplete') {
+      invoke(bridge.closeTopPopover?.());
+    }
     onStopUrlEdit();
   };
 
-  const cancelUrl = (): void => {
+  const cancelUrl = (immediateClose = false): void => {
     setDraft(pane.url);
     setSelectedSuggestionIndex(-1);
+    if (immediateClose && workspace?.topPopover?.kind === 'url-autocomplete') {
+      invoke(bridge.closeTopPopover?.());
+    }
     onStopUrlEdit();
   };
 
@@ -228,7 +237,7 @@ export function FloatingPaneIsland({
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      cancelUrl();
+      cancelUrl(true);
     }
   };
 
@@ -715,7 +724,7 @@ export function FloatingPaneIsland({
                   setSelectedSuggestionIndex(-1);
                 }}
                 onKeyDown={handleInputKeyDown}
-                onBlur={cancelUrl}
+                onBlur={() => cancelUrl(false)}
                 onPointerDown={(event) => event.stopPropagation()}
               />
               <button
@@ -742,6 +751,10 @@ export function FloatingPaneIsland({
               selectedIndex={selectedSuggestionIndex}
               onSelectIndex={setSelectedSuggestionIndex}
               onActivate={activateSuggestion}
+              paneId={pane.id}
+              bridge={bridge}
+              mockMode={mockMode}
+              activeTopPopover={workspace?.topPopover}
             />
           </>
         ) : (

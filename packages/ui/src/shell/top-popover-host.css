@@ -33,6 +33,7 @@
    passive HUD layers (LinkHoverPill, ToastStack container) click-through. */
 .tilde-top-popover-host .tilde-top-popover-downloads,
 .tilde-top-popover-host .tilde-top-popover-ac,
+.tilde-top-popover-host .tilde-top-popover-menu,
 .tilde-top-popover-host .tilde-site-info-card,
 .tilde-top-popover-host .tilde-permission-pill,
 .tilde-top-popover-host .tilde-http-auth-backdrop {
@@ -50,11 +51,24 @@
 
 /* Viewport clamping safety guards for anchored popovers */
 .tilde-top-popover-downloads,
-.tilde-top-popover-ac {
+.tilde-top-popover-ac,
+.tilde-top-popover-menu {
   position: fixed;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
   font-family: var(--font-ui);
+}
+
+.tilde-top-popover-menu {
+  z-index: 95;
+}
+
+.tilde-top-popover-menu .liquid-glass-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 /* Downloads popover additions scoped to the top-layer host */
@@ -120,7 +134,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .tilde-top-popover-downloads,
-  .tilde-top-popover-ac {
+  .tilde-top-popover-ac,
+  .tilde-top-popover-menu {
     animation: none;
   }
 }

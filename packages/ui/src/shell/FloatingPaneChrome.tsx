@@ -1,5 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { FloatingPaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
+import type {
+  FloatingPaneSnapshot,
+  TildeShellBridge,
+  TopPopoverState,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { getShellBridge, tagDocumentRuntime } from '../bridge';
 import { FloatingPaneIsland } from './FloatingPaneIsland';
 
@@ -79,7 +84,8 @@ export function FloatingPaneChromeApp() {
     }
   }, [urlFocusRequestId, activePaneId, paneId]);
 
-  // Translate view-local coordinates into window coordinates for overlay docking drags.
+  // Translate view-local coordinates into window coordinates for overlay docking drags
+  // and `#top-popover` anchors.
   const windowBridge = useMemo<TildeShellBridge>(
     () => ({
       ...bridge,
@@ -92,6 +98,22 @@ export function FloatingPaneChromeApp() {
           shiftPressed,
           altPressed,
         ),
+      ...(typeof bridge.openTopPopover === 'function'
+        ? {
+            openTopPopover: (popoverState: TopPopoverState) =>
+              bridge.openTopPopover!({
+                ...popoverState,
+                anchorRect: popoverState.anchorRect
+                  ? {
+                      x: Math.round(popoverState.anchorRect.x + originRef.current.x),
+                      y: Math.round(popoverState.anchorRect.y + originRef.current.y),
+                      width: Math.round(popoverState.anchorRect.width),
+                      height: Math.round(popoverState.anchorRect.height),
+                    }
+                  : undefined,
+              }),
+          }
+        : {}),
     }),
     [bridge],
   );

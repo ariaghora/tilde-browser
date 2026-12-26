@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type {
+  DevToolsMode,
   DownloadItemSnapshot,
   HttpAuthPromptSnapshot as BridgeHttpAuthPromptSnapshot,
   PaneSnapshot,
@@ -11,6 +12,7 @@ import type {
   SiteInfoSnapshot as BridgeSiteInfoSnapshot,
   SitePermissionKind,
   SiteSecurityState as BridgeSiteSecurityState,
+  TabSummary,
   TildeShellBridge,
   ToastSnapshot,
   TopPopoverState,
@@ -24,14 +26,27 @@ import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '.
 import {
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  Columns2Icon,
+  CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   FolderIcon,
   GlobeIcon,
   HistoryIcon,
   PauseIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
   PlayIcon,
+  PlusIcon,
+  RefreshCwIcon,
   SearchIcon,
   StarIcon,
+  Trash2Icon,
+  Volume2Icon,
+  VolumeXIcon,
   XIcon,
 } from '../shared/icons';
 import { HttpAuthPrompt } from './HttpAuthPrompt';
@@ -53,6 +68,7 @@ import type {
 import { ToastStack } from './ToastStack';
 import type { ToastItem, ToastTone } from './ToastStack';
 import { buildLocalUrlSuggestions } from './UrlAutocompletePopover';
+import './tabbar-milestone.css';
 import './top-popover-host.css';
 
 export interface TopPopoverHostProps {
@@ -892,6 +908,409 @@ function TopUrlAutocompletePopover({
   );
 }
 
+function computeAnchoredMenuStyle(
+  anchorRect: Rect | undefined,
+  viewport: ViewportSize,
+  menuWidth: number,
+  estimatedHeight: number,
+  align: 'left' | 'right' = 'left',
+): CSSProperties {
+  const width = Math.min(menuWidth, Math.max(160, viewport.width - EDGE_MARGIN * 2));
+  if (!anchorRect) {
+    return {
+      left: Math.round(Math.max(EDGE_MARGIN, (viewport.width - width) / 2)),
+      top: Math.round(Math.max(EDGE_MARGIN, 48)),
+      width: Math.round(width),
+    };
+  }
+
+  const isPointAnchor = anchorRect.width <= 2 && anchorRect.height <= 2;
+  const anchorGap = isPointAnchor ? 2 : 6;
+  const preferredLeft =
+    align === 'right' && !isPointAnchor
+      ? anchorRect.x + anchorRect.width - width
+      : anchorRect.x;
+  const left = clamp(preferredLeft, EDGE_MARGIN, viewport.width - width - EDGE_MARGIN);
+  const belowTop = anchorRect.y + anchorRect.height + anchorGap;
+  const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
+
+  if (spaceBelow < estimatedHeight && anchorRect.y > estimatedHeight + EDGE_MARGIN) {
+    const bottom = Math.max(EDGE_MARGIN, viewport.height - anchorRect.y + anchorGap);
+    return {
+      left: Math.round(left),
+      bottom: Math.round(bottom),
+      width: Math.round(width),
+    };
+  }
+
+  const top = clamp(belowTop, EDGE_MARGIN, Math.max(EDGE_MARGIN, viewport.height - estimatedHeight - EDGE_MARGIN));
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    width: Math.round(width),
+  };
+}
+
+interface TopTabContextMenuProps {
+  tab: TabSummary;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopTabContextMenu({
+  tab,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopTabContextMenuProps) {
+  const [lensRef, lens] = useLiquidGlassLens();
+  const title = tab.title.trim() || 'Untitled';
+  const isPinned = Boolean(tab.pinned);
+  const showAudio = Boolean(tab.isAudible || tab.isMuted);
+  const estimatedHeight =
+    (showAudio ? 168 : 140) + (tab.hasCustomTitle ? 28 : 0);
+
+  const style = useMemo(
+    () =>
+      computeAnchoredMenuStyle(
+        topPopover.anchorRect,
+        viewport,
+        184,
+        estimatedHeight,
+        'left',
+      ),
+    [topPopover.anchorRect, viewport, estimatedHeight],
+  );
+
+  return (
+    <div
+      ref={lensRef}
+      className={`tab-context-menu tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
+      style={{
+        ...style,
+        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
+      }}
+      role="menu"
+      aria-label={`${title} tab menu`}
+      data-no-drag
+      onPointerMove={trackGlassPointer}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
+      <button
+        type="button"
+        role="menuitem"
+        className="tab-context-menu__item"
+        onClick={() => {
+          if (bridge.requestTabRename) {
+            invoke(bridge.requestTabRename(tab.id));
+          } else {
+            onClose();
+          }
+        }}
+      >
+        <PencilIcon size={12} />
+        <span>Rename Tab…</span>
+      </button>
+      {tab.hasCustomTitle ? (
+        <button
+          type="button"
+          role="menuitem"
+          className="tab-context-menu__item"
+          onClick={() => {
+            invoke(bridge.renameTab?.(tab.id, ''));
+            onClose();
+          }}
+        >
+          <RefreshCwIcon size={12} />
+          <span>Reset Tab Name</span>
+        </button>
+      ) : null}
+      <div className="tab-context-menu__divider" role="separator" />
+      <button
+        type="button"
+        role="menuitem"
+        className="tab-context-menu__item"
+        onClick={() => {
+          invoke(bridge.setTabPinned?.(tab.id, !isPinned));
+          onClose();
+        }}
+      >
+        {isPinned ? <PinOffIcon size={12} /> : <PinIcon size={12} />}
+        <span>{isPinned ? 'Unpin Tab' : 'Pin Tab'}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="tab-context-menu__item"
+        onClick={() => {
+          invoke(bridge.duplicateTab?.(tab.id));
+          onClose();
+        }}
+      >
+        <CopyIcon size={12} />
+        <span>Duplicate Tab</span>
+      </button>
+      {showAudio ? (
+        <button
+          type="button"
+          role="menuitem"
+          className="tab-context-menu__item"
+          onClick={() => {
+            invoke(bridge.toggleTabMute?.(tab.id));
+            onClose();
+          }}
+        >
+          {tab.isMuted ? <Volume2Icon size={12} /> : <VolumeXIcon size={12} />}
+          <span>{tab.isMuted ? 'Unmute Tab' : 'Mute Tab'}</span>
+        </button>
+      ) : null}
+      <div className="tab-context-menu__divider" role="separator" />
+      <button
+        type="button"
+        role="menuitem"
+        className="tab-context-menu__item tab-context-menu__item--danger"
+        onClick={() => {
+          invoke(bridge.closeTab(tab.id));
+          onClose();
+        }}
+      >
+        <XIcon size={12} />
+        <span>Close Tab</span>
+      </button>
+    </div>
+  );
+}
+
+interface TopTabGroupMenuProps {
+  workspace: WorkspaceSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopTabGroupMenu({
+  workspace,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopTabGroupMenuProps) {
+  const [lensRef, lens] = useLiquidGlassLens();
+  const rawGroupId = topPopover.groupId?.trim() ?? '';
+  const normalized = rawGroupId.toLowerCase();
+  const matchedGroup = (workspace.tabGroups ?? []).find(
+    (group) =>
+      group.id === rawGroupId ||
+      group.name === rawGroupId ||
+      group.name.toLowerCase() === normalized,
+  );
+  const fallbackTabGroup = !matchedGroup
+    ? workspace.tabs.find((tab) => tab.group.trim().toLowerCase() === normalized)?.group.trim()
+    : undefined;
+  const groupName = matchedGroup?.name ?? fallbackTabGroup ?? rawGroupId;
+  const collapsed = Boolean(matchedGroup?.collapsed);
+
+  const style = useMemo(
+    () => computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 176, 132, 'left'),
+    [topPopover.anchorRect, viewport],
+  );
+
+  if (!groupName) {
+    return null;
+  }
+
+  return (
+    <div
+      ref={lensRef}
+      className={`side-group__menu tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
+      style={{
+        ...style,
+        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
+      }}
+      role="menu"
+      aria-label={`${groupName} group menu`}
+      data-no-drag
+      onPointerMove={trackGlassPointer}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
+      <button
+        type="button"
+        role="menuitem"
+        className="side-group__menu-item"
+        onClick={() => {
+          if (bridge.requestGroupRename) {
+            invoke(bridge.requestGroupRename(groupName));
+          } else {
+            onClose();
+          }
+        }}
+      >
+        <PencilIcon size={12} />
+        <span>Rename Group…</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="side-group__menu-item"
+        onClick={() => {
+          invoke(bridge.createTab({ group: groupName }));
+          onClose();
+        }}
+      >
+        <PlusIcon size={12} />
+        <span>New tab in group</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="side-group__menu-item"
+        onClick={() => {
+          invoke(bridge.toggleTabGroupCollapsed?.(groupName, !collapsed));
+          onClose();
+        }}
+      >
+        {collapsed ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+        <span>{collapsed ? 'Expand group' : 'Collapse group'}</span>
+      </button>
+      <div className="tab-context-menu__divider" role="separator" />
+      <button
+        type="button"
+        role="menuitem"
+        className="side-group__menu-item side-group__menu-item--danger"
+        onClick={() => {
+          invoke(bridge.deleteTabGroup?.(groupName));
+          onClose();
+        }}
+      >
+        <Trash2Icon size={12} />
+        <span>Delete Group</span>
+      </button>
+    </div>
+  );
+}
+
+interface TopPaneDevToolsMenuProps {
+  pane: PaneSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopPaneDevToolsMenu({
+  pane,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopPaneDevToolsMenuProps) {
+  const [lensRef, lens] = useLiquidGlassLens();
+  const estimatedHeight = pane.devToolsOpen ? 124 : 88;
+
+  const style = useMemo(
+    () =>
+      computeAnchoredMenuStyle(
+        topPopover.anchorRect,
+        viewport,
+        248,
+        estimatedHeight,
+        'right',
+      ),
+    [topPopover.anchorRect, viewport, estimatedHeight],
+  );
+
+  const launchDevTools = (mode: DevToolsMode): void => {
+    if (mode === 'companion-split') {
+      invoke(
+        bridge.toggleDevTools
+          ? bridge.toggleDevTools(pane.id, 'companion-split')
+          : bridge.openDevTools?.(pane.id, 'companion-split'),
+      );
+    } else {
+      invoke(
+        bridge.openDevTools
+          ? bridge.openDevTools(pane.id, 'detached')
+          : bridge.toggleDevTools?.(pane.id, 'detached'),
+      );
+    }
+    onClose();
+  };
+
+  return (
+    <div
+      ref={lensRef}
+      className={`devtools-popover tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
+      style={{
+        ...style,
+        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
+      }}
+      role="menu"
+      aria-label="DevTools options"
+      data-no-drag
+      onPointerMove={trackGlassPointer}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
+      <div className="devtools-popover__list">
+        <button
+          type="button"
+          role="menuitem"
+          className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? ' is-active' : ''}`}
+          onClick={() => launchDevTools('companion-split')}
+        >
+          <Columns2Icon size={13} className="devtools-popover__icon" />
+          <span className="devtools-popover__label">Inspect in Companion Split</span>
+          {pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? (
+            <CheckIcon size={12} className="devtools-popover__check" />
+          ) : null}
+          <kbd className="devtools-popover__kbd">⌥⌘I</kbd>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'detached' ? ' is-active' : ''}`}
+          onClick={() => launchDevTools('detached')}
+        >
+          <ExternalLinkIcon size={13} className="devtools-popover__icon" />
+          <span className="devtools-popover__label">Detached DevTools</span>
+          {pane.devToolsOpen && pane.devToolsMode === 'detached' ? (
+            <CheckIcon size={12} className="devtools-popover__check" />
+          ) : null}
+        </button>
+        {pane.devToolsOpen ? (
+          <>
+            <div className="devtools-popover__divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="devtools-popover__item devtools-popover__item--danger"
+              onClick={() => {
+                invoke(bridge.closeDevTools?.(pane.id));
+                onClose();
+              }}
+            >
+              <XIcon size={13} className="devtools-popover__icon" />
+              <span className="devtools-popover__label">Close DevTools</span>
+            </button>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -958,7 +1377,20 @@ export function TopPopoverHost({
   const hasModalPopover =
     popoverKind === 'downloads' ||
     popoverKind === 'url-autocomplete' ||
-    popoverKind === 'site-info';
+    popoverKind === 'site-info' ||
+    popoverKind === 'tab-context-menu' ||
+    popoverKind === 'tab-group-menu' ||
+    popoverKind === 'pane-devtools-menu';
+
+  const contextMenuTab =
+    popoverKind === 'tab-context-menu' && topPopover?.tabId
+      ? (state?.tabs.find((candidate) => candidate.id === topPopover.tabId) ?? null)
+      : null;
+
+  const devToolsPane =
+    popoverKind === 'pane-devtools-menu'
+      ? findPaneById(state, topPopover?.paneId || state?.activePaneId)
+      : null;
 
   const siteInfoPaneId =
     popoverKind === 'site-info' ? (topPopover?.paneId || state?.activePaneId || '') : '';
@@ -1012,10 +1444,15 @@ export function TopPopoverHost({
     invoke(bridge.closeTopPopover?.());
   }, [bridge]);
 
-  // Global Escape dismissal for Downloads popover (URL autocomplete and Site Info
-  // handle their own Escape; HTTP auth modal takes priority when open).
+  // Global Escape dismissal for Downloads and anchored top-layer menus
+  // (URL autocomplete and Site Info handle their own Escape; HTTP auth modal takes priority).
   useEffect(() => {
-    if (popoverKind !== 'downloads' || state?.pendingHttpAuth) {
+    const handlesGlobalEsc =
+      popoverKind === 'downloads' ||
+      popoverKind === 'tab-context-menu' ||
+      popoverKind === 'tab-group-menu' ||
+      popoverKind === 'pane-devtools-menu';
+    if (!handlesGlobalEsc || state?.pendingHttpAuth) {
       return undefined;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -1204,7 +1641,7 @@ export function TopPopoverHost({
           topPopover={topPopover}
           viewport={viewport}
           bridge={bridge}
-          keyboardDisabled={Boolean(state.pendingHttpAuth)}
+          keyboardDisabled={Boolean(state.pendingHttpAuth) || !standalone}
           onClose={handleCloseTopPopover}
         />
       ) : null}
@@ -1219,6 +1656,36 @@ export function TopPopoverHost({
           onPermissionChange={handleSitePermissionChange}
           onOpenSitePermissionsSettings={handleOpenSitePermissionsSettings}
           onClearSiteDataAndReload={handleClearSiteDataAndReload}
+        />
+      ) : null}
+
+      {popoverKind === 'tab-context-menu' && topPopover && contextMenuTab ? (
+        <TopTabContextMenu
+          tab={contextMenuTab}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'tab-group-menu' && topPopover && state ? (
+        <TopTabGroupMenu
+          workspace={state}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'pane-devtools-menu' && topPopover && devToolsPane ? (
+        <TopPaneDevToolsMenu
+          pane={devToolsPane}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
         />
       ) : null}
 

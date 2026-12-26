@@ -144,6 +144,11 @@ export function TopTabBar({
             key={tab.id}
             tab={tab}
             variant="top"
+            bridge={bridge}
+            isContextMenuOpen={
+              state.topPopover?.kind === 'tab-context-menu' &&
+              state.topPopover.tabId === tab.id
+            }
             draggable
             isDragging={draggingTabId === tab.id}
             isDropBefore={dropBeforeTabId === tab.id}

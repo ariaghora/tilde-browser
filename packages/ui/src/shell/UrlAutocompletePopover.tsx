@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, RefObject } from 'react';
-import { createPortal } from 'react-dom';
+import type { RefObject } from 'react';
 import type {
   Rect,
   TildeShellBridge,
@@ -8,12 +7,9 @@ import type {
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../bridge-types';
-import { hasInjectedShellBridge, invoke } from '../bridge';
-import { fuzzyMatch, looksLikeNavigableUrl, splitHighlightSegments } from '../command/fuzzy';
-import { Favicon } from '../shared/Favicon';
-import { compactDomain, displayTitle, normalizeAddressInput } from '../shared/format';
-import { GlobeIcon, HistoryIcon, SearchIcon, StarIcon } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
+import { invoke } from '../bridge';
+import { fuzzyMatch, looksLikeNavigableUrl } from '../command/fuzzy';
+import { displayTitle, normalizeAddressInput } from '../shared/format';
 
 export interface UseUrlSuggestionsOptions {
   open: boolean;
@@ -239,48 +235,19 @@ export interface UrlAutocompletePopoverProps {
   activeTopPopover?: TopPopoverState | null;
 }
 
-function HighlightedText({ text, query }: { text: string; query: string }) {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    return <>{text}</>;
-  }
-  const match = fuzzyMatch(trimmed, text);
-  if (!match || match.indices.length === 0) {
-    return <>{text}</>;
-  }
-  const segments = splitHighlightSegments(text, match.indices);
-  return (
-    <>
-      {segments.map((segment, index) =>
-        segment.highlighted ? (
-          <mark key={index} className="url-ac__match">
-            {segment.text}
-          </mark>
-        ) : (
-          <span key={index}>{segment.text}</span>
-        ),
-      )}
-    </>
-  );
-}
-
+/**
+ * Headless coordinator that projects URL autocomplete state into the unified
+ * top-layer `#top-popover` overlay (`TopPopoverHost.tsx`), avoiding any DOM
+ * portal inside base shell chrome or `#pane-header`.
+ */
 export function UrlAutocompletePopover({
   open,
   anchorRef,
   query,
-  currentUrl,
-  suggestions,
-  selectedIndex,
-  onSelectIndex,
-  onActivate,
   paneId,
   bridge,
-  mockMode,
   activeTopPopover,
 }: UrlAutocompletePopoverProps) {
-  const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
-  const [popoverRef, lens] = useLiquidGlassLens();
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const openedTopPopoverRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
   const activeTopPopoverRef = useRef(activeTopPopover);
@@ -288,11 +255,7 @@ export function UrlAutocompletePopover({
   const bridgeRef = useRef(bridge);
   bridgeRef.current = bridge;
 
-  const isMock = mockMode ?? (typeof window === 'undefined' || !hasInjectedShellBridge());
-  const useTopLayer =
-    !isMock &&
-    Boolean(paneId) &&
-    typeof bridge?.openTopPopover === 'function';
+  const useTopLayer = Boolean(paneId) && typeof bridge?.openTopPopover === 'function';
 
   const clearPendingTopClose = (): void => {
     if (closeTimerRef.current !== null) {
@@ -370,141 +333,5 @@ export function UrlAutocompletePopover({
     };
   }, []);
 
-  useLayoutEffect(() => {
-    if (!open || useTopLayer) {
-      setBoxStyle(null);
-      return;
-    }
-    const updatePosition = (): void => {
-      const anchor = anchorRef.current;
-      if (!anchor) {
-        return;
-      }
-      const rect = anchor.getBoundingClientRect();
-      const viewportWidth = window.innerWidth || 1200;
-      const viewportHeight = window.innerHeight || 800;
-      const width = Math.min(Math.max(rect.width, 280), Math.min(540, viewportWidth - 16));
-      const left = Math.max(8, Math.min(rect.left, viewportWidth - width - 8));
-      const top = rect.bottom + 6;
-      const maxHeight = Math.max(120, Math.min(340, viewportHeight - top - 12));
-      setBoxStyle({
-        position: 'fixed',
-        left: Math.round(left),
-        top: Math.round(top),
-        width: Math.round(width),
-        maxHeight: Math.round(maxHeight),
-      });
-    };
-
-    updatePosition();
-    window.addEventListener('resize', updatePosition);
-    return () => {
-      window.removeEventListener('resize', updatePosition);
-    };
-  }, [open, useTopLayer, anchorRef, suggestions.length]);
-
-  useEffect(() => {
-    if (!open || useTopLayer || selectedIndex < 0) {
-      return;
-    }
-    itemRefs.current[selectedIndex]?.scrollIntoView({ block: 'nearest' });
-  }, [open, useTopLayer, selectedIndex]);
-
-  if (
-    useTopLayer ||
-    !open ||
-    suggestions.length === 0 ||
-    !boxStyle ||
-    typeof document === 'undefined'
-  ) {
-    return null;
-  }
-
-  const highlightQuery = query.trim() === currentUrl.trim() ? '' : query;
-
-  return createPortal(
-    <div
-      ref={popoverRef}
-      className={`url-ac${lens ? ' has-lens' : ''}`}
-      style={{
-        ...boxStyle,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
-      role="listbox"
-      aria-label="URL suggestions"
-      data-no-drag
-      onPointerMove={trackGlassPointer}
-      onPointerDown={(event) => {
-        // Keep focus on the URL input while clicking suggestions.
-        event.preventDefault();
-        event.stopPropagation();
-      }}
-    >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <div className="url-ac__list">
-        {suggestions.map((item, index) => {
-          const isSelected = index === selectedIndex;
-          const displayUrl =
-            item.kind === 'tab'
-              ? item.url
-              : item.kind === 'search'
-                ? 'DuckDuckGo Search'
-                : compactDomain(item.url) || item.url;
-          return (
-            <button
-              key={item.id}
-              ref={(node) => {
-                itemRefs.current[index] = node;
-              }}
-              type="button"
-              role="option"
-              aria-selected={isSelected}
-              className={`url-ac__item${isSelected ? ' is-selected' : ''}`}
-              onMouseEnter={() => onSelectIndex(index)}
-              onClick={() => onActivate(item)}
-            >
-              <span className={`url-ac__icon url-ac__icon--${item.kind}`}>
-                {item.kind === 'search' ? (
-                  <SearchIcon size={14} />
-                ) : item.kind === 'url' ? (
-                  <GlobeIcon size={14} />
-                ) : item.kind === 'bookmark' ? (
-                  <StarIcon size={14} filled />
-                ) : item.kind === 'history' && !item.faviconUrl ? (
-                  <HistoryIcon size={14} />
-                ) : (
-                  <Favicon
-                    faviconUrl={item.faviconUrl}
-                    title={item.title}
-                    url={item.kind === 'tab' ? undefined : item.url}
-                    size={15}
-                  />
-                )}
-              </span>
-              <span className="url-ac__body">
-                <span className="url-ac__title">
-                  <HighlightedText text={item.title} query={highlightQuery} />
-                </span>
-                <span className="url-ac__url">
-                  <HighlightedText text={displayUrl} query={highlightQuery} />
-                </span>
-              </span>
-              {item.badge ? (
-                <span className={`url-ac__badge url-ac__badge--${item.kind}`}>
-                  {item.badge}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-      <div className="url-ac__footer" aria-hidden="true">
-        <span>↑↓ select</span>
-        <span>↵ open</span>
-        <span>⇥ fill</span>
-        <span>esc close</span>
-      </div>
-    </div>,
-    document.body,
-  );
+  return null;
 }

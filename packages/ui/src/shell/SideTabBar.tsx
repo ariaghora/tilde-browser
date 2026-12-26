@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import type {
   DragEvent as ReactDragEvent,
   KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  Rect,
   TabGroupSummary,
   TabSummary,
   TildeShellBridge,
@@ -21,10 +23,8 @@ import {
   MoreHorizontalIcon,
   PanelLeftCloseIcon,
   PanelTopIcon,
-  PencilIcon,
   PlusIcon,
   SettingsIcon,
-  Trash2Icon,
 } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
 import { ExtensionsControl } from './ExtensionsControl';
@@ -36,6 +36,8 @@ export interface SideTabBarProps {
   bridge: TildeShellBridge;
   renamingTabId?: string | null;
   onClearRenamingTab?: () => void;
+  renamingGroupId?: string | null;
+  onClearRenamingGroup?: () => void;
 }
 
 interface TabSection {
@@ -140,6 +142,8 @@ export function SideTabBar({
   bridge,
   renamingTabId,
   onClearRenamingTab,
+  renamingGroupId,
+  onClearRenamingGroup,
 }: SideTabBarProps) {
   const { sidebarRect } = state;
   const width = sidebarRect.width || state.sidebarWidth;
@@ -147,12 +151,11 @@ export function SideTabBar({
   const sections = buildTabSections(state.tabs, state.tabGroups, localCollapsed);
   const [resizing, setResizing] = useState(false);
 
-  // Inline group creation, renaming, and context menu state.
+  // Inline group creation and renaming state (group menus render in `#top-popover`).
   const [addingGroup, setAddingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [renamingGroupKey, setRenamingGroupKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   // Drag-and-drop reorder / cross-group move state.
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
@@ -161,7 +164,6 @@ export function SideTabBar({
 
   const addInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
 
   const resizeRef = useRef<{
     pointerId: number;
@@ -184,27 +186,25 @@ export function SideTabBar({
   }, [renamingGroupKey]);
 
   useEffect(() => {
-    if (!openMenuKey) {
+    if (!renamingGroupId) {
       return;
     }
-    const handlePointerDown = (event: PointerEvent): void => {
-      if (menuRef.current?.contains(event.target as Node)) {
-        return;
-      }
-      setOpenMenuKey(null);
-    };
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        setOpenMenuKey(null);
-      }
-    };
-    window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [openMenuKey]);
+    const normalized = renamingGroupId.trim().toLowerCase();
+    const matchedGroup = (state.tabGroups ?? []).find(
+      (group) =>
+        group.id === renamingGroupId ||
+        group.name === renamingGroupId ||
+        group.name.toLowerCase() === normalized,
+    );
+    const targetKey = (matchedGroup?.name ?? renamingGroupId).trim().toLowerCase();
+    const section = sections.find((candidate) => candidate.key === targetKey && candidate.name);
+    if (section) {
+      setRenamingGroupKey(section.key);
+      setRenameDraft(section.name);
+    } else {
+      onClearRenamingGroup?.();
+    }
+  }, [renamingGroupId]);
 
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) {
@@ -266,7 +266,6 @@ export function SideTabBar({
   };
 
   const startRename = (section: TabSection): void => {
-    setOpenMenuKey(null);
     setRenamingGroupKey(section.key);
     setRenameDraft(section.name);
   };
@@ -278,11 +277,41 @@ export function SideTabBar({
     }
     setRenamingGroupKey(null);
     setRenameDraft('');
+    onClearRenamingGroup?.();
   };
 
   const cancelRename = (): void => {
     setRenamingGroupKey(null);
     setRenameDraft('');
+    onClearRenamingGroup?.();
+  };
+
+  const openGroupMenu = (section: TabSection, anchorRect: Rect): void => {
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'tab-group-menu',
+        groupId: section.name,
+        anchorRect,
+        placement: 'side',
+      }),
+    );
+  };
+
+  const handleGroupHeaderContextMenu = (
+    section: TabSection,
+    event: ReactMouseEvent<HTMLDivElement>,
+  ): void => {
+    if (renamingGroupKey === section.key) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    openGroupMenu(section, {
+      x: Math.round(event.clientX),
+      y: Math.round(event.clientY),
+      width: 1,
+      height: 1,
+    });
   };
 
   const toggleGroupCollapse = (section: TabSection): void => {
@@ -464,7 +493,11 @@ export function SideTabBar({
           const isNamed = Boolean(section.name);
           const isRenaming = renamingGroupKey === section.key;
           const isDropTarget = dropTargetGroupKey === section.key && !dropBeforeTabId;
-          const isMenuOpen = openMenuKey === section.key;
+          const isMenuOpen =
+            state.topPopover?.kind === 'tab-group-menu' &&
+            Boolean(state.topPopover.groupId) &&
+            (state.topPopover.groupId === section.name ||
+              state.topPopover.groupId?.toLowerCase() === section.key);
 
           return (
             <section
@@ -485,7 +518,10 @@ export function SideTabBar({
               onDrop={(event) => handleDropIntoGroup(section.name, undefined, event)}
             >
               {isNamed ? (
-                <div className="side-group__header">
+                <div
+                  className="side-group__header"
+                  onContextMenu={(event) => handleGroupHeaderContextMenu(section, event)}
+                >
                   <button
                     type="button"
                     className="side-group__collapse"
@@ -556,71 +592,22 @@ export function SideTabBar({
                       aria-haspopup="menu"
                       onClick={(event) => {
                         event.stopPropagation();
-                        setOpenMenuKey(isMenuOpen ? null : section.key);
+                        if (isMenuOpen) {
+                          invoke(bridge.closeTopPopover?.());
+                          return;
+                        }
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        openGroupMenu(section, {
+                          x: Math.round(rect.left),
+                          y: Math.round(rect.top),
+                          width: Math.round(rect.width),
+                          height: Math.round(rect.height),
+                        });
                       }}
                     >
                       <MoreHorizontalIcon size={12} />
                     </button>
                   </div>
-
-                  {isMenuOpen ? (
-                    <div
-                      ref={menuRef}
-                      className="side-group__menu"
-                      role="menu"
-                      aria-label={`${section.name} group menu`}
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="side-group__menu-item"
-                        onClick={() => startRename(section)}
-                      >
-                        <PencilIcon size={12} />
-                        <span>Rename group</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="side-group__menu-item"
-                        onClick={() => {
-                          setOpenMenuKey(null);
-                          invoke(bridge.createTab({ group: section.name }));
-                        }}
-                      >
-                        <PlusIcon size={12} />
-                        <span>New tab in group</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="side-group__menu-item"
-                        onClick={() => {
-                          setOpenMenuKey(null);
-                          toggleGroupCollapse(section);
-                        }}
-                      >
-                        {section.collapsed ? (
-                          <ChevronDownIcon size={12} />
-                        ) : (
-                          <ChevronRightIcon size={12} />
-                        )}
-                        <span>{section.collapsed ? 'Expand group' : 'Collapse group'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="side-group__menu-item side-group__menu-item--danger"
-                        onClick={() => {
-                          setOpenMenuKey(null);
-                          invoke(bridge.deleteTabGroup?.(section.name));
-                        }}
-                      >
-                        <Trash2Icon size={12} />
-                        <span>Delete group</span>
-                      </button>
-                    </div>
-                  ) : null}
                 </div>
               ) : null}
 
@@ -636,6 +623,11 @@ export function SideTabBar({
                         key={tab.id}
                         tab={tab}
                         variant="side"
+                        bridge={bridge}
+                        isContextMenuOpen={
+                          state.topPopover?.kind === 'tab-context-menu' &&
+                          state.topPopover.tabId === tab.id
+                        }
                         draggable
                         isDragging={draggingTabId === tab.id}
                         isDropBefore={dropBeforeTabId === tab.id}
