@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ExtensionItemSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
@@ -126,6 +126,10 @@ function ExtensionsManagerPopover({
   const [reloadingId, setReloadingId] = useState<string | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
   const [lensRef, lens] = useLiquidGlassLens();
+  const lensRefLatest = useRef(lensRef);
+  lensRefLatest.current = lensRef;
+  const popoverRefLatest = useRef(popoverRef);
+  popoverRefLatest.current = popoverRef;
 
   useEffect(() => {
     return () => {
@@ -182,10 +186,10 @@ function ExtensionsManagerPopover({
     );
   };
 
-  const setNode = (node: HTMLDivElement | null): void => {
-    popoverRef?.(node);
-    lensRef(node);
-  };
+  const setNode = useCallback((node: HTMLDivElement | null): void => {
+    popoverRefLatest.current?.(node);
+    lensRefLatest.current(node);
+  }, []);
 
   return (
     <div
@@ -386,6 +390,14 @@ export function ExtensionsControl({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverNodeRef = useRef<HTMLDivElement | null>(null);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
+
+  const setPopoverNode = useCallback((node: HTMLDivElement | null): void => {
+    popoverNodeRef.current = node;
+  }, []);
+
+  const dismissLocalPopover = useCallback((): void => {
+    setLocalOpen(false);
+  }, []);
 
   const open = useNativeTopLayer ? Boolean(managerOpen) : localOpen;
   const items = extensions ?? fetchedExtensions;
@@ -593,11 +605,9 @@ export function ExtensionsControl({
               items={items}
               bridge={bridge}
               popoverStyle={popoverStyle}
-              popoverRef={(node) => {
-                popoverNodeRef.current = node;
-              }}
+              popoverRef={setPopoverNode}
               onAfterRefresh={extensions === undefined ? refreshFromBridge : undefined}
-              onDismiss={() => setLocalOpen(false)}
+              onDismiss={dismissLocalPopover}
             />,
             document.body,
           )

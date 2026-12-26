@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import type {
   Rect,
@@ -18,6 +18,30 @@ export interface UseUrlSuggestionsOptions {
   paneId: string;
   workspace?: WorkspaceSnapshot | null;
   bridge: TildeShellBridge;
+}
+
+const EMPTY_SUGGESTIONS: UrlSuggestion[] = [];
+
+function suggestionListSignature(items: readonly UrlSuggestion[]): string {
+  return items
+    .map(
+      (s) =>
+        `${s.id}|${s.kind}|${s.title}|${s.url}|${s.faviconUrl ?? ''}|${s.badge ?? ''}|${s.paneId ?? ''}|${s.tabId ?? ''}`,
+    )
+    .join('\n');
+}
+
+function suggestionsEqual(
+  a: readonly UrlSuggestion[] | null,
+  b: readonly UrlSuggestion[] | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.length !== b.length) {
+    return false;
+  }
+  return suggestionListSignature(a) === suggestionListSignature(b);
 }
 
 /**
@@ -184,36 +208,61 @@ export function useUrlSuggestions({
   bridge,
 }: UseUrlSuggestionsOptions): UrlSuggestion[] {
   const localSuggestions = useMemo(
-    () => (open ? buildLocalUrlSuggestions(query, currentUrl, paneId, workspace) : []),
+    () =>
+      open
+        ? buildLocalUrlSuggestions(query, currentUrl, paneId, workspace)
+        : EMPTY_SUGGESTIONS,
     [open, query, currentUrl, paneId, workspace],
   );
   const [remoteSuggestions, setRemoteSuggestions] = useState<UrlSuggestion[] | null>(null);
   const requestSeqRef = useRef(0);
+  const queryUrlSuggestionsRef = useRef(bridge.queryUrlSuggestions);
+  queryUrlSuggestionsRef.current = bridge.queryUrlSuggestions;
+  const hasQueryUrlSuggestions = typeof bridge.queryUrlSuggestions === 'function';
 
   useEffect(() => {
-    if (!open || !bridge.queryUrlSuggestions) {
-      setRemoteSuggestions(null);
+    if (!open || !hasQueryUrlSuggestions) {
+      setRemoteSuggestions((prev) => (prev === null ? prev : null));
       return;
     }
+    const queryFn = queryUrlSuggestionsRef.current;
+    if (!queryFn) {
+      return;
+    }
+    let cancelled = false;
     const seq = ++requestSeqRef.current;
     const raw = query.trim();
     const effective = raw === currentUrl.trim() ? '' : raw;
-    bridge
-      .queryUrlSuggestions(effective, paneId)
+    queryFn(effective, paneId)
       .then((items) => {
-        if (requestSeqRef.current === seq && Array.isArray(items) && items.length > 0) {
-          setRemoteSuggestions(items);
+        if (cancelled || requestSeqRef.current !== seq) {
+          return;
+        }
+        if (Array.isArray(items) && items.length > 0) {
+          setRemoteSuggestions((prev) => (suggestionsEqual(prev, items) ? prev : items));
+        } else {
+          setRemoteSuggestions((prev) => (prev === null ? prev : null));
         }
       })
       .catch(() => {
         // Local workspace suggestions remain as an instant fallback.
       });
-  }, [open, query, currentUrl, paneId, bridge]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, query, currentUrl, paneId, hasQueryUrlSuggestions]);
 
-  if (!open) {
-    return [];
+  const candidateSuggestions = !open
+    ? EMPTY_SUGGESTIONS
+    : remoteSuggestions && remoteSuggestions.length > 0
+      ? remoteSuggestions
+      : localSuggestions;
+
+  const stableSuggestionsRef = useRef<UrlSuggestion[]>(EMPTY_SUGGESTIONS);
+  if (!suggestionsEqual(stableSuggestionsRef.current, candidateSuggestions)) {
+    stableSuggestionsRef.current = candidateSuggestions;
   }
-  return remoteSuggestions && remoteSuggestions.length > 0 ? remoteSuggestions : localSuggestions;
+  return stableSuggestionsRef.current;
 }
 
 export interface UrlAutocompletePopoverProps {
@@ -265,11 +314,21 @@ export function UrlAutocompletePopover({
   bridgeRef.current = bridge;
   const onExternalCloseRef = useRef(onExternalClose);
   onExternalCloseRef.current = onExternalClose;
+  const onSelectIndexRef = useRef(onSelectIndex);
+  onSelectIndexRef.current = onSelectIndex;
+  const selectedIndexRef = useRef(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
+  const suggestionsRef = useRef(suggestions);
+  suggestionsRef.current = suggestions;
   const lastSentSelectionRef = useRef<number>(selectedIndex);
   const prevRemoteSelectionRef = useRef<number | undefined>(activeTopPopover?.selectedIndex);
   const lastPayloadSigRef = useRef<string>('');
 
   const useTopLayer = Boolean(paneId) && typeof bridge?.openTopPopover === 'function';
+  const suggestionSig = useMemo(() => suggestionListSignature(suggestions), [suggestions]);
+  const activeTopPopoverKind = activeTopPopover?.kind;
+  const activeTopPopoverPaneId = activeTopPopover?.paneId;
+  const activeTopPopoverSelectedIndex = activeTopPopover?.selectedIndex;
 
   const clearPendingTopClose = (): void => {
     if (closeTimerRef.current !== null) {
@@ -300,23 +359,31 @@ export function UrlAutocompletePopover({
       return;
     }
     if (
-      activeTopPopover?.kind === 'url-autocomplete' &&
-      activeTopPopover.paneId === paneId
+      activeTopPopoverKind === 'url-autocomplete' &&
+      activeTopPopoverPaneId === paneId
     ) {
       observedOpenRef.current = true;
-      const remoteIdx = activeTopPopover.selectedIndex;
+      const remoteIdx = activeTopPopoverSelectedIndex;
       const prevRemoteIdx = prevRemoteSelectionRef.current;
       prevRemoteSelectionRef.current = remoteIdx;
       if (
         typeof remoteIdx === 'number' &&
         remoteIdx !== prevRemoteIdx &&
-        remoteIdx !== lastSentSelectionRef.current
+        remoteIdx !== lastSentSelectionRef.current &&
+        remoteIdx !== selectedIndexRef.current
       ) {
         lastSentSelectionRef.current = remoteIdx;
-        onSelectIndex(remoteIdx);
+        onSelectIndexRef.current(remoteIdx);
       }
     }
-  }, [useTopLayer, open, paneId, activeTopPopover?.kind, activeTopPopover?.paneId, activeTopPopover?.selectedIndex, onSelectIndex]);
+  }, [
+    useTopLayer,
+    open,
+    paneId,
+    activeTopPopoverKind,
+    activeTopPopoverPaneId,
+    activeTopPopoverSelectedIndex,
+  ]);
 
   // Exit local URL edit mode whenever `#top-popover` closes externally
   // (e.g. Escape handled in main process, backdrop click, or suggestion click).
@@ -326,8 +393,8 @@ export function UrlAutocompletePopover({
       return;
     }
     const matchesThisAutocomplete =
-      activeTopPopover?.kind === 'url-autocomplete' &&
-      activeTopPopover.paneId === paneId;
+      activeTopPopoverKind === 'url-autocomplete' &&
+      activeTopPopoverPaneId === paneId;
     if (matchesThisAutocomplete) {
       observedOpenRef.current = true;
       return;
@@ -339,10 +406,10 @@ export function UrlAutocompletePopover({
       clearPendingTopClose();
       onExternalCloseRef.current?.();
     }
-  }, [useTopLayer, open, paneId, activeTopPopover?.kind, activeTopPopover?.paneId]);
+  }, [useTopLayer, open, paneId, activeTopPopoverKind, activeTopPopoverPaneId]);
 
-  useLayoutEffect(() => {
-    if (!useTopLayer || !paneId || !bridge?.openTopPopover) {
+  useEffect(() => {
+    if (!useTopLayer || !paneId || !bridgeRef.current?.openTopPopover) {
       return;
     }
     if (!open) {
@@ -365,7 +432,8 @@ export function UrlAutocompletePopover({
 
     const syncTopPopover = (): void => {
       const anchor = anchorRef.current;
-      if (!anchor || !bridge.openTopPopover) {
+      const currentBridge = bridgeRef.current;
+      if (!anchor || !currentBridge?.openTopPopover) {
         return;
       }
       const rect = anchor.getBoundingClientRect();
@@ -375,23 +443,17 @@ export function UrlAutocompletePopover({
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       };
-      const suggestionSig = suggestions
-        .map((s) => `${s.id}|${s.kind}|${s.title}|${s.url}|${s.badge ?? ''}|${s.paneId ?? ''}|${s.tabId ?? ''}`)
-        .join('\n');
-      const payloadSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${selectedIndex}|${suggestionSig}`;
-      if (
-        openedTopPopoverRef.current &&
-        payloadSig === lastPayloadSigRef.current &&
-        activeTopPopoverRef.current?.kind === 'url-autocomplete' &&
-        activeTopPopoverRef.current?.paneId === paneId
-      ) {
+      const currentSuggestions = suggestionsRef.current;
+      const currentSuggestionSig = suggestionListSignature(currentSuggestions);
+      const payloadSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${selectedIndex}|${currentSuggestionSig}`;
+      if (openedTopPopoverRef.current && payloadSig === lastPayloadSigRef.current) {
         return;
       }
       lastPayloadSigRef.current = payloadSig;
       lastSentSelectionRef.current = selectedIndex;
       openedTopPopoverRef.current = true;
       invoke(
-        bridge.openTopPopover({
+        currentBridge.openTopPopover({
           kind: 'url-autocomplete',
           paneId,
           anchorRect,
@@ -408,7 +470,7 @@ export function UrlAutocompletePopover({
     return () => {
       window.removeEventListener('resize', syncTopPopover);
     };
-  }, [useTopLayer, open, paneId, query, selectedIndex, suggestions, anchorRef, bridge]);
+  }, [useTopLayer, open, paneId, query, selectedIndex, suggestionSig, anchorRef]);
 
   useEffect(() => {
     return () => {

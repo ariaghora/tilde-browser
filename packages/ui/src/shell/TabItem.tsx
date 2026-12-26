@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -76,6 +76,8 @@ export function TabItem({
   const isAllSleeping = hasSleepingPanes && sleepingCount >= Math.max(1, tab.paneCount);
   const showAudioBadge = tab.isAudible || Boolean(tab.isMuted);
   const [lensRef, lens] = useLiquidGlassLens();
+  const lensRefLatest = useRef(lensRef);
+  lensRefLatest.current = lensRef;
   const tabNodeRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameDoneRef = useRef(false);
@@ -130,10 +132,10 @@ export function TabItem({
     }
   }, [editing]);
 
-  const setTabNode = (node: HTMLDivElement | null): void => {
+  const setTabNode = useCallback((node: HTMLDivElement | null): void => {
     tabNodeRef.current = node;
-    lensRef(node);
-  };
+    lensRefLatest.current(node);
+  }, []);
 
   const openTopContextMenu = (anchorRect: Rect): void => {
     invoke(
