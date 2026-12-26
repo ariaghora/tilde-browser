@@ -17,9 +17,11 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   buildBrowserIdentityProfile,
+  configureBrowserIdentitySession,
   GOOGLE_AUTH_SAFARI_USER_AGENT,
   isGoogleAuthHost,
   normalizeRequestHeaders,
+  prepareWebContentsForUrl,
 } from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import {
@@ -212,6 +214,15 @@ function startSmokeHttpServer(): Promise<{
     redirectHop2: number;
     redirectFinal: number;
   };
+  googleAuthFlowHits: {
+    appStart: number;
+    serviceLogin: number;
+    signin: number;
+    subresource: number;
+    callback: number;
+    appLoaded: number;
+    headers: Record<string, { ua: string; hasSecCh: boolean }>;
+  };
 }> {
   return new Promise((resolve, reject) => {
     const redirectHits = { a: 0, b: 0, final: 0, spaReload: 0 };
@@ -223,6 +234,20 @@ function startSmokeHttpServer(): Promise<{
       redirectHop1: 0,
       redirectHop2: 0,
       redirectFinal: 0,
+    };
+    const googleAuthFlowHits = {
+      appStart: 0,
+      serviceLogin: 0,
+      signin: 0,
+      subresource: 0,
+      callback: 0,
+      appLoaded: 0,
+      headers: {} as Record<string, { ua: string; hasSecCh: boolean }>,
+    };
+    const recordAuthFlowHeaders = (key: string, reqHeaders: http.IncomingHttpHeaders): void => {
+      const ua = typeof reqHeaders['user-agent'] === 'string' ? reqHeaders['user-agent'] : '';
+      const hasSecCh = Object.keys(reqHeaders).some((k) => k.toLowerCase().startsWith('sec-ch-ua'));
+      googleAuthFlowHits.headers[key] = { ua, hasSecCh };
     };
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
@@ -355,6 +380,55 @@ function startSmokeHttpServer(): Promise<{
         );
         return;
       }
+      if (urlPath === '/google-app-start') {
+        googleAuthFlowHits.appStart += 1;
+        recordAuthFlowHeaders('appStart', req.headers);
+        res.writeHead(302, { Location: '/mock-google-auth/ServiceLogin', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/mock-google-auth/ServiceLogin') {
+        googleAuthFlowHits.serviceLogin += 1;
+        recordAuthFlowHeaders('serviceLogin', req.headers);
+        res.writeHead(302, { Location: '/mock-google-auth/signin', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/mock-google-auth/signin') {
+        googleAuthFlowHits.signin += 1;
+        recordAuthFlowHeaders('signin', req.headers);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Sign-In</title></head><body>` +
+            `<a id="complete-signin" href="/mock-google-auth/callback">Continue to Meet</a>` +
+            `<script>fetch('/mock-google-auth/subresource').then(function(){window.__SUBRESOURCE_DONE=true;});</script>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/mock-google-auth/subresource') {
+        googleAuthFlowHits.subresource += 1;
+        recordAuthFlowHeaders('subresource', req.headers);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('{"ok":true}');
+        return;
+      }
+      if (urlPath === '/mock-google-auth/callback') {
+        googleAuthFlowHits.callback += 1;
+        recordAuthFlowHeaders('callback', req.headers);
+        res.writeHead(302, { Location: '/google-app-loaded', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/google-app-loaded') {
+        googleAuthFlowHits.appLoaded += 1;
+        recordAuthFlowHeaders('appLoaded', req.headers);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Meet Loaded</title></head><body><h1>Meet Ready</h1></body></html>`,
+        );
+        return;
+      }
       let title = 'Tilde Smoke Page';
       let body = '<h1>Tilde Smoke</h1>';
       if (urlPath === '/alpha') {
@@ -408,7 +482,13 @@ function startSmokeHttpServer(): Promise<{
         reject(new Error('Failed to bind local smoke HTTP server'));
         return;
       }
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, redirectHits, e2eNavHits });
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        redirectHits,
+        e2eNavHits,
+        googleAuthFlowHits,
+      });
     });
   });
 }
@@ -532,6 +612,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let browserIdentityHttpHeaders = false;
   let browserIdentityJsConsistent = false;
   let browserIdentityPopupConsistent = false;
+  let googleAuthCrossBoundaryRedirectNoLoop = false;
+  let googleAuthCrossBoundaryRedirectReport: Record<string, unknown> = {};
   let multiHopRedirectNoLoop = false;
   let multiHopRedirectReport: Record<string, unknown> = {};
   let realClickE2eNavigationStable = false;
@@ -2199,7 +2281,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     // -------------------------------------------------------------------------
     const startedServer = await startSmokeHttpServer();
     localServer = startedServer.server;
-    const { baseUrl, redirectHits, e2eNavHits } = startedServer;
+    const { baseUrl, redirectHits, e2eNavHits, googleAuthFlowHits } = startedServer;
     const alphaUrl = `${baseUrl}/alpha`;
     const betaUrl = `${baseUrl}/beta`;
     const alphaNoteUrl = `${baseUrl}/alpha-note`;
@@ -2776,6 +2858,114 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             googleAuthScopedSafari,
             popupConsistent: browserIdentityPopupConsistent,
           };
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Cross-boundary Google Workspace -> Google Auth -> Google Workspace
+      // live redirect verification (regression guard for Electron 45
+      // wc.setUserAgent abort/reload infinite loops on meet/mail/docs/drive/calendar).
+      // -----------------------------------------------------------------------
+      {
+        const authFlowSession = session.fromPartition(`temp:smoke-gauth-flow-${Date.now()}`);
+        const expectedIdentity = buildBrowserIdentityProfile();
+        configureBrowserIdentitySession(authFlowSession, {
+          profile: expectedIdentity,
+          log: () => {},
+          isGoogleAuthUrl: (rawUrl) => {
+            if (typeof rawUrl !== 'string') return false;
+            try {
+              return new URL(rawUrl).pathname.startsWith('/mock-google-auth/');
+            } catch {
+              return false;
+            }
+          },
+        });
+        const authFlowView = new WebContentsView({
+          webPreferences: {
+            session: authFlowSession,
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+          },
+        });
+        const authFlowWc = authFlowView.webContents;
+        const authFlowFailures: Array<{ code: number; desc: string; url: string }> = [];
+        authFlowWc.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
+          if (isMainFrame) authFlowFailures.push({ code, desc, url });
+        });
+        try {
+          const startUrl = `${baseUrl}/google-app-start`;
+          prepareWebContentsForUrl(authFlowWc, startUrl);
+          await authFlowWc.loadURL(startUrl);
+          const signinSettled = await waitForAsync(async () => {
+            if (authFlowWc.isLoading()) return false;
+            if (authFlowWc.getURL() !== `${baseUrl}/mock-google-auth/signin`) return false;
+            return Boolean(await evaluate<boolean>(authFlowWc, 'window.__SUBRESOURCE_DONE === true'));
+          }, 6000, 50);
+          await delay(200);
+
+          await evaluate<void>(authFlowWc, `document.getElementById('complete-signin').click()`);
+          const postLoginSettled = await waitFor(
+            () =>
+              !authFlowWc.isLoading() &&
+              authFlowWc.getURL() === `${baseUrl}/google-app-loaded` &&
+              authFlowWc.getTitle() === 'Mock Google Meet Loaded',
+            6000,
+            50,
+          );
+          await delay(200);
+          const postLoginNavUa = postLoginSettled
+            ? await evaluate<string>(authFlowWc, 'navigator.userAgent')
+            : '';
+
+          const h = googleAuthFlowHits.headers;
+          googleAuthCrossBoundaryRedirectNoLoop = Boolean(
+            signinSettled &&
+              postLoginSettled &&
+              authFlowFailures.length === 0 &&
+              googleAuthFlowHits.appStart === 1 &&
+              googleAuthFlowHits.serviceLogin === 1 &&
+              googleAuthFlowHits.signin === 1 &&
+              googleAuthFlowHits.subresource === 1 &&
+              googleAuthFlowHits.callback === 1 &&
+              googleAuthFlowHits.appLoaded === 1 &&
+              h.appStart?.ua === expectedIdentity.userAgent &&
+              h.appStart?.hasSecCh === true &&
+              h.serviceLogin?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              h.serviceLogin?.hasSecCh === false &&
+              h.signin?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              h.signin?.hasSecCh === false &&
+              h.subresource?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              h.subresource?.hasSecCh === false &&
+              h.callback?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              h.callback?.hasSecCh === false &&
+              h.appLoaded?.ua === expectedIdentity.userAgent &&
+              h.appLoaded?.hasSecCh === true &&
+              postLoginNavUa === expectedIdentity.userAgent,
+          );
+          googleAuthCrossBoundaryRedirectReport = {
+            ok: googleAuthCrossBoundaryRedirectNoLoop,
+            signinSettled,
+            postLoginSettled,
+            failures: authFlowFailures,
+            hits: {
+              appStart: googleAuthFlowHits.appStart,
+              serviceLogin: googleAuthFlowHits.serviceLogin,
+              signin: googleAuthFlowHits.signin,
+              subresource: googleAuthFlowHits.subresource,
+              callback: googleAuthFlowHits.callback,
+              appLoaded: googleAuthFlowHits.appLoaded,
+            },
+            headers: h,
+            postLoginNavUa,
+          };
+        } finally {
+          try {
+            if (!authFlowWc.isDestroyed()) authFlowWc.close();
+          } catch {
+            // ignore
+          }
         }
       }
 
@@ -6073,6 +6263,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     browserIdentityHttpHeaders,
     browserIdentityJsConsistent,
     browserIdentityPopupConsistent,
+    googleAuthCrossBoundaryRedirectNoLoop,
     multiHopRedirectNoLoop,
     realClickE2eNavigationStable,
     track3ExtensionLoadAndMetadata,
@@ -6191,6 +6382,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track2: track2Report,
     track3: track3Report,
     browserIdentity: browserIdentityReport,
+    googleAuthCrossBoundaryRedirect: googleAuthCrossBoundaryRedirectReport,
     multiHopRedirect: multiHopRedirectReport,
     realClickE2eNavigation: realClickE2eNavigationReport,
     htmlFullScreen: htmlFullScreenReport,

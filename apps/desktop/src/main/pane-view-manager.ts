@@ -2261,10 +2261,8 @@ export class PaneViewManager {
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
     try {
-      const uaOverride = prepareWebContentsForUrl(wc, url);
-      const promise = uaOverride
-        ? wc.loadURL(url, { userAgent: uaOverride })
-        : wc.loadURL(url);
+      prepareWebContentsForUrl(wc, url);
+      const promise = wc.loadURL(url);
       if (promise && typeof promise.catch === 'function') {
         promise.catch((error: unknown) => {
           const errLike = error as { code?: unknown; errno?: unknown } | null;

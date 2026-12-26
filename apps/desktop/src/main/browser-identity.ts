@@ -121,12 +121,15 @@ export interface ConfigureBrowserIdentitySessionOptions {
   profile?: BrowserIdentityProfile;
   acceptLanguages?: string;
   log?: (message: string) => void;
+  /** Optional custom Google auth URL matcher (used by deterministic loopback tests). */
+  isGoogleAuthUrl?: (url: string | undefined | null) => boolean;
 }
 
 interface SessionIdentityTracker {
   readonly profile: BrowserIdentityProfile;
   readonly googleAuthWebContentsIds: Set<number>;
   readonly pendingGoogleAuthPopupDeadlines: number[];
+  readonly isGoogleAuthUrl: (url: string | undefined | null) => boolean;
 }
 
 const GOOGLE_AUTH_POPUP_TTL_MS = 5_000;
@@ -610,27 +613,39 @@ function resolveAcceptLanguages(): string {
   return DEFAULT_ACCEPT_LANGUAGES;
 }
 
+/**
+ * Synchronizes per-WebContents Google Auth header-scoping membership WITHOUT
+ * calling `wc.setUserAgent(...)`.
+ *
+ * CRITICAL INVARIANT (Electron 45 / Chromium 156):
+ * Calling `wc.setUserAgent(...)` (or `wc.loadURL(url, { userAgent })` when the
+ * UA differs) triggers Chromium's `SetUserAgentOverride`, which synchronously
+ * aborts in-flight navigations/redirects (`ERR_ABORTED`) and reloads the
+ * pending/previous navigation entry. When combined with redirect/navigation
+ * listeners (`will-redirect` + `did-start-navigation`), that creates an
+ * infinite abort/reload loop on every Google Workspace app (`meet.google.com`,
+ * `mail.google.com`, `docs.google.com`, `drive.google.com`, `calendar.google.com`)
+ * redirecting through `accounts.google.com/ServiceLogin`, and cancels link
+ * clicks crossing the auth boundary.
+ *
+ * Instead, every browsing `WebContents` permanently inherits desktop Chrome UA
+ * from `session.setUserAgent(...)`, while `webRequest.onBeforeSendHeaders`
+ * scopes Safari UA + `Sec-CH-UA*` stripping cleanly at the network layer for
+ * tracked `googleAuthWebContentsIds`.
+ */
 function syncWebContentsIdentityForUrl(
   wc: WebContents,
   url: string,
   tracker: SessionIdentityTracker,
-): string | null {
-  if (!url || wc.isDestroyed()) return null;
-  if (isGoogleAuthHost(url)) {
+): void {
+  if (!url || wc.isDestroyed()) return;
+  if (tracker.isGoogleAuthUrl(url)) {
     tracker.googleAuthWebContentsIds.add(wc.id);
-    if (wc.getUserAgent() !== GOOGLE_AUTH_SAFARI_USER_AGENT) {
-      wc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
-    }
-    return GOOGLE_AUTH_SAFARI_USER_AGENT;
+    return;
   }
   if (isHttpOrHttpsUrl(url)) {
     tracker.googleAuthWebContentsIds.delete(wc.id);
-    if (wc.getUserAgent() !== tracker.profile.userAgent) {
-      wc.setUserAgent(tracker.profile.userAgent);
-    }
-    return tracker.profile.userAgent;
   }
-  return null;
 }
 
 function isMainFrameDocumentNavigation(
@@ -678,6 +693,15 @@ function attachScopedGoogleAuthListeners(
       // ignore
     }
   });
+  // Keep tracking accurate across bfcache back/forward restores where no
+  // mainFrame HTTP request traverses `webRequest.onBeforeSendHeaders`.
+  wc.on('did-navigate', (_event, url) => {
+    try {
+      syncWebContentsIdentityForUrl(wc, url, tracker);
+    } catch {
+      // ignore
+    }
+  });
   wc.on('destroyed', () => {
     tracker.googleAuthWebContentsIds.delete(wc.id);
   });
@@ -706,7 +730,6 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
         if (tracker.pendingGoogleAuthPopupDeadlines.length > 0) {
           tracker.pendingGoogleAuthPopupDeadlines.shift();
           tracker.googleAuthWebContentsIds.add(createdWc.id);
-          createdWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
         }
         attachScopedGoogleAuthListeners(createdWc, tracker);
       } catch (error) {
@@ -720,15 +743,19 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
 
 /**
  * Prepares a browsing `WebContents` before a programmatic `loadURL(url)` call so
- * the navigation starts immediately with the right User-Agent and session tracking.
- * Returns the User-Agent string to pass in `loadURL(url, { userAgent })` when applicable.
+ * per-WebContents Google Auth header-scoping state is synced before the initial
+ * network request leaves Chromium.
+ *
+ * Intentionally returns `null` and NEVER calls `wc.setUserAgent(...)` so
+ * Electron never triggers a `SetUserAgentOverride` reload/abort side effect.
  */
 export function prepareWebContentsForUrl(wc: WebContents, url: string): string | null {
   if (!url || wc.isDestroyed()) return null;
   const tracker = sessionTrackers.get(wc.session as unknown as object);
   if (!tracker) return null;
   attachScopedGoogleAuthListeners(wc, tracker);
-  return syncWebContentsIdentityForUrl(wc, url, tracker);
+  syncWebContentsIdentityForUrl(wc, url, tracker);
+  return null;
 }
 
 /**
@@ -741,9 +768,9 @@ export function notifyGoogleAuthPopupOpening(
   targetSession: Session | BrowserIdentitySessionLike | null | undefined,
   url: string,
 ): boolean {
-  if (!targetSession || !isGoogleAuthHost(url)) return false;
+  if (!targetSession) return false;
   const tracker = sessionTrackers.get(targetSession as object);
-  if (!tracker) return false;
+  if (!tracker || !tracker.isGoogleAuthUrl(url)) return false;
   const now = Date.now();
   while (tracker.pendingGoogleAuthPopupDeadlines.length > 0 && tracker.pendingGoogleAuthPopupDeadlines[0]! < now) {
     tracker.pendingGoogleAuthPopupDeadlines.shift();
@@ -825,10 +852,12 @@ export function configureBrowserIdentitySession(
   if (sessionTrackers.has(sessionObj)) {
     return profile;
   }
+  const isGoogleAuthUrl = options.isGoogleAuthUrl ?? isGoogleAuthHost;
   const tracker: SessionIdentityTracker = {
     profile,
     googleAuthWebContentsIds: new Set<number>(),
     pendingGoogleAuthPopupDeadlines: [],
+    isGoogleAuthUrl,
   };
   sessionTrackers.set(sessionObj, tracker);
   ensureWebContentsCreatedHook(log);
@@ -836,7 +865,7 @@ export function configureBrowserIdentitySession(
   const originAcceptCh = new Map<string, Set<string>>();
 
   const recordOriginAcceptCh = (url: string, responseHeaders?: Record<string, string[]>): void => {
-    if (!responseHeaders || !isPotentiallyTrustworthyHttpUrl(url) || isGoogleAuthHost(url)) return;
+    if (!responseHeaders || !isPotentiallyTrustworthyHttpUrl(url) || tracker.isGoogleAuthUrl(url)) return;
     let origin: string;
     try {
       origin = new URL(url).origin;
@@ -881,7 +910,7 @@ export function configureBrowserIdentitySession(
       sessionObj.webRequest.onBeforeSendHeaders((details, callback) => {
         try {
           if (details.resourceType === 'mainFrame' && typeof details.webContentsId === 'number') {
-            if (isGoogleAuthHost(details.url)) {
+            if (tracker.isGoogleAuthUrl(details.url)) {
               tracker.googleAuthWebContentsIds.add(details.webContentsId);
             } else if (isHttpOrHttpsUrl(details.url)) {
               tracker.googleAuthWebContentsIds.delete(details.webContentsId);
@@ -890,12 +919,12 @@ export function configureBrowserIdentitySession(
 
           const isMainFrame = details.resourceType === 'mainFrame';
           const useGoogleAuthSafari =
-            isGoogleAuthHost(details.url) ||
+            tracker.isGoogleAuthUrl(details.url) ||
             (typeof details.webContentsId === 'number' &&
               tracker.googleAuthWebContentsIds.has(details.webContentsId)) ||
             (!isMainFrame &&
               typeof details.referrer === 'string' &&
-              isGoogleAuthHost(details.referrer));
+              tracker.isGoogleAuthUrl(details.referrer));
 
           let requestedHints: ReadonlySet<string> | null = null;
           if (!useGoogleAuthSafari && isPotentiallyTrustworthyHttpUrl(details.url)) {
