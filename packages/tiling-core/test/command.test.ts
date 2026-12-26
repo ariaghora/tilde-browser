@@ -111,6 +111,7 @@ test('rankCommandItems exposes all Slice 2 action IDs and toggles float-active-p
     'equalize-splits',
     'rotate-split',
     'toggle-pin-tab',
+    'rename-tab',
     'duplicate-tab',
     'duplicate-pane',
     'toggle-pane-header-autohide',

@@ -415,6 +415,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverTilingErgonomics = false;
   let dailyDriverMemorySaver = false;
   let dailyDriverTopLayerOverlays = false;
+  let dailyDriverTabNamingAndRename = false;
   let dailyDriverReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
@@ -3977,6 +3978,129 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               settingsDetachedOnClose,
           );
 
+          // 8. Automatic tab naming from live page <title> + manual renameTab locking + reset
+          log('daily-driver: 8/8 automatic tab naming and manual renameTab');
+          const tabBeforeNamingCheck = (await getShellState()).activeTabId;
+          await evaluate<void>(chromeWc, 'window.tilde.createTab({})');
+          const namingInitialSnap = await getShellState();
+          const namingTabId = namingInitialSnap.activeTabId;
+          const namingPaneA = namingInitialSnap.activePaneId;
+          const namingInitialTab = namingInitialSnap.tabs.find((t) => t.id === namingTabId);
+          const blankStartsNewTabOk = Boolean(
+            namingInitialTab &&
+              namingInitialTab.title === 'New Tab' &&
+              namingInitialTab.hasCustomTitle !== true,
+          );
+
+          // Load /alpha and verify live <title> ("Alpha Research Hub") propagates onto the tab
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(namingPaneA)}, ${JSON.stringify(alphaUrl)})`,
+          );
+          const singleAutoTitleOk = await waitForAsync(async () => {
+            const snap = await getShellState();
+            const tab = snap.tabs.find((t) => t.id === namingTabId);
+            return Boolean(tab && tab.title === 'Alpha Research Hub' && tab.hasCustomTitle !== true);
+          }, 8000, 80);
+
+          // Split with /beta -> multi-pane unrenamed tab follows active pane <title>
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.splitPane(${JSON.stringify(namingPaneA)}, 'right', ${JSON.stringify(betaUrl)})`,
+          );
+          const splitNamingSnap = await getShellState();
+          const namingPaneB = splitNamingSnap.activePaneId;
+          const multiFollowActiveOk = await waitForAsync(async () => {
+            const snap = await getShellState();
+            const tab = snap.tabs.find((t) => t.id === namingTabId);
+            return Boolean(tab && tab.title === 'Beta Design Spec' && tab.paneCount === 2);
+          }, 8000, 80);
+
+          // Focus back to pane A -> tab immediately follows pane A's title
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusPane(${JSON.stringify(namingPaneA)})`,
+          );
+          const focusSwitchFollowsOk = await waitForAsync(async () => {
+            const snap = await getShellState();
+            const tab = snap.tabs.find((t) => t.id === namingTabId);
+            return Boolean(tab && tab.title === 'Alpha Research Hub');
+          }, 4000, 60);
+
+          // Manual renameTab locks custom title across navigation and splits
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.renameTab(${JSON.stringify(namingTabId)}, 'Research Workspace')`,
+          );
+          const renamedSnap = await getShellState();
+          const renamedTab = renamedSnap.tabs.find((t) => t.id === namingTabId);
+          const customRenameSetOk = Boolean(
+            renamedTab &&
+              renamedTab.title === 'Research Workspace' &&
+              renamedTab.hasCustomTitle === true,
+          );
+
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(namingPaneA)}, ${JSON.stringify(alphaNoteUrl)})`,
+          );
+          await waitForAsync(async () => {
+            const snap = await getShellState();
+            const pane = snap.panes.find((p) => p.id === namingPaneA);
+            return Boolean(pane && pane.title === 'Alpha Plain Note');
+          }, 8000, 80);
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.splitPane(${JSON.stringify(namingPaneB)}, 'bottom', ${JSON.stringify(alphaUrl)})`,
+          );
+          await delay(150);
+          const lockedSnap = await getShellState();
+          const lockedTab = lockedSnap.tabs.find((t) => t.id === namingTabId);
+          const customRenameLockedOk = Boolean(
+            lockedTab &&
+              lockedTab.title === 'Research Workspace' &&
+              lockedTab.hasCustomTitle === true &&
+              lockedTab.paneCount === 3,
+          );
+
+          // Empty rename resets custom title and immediately restores live pane-title tracking
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusPane(${JSON.stringify(namingPaneA)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.renameTab(${JSON.stringify(namingTabId)}, '')`,
+          );
+          const resetNamingSnap = await getShellState();
+          const resetNamingTab = resetNamingSnap.tabs.find((t) => t.id === namingTabId);
+          const resetAutoNamingOk = Boolean(
+            resetNamingTab &&
+              resetNamingTab.title === 'Alpha Plain Note' &&
+              resetNamingTab.hasCustomTitle !== true,
+          );
+
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closeTab(${JSON.stringify(namingTabId)})`,
+          );
+          if (tabBeforeNamingCheck) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.selectTab(${JSON.stringify(tabBeforeNamingCheck)})`,
+            );
+          }
+
+          dailyDriverTabNamingAndRename = Boolean(
+            blankStartsNewTabOk &&
+              singleAutoTitleOk &&
+              multiFollowActiveOk &&
+              focusSwitchFollowsOk &&
+              customRenameSetOk &&
+              customRenameLockedOk &&
+              resetAutoNamingOk,
+          );
+
           dailyDriverReport = {
             settingsAndSearch: dailyDriverSettingsAndSearch,
             clearSiteData: dailyDriverClearSiteData,
@@ -4025,6 +4149,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               settingsUrlOk,
               settingsRendered,
               settingsDetachedOnClose,
+            },
+            tabNamingAndRename: {
+              ok: dailyDriverTabNamingAndRename,
+              blankStartsNewTabOk,
+              singleAutoTitleOk,
+              multiFollowActiveOk,
+              focusSwitchFollowsOk,
+              customRenameSetOk,
+              customRenameLockedOk,
+              resetAutoNamingOk,
             },
           };
         }
@@ -4517,6 +4651,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriverTilingErgonomics,
     dailyDriverMemorySaver,
     dailyDriverTopLayerOverlays,
+    dailyDriverTabNamingAndRename,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,

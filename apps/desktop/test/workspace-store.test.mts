@@ -656,3 +656,91 @@ test('TilingCoreWorkspaceController delegates ergonomics, sleep state, snapshot 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TilingCoreWorkspaceController and WorkspaceStore support auto tab naming, renameTab, persistence, transfer, and reset', () => {
+  const dir = makeTempDir('tilde-tab-rename-');
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      debounceMs: 10,
+      autoBindBeforeQuit: false,
+    });
+    const controller = controllerMod.createTilingCoreWorkspaceController({
+      onStatePersist: (state) => {
+        store.saveNow(state);
+      },
+    });
+
+    // 1. Fresh blank tab starts as 'New Tab' and updates automatically as page loads
+    const tabId = controller.createTab({});
+    let snap = controller.getSnapshot();
+    const paneA = snap.activePaneId;
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'New Tab');
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.hasCustomTitle, undefined);
+
+    controller.navigatePane(paneA, 'https://developer.mozilla.org/en-US/docs/Web');
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'developer.mozilla.org');
+
+    controller.updatePaneMetadata(paneA, { title: 'MDN Web Docs' });
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'MDN Web Docs');
+
+    // 2. Multi-pane unrenamed tab follows active pane title
+    const paneB = controller.splitPane(paneA, 'right', 'https://react.dev');
+    assert.ok(paneB);
+    controller.updatePaneMetadata(paneB, { title: 'React Docs' });
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'React Docs');
+
+    controller.focusPane(paneA);
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'MDN Web Docs');
+
+    // 3. renameTab locks custom title across updates, focus changes, and splits
+    controller.renameTab(tabId, '  Frontend Research  ');
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'Frontend Research');
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.hasCustomTitle, true);
+
+    controller.focusPane(paneB);
+    controller.updatePaneMetadata(paneB, { title: 'React 19 Release' });
+    snap = controller.getSnapshot();
+    assert.equal(snap.tabs.find((t) => t.id === tabId)?.title, 'Frontend Research');
+
+    // 4. Cross-window export/import preserves customTitle
+    const transferred = controller.exportTabTransfer?.(tabId);
+    assert.ok(transferred);
+    assert.equal(transferred.customTitle, 'Frontend Research');
+    const detachedState = controllerMod.createWorkspaceStateFromTabTransfer(transferred);
+    assert.equal(detachedState.tabs[0]?.customTitle, 'Frontend Research');
+    assert.equal(detachedState.tabs[0]?.title, 'Frontend Research');
+
+    // 5. WorkspaceStore persists and restores customTitle cleanly
+    const restored = store.load();
+    assert.ok(restored);
+    const restoredTab = restored.state.tabs.find((t) => t.id === tabId);
+    assert.ok(restoredTab);
+    assert.equal(restoredTab.customTitle, 'Frontend Research');
+    assert.equal(restoredTab.title, 'Frontend Research');
+
+    const hydrated = controllerMod.createTilingCoreWorkspaceController({
+      initialState: restored.state,
+    });
+    assert.equal(hydrated.getSnapshot().tabs.find((t) => t.id === tabId)?.title, 'Frontend Research');
+    assert.equal(hydrated.getSnapshot().tabs.find((t) => t.id === tabId)?.hasCustomTitle, true);
+
+    // 6. Empty rename clears customTitle and immediately restores automatic pane-title tracking
+    hydrated.renameTab(tabId, '   ');
+    const resetSnap = hydrated.getSnapshot();
+    assert.equal(resetSnap.tabs.find((t) => t.id === tabId)?.title, 'React 19 Release');
+    assert.equal(resetSnap.tabs.find((t) => t.id === tabId)?.hasCustomTitle, undefined);
+
+    hydrated.focusPane(paneA);
+    assert.equal(hydrated.getSnapshot().tabs.find((t) => t.id === tabId)?.title, 'MDN Web Docs');
+
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

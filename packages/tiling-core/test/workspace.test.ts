@@ -10,12 +10,20 @@ import {
   computeWorkspaceSnapshot,
   createInitialWorkspace,
   createTab,
+  deserializeWorkspace,
+  dockFloatingPane,
+  duplicatePane,
+  duplicateTab,
+  floatPane,
   focusPane,
   focusPaneInDirection,
+  renameTab,
+  reopenLastClosed,
   requestUrlFocus,
   resizeGutter,
   resizeSidebar,
   selectTab,
+  serializeWorkspace,
   setTabBarMode,
   splitPane,
   toggleTabBar,
@@ -124,6 +132,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
   assert.deepEqual(summaries['tab-work-split-tree'], {
     id: 'tab-work-split-tree',
     title: 'Split tree work',
+    hasCustomTitle: true,
     group: 'WORK',
     paneCount: 3,
     isActive: true,
@@ -133,6 +142,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
   assert.deepEqual(summaries['tab-work-pr-review'], {
     id: 'tab-work-pr-review',
     title: 'PR review',
+    hasCustomTitle: true,
     group: 'WORK',
     paneCount: 1,
     isActive: false,
@@ -233,8 +243,11 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
   assert.equal(background.activePaneId, 'pane-docs');
   assert.equal(background.tabs.at(-1)?.id, 'tab-1');
   assert.equal(background.tabs.at(-1)?.group, 'WORK');
-  assert.equal(background.tabs.at(-1)?.title, 'New Tab');
+  assert.equal(background.tabs.at(-1)?.title, 'example.org');
   assert.equal(background.panes['pane-1'].url, 'https://example.org');
+
+  const blank = createTab(initial);
+  assert.equal(blank.tabs.at(-1)?.title, 'New Tab');
 });
 
 test('selectTab switches tabs and remembers each tab active pane', () => {
@@ -731,4 +744,133 @@ test('WorkspaceEngine namespace exposes all state operations', () => {
   assert.equal(typeof WorkspaceEngine.closePane, 'function');
   assert.equal(typeof WorkspaceEngine.resizeGutter, 'function');
   assert.equal(typeof WorkspaceEngine.computeDragOverlaySnapshot, 'function');
+  assert.equal(typeof WorkspaceEngine.renameTab, 'function');
+});
+
+test('new single-pane tab automatically derives title from live pane metadata and URL fallback', () => {
+  let state = createTab(createInitialWorkspace());
+  const tabId = state.activeTabId;
+  const paneId = state.activePaneId;
+
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'New Tab');
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.customTitle, undefined);
+  assert.equal(snapshotOf(state, true).tabs.find((t) => t.id === tabId)?.hasCustomTitle, undefined);
+
+  // Navigating sets URL -> hostname fallback before real <title> arrives
+  state = updatePaneMeta(state, paneId, { url: 'https://www.github.com/electron/electron' });
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'github.com');
+  assert.equal(snapshotOf(state, true).tabs.find((t) => t.id === tabId)?.title, 'github.com');
+
+  // Real page title arrives -> tab title updates immediately
+  state = updatePaneMeta(state, paneId, { title: 'electron/electron · GitHub' });
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'electron/electron · GitHub');
+  assert.equal(
+    snapshotOf(state, true).tabs.find((t) => t.id === tabId)?.title,
+    'electron/electron · GitHub',
+  );
+
+  // Navigating back to about:blank with empty title reverts cleanly to 'New Tab'
+  state = updatePaneMeta(state, paneId, { url: 'about:blank', title: '' });
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'New Tab');
+});
+
+test('multi-pane unrenamed tab follows active pane title across splits, focus, float, dock, and close', () => {
+  let state = createTab(createInitialWorkspace());
+  const tabId = state.activeTabId;
+  const paneA = state.activePaneId;
+  state = updatePaneMeta(state, paneA, {
+    url: 'https://developer.mozilla.org/en-US/docs/Web/API',
+    title: 'MDN Web APIs',
+  });
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'MDN Web APIs');
+
+  // Splitting into a blank pane keeps the first titled pane as fallback instead of flashing 'New Tab'
+  state = splitPane(state, paneA, 'horizontal');
+  const paneB = state.activePaneId;
+  assert.notEqual(paneB, paneA);
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'MDN Web APIs');
+
+  // Loading a real title in paneB updates the tab because paneB is active
+  state = updatePaneMeta(state, paneB, {
+    url: 'https://react.dev/reference/react',
+    title: 'React Reference',
+  });
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'React Reference');
+
+  // Switching focus back to paneA updates the tab title immediately
+  state = focusPane(state, paneA);
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'MDN Web APIs');
+
+  // Floating and re-docking paneB keeps title tracking accurate
+  state = floatPane(state, paneB, { x: 160, y: 120, width: 480, height: 320 }, WINDOW);
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'React Reference');
+  state = dockFloatingPane(state, paneB, paneA, 'right');
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'React Reference');
+
+  // Closing active paneB reverts the tab title to remaining paneA
+  state = closePane(state, paneB);
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'MDN Web APIs');
+
+  // Duplicating pane preserves title sync
+  state = duplicatePane(state, paneA, 'vertical');
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'MDN Web APIs');
+});
+
+test('renameTab locks custom title across updates, splits, duplicateTab, close/reopen, serialization, and resets on empty string', () => {
+  let state = createTab(createInitialWorkspace());
+  const tabId = state.activeTabId;
+  const paneA = state.activePaneId;
+  state = updatePaneMeta(state, paneA, {
+    url: 'https://example.com/a',
+    title: 'Alpha Docs',
+  });
+
+  // Rename with surrounding whitespace -> trimmed & locked
+  state = renameTab(state, tabId, '  Sprint Board  ');
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'Sprint Board');
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.customTitle, 'Sprint Board');
+  assert.equal(snapshotOf(state, true).tabs.find((t) => t.id === tabId)?.hasCustomTitle, true);
+
+  // Pane title updates, splits, and focus changes do not overwrite customTitle
+  state = updatePaneMeta(state, paneA, { title: 'Changed Alpha' });
+  state = splitPane(state, paneA, 'horizontal', 'https://example.com/b');
+  const paneB = state.activePaneId;
+  state = updatePaneMeta(state, paneB, { title: 'Beta Spec' });
+  state = focusPane(state, paneA);
+  state = focusPane(state, paneB);
+  assert.equal(state.tabs.find((t) => t.id === tabId)?.title, 'Sprint Board');
+  assert.equal(snapshotOf(state, true).tabs.find((t) => t.id === tabId)?.title, 'Sprint Board');
+
+  // duplicateTab preserves customTitle
+  const dupState = duplicateTab(state, tabId);
+  const dupTabId = dupState.activeTabId;
+  assert.notEqual(dupTabId, tabId);
+  assert.equal(dupState.tabs.find((t) => t.id === dupTabId)?.customTitle, 'Sprint Board');
+  assert.equal(dupState.tabs.find((t) => t.id === dupTabId)?.title, 'Sprint Board');
+  assert.equal(snapshotOf(dupState, true).tabs.find((t) => t.id === dupTabId)?.hasCustomTitle, true);
+
+  // closeTab + reopenLastClosed preserves customTitle
+  const closed = closeTab(state, tabId);
+  const reopened = reopenLastClosed(closed, WINDOW);
+  const reopenedTab = reopened.tabs.find((t) => t.id === reopened.activeTabId)!;
+  assert.equal(reopenedTab.customTitle, 'Sprint Board');
+  assert.equal(reopenedTab.title, 'Sprint Board');
+
+  // serializeWorkspace + deserializeWorkspace preserves customTitle (and auto-derives unrenamed tabs)
+  const serialized = serializeWorkspace(state);
+  const restored = deserializeWorkspace(JSON.stringify(serialized));
+  const restoredTab = restored.tabs.find((t) => t.id === tabId)!;
+  assert.equal(restoredTab.customTitle, 'Sprint Board');
+  assert.equal(restoredTab.title, 'Sprint Board');
+
+  // Empty or whitespace rename clears customTitle and immediately reverts to active pane's live title
+  const reset = renameTab(state, tabId, '   ');
+  const resetTab = reset.tabs.find((t) => t.id === tabId)!;
+  assert.equal(resetTab.customTitle, undefined);
+  assert.equal(resetTab.title, 'Beta Spec');
+  assert.equal(snapshotOf(reset, true).tabs.find((t) => t.id === tabId)?.hasCustomTitle, undefined);
+
+  // After reset, focus changes resume automatic tab title updates
+  const refocused = focusPane(reset, paneA);
+  assert.equal(refocused.tabs.find((t) => t.id === tabId)?.title, 'Changed Alpha');
 });
