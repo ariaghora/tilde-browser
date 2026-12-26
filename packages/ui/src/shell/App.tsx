@@ -425,7 +425,7 @@ export function App() {
           )}
         />
       ) : null}
-      {mockMode ? <TopPopoverHost bridge={bridge} /> : null}
+      {mockMode ? <TopPopoverHost bridge={bridge} standalone={false} /> : null}
       {showMockSettingsModal && state.settings ? (
         <SettingsModal
           open

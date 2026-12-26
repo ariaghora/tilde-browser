@@ -1,11 +1,11 @@
 import type { MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   PaneErrorSnapshot as BridgePaneErrorSnapshot,
   PaneSnapshot,
   TildeShellBridge,
   WorkspaceSnapshot,
-} from '../bridge-types';import { useEffect, useMemo, useRef, useState } from 'react';
-
+} from '../bridge-types';
 import { invoke } from '../bridge';
 import { PaneHeader } from './PaneHeader';
 import { MockPage } from './MockPage';
@@ -129,6 +129,7 @@ export function PaneIsland({
       headerHeight={headerHeight}
       autoHide={autoHide}
       dragActive={dragActive}
+      mockMode={mockMode}
     />
   );
 

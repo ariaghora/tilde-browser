@@ -58,6 +58,8 @@ import './top-popover-host.css';
 export interface TopPopoverHostProps {
   /** Optional bridge override for testing; defaults to the global shell bridge. */
   bridge?: TildeShellBridge;
+  /** When true (default), tags the document root with `data-surface="top-popover"`. Set false when embedded inside App mock mode. */
+  standalone?: boolean;
 }
 
 interface ViewportSize {
@@ -898,7 +900,10 @@ function TopUrlAutocompletePopover({
  * Permissions) together with always-on-top HUD surfaces (Permission Prompt
  * pill, HTTP Basic Auth modal, Link Hover URL pill, and ephemeral Toast Stack).
  */
-export function TopPopoverHost({ bridge: providedBridge }: TopPopoverHostProps = {}) {
+export function TopPopoverHost({
+  bridge: providedBridge,
+  standalone = true,
+}: TopPopoverHostProps = {}) {
   const bridge = useMemo(() => providedBridge ?? getShellBridge(), [providedBridge]);
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [viewport, setViewport] = useState<ViewportSize>(() => ({
@@ -912,8 +917,10 @@ export function TopPopoverHost({ bridge: providedBridge }: TopPopoverHostProps =
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
-    document.documentElement.dataset.surface = 'top-popover';
-  }, []);
+    if (standalone) {
+      document.documentElement.dataset.surface = 'top-popover';
+    }
+  }, [standalone]);
 
   useEffect(() => {
     let alive = true;
@@ -1054,7 +1061,7 @@ export function TopPopoverHost({ bridge: providedBridge }: TopPopoverHostProps =
   );
 
   const handleOpenSitePermissionsSettings = useCallback((): void => {
-    invoke(bridge.openSettings?.('privacy'));
+    invoke(bridge.openSettings?.('permissions'));
     handleCloseTopPopover();
   }, [bridge, handleCloseTopPopover]);
 
