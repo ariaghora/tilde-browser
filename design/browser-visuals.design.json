@@ -2843,7 +2843,7 @@
                   "height": 36,
                   "fills": [{"type": "solid", "color": "$color.overlay"}],
                   "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
+                  "effects": [{"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
                   "layout": "flex",
                   "gap": 16,
                   "padding": [0, 16],
@@ -4142,7 +4142,7 @@
               "height": "hug",
               "fills": [{"type": "solid", "color": "$color.overlay"}],
               "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-              "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
+              "effects": [{"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
               "layout": "flex",
               "flexDirection": "column",
               "clip": true,
@@ -4307,8 +4307,8 @@
                         {
                           "type": "text",
                           "id": "QCrhR73Hbh",
-                          "name": "Switch to pane  ↵",
-                          "runs": [{"text": "Switch to pane  ↵"}],
+                          "name": "Switch to pane  ↩",
+                          "runs": [{"text": "Switch to pane  ↩"}],
                           "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                         }
                       ]
@@ -4608,8 +4608,8 @@
                             {
                               "type": "text",
                               "id": "6UTQOXrAJH",
-                              "name": "↵",
-                              "runs": [{"text": "↵"}],
+                              "name": "↩",
+                              "runs": [{"text": "↩"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -4650,8 +4650,8 @@
                             {
                               "type": "text",
                               "id": "mVPGZHFjjY",
-                              "name": "⌘↵",
-                              "runs": [{"text": "⌘↵"}],
+                              "name": "⌘↩",
+                              "runs": [{"text": "⌘↩"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -4692,8 +4692,8 @@
                             {
                               "type": "text",
                               "id": "MsKIxIWiUN",
-                              "name": "⌥↵",
-                              "runs": [{"text": "⌥↵"}],
+                              "name": "⌥↩",
+                              "runs": [{"text": "⌥↩"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -6639,7 +6639,7 @@
                           "height": "hug",
                           "layout": "flex",
                           "flexDirection": "column",
-                          "gap": 2,
+                          "gap": 4,
                           "children": [
                             {
                               "type": "frame",
@@ -7938,7 +7938,7 @@
                                   "height": "$size.tab",
                                   "fills": [{"type": "solid", "color": "$color.overlay"}],
                                   "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                                  "effects": [{"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                                   "layout": "flex",
                                   "gap": 8,
                                   "padding": [0, 8],
@@ -8298,7 +8298,7 @@
                                   "height": "$size.tab",
                                   "fills": [{"type": "solid", "color": "$color.overlay"}],
                                   "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                                  "effects": [{"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                                   "layout": "flex",
                                   "gap": 8,
                                   "padding": [0, 8],
@@ -8709,7 +8709,7 @@
                               "height": "$size.tab",
                               "fills": [{"type": "solid", "color": "$color.overlay"}],
                               "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                              "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                              "effects": [{"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                               "layout": "flex",
                               "gap": 8,
                               "padding": [0, 8],
@@ -9614,7 +9614,7 @@
                       "height": "$size.tab",
                       "fills": [{"type": "solid", "color": "$color.overlay"}],
                       "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                      "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                      "effects": [{"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                       "layout": "flex",
                       "gap": 8,
                       "padding": [0, 8],
@@ -11174,7 +11174,7 @@
                           "height": "$size.tab",
                           "fills": [{"type": "solid", "color": "$color.overlay"}],
                           "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
-                          "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                          "effects": [{"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                           "layout": "flex",
                           "gap": 8,
                           "padding": [0, 8],
