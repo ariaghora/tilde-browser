@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import type { ProfileAvatarIcon } from '../bridge-types';
 
 export interface IconProps {
   size?: number;
@@ -657,4 +658,25 @@ export function SparklesIcon(props: IconProps) {
       <path d="M22 5h-4" />
     </Icon>
   );
+}
+
+export function ProfileGlyph({
+  icon = 'user',
+  ...props
+}: IconProps & { icon?: ProfileAvatarIcon }) {
+  switch (icon) {
+    case 'briefcase':
+      return <BriefcaseIcon {...props} />;
+    case 'code':
+      return <Code2Icon {...props} />;
+    case 'book':
+      return <BookOpenIcon {...props} />;
+    case 'globe':
+      return <GlobeIcon {...props} />;
+    case 'sparkles':
+      return <SparklesIcon {...props} />;
+    case 'user':
+    default:
+      return <CircleUserIcon {...props} />;
+  }
 }

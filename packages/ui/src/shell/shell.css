@@ -453,11 +453,100 @@ img {
   flex: 0 0 auto;
   height: var(--size-tab);
   min-height: var(--size-tab);
-  padding-left: 8px;
+  padding: 0 2px;
 }
 
 .side-footer__spacer {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.side-footer__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+/* Profile Switcher triggers (Sidebar footer & Top tab bar) --------------- */
+
+.profile-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: var(--size-btn);
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
+}
+
+.profile-trigger-btn:hover {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.profile-trigger-btn:active {
+  background: var(--color-pressed);
+  color: var(--color-text);
+  transition-duration: var(--dur-press);
+}
+
+.profile-trigger-btn.is-active {
+  background: var(--color-accent-fill);
+  color: var(--color-accent);
+}
+
+.profile-trigger-btn--side {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.profile-trigger-btn--top {
+  flex: 0 0 auto;
+  max-width: 120px;
+}
+
+.profile-trigger-btn--top.is-compact {
+  width: var(--size-btn);
+  padding: 0;
+  justify-content: center;
+}
+
+.profile-trigger-btn__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.profile-trigger-btn__label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-trigger-btn__chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+}
+
+.profile-trigger-btn.is-active .profile-trigger-btn__chevron {
+  color: var(--color-accent);
 }
 
 .sidebar-resize-handle {

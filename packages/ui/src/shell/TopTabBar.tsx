@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent } from 'react';
 import type { TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { invoke } from '../bridge';
-import { MoreHorizontalIcon, PlusIcon } from '../shared/icons';
+import { MoreHorizontalIcon, PlusIcon, ProfileGlyph } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
 import { ExtensionsControl } from './ExtensionsControl';
 import { TabItem } from './TabItem';
@@ -95,6 +95,43 @@ export function TopTabBar({
         event.screenY,
         droppedOutside,
       ),
+    );
+  };
+
+  const profiles = state.profiles ?? [];
+  const activeProfile =
+    state.activeProfile ??
+    profiles.find((entry) => entry.isDefault) ??
+    profiles[0] ?? {
+      id: 'default',
+      name: 'Personal',
+      icon: 'user' as const,
+      isDefault: true,
+      openWindowCount: 1,
+      tabCount: state.tabs.length,
+      lastUsedAt: 0,
+    };
+  const showProfileLabel = profiles.length > 1;
+  const profileMenuOpen = state.topPopover?.kind === 'profile-switcher';
+
+  const handleProfileClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    if (profileMenuOpen) {
+      invoke(bridge.closeTopPopover?.());
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'profile-switcher',
+        anchorRect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        placement: 'top',
+      }),
     );
   };
 
@@ -205,6 +242,22 @@ export function TopTabBar({
           onClick={() => invoke(bridge.createTab())}
         >
           <PlusIcon />
+        </button>
+        <button
+          type="button"
+          className={`profile-trigger-btn profile-trigger-btn--top${showProfileLabel ? '' : ' is-compact'}${profileMenuOpen ? ' is-active' : ''}`}
+          title={`Switch Profile (${activeProfile.name})`}
+          aria-label={`Profile: ${activeProfile.name}`}
+          aria-haspopup="menu"
+          aria-expanded={profileMenuOpen}
+          onClick={handleProfileClick}
+        >
+          <span className="profile-trigger-btn__icon" aria-hidden="true">
+            <ProfileGlyph icon={activeProfile.icon} size={14} />
+          </span>
+          {showProfileLabel ? (
+            <span className="profile-trigger-btn__label">{activeProfile.name}</span>
+          ) : null}
         </button>
         <button
           type="button"

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import type {
   DragEvent as ReactDragEvent,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
@@ -11,10 +12,12 @@ import type {
 import { invoke } from '../bridge';
 import { clamp } from '../shared/format';
 import {
+  ChevronsUpDownIcon,
   CommandIcon,
   PanelLeftCloseIcon,
   PanelTopIcon,
   PlusIcon,
+  ProfileGlyph,
   SettingsIcon,
 } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
@@ -209,6 +212,42 @@ export function SideTabBar({
   const pinnedTabs = state.tabs.filter((tab) => Boolean(tab.pinned));
   const regularTabs = state.tabs.filter((tab) => !tab.pinned);
 
+  const profiles = state.profiles ?? [];
+  const activeProfile =
+    state.activeProfile ??
+    profiles.find((entry) => entry.isDefault) ??
+    profiles[0] ?? {
+      id: 'default',
+      name: 'Personal',
+      icon: 'user' as const,
+      isDefault: true,
+      openWindowCount: 1,
+      tabCount: state.tabs.length,
+      lastUsedAt: 0,
+    };
+  const profileMenuOpen = state.topPopover?.kind === 'profile-switcher';
+
+  const handleProfileClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    if (profileMenuOpen) {
+      invoke(bridge.closeTopPopover?.());
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'profile-switcher',
+        anchorRect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        placement: 'side',
+      }),
+    );
+  };
+
   const renderTabItem = (tab: TabSummary) => (
     <TabItem
       key={tab.id}
@@ -299,50 +338,69 @@ export function SideTabBar({
       </div>
 
       <div className="side-footer">
+        <button
+          type="button"
+          className={`profile-trigger-btn profile-trigger-btn--side${profileMenuOpen ? ' is-active' : ''}`}
+          title={`Switch Profile (${activeProfile.name})`}
+          aria-label={`Profile: ${activeProfile.name}`}
+          aria-haspopup="menu"
+          aria-expanded={profileMenuOpen}
+          onClick={handleProfileClick}
+        >
+          <span className="profile-trigger-btn__icon" aria-hidden="true">
+            <ProfileGlyph icon={activeProfile.icon} size={14} />
+          </span>
+          <span className="profile-trigger-btn__label">{activeProfile.name}</span>
+          <span className="profile-trigger-btn__chevron" aria-hidden="true">
+            <ChevronsUpDownIcon size={12} />
+          </span>
+        </button>
         <div className="side-footer__spacer" />
-        <DownloadsControl
-          downloads={state.downloads}
-          bridge={bridge}
-          placement="side"
-          topPopover={state.topPopover}
-        />
-        <button
-          type="button"
-          className="icon-button"
-          title="Command Bar (⌘K)"
-          aria-label="Open Command Bar"
-          onClick={() => invoke(bridge.openCommandBar())}
-        >
-          <CommandIcon />
-        </button>
-        <button
-          type="button"
-          className={`icon-button settings-trigger-btn${state.settingsOpen ? ' is-active' : ''}`}
-          title="Settings (⌘,)"
-          aria-label="Settings"
-          aria-pressed={Boolean(state.settingsOpen)}
-          onClick={() => invoke(bridge.openSettings?.())}
-        >
-          <SettingsIcon size={14} />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="Move Tab Bar to Top (⌥⌘/)"
-          aria-label="Move Tab Bar to Top"
-          onClick={() => invoke(bridge.toggleTabBarOrientation())}
-        >
-          <PanelTopIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="Hide Tab Bar (⌘/)"
-          aria-label="Hide Tab Bar"
-          onClick={() => invoke(bridge.toggleTabBar())}
-        >
-          <PanelLeftCloseIcon />
-        </button>
+        <div className="side-footer__actions">
+          <DownloadsControl
+            downloads={state.downloads}
+            bridge={bridge}
+            placement="side"
+            topPopover={state.topPopover}
+          />
+          <button
+            type="button"
+            className="icon-button"
+            title="Command Bar (⌘K)"
+            aria-label="Open Command Bar"
+            onClick={() => invoke(bridge.openCommandBar())}
+          >
+            <CommandIcon />
+          </button>
+          <button
+            type="button"
+            className={`icon-button settings-trigger-btn${state.settingsOpen ? ' is-active' : ''}`}
+            title="Settings (⌘,)"
+            aria-label="Settings"
+            aria-pressed={Boolean(state.settingsOpen)}
+            onClick={() => invoke(bridge.openSettings?.())}
+          >
+            <SettingsIcon size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="Move Tab Bar to Top (⌥⌘/)"
+            aria-label="Move Tab Bar to Top"
+            onClick={() => invoke(bridge.toggleTabBarOrientation())}
+          >
+            <PanelTopIcon />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="Hide Tab Bar (⌘/)"
+            aria-label="Hide Tab Bar"
+            onClick={() => invoke(bridge.toggleTabBar())}
+          >
+            <PanelLeftCloseIcon />
+          </button>
+        </div>
       </div>
 
       <div

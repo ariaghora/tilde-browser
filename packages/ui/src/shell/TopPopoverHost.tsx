@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, FormEvent } from 'react';
 import type {
   DevToolsMode,
   DownloadItemSnapshot,
@@ -7,6 +7,8 @@ import type {
   PaneSnapshot,
   PendingPermissionPrompt,
   PermissionDecision as BridgePermissionDecision,
+  ProfileAvatarIcon,
+  ProfileSummary,
   Rect,
   SearchEnginePreset,
   SiteInfoSnapshot as BridgeSiteInfoSnapshot,
@@ -26,8 +28,10 @@ import {
   IconButton,
   Menu,
   MenuItem,
+  MenuSectionLabel,
   MenuSeparator,
   PopoverSurface,
+  TextField,
 } from '../primitives';
 import { Favicon } from '../shared/Favicon';
 import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '../shared/format';
@@ -56,11 +60,14 @@ import {
   PinIcon,
   PinOffIcon,
   PlayIcon,
+  PlusIcon,
   PrinterIcon,
+  ProfileGlyph,
   RefreshCwIcon,
   RotateCwIcon,
   Rows2Icon,
   SearchIcon,
+  SettingsIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
@@ -1571,6 +1578,290 @@ function TopTabBarOverflowMenu({
   );
 }
 
+const PROFILE_ICON_CHOICES: ReadonlyArray<{ id: ProfileAvatarIcon; label: string }> = [
+  { id: 'user', label: 'Personal' },
+  { id: 'briefcase', label: 'Work' },
+  { id: 'code', label: 'Code' },
+  { id: 'book', label: 'Reading' },
+  { id: 'globe', label: 'Web' },
+  { id: 'sparkles', label: 'Creative' },
+];
+
+function formatProfileMeta(profile: ProfileSummary): string {
+  const parts: string[] = [];
+  if (profile.openWindowCount > 0) {
+    parts.push(`${profile.openWindowCount} ${profile.openWindowCount === 1 ? 'window' : 'windows'}`);
+  }
+  if (profile.tabCount > 0) {
+    parts.push(`${profile.tabCount} ${profile.tabCount === 1 ? 'tab' : 'tabs'}`);
+  }
+  if (parts.length === 0) {
+    return 'Inactive';
+  }
+  return parts.join(', ');
+}
+
+interface TopProfileSwitcherMenuProps {
+  workspace: WorkspaceSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopProfileSwitcherMenu({
+  workspace,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopProfileSwitcherMenuProps) {
+  const [creating, setCreating] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [draftIcon, setDraftIcon] = useState<ProfileAvatarIcon>('briefcase');
+  const [submitting, setSubmitting] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const orderedProfiles = useMemo(() => {
+    const raw = workspace.profiles ?? [];
+    const list: ProfileSummary[] =
+      raw.length > 0
+        ? raw
+        : [
+            workspace.activeProfile ?? {
+              id: 'default',
+              name: 'Personal',
+              icon: 'user',
+              isDefault: true,
+              openWindowCount: 1,
+              tabCount: workspace.tabs.length,
+              lastUsedAt: 0,
+            },
+          ];
+    return [...list].sort((a, b) => {
+      if (a.isDefault !== b.isDefault) {
+        return a.isDefault ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [workspace.profiles, workspace.activeProfile, workspace.tabs.length]);
+
+  const activeProfileId =
+    workspace.activeProfile?.id ??
+    orderedProfiles.find((entry) => entry.isDefault)?.id ??
+    orderedProfiles[0]?.id ??
+    'default';
+
+  useEffect(() => {
+    if (creating) {
+      nameInputRef.current?.focus();
+    }
+  }, [creating]);
+
+  const estimatedHeight =
+    32 + Math.min(orderedProfiles.length, 6) * 38 + 12 + (creating ? 132 : 60);
+
+  const style = useMemo(
+    () =>
+      computeAnchoredMenuStyle(
+        topPopover.anchorRect,
+        viewport,
+        276,
+        estimatedHeight,
+        topPopover.placement === 'side' ? 'left' : 'right',
+      ),
+    [topPopover.anchorRect, topPopover.placement, viewport, estimatedHeight],
+  );
+
+  const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (submitting) {
+      return;
+    }
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      setCreateError('Enter a profile name.');
+      nameInputRef.current?.focus();
+      return;
+    }
+    if (!bridge.createProfile) {
+      invoke(bridge.openSettings?.('profiles'));
+      onClose();
+      return;
+    }
+    setSubmitting(true);
+    setCreateError(null);
+    try {
+      const created = await bridge.createProfile({
+        name: trimmed,
+        icon: draftIcon,
+        openWindow: true,
+      });
+      if (created?.id) {
+        invoke(bridge.switchProfile?.(created.id));
+      }
+      onClose();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not create profile.';
+      setCreateError(message);
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Menu
+      className="tilde-popover-surface tilde-top-popover-menu tilde-profile-menu"
+      style={style}
+      aria-label="Profiles"
+      data-no-drag
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <MenuSectionLabel>Profiles</MenuSectionLabel>
+      <div className="tilde-profile-menu__list">
+        {orderedProfiles.map((profile) => {
+          const isActive = profile.id === activeProfileId;
+          return (
+            <div
+              key={profile.id}
+              className={`tilde-profile-menu__row${isActive ? ' is-active' : ''}`}
+            >
+              <MenuItem
+                role="menuitemradio"
+                aria-checked={isActive}
+                selected={isActive}
+                className="tilde-profile-menu__item"
+                icon={<ProfileGlyph icon={profile.icon} size={16} />}
+                trailing={
+                  isActive ? <CheckIcon size={14} className="tilde-menu-check" /> : undefined
+                }
+                onClick={() => {
+                  invoke(bridge.switchProfile?.(profile.id));
+                  onClose();
+                }}
+              >
+                <span className="tilde-profile-menu__text">
+                  <span className="tilde-profile-menu__name">{profile.name}</span>
+                  <span className="tilde-profile-menu__meta">{formatProfileMeta(profile)}</span>
+                </span>
+              </MenuItem>
+              <IconButton
+                className="tilde-profile-menu__window-btn"
+                label={`Open ${profile.name} in New Window`}
+                title={`Open ${profile.name} in New Window`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  invoke(bridge.openProfileWindow?.(profile.id));
+                  onClose();
+                }}
+              >
+                <ExternalLinkIcon size={14} />
+              </IconButton>
+            </div>
+          );
+        })}
+      </div>
+
+      <MenuSeparator />
+
+      {creating ? (
+        <form
+          className="tilde-profile-menu__create"
+          onSubmit={handleCreateSubmit}
+          onKeyDown={(event) => {
+            if (
+              event.key === 'ArrowDown' ||
+              event.key === 'ArrowUp' ||
+              event.key === 'Home' ||
+              event.key === 'End'
+            ) {
+              event.stopPropagation();
+            }
+          }}
+        >
+          <TextField
+            ref={nameInputRef}
+            value={draftName}
+            onValueChange={(value) => {
+              setDraftName(value);
+              if (createError) setCreateError(null);
+            }}
+            placeholder="Profile name"
+            aria-label="New profile name"
+            invalid={Boolean(createError)}
+            disabled={submitting}
+            maxLength={48}
+          />
+          <div className="tilde-profile-menu__icons" role="radiogroup" aria-label="Profile icon">
+            {PROFILE_ICON_CHOICES.map((choice) => {
+              const isSelected = draftIcon === choice.id;
+              return (
+                <button
+                  key={choice.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  aria-label={choice.label}
+                  title={choice.label}
+                  className={`tilde-profile-menu__icon-opt${isSelected ? ' is-selected' : ''}`}
+                  onClick={() => setDraftIcon(choice.id)}
+                >
+                  <ProfileGlyph icon={choice.id} size={14} />
+                </button>
+              );
+            })}
+          </div>
+          {createError ? (
+            <div className="tilde-profile-menu__error" role="alert">
+              {createError}
+            </div>
+          ) : null}
+          <div className="tilde-profile-menu__create-actions">
+            <Button
+              variant="quiet"
+              size="sm"
+              disabled={submitting}
+              onClick={() => {
+                setCreating(false);
+                setCreateError(null);
+                setDraftName('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button variant="default" size="sm" type="submit" disabled={submitting}>
+              Create
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <MenuItem
+            icon={<PlusIcon size={16} />}
+            onClick={() => {
+              setCreating(true);
+              setCreateError(null);
+            }}
+          >
+            New Profile…
+          </MenuItem>
+          <MenuItem
+            icon={<SettingsIcon size={16} />}
+            onClick={() => {
+              invoke(bridge.openSettings?.('profiles'));
+              onClose();
+            }}
+          >
+            Manage Profiles…
+          </MenuItem>
+        </>
+      )}
+    </Menu>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -1641,7 +1932,8 @@ export function TopPopoverHost({
     popoverKind === 'tab-context-menu' ||
     popoverKind === 'pane-devtools-menu' ||
     popoverKind === 'pane-overflow-menu' ||
-    popoverKind === 'tabbar-overflow-menu';
+    popoverKind === 'tabbar-overflow-menu' ||
+    popoverKind === 'profile-switcher';
 
   const contextMenuTab =
     popoverKind === 'tab-context-menu' && topPopover?.tabId
@@ -1718,7 +2010,8 @@ export function TopPopoverHost({
       popoverKind === 'tab-context-menu' ||
       popoverKind === 'pane-devtools-menu' ||
       popoverKind === 'pane-overflow-menu' ||
-      popoverKind === 'tabbar-overflow-menu';
+      popoverKind === 'tabbar-overflow-menu' ||
+      popoverKind === 'profile-switcher';
     if (!handlesGlobalEsc || state?.pendingHttpAuth) {
       return undefined;
     }
@@ -1959,6 +2252,16 @@ export function TopPopoverHost({
 
       {popoverKind === 'tabbar-overflow-menu' && topPopover && state ? (
         <TopTabBarOverflowMenu
+          workspace={state}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'profile-switcher' && topPopover && state ? (
+        <TopProfileSwitcherMenu
           workspace={state}
           topPopover={topPopover}
           viewport={viewport}
