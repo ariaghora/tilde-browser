@@ -307,6 +307,7 @@ function makeFakeHostWindow(bounds = { x: 100, y: 80, width: 1440, height: 900 }
   const children: FakeWebContentsView[] = [];
   let destroyed = false;
   let fullScreen = false;
+  let focused = true;
   let currentBounds = { ...bounds };
   return {
     children,
@@ -333,6 +334,10 @@ function makeFakeHostWindow(bounds = { x: 100, y: 80, width: 1440, height: 900 }
     isFullScreen: () => fullScreen,
     setFullScreen: (value: boolean) => {
       fullScreen = value;
+    },
+    isFocused: () => focused,
+    setFocused: (value: boolean) => {
+      focused = value;
     },
   };
 }
@@ -532,6 +537,7 @@ test('PassiveHudController configures click-through non-focusable child BrowserW
   assert.equal(child.options.skipTaskbar, true);
   assert.equal(child.showCalls, 0, 'must NEVER call focus-stealing show()');
   assert.equal(child.showInactiveCalls, 1, 'must use showInactive()');
+  assert.equal(child.moveTopCalls, 0, 'must NEVER call z-order-promoting moveTop()');
   assert.ok(
     child.ignoreMouseEventsCalls.length >= 1 &&
       child.ignoreMouseEventsCalls.every(
@@ -867,6 +873,134 @@ test('PaneViewManager fires onPointerDown from main-process input-event for web,
   pane1Wc.emit('input-event', {}, { type: 'mouseDown' });
   pane1Wc.emit('focus');
   assert.ok(focusEvents.includes('pane-1'));
+
+  paneViews.disposeAll();
+});
+
+// ---------------------------------------------------------------------------
+// 4. Unfocused Window Hover / Toast / Background Focus Guards (No Focus Steal)
+// ---------------------------------------------------------------------------
+
+test('PassiveHudController never creates, shows, or raises child window while host window is unfocused', () => {
+  const hostWin = makeFakeHostWindow({ x: 120, y: 60, width: 1440, height: 900 });
+  hostWin.setFocused(false);
+  const createdWindows: FakeBrowserWindow[] = [];
+
+  const hud = new passiveHudMod.PassiveHudController({
+    window: hostWin,
+    fadeOutHideDelayMs: 0,
+    log: () => {},
+    createWindow: (opts) => {
+      const fake = new FakeBrowserWindow(opts as unknown as Record<string, unknown>);
+      createdWindows.push(fake);
+      return fake as unknown as PassiveHudModule.PassiveHudWindowLike;
+    },
+  });
+
+  // Hovering a link while unfocused MUST NOT create or show the child BrowserWindow
+  hud.setHoveredLinkUrl('https://example.com/unfocused-link', 0);
+  assert.equal(createdWindows.length, 0, 'unfocused link hover must not create child HUD window');
+  assert.equal(hud.isVisible(), false);
+
+  // Receiving a background toast while unfocused MUST NOT create or show the child BrowserWindow
+  hud.syncState({
+    hoveredLinkUrl: null,
+    toasts: [{ id: 't-bg', message: 'Download finished', tone: 'success', createdAt: 1000 }],
+  });
+  assert.equal(createdWindows.length, 0, 'unfocused toast must not create child HUD window');
+  assert.equal(hud.isVisible(), false);
+  assert.equal(hud.getState().toasts.length, 1, 'toast state is preserved until window focuses');
+
+  // Once the host window gains focus, the pending toast displays cleanly via showInactive (no moveTop)
+  hostWin.setFocused(true);
+  hud.setHostFocused(true);
+  assert.equal(createdWindows.length, 1);
+  const child = createdWindows[0]!;
+  assert.equal(child.showCalls, 0);
+  assert.equal(child.showInactiveCalls, 1);
+  assert.equal(child.moveTopCalls, 0);
+  assert.equal(hud.isVisible(), true);
+
+  // Blurring the host window immediately hides the passive HUD child window
+  hostWin.setFocused(false);
+  hud.setHostFocused(false);
+  assert.equal(hud.isVisible(), false);
+  assert.ok(child.hideCalls >= 1);
+
+  // Subsequent hover or toast while blurred must NOT re-show the child window
+  const showInactiveBefore = child.showInactiveCalls;
+  hud.setHoveredLinkUrl('https://example.com/hover-after-blur', 0);
+  hud.syncState({
+    toasts: [{ id: 't-bg-2', message: 'Another toast', tone: 'neutral', createdAt: 2000 }],
+  });
+  assert.equal(hud.isVisible(), false);
+  assert.equal(child.showInactiveCalls, showInactiveBefore);
+  assert.equal(child.moveTopCalls, 0);
+
+  hud.dispose();
+});
+
+test('PaneViewManager ignores link hover update-target-url and blocks non-click wc.focus() while host window is unfocused', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  let clock = 20_000;
+  const hoverUpdates: Array<string | null> = [];
+
+  const paneViews = new paneViewMod.PaneViewManager({
+    window: hostWin as unknown as import('electron').BaseWindow,
+    contentView: hostWin.contentView as unknown as import('electron').BaseWindow['contentView'],
+    userAgent: 'TestChrome/130',
+    now: () => clock,
+    callbacks: {
+      onMetadata: () => {},
+      onRequestNewTab: () => {},
+      onFocus: () => {},
+      onHoverUrlChange: (_paneId, url) => hoverUpdates.push(url),
+    },
+    log: () => {},
+  });
+
+  const snap = makeBaseSnapshot();
+  paneViews.sync(snap, { openPaneIds: new Set(['pane-1']) });
+  const wc = paneViews.getWebContents('pane-1') as unknown as FakeWebContents;
+  assert.ok(wc);
+
+  // Blur host window
+  hostWin.setFocused(false);
+  paneViews.handleWindowBlur();
+  hoverUpdates.length = 0;
+  const focusCallsBefore = wc.focusCalls;
+
+  // 1. Chromium update-target-url while host window is unfocused must be ignored
+  wc.emit('update-target-url', {}, 'https://example.com/unfocused-hover');
+  assert.deepEqual(hoverUpdates, []);
+  assert.equal(paneViews.getHoverUrl('pane-1'), null);
+
+  // 2. Non-click focusPaneView while unfocused must NOT call wc.focus()
+  paneViews.focusPaneView('pane-1');
+  assert.equal(wc.focusCalls, focusCallsBefore);
+  assert.equal(paneViews.getPendingFocusPaneId(), null);
+
+  // 3. Explicit pointer-click activation (allowUnfocusedWindow: true) DOES still focus cleanly
+  paneViews.focusPaneView('pane-1', { allowUnfocusedWindow: true });
+  assert.equal(wc.focusCalls, focusCallsBefore + 1);
+
+  // 4. handleWindowBlur clears pending focus so deferred mount/bounds flush never steals focus
+  hostWin.setFocused(true);
+  paneViews.focusPaneView('pane-deferred');
+  assert.equal(paneViews.getPendingFocusPaneId(), 'pane-deferred');
+  hostWin.setFocused(false);
+  paneViews.handleWindowBlur();
+  assert.equal(paneViews.getPendingFocusPaneId(), null);
+
+  // 5. Once focused again, update-target-url and focusPaneView work normally
+  hostWin.setFocused(true);
+  wc.emit('update-target-url', {}, 'https://example.com/focused-hover');
+  assert.deepEqual(hoverUpdates, ['https://example.com/focused-hover']);
+  assert.equal(paneViews.getHoverUrl('pane-1'), 'https://example.com/focused-hover');
+
+  const focusedCallsBefore = wc.focusCalls;
+  paneViews.focusPaneView('pane-1');
+  assert.equal(wc.focusCalls, focusedCallsBefore + 1);
 
   paneViews.disposeAll();
 });

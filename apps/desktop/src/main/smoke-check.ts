@@ -7,8 +7,9 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, nativeImage, session, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, nativeImage, session, WebContentsView } from 'electron';
 import type { WebContents } from 'electron';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
@@ -509,6 +510,54 @@ function reserveUnusedLoopbackPort(): Promise<number> {
   });
 }
 
+interface MacOnScreenWindowEntry {
+  pid: number;
+  num: number;
+  layer: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Queries macOS CoreGraphics front-to-back on-screen window z-order for `pid`.
+ * Returns `null` on non-macOS platforms or if Swift/CoreGraphics is unavailable.
+ */
+function readMacProcessWindowZOrder(pid: number): MacOnScreenWindowEntry[] | null {
+  if (process.platform !== 'darwin') return null;
+  const swiftSource = `
+import CoreGraphics
+import Foundation
+let targetPid: Int32 = ${Math.trunc(pid)}
+if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+  var out: [[String: Any]] = []
+  for w in list {
+    if let p = w[kCGWindowOwnerPID as String] as? Int32, p == targetPid {
+      let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+      out.append([
+        "pid": p,
+        "num": w[kCGWindowNumber as String] ?? 0,
+        "layer": w[kCGWindowLayer as String] ?? 0,
+        "w": bounds["Width"] ?? 0,
+        "h": bounds["Height"] ?? 0
+      ])
+    }
+  }
+  let data = try JSONSerialization.data(withJSONObject: out)
+  print(String(data: data, encoding: .utf8)!)
+}
+`;
+  try {
+    const raw = execFileSync('swift', ['-e', swiftSource], {
+      encoding: 'utf8',
+      timeout: 8000,
+    }).trim();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as MacOnScreenWindowEntry[]) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean> {
   const log = (message: string): void => {
     console.log(`[tilde:smoke] ${message}`);
@@ -640,6 +689,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverTopLayerOverlays = false;
   let dailyDriverTabNamingAndRename = false;
   let pointerFocusAndHoverZeroOcclusion = false;
+  let unfocusedHoverNoFocusSteal = false;
+  let unfocusedHoverNoFocusStealReport: Record<string, unknown> = {};
   let keyboardNavigationE2e = false;
   let keyboardNavigationE2eReport: Record<string, unknown> = {};
   let dailyDriverReport: Record<string, unknown> = {};
@@ -4432,47 +4483,277 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               chromeWc,
               `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
             );
-            hoverWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
-            hoverPropagated = await waitForAsync(
-              async () => (await getShellState()).hoveredLinkUrl === ddHoverDestUrl,
-              600,
-              40,
-            );
-            if (!hoverPropagated) {
-              // Hidden windows on macOS may skip pointer hit-testing; emit the real
-              // Electron WebContents `update-target-url` event to verify propagation end-to-end.
-              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                'update-target-url',
-                {},
-                ddHoverDestUrl,
-              );
-              hoverPropagated = await waitForAsync(
-                async () => (await getShellState()).hoveredLinkUrl === ddHoverDestUrl,
-                2000,
-                40,
-              );
-            }
-            hoverNoTopPopoverMount = Boolean(
-              hoverPropagated && !mainWindow.topPopoverOverlay.isMounted(),
-            );
-            hoverPassiveHudClickThrough = Boolean(
-              hoverPropagated &&
-                mainWindow.passiveHud.isClickThrough() &&
-                mainWindow.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
-            );
+            // Hidden/unfocused mainWindow MUST ignore update-target-url and never show passiveHud.
             (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
               'update-target-url',
               {},
-              '',
+              ddHoverDestUrl,
             );
-            hoverCleared = await waitForAsync(
-              async () => (await getShellState()).hoveredLinkUrl == null,
-              2000,
-              40,
-            );
-            hoverPassiveHudCleared = Boolean(
-              hoverCleared && mainWindow.passiveHud.getState().hoveredLinkUrl === null,
-            );
+            await delay(80);
+            const hiddenIgnoredHover =
+              mainWindow.getHoveredLinkUrl() === null && !mainWindow.passiveHud.isVisible();
+
+            // Live two-window E2E check on real visible castLabs Electron windows:
+            // 1. Focused Tilde window: hovering a link propagates hoveredLinkUrl, shows the
+            //    click-through passive HUD without mounting #top-popover, and clears cleanly.
+            // 2. Unfocused Tilde window behind another focused window: hovering a link,
+            //    receiving a toast, floating-header hover/focus, and background focusPaneView
+            //    MUST NEVER steal focus, show the passive HUD, or pull Tilde ahead in z-order.
+            let visibleHoverWin: MainWindow | null = null;
+            let foregroundOtherWin: BrowserWindow | null = null;
+            let focusedHoverOk = false;
+            let unfocusedLinkHoverNoSteal = false;
+            let unfocusedToastNoSteal = false;
+            let unfocusedHeaderNoSteal = false;
+            let unfocusedBgFocusNoSteal = false;
+            let zOrderPreservedOk = false;
+            try {
+              const visibleController = createTilingCoreWorkspaceController({
+                initialUrl: ddHoverUrl,
+              });
+              visibleHoverWin = new MainWindow({
+                controller: visibleController,
+                preloadPath: options.preloadPath,
+                overlayPreloadPath: options.overlayPreloadPath,
+                commandPreloadPath: options.commandPreloadPath,
+                panePreloadPath: options.panePreloadPath,
+                userAgent: drm.userAgent,
+                initialWindowBounds: { x: 110, y: 110, width: 780, height: 510 },
+                show: true,
+                animateLayout: false,
+                log,
+              });
+              visibleHoverWin.setPaneHeaderAutoHide(true);
+              foregroundOtherWin = new BrowserWindow({
+                x: 210,
+                y: 160,
+                width: 520,
+                height: 360,
+                show: true,
+                title: 'SmokeOtherFocusedWindow',
+              });
+              await foregroundOtherWin.loadURL(
+                'data:text/html,<html><body style="background:#202226;color:#fff">Other Window</body></html>',
+              );
+              const visiblePaneId = visibleController.getSnapshot().activePaneId;
+              const visiblePaneWc = await waitForPaneWebContents(
+                visibleHoverWin,
+                visiblePaneId,
+                4000,
+              );
+              if (visiblePaneWc) {
+                await waitFor(
+                  () => !visiblePaneWc.isDestroyed() && !visiblePaneWc.isLoading() && visiblePaneWc.getTitle() === 'Hover Target Lab',
+                  5000,
+                );
+                // Part A: Focused Tilde window -> link hover pill works with click-through HUD
+                if (process.platform === 'darwin') {
+                  try {
+                    app.focus({ steal: true });
+                  } catch {
+                    // ignore
+                  }
+                }
+                visibleHoverWin.window.show();
+                visibleHoverWin.window.focus();
+                const tildeFocusedOk = await waitFor(
+                  () => Boolean(visibleHoverWin && visibleHoverWin.window.isFocused()),
+                  2000,
+                );
+                if (tildeFocusedOk) {
+                  visiblePaneWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
+                  hoverPropagated = await waitFor(
+                    () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === ddHoverDestUrl),
+                    600,
+                  );
+                  if (!hoverPropagated) {
+                    (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                      'update-target-url',
+                      {},
+                      ddHoverDestUrl,
+                    );
+                    hoverPropagated = await waitFor(
+                      () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === ddHoverDestUrl),
+                      1500,
+                    );
+                  }
+                  hoverNoTopPopoverMount = Boolean(
+                    hoverPropagated && !visibleHoverWin.topPopoverOverlay.isMounted(),
+                  );
+                  hoverPassiveHudClickThrough = Boolean(
+                    hoverPropagated &&
+                      visibleHoverWin.passiveHud.isClickThrough() &&
+                      visibleHoverWin.passiveHud.isVisible() &&
+                      visibleHoverWin.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
+                  );
+                  (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                    'update-target-url',
+                    {},
+                    '',
+                  );
+                  hoverCleared = await waitFor(
+                    () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === null),
+                    1500,
+                  );
+                  hoverPassiveHudCleared = Boolean(
+                    hoverCleared && visibleHoverWin.passiveHud.getState().hoveredLinkUrl === null,
+                  );
+                  focusedHoverOk = Boolean(
+                    hoverPropagated &&
+                      hoverNoTopPopoverMount &&
+                      hoverPassiveHudClickThrough &&
+                      hoverCleared &&
+                      hoverPassiveHudCleared,
+                  );
+                }
+
+                // Part B: Unfocused Tilde window behind foregroundOtherWin -> ZERO focus steal or z-order raise
+                foregroundOtherWin.show();
+                foregroundOtherWin.focus();
+                const otherFocusedBaseline = await waitFor(
+                  () =>
+                    Boolean(
+                      foregroundOtherWin &&
+                        visibleHoverWin &&
+                        foregroundOtherWin.isFocused() &&
+                        !visibleHoverWin.window.isFocused(),
+                    ),
+                  2000,
+                );
+                await delay(120);
+
+                let tildeFocusEvents = 0;
+                let otherBlurEvents = 0;
+                visibleHoverWin.window.on('focus', () => {
+                  tildeFocusEvents += 1;
+                });
+                foregroundOtherWin.on('blur', () => {
+                  otherBlurEvents += 1;
+                });
+
+                const checkOtherAheadOfTilde = (): boolean => {
+                  const entries = readMacProcessWindowZOrder(process.pid);
+                  if (!entries) return true;
+                  const otherIdx = entries.findIndex(
+                    (e) => e.layer === 0 && Math.round(e.w) === 520 && Math.round(e.h) === 360,
+                  );
+                  const tildeIdx = entries.findIndex(
+                    (e) => e.layer === 0 && Math.round(e.w) === 780 && Math.round(e.h) === 510,
+                  );
+                  return otherIdx !== -1 && tildeIdx !== -1 && otherIdx < tildeIdx;
+                };
+
+                const zOrderBaseline = otherFocusedBaseline && checkOtherAheadOfTilde();
+
+                // B1: Hover over link in unfocused Tilde window (real mouseMove + update-target-url)
+                visiblePaneWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
+                (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                  'update-target-url',
+                  {},
+                  ddHoverDestUrl,
+                );
+                await delay(160);
+                const zOrderAfterHover = checkOtherAheadOfTilde();
+                unfocusedLinkHoverNoSteal = Boolean(
+                  otherFocusedBaseline &&
+                    visibleHoverWin.getHoveredLinkUrl() === null &&
+                    !visibleHoverWin.passiveHud.isVisible() &&
+                    foregroundOtherWin.isFocused() &&
+                    !visibleHoverWin.window.isFocused() &&
+                    tildeFocusEvents === 0 &&
+                    otherBlurEvents === 0 &&
+                    zOrderAfterHover,
+                );
+
+                // B2: Push toast on unfocused Tilde window
+                const bgToastId = visibleHoverWin.pushToast('Unfocused background toast', 'neutral', 3000);
+                await delay(160);
+                const zOrderAfterToast = checkOtherAheadOfTilde();
+                unfocusedToastNoSteal = Boolean(
+                  otherFocusedBaseline &&
+                    !visibleHoverWin.passiveHud.isVisible() &&
+                    foregroundOtherWin.isFocused() &&
+                    !visibleHoverWin.window.isFocused() &&
+                    tildeFocusEvents === 0 &&
+                    otherBlurEvents === 0 &&
+                    zOrderAfterToast,
+                );
+                visibleHoverWin.dismissToast(bgToastId);
+
+                // B3: Floating pane header stays unmounted & non-focusing while unfocused
+                visibleHoverWin.header.focus();
+                await delay(100);
+                const zOrderAfterHeader = checkOtherAheadOfTilde();
+                unfocusedHeaderNoSteal = Boolean(
+                  otherFocusedBaseline &&
+                    visibleHoverWin.header.getView() === null &&
+                    foregroundOtherWin.isFocused() &&
+                    !visibleHoverWin.window.isFocused() &&
+                    tildeFocusEvents === 0 &&
+                    otherBlurEvents === 0 &&
+                    zOrderAfterHeader,
+                );
+
+                // B4: Background paneViews.focusPaneView call while unfocused must not steal focus
+                visibleHoverWin.paneViews.focusPaneView(visiblePaneId);
+                await delay(160);
+                const zOrderAfterBgFocus = checkOtherAheadOfTilde();
+                unfocusedBgFocusNoSteal = Boolean(
+                  otherFocusedBaseline &&
+                    foregroundOtherWin.isFocused() &&
+                    !visibleHoverWin.window.isFocused() &&
+                    tildeFocusEvents === 0 &&
+                    otherBlurEvents === 0 &&
+                    zOrderAfterBgFocus,
+                );
+
+                zOrderPreservedOk = Boolean(
+                  zOrderBaseline &&
+                    zOrderAfterHover &&
+                    zOrderAfterToast &&
+                    zOrderAfterHeader &&
+                    zOrderAfterBgFocus,
+                );
+                unfocusedHoverNoFocusSteal = Boolean(
+                  hiddenIgnoredHover &&
+                    focusedHoverOk &&
+                    unfocusedLinkHoverNoSteal &&
+                    unfocusedToastNoSteal &&
+                    unfocusedHeaderNoSteal &&
+                    unfocusedBgFocusNoSteal &&
+                    zOrderPreservedOk,
+                );
+                unfocusedHoverNoFocusStealReport = {
+                  ok: unfocusedHoverNoFocusSteal,
+                  hiddenIgnoredHover,
+                  focusedHoverOk,
+                  otherFocusedBaseline,
+                  unfocusedLinkHoverNoSteal,
+                  unfocusedToastNoSteal,
+                  unfocusedHeaderNoSteal,
+                  unfocusedBgFocusNoSteal,
+                  zOrderPreservedOk,
+                  tildeFocusEvents,
+                  otherBlurEvents,
+                };
+              }
+            } finally {
+              if (foregroundOtherWin && !foregroundOtherWin.isDestroyed()) {
+                try {
+                  foregroundOtherWin.destroy();
+                } catch {
+                  // ignore
+                }
+              }
+              if (visibleHoverWin && !visibleHoverWin.isDestroyed()) {
+                try {
+                  visibleHoverWin.window.destroy();
+                } catch {
+                  // ignore
+                }
+              }
+              setActiveMainWindow(mainWindow);
+            }
             await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
           }
           dailyDriverResilienceAndHover =
@@ -6090,6 +6371,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               hoverPropagated,
               hoverCleared,
             },
+            unfocusedHoverNoFocusSteal: unfocusedHoverNoFocusStealReport,
             tilingErgonomics: {
               ok: dailyDriverTilingErgonomics,
               zoomOnOk,
@@ -6611,6 +6893,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriverTopLayerOverlays,
     dailyDriverTabNamingAndRename,
     pointerFocusAndHoverZeroOcclusion,
+    unfocusedHoverNoFocusSteal,
     keyboardNavigationE2e,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
