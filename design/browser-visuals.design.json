@@ -2,23 +2,23 @@
   "format": 1,
   "id": "52N9SkMiHy",
   "name": "Browser visuals",
-  "modes": {},
+  "modes": {"theme": ["dark", "light"]},
   "tokens": {
-    "color.accent": {"type": "color", "value": "#0a84ff"},
-    "color.accentSoft": {"type": "color", "value": "#0a84ff66"},
-    "color.accentWash": {"type": "color", "value": "#0a84ff2e"},
-    "color.backdrop": {"type": "color", "value": "#08090b"},
-    "color.danger": {"type": "color", "value": "#ff6b6b"},
-    "color.hairlineStrong": {"type": "color", "value": "#ffffff1f"},
-    "color.island": {"type": "color", "value": "#16171a"},
-    "color.overlay": {"type": "color", "value": "#1c1d21f5"},
-    "color.positive": {"type": "color", "value": "#4cc38a"},
-    "color.raised": {"type": "color", "value": "#24262c"},
-    "color.rim": {"type": "color", "value": "#ffffff1a"},
-    "color.rimStrong": {"type": "color", "value": "#ffffff33"},
-    "color.text": {"type": "color", "value": "#ededf0"},
-    "color.textFaint": {"type": "color", "value": "#858790"},
-    "color.textMuted": {"type": "color", "value": "#a0a2ab"},
+    "color.accent": {"type": "color", "value": {"theme=dark": "#0a84ff", "theme=light": "#007aff"}},
+    "color.accentSoft": {"type": "color", "value": {"theme=dark": "#0a84ff66", "theme=light": "#007aff66"}},
+    "color.accentWash": {"type": "color", "value": {"theme=dark": "#0a84ff2e", "theme=light": "#007aff2e"}},
+    "color.backdrop": {"type": "color", "value": {"theme=dark": "#08090b", "theme=light": "#e3e4e8"}},
+    "color.danger": {"type": "color", "value": {"theme=dark": "#ff6b6b", "theme=light": "#d70015"}},
+    "color.hairlineStrong": {"type": "color", "value": {"theme=dark": "#ffffff1f", "theme=light": "#0000001f"}},
+    "color.island": {"type": "color", "value": {"theme=dark": "#16171a", "theme=light": "#f7f7f9"}},
+    "color.overlay": {"type": "color", "value": {"theme=dark": "#1c1d21f5", "theme=light": "#f9f9fbf5"}},
+    "color.positive": {"type": "color", "value": {"theme=dark": "#4cc38a", "theme=light": "#248a3d"}},
+    "color.raised": {"type": "color", "value": {"theme=dark": "#24262c", "theme=light": "#e6e7ec"}},
+    "color.rim": {"type": "color", "value": {"theme=dark": "#ffffff1a", "theme=light": "#0000001a"}},
+    "color.rimStrong": {"type": "color", "value": {"theme=dark": "#ffffff33", "theme=light": "#00000033"}},
+    "color.text": {"type": "color", "value": {"theme=dark": "#ededf0", "theme=light": "#1d1d1f"}},
+    "color.textFaint": {"type": "color", "value": {"theme=dark": "#858790", "theme=light": "#63656e"}},
+    "color.textMuted": {"type": "color", "value": {"theme=dark": "#a0a2ab", "theme=light": "#4e5058"}},
     "font.mono": {"type": "fontFamily", "value": "JetBrains Mono"},
     "font.serif": {"type": "fontFamily", "value": "Source Serif 4"},
     "font.ui": {"type": "fontFamily", "value": "-apple-system"},
@@ -47,7 +47,8 @@
         {
           "type": "frame",
           "id": "RCt9fSGAVa",
-          "name": "1 · Tiled workspace · tab bar hidden",
+          "name": "1 · Tiled workspace · tab bar hidden · dark",
+          "modes": {"theme": "dark"},
           "x": 0,
           "y": 0,
           "width": 1440,
@@ -13868,6 +13869,1095 @@
                       ]
                     }
                   ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "8sGzpe6PsL",
+          "name": "1 · Tiled workspace · tab bar hidden · light",
+          "modes": {"theme": "light"},
+          "x": 0,
+          "y": 980,
+          "width": 1440,
+          "height": 900,
+          "fills": [{"type": "solid", "color": "$color.backdrop"}],
+          "strokes": [{"paint": {"type": "solid", "color": "$color.rimStrong"}, "width": 1, "align": "inside"}],
+          "layout": "flex",
+          "gap": "$space.gutter",
+          "padding": "$space.windowInset",
+          "clip": true,
+          "cornerRadius": "$radius.window",
+          "children": [
+            {
+              "type": "frame",
+              "id": "lKQEB8UChn",
+              "name": "Split · left column",
+              "width": 800,
+              "height": "fill",
+              "layout": "flex",
+              "flexDirection": "column",
+              "gap": "$space.gutter",
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "SOK6YX1hqV",
+                  "name": "Pane · Docs",
+                  "width": "fill",
+                  "height": 556,
+                  "fills": [{"type": "solid", "color": "$color.island"}],
+                  "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
+                  "effects": [{"type": "shadow", "color": "$color.accentSoft", "x": 0, "y": 0, "blur": 0, "spread": 2}],
+                  "layout": "flex",
+                  "flexDirection": "column",
+                  "clip": true,
+                  "cornerRadius": "$radius.island",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "CeXHc8Aypy",
+                      "name": "Pane header",
+                      "width": "fill",
+                      "height": "$size.header",
+                      "layout": "flex",
+                      "gap": 8,
+                      "padding": [0, 8, 0, 76],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "V0qLPBqvGB",
+                          "name": "Favicon",
+                          "width": 16,
+                          "height": 16,
+                          "fills": [{"type": "solid", "color": "#3b6fe0"}],
+                          "layout": "flex",
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "cornerRadius": 4,
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "I59FKxgWeE",
+                              "name": "book-open",
+                              "width": 12,
+                              "height": 12,
+                              "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 2, "align": "center"}],
+                              "d": "M12 5L12 21M20.001 19C21.105 18.999 22 18.104 22 17L22 5C22 3.896 21.105 3.001 20.001 3L16 3.002C14.427 3.002 12.945 3.742 12 5C11.056 3.741 9.574 3 8 3L4 3C2.895 3 2 3.895 2 5L2 17C2 18.104 2.895 18.999 3.999 19L8 19C9.574 19 11.056 19.741 12 21C12.944 19.741 14.426 19 16 19Z",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/book-open"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "GvbCJgUDCy",
+                          "name": "NSSplitView",
+                          "runs": [{"text": "NSSplitView"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                        },
+                        {
+                          "type": "frame",
+                          "id": "ahAqriKfsQ",
+                          "name": "Domain pill",
+                          "width": "hug",
+                          "height": 20,
+                          "fills": [{"type": "solid", "color": "$color.raised"}],
+                          "layout": "flex",
+                          "padding": [0, 8],
+                          "alignItems": "center",
+                          "cornerRadius": 8,
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "psw4kgfNFE",
+                              "name": "developer.apple.com",
+                              "runs": [{"text": "developer.apple.com"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "xVHD9XC8d4",
+                          "name": "Spacer",
+                          "width": "fill",
+                          "height": 4
+                        },
+                        {
+                          "type": "path",
+                          "id": "aLlQEmIqVV",
+                          "name": "Drag grip",
+                          "width": 16,
+                          "height": 16,
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.textFaint"}, "width": 1.5, "align": "center"}],
+                          "d": "M8 12C8 12.552 8.448 13 9 13C9.552 13 10 12.552 10 12C10 11.448 9.552 11 9 11C8.448 11 8 11.448 8 12ZM8 5C8 5.552 8.448 6 9 6C9.552 6 10 5.552 10 5C10 4.448 9.552 4 9 4C8.448 4 8 4.448 8 5ZM8 19C8 19.552 8.448 20 9 20C9.552 20 10 19.552 10 19C10 18.448 9.552 18 9 18C8.448 18 8 18.448 8 19ZM14 12C14 12.552 14.448 13 15 13C15.552 13 16 12.552 16 12C16 11.448 15.552 11 15 11C14.448 11 14 11.448 14 12ZM14 5C14 5.552 14.448 6 15 6C15.552 6 16 5.552 16 5C16 4.448 15.552 4 15 4C14.448 4 14 4.448 14 5ZM14 19C14 19.552 14.448 20 15 20C15.552 20 16 19.552 16 19C16 18.448 15.552 18 15 18C14.448 18 14 18.448 14 19Z",
+                          "viewBox": [0, 0, 24, 24],
+                          "source": "lucide/grip-vertical"
+                        },
+                        {
+                          "type": "path",
+                          "id": "56DWWV3GtX",
+                          "name": "Float",
+                          "width": 16,
+                          "height": 16,
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.textMuted"}, "width": 1.5, "align": "center"}],
+                          "d": "M21 9L21 6C21 4.895 20.105 4 19 4L4 4C2.895 4 2 4.895 2 6L2 16C2 17.1 2.9 18 4 18L8 18M14 13L20 13C21.105 13 22 13.895 22 15L22 18C22 19.105 21.105 20 20 20L14 20C12.895 20 12 19.105 12 18L12 15C12 13.895 12.895 13 14 13Z",
+                          "viewBox": [0, 0, 24, 24],
+                          "source": "lucide/picture-in-picture-2"
+                        },
+                        {
+                          "type": "path",
+                          "id": "HgyWbsRsjM",
+                          "name": "Close",
+                          "width": 16,
+                          "height": 16,
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.textMuted"}, "width": 1.5, "align": "center"}],
+                          "d": "M18 6L6 18M6 6L18 18",
+                          "viewBox": [0, 0, 24, 24],
+                          "source": "lucide/x"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "Z7ZrwDenIt",
+                      "name": "Web content",
+                      "width": "fill",
+                      "height": "fill",
+                      "fills": [{"type": "solid", "color": "#ffffff"}],
+                      "layout": "flex",
+                      "flexDirection": "row",
+                      "clip": true,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "yt4xLREi37",
+                          "name": "Docs sidebar",
+                          "width": 200,
+                          "height": "fill",
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": [0, 1, 0, 0], "align": "inside"}],
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 8,
+                          "padding": [24, 16],
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "SCLtVMaUTI",
+                              "name": "VIEW MANAGEMENT",
+                              "runs": [{"text": "VIEW MANAGEMENT"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "letterSpacing": "0.06em", "fills": [{"type": "solid", "color": "$color.textFaint"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "uP2e2dtFIa",
+                              "name": "NSView",
+                              "runs": [{"text": "NSView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "gfLZxg2mGr",
+                              "name": "NSStackView",
+                              "runs": [{"text": "NSStackView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "y1C1tdkDq6",
+                              "name": "NSSplitView",
+                              "runs": [{"text": "NSSplitView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#0066cc"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "CdBdWM3bYB",
+                              "name": "NSSplitViewController",
+                              "runs": [{"text": "NSSplitViewController"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "awIssAd830",
+                              "name": "NSSplitViewItem",
+                              "runs": [{"text": "NSSplitViewItem"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "aez8GFhgHt",
+                              "name": "NSTabView",
+                              "runs": [{"text": "NSTabView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "uZNsjagpP1",
+                              "name": "NSScrollView",
+                              "runs": [{"text": "NSScrollView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "2fFy447Ezk",
+                              "name": "LAYERS",
+                              "runs": [{"text": "LAYERS"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "letterSpacing": "0.06em", "fills": [{"type": "solid", "color": "$color.textFaint"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "dDN9cxflrN",
+                              "name": "CALayer",
+                              "runs": [{"text": "CALayer"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "0ybQNDT5Ip",
+                              "name": "CASpringAnimation",
+                              "runs": [{"text": "CASpringAnimation"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "jdjWLXn1sJ",
+                              "name": "CATransaction",
+                              "runs": [{"text": "CATransaction"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "pEHjrznwfg",
+                          "name": "Docs article",
+                          "width": "fill",
+                          "height": "fill",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 12,
+                          "padding": [24, 32],
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "lZYiJo5ChI",
+                              "name": "AppKit  /  View Management  /  NSSplitVi",
+                              "runs": [{"text": "AppKit  /  View Management  /  NSSplitView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textFaint"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "5XGs1j5l5z",
+                              "name": "NSSplitView",
+                              "runs": [{"text": "NSSplitView"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 32, "fontWeight": 700, "lineHeight": 1.2, "letterSpacing": "-0.02em", "fills": [{"type": "solid", "color": "$color.text"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "6KFrcqKBBK",
+                              "name": "A view that arranges two or more views i",
+                              "width": "fill",
+                              "runs": [{"text": "A view that arranges two or more views in a linear stack running horizontally or vertically, separated by dividers the user can drag to resize."}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 400, "lineHeight": 1.5, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            },
+                            {
+                              "type": "frame",
+                              "id": "z7Lr06stTc",
+                              "name": "Code block",
+                              "width": "fill",
+                              "height": "hug",
+                              "fills": [{"type": "solid", "color": "#f5f5f7"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                              "layout": "flex",
+                              "flexDirection": "column",
+                              "gap": 4,
+                              "padding": 16,
+                              "cornerRadius": 8,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "yMOJ09Qa5f",
+                                  "name": "@MainActor class NSSplitView : NSView",
+                                  "runs": [{"text": "@MainActor ", "style": {"fills": [{"type": "solid", "color": "#9b2393"}]}}, {"text": "class ", "style": {"fills": [{"type": "solid", "color": "#9b2393"}]}}, {"text": "NSSplitView", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}, {"text": " : ", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "NSView", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "JzeBnaPuTn",
+                                  "name": "let split = NSSplitView()",
+                                  "runs": [{"text": "let ", "style": {"fills": [{"type": "solid", "color": "#9b2393"}]}}, {"text": "split", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": " = ", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "NSSplitView", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}, {"text": "()", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "ns2EMBbqPH",
+                                  "name": "split.isVertical = true",
+                                  "runs": [{"text": "split.", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "isVertical", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}, {"text": " = ", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "true", "style": {"fills": [{"type": "solid", "color": "#9b2393"}]}}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "yZbTcogJen",
+                                  "name": "split.dividerStyle = .thin",
+                                  "runs": [{"text": "split.", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "dividerStyle", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}, {"text": " = .", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "thin", "style": {"fills": [{"type": "solid", "color": "#326d74"}]}}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "qWGU0O9PtL",
+                                  "name": "split.addArrangedSubview(paneView)",
+                                  "runs": [{"text": "split.", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}, {"text": "addArrangedSubview", "style": {"fills": [{"type": "solid", "color": "#0f68a0"}]}}, {"text": "(paneView)", "style": {"fills": [{"type": "solid", "color": "#1d1d1f"}]}}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "lTkFfMhE1D",
+                              "name": "Overview",
+                              "runs": [{"text": "Overview"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "0YKRMhiSW4",
+                              "name": "A split view manages the dividers and or",
+                              "width": "fill",
+                              "runs": [{"text": "A split view manages the dividers and orientation for its arranged subviews. Adjust holding priorities to decide which pane gives up space first when the window resizes."}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.5, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "060hnYc0hG",
+                  "name": "Pane · Pull request",
+                  "width": "fill",
+                  "height": "fill",
+                  "fills": [{"type": "solid", "color": "$color.island"}],
+                  "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                  "effects": [],
+                  "layout": "flex",
+                  "flexDirection": "column",
+                  "clip": true,
+                  "cornerRadius": "$radius.island",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "7gPnlcf82R",
+                      "name": "Pane header",
+                      "width": "fill",
+                      "height": "$size.header",
+                      "layout": "flex",
+                      "gap": 8,
+                      "padding": [0, 8, 0, 8],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "054c1xZLO1",
+                          "name": "Favicon",
+                          "width": 16,
+                          "height": 16,
+                          "fills": [{"type": "solid", "color": "#2f9e6b"}],
+                          "layout": "flex",
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "cornerRadius": 4,
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "xmLHQqZIqX",
+                              "name": "git-pull-request",
+                              "width": 12,
+                              "height": 12,
+                              "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 2, "align": "center"}],
+                              "d": "M15 18C15 19.657 16.343 21 18 21C19.657 21 21 19.657 21 18C21 16.343 19.657 15 18 15C16.343 15 15 16.343 15 18ZM3 6C3 7.657 4.343 9 6 9C7.657 9 9 7.657 9 6C9 4.343 7.657 3 6 3C4.343 3 3 4.343 3 6ZM13 6L16 6C17.105 6 18 6.895 18 8L18 15M0 0L0 0",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/git-pull-request"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "f1lNH9SeUi",
+                          "name": "Add n-ary split tree with floating layer",
+                          "runs": [{"text": "Add n-ary split tree with floating layer #412"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Gjz6AKov17",
+                          "name": "Spacer",
+                          "width": "fill",
+                          "height": 4
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "dYeHCWlg3f",
+                      "name": "Web content",
+                      "width": "fill",
+                      "height": "fill",
+                      "fills": [{"type": "solid", "color": "#ffffff"}],
+                      "layout": "flex",
+                      "flexDirection": "column",
+                      "gap": 12,
+                      "padding": [16, 24],
+                      "clip": true,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "8gQvz0gJ2T",
+                          "name": "PR title row",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "KxRCyXzlLg",
+                              "name": "git-pull-request",
+                              "width": 16,
+                              "height": 16,
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.positive"}, "width": 1.5, "align": "center"}],
+                              "d": "M15 18C15 19.657 16.343 21 18 21C19.657 21 21 19.657 21 18C21 16.343 19.657 15 18 15C16.343 15 15 16.343 15 18ZM3 6C3 7.657 4.343 9 6 9C7.657 9 9 7.657 9 6C9 4.343 7.657 3 6 3C4.343 3 3 4.343 3 6ZM13 6L16 6C17.105 6 18 6.895 18 8L18 15M0 0L0 0",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/git-pull-request"
+                            },
+                            {
+                              "type": "text",
+                              "id": "9h0I9DpZJN",
+                              "name": "Add n-ary split tree with floating layer",
+                              "runs": [{"text": "Add n-ary split tree with floating layer"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                            },
+                            {
+                              "type": "text",
+                              "id": "8d5cboJepP",
+                              "name": "#412",
+                              "runs": [{"text": "#412"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textFaint"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "X670rG7Pvx",
+                          "name": "6 commits into main from split-tree  ·  ",
+                          "runs": [{"text": "6 commits into main from split-tree  ·  +482  −117  ·  All checks passed"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                        },
+                        {
+                          "type": "frame",
+                          "id": "rAncI9Sfep",
+                          "name": "Diff",
+                          "width": "fill",
+                          "height": "hug",
+                          "fills": [{"type": "solid", "color": "#ffffff"}],
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "clip": true,
+                          "cornerRadius": 8,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "TYrTCaE4cv",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [{"type": "solid", "color": "#f6f8fa"}],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "ocx5BGGnrC",
+                                  "name": "Sources/Layout/SplitTree.swift",
+                                  "runs": [{"text": "Sources/Layout/SplitTree.swift"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "PRMRpX9ybj",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "ZeaLLWU2z3",
+                                  "name": "indirect enum SplitNode {",
+                                  "runs": [{"text": "  indirect enum SplitNode {"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#1f2328"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "cLGAOyPy6L",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [{"type": "solid", "color": "#ffebe9"}],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "SHoamiDhW0",
+                                  "name": "-   case split(Axis, SplitNode, SplitNod",
+                                  "runs": [{"text": "-   case split(Axis, SplitNode, SplitNode, ratio: CGFloat)"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#82071e"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "GlTWTA4GIh",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [{"type": "solid", "color": "#e6ffec"}],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "OVmXF7mQyB",
+                                  "name": "+   case split(Axis, [SplitNode], weight",
+                                  "runs": [{"text": "+   case split(Axis, [SplitNode], weights: [CGFloat])"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#116329"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "veJqlB46qN",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [{"type": "solid", "color": "#e6ffec"}],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "G455E5Yjy7",
+                                  "name": "+   case floating(PaneID, frame: CGRect)",
+                                  "runs": [{"text": "+   case floating(PaneID, frame: CGRect)"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#116329"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "okPD78yPGa",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "yMA8dMzTur",
+                                  "name": "case pane(PaneID)",
+                                  "runs": [{"text": "    case pane(PaneID)"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#1f2328"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Xy9Rb5rI6e",
+                              "name": "Diff line",
+                              "width": "fill",
+                              "height": 24,
+                              "fills": [],
+                              "layout": "flex",
+                              "padding": [0, 12],
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "OrkZQWXLvf",
+                                  "name": "}",
+                                  "runs": [{"text": "  }"}],
+                                  "style": {"fontFamily": "$font.mono", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#1f2328"}]}
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "8sCY2QbS5h",
+              "name": "Split · right column",
+              "width": "fill",
+              "height": "fill",
+              "layout": "flex",
+              "flexDirection": "column",
+              "gap": "$space.gutter",
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "wUaD9Gsgoe",
+                  "name": "Pane · Article",
+                  "width": "fill",
+                  "height": 436,
+                  "fills": [{"type": "solid", "color": "$color.island"}],
+                  "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                  "effects": [],
+                  "layout": "flex",
+                  "flexDirection": "column",
+                  "clip": true,
+                  "cornerRadius": "$radius.island",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "CCLH7gETWx",
+                      "name": "Pane header",
+                      "width": "fill",
+                      "height": "$size.header",
+                      "layout": "flex",
+                      "gap": 8,
+                      "padding": [0, 8, 0, 8],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "N2XGdmEJxA",
+                          "name": "Favicon",
+                          "width": 16,
+                          "height": 16,
+                          "fills": [{"type": "solid", "color": "#b8642a"}],
+                          "layout": "flex",
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "cornerRadius": 4,
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "RApEJbtYTa",
+                              "name": "newspaper",
+                              "width": 12,
+                              "height": 12,
+                              "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 2, "align": "center"}],
+                              "d": "M15 18L10 18M18 14L10 14M4 22L20 22C21.105 22 22 21.105 22 20L22 4C22 2.895 21.105 2 20 2L8 2C6.895 2 6 2.895 6 4L6 20C6 21.105 5.105 22 4 22C2.895 22 2 21.105 2 20L2 11C2 9.895 2.895 9 4 9L6 9M11 6L17 6C17.552 6 18 6.448 18 7L18 9C18 9.552 17.552 10 17 10L11 10C10.448 10 10 9.552 10 9L10 7C10 6.448 10.448 6 11 6Z",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/newspaper"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "BN7ruOzyMz",
+                          "name": "The Quiet Return of Tiling",
+                          "runs": [{"text": "The Quiet Return of Tiling"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                        },
+                        {
+                          "type": "frame",
+                          "id": "7P4vfjIkHz",
+                          "name": "Spacer",
+                          "width": "fill",
+                          "height": 4
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "jSJxOmpkJS",
+                      "name": "Web content",
+                      "width": "fill",
+                      "height": "fill",
+                      "fills": [{"type": "solid", "color": "#f4f1ea"}],
+                      "layout": "flex",
+                      "flexDirection": "column",
+                      "gap": 12,
+                      "padding": [32, 48],
+                      "clip": true,
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "F0UxzxbLJz",
+                          "name": "ESSAY  ·  9 MIN READ",
+                          "runs": [{"text": "ESSAY  ·  9 MIN READ"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "letterSpacing": "0.08em", "fills": [{"type": "solid", "color": "#7a4a1c"}]}
+                        },
+                        {
+                          "type": "text",
+                          "id": "I1bwJXi5nj",
+                          "name": "The Quiet Return of the Tiling Window",
+                          "width": "fill",
+                          "runs": [{"text": "The Quiet Return of the Tiling Window"}],
+                          "style": {"fontFamily": "$font.serif", "fontSize": 32, "fontWeight": 600, "lineHeight": 1.2, "letterSpacing": "-0.01em", "textWrap": "balance", "fills": [{"type": "solid", "color": "#1b1a17"}]}
+                        },
+                        {
+                          "type": "text",
+                          "id": "dSpHWaPMR2",
+                          "name": "Field notes on layout, focus and the cos",
+                          "runs": [{"text": "Field notes on layout, focus and the cost of chrome"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#5c5a55"}]}
+                        },
+                        {
+                          "type": "text",
+                          "id": "fljPAXjK9t",
+                          "name": "For a decade the browser grew a taller a",
+                          "width": "fill",
+                          "runs": [{"text": "For a decade the browser grew a taller and taller forehead: tabs, toolbars, bookmark strips. Tiling flips the bargain. The page takes the pixels, and structure moves into the gaps between panes, where a gutter says as much as a title bar ever did."}],
+                          "style": {"fontFamily": "$font.serif", "fontSize": 16, "fontWeight": 400, "lineHeight": 1.6, "textWrap": "pretty", "fills": [{"type": "solid", "color": "#2a2926"}]}
+                        },
+                        {
+                          "type": "text",
+                          "id": "zGWrW06OX0",
+                          "name": "What makes it livable is direct manipula",
+                          "width": "fill",
+                          "runs": [{"text": "What makes it livable is direct manipulation: you should see where a pane will land before you let go."}],
+                          "style": {"fontFamily": "$font.serif", "fontSize": 16, "fontWeight": 400, "lineHeight": 1.6, "textWrap": "pretty", "fills": [{"type": "solid", "color": "#2a2926"}]}
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "W5IW8HHYnY",
+                  "name": "Pane · Stream",
+                  "width": "fill",
+                  "height": "fill",
+                  "fills": [{"type": "solid", "color": "$color.island"}],
+                  "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                  "effects": [],
+                  "layout": "flex",
+                  "flexDirection": "column",
+                  "clip": true,
+                  "cornerRadius": "$radius.island",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "4JWzJ3qpFL",
+                      "name": "Pane header",
+                      "width": "fill",
+                      "height": "$size.header",
+                      "layout": "flex",
+                      "gap": 8,
+                      "padding": [0, 8, 0, 8],
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "wxXZTE2v78",
+                          "name": "Favicon",
+                          "width": 16,
+                          "height": 16,
+                          "fills": [{"type": "solid", "color": "#c2364a"}],
+                          "layout": "flex",
+                          "justifyContent": "center",
+                          "alignItems": "center",
+                          "cornerRadius": 4,
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "lgUWv1T5lT",
+                              "name": "clapperboard",
+                              "width": 12,
+                              "height": 12,
+                              "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 2, "align": "center"}],
+                              "d": "M12.296 3.464L15.316 7.42M20.2 6L3 11L2.1 8.6C1.8 7.5 2.4 6.4 3.4 6.1L16.9 2.1C18 1.8 19.1 2.4 19.4 3.4ZM3 11L21 11L21 19C21 20.105 20.105 21 19 21L5 21C3.895 21 3 20.105 3 19ZM6.18 5.276L9.28 9.175",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/clapperboard"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "id": "F4usuKEH6u",
+                          "name": "Night Harbor · S1:E4",
+                          "runs": [{"text": "Night Harbor · S1:E4"}],
+                          "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                        },
+                        {
+                          "type": "frame",
+                          "id": "7uvH6Y6V3C",
+                          "name": "Spacer",
+                          "width": "fill",
+                          "height": 4
+                        },
+                        {
+                          "type": "frame",
+                          "id": "SA442bLKNP",
+                          "name": "Protected playback chip",
+                          "width": "hug",
+                          "height": 20,
+                          "fills": [{"type": "solid", "color": "$color.raised"}],
+                          "layout": "flex",
+                          "gap": 4,
+                          "padding": [0, 8],
+                          "alignItems": "center",
+                          "cornerRadius": 8,
+                          "children": [
+                            {
+                              "type": "path",
+                              "id": "iLS3l9xonp",
+                              "name": "shield-check",
+                              "width": 12,
+                              "height": 12,
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.textMuted"}, "width": 1.5, "align": "center"}],
+                              "d": "M20 13C20 18 16.5 20.5 12.34 21.95C12.122 22.024 11.886 22.02 11.67 21.94C7.5 20.5 4 18 4 13L4 6C4 5.448 4.448 5 5 5C7 5 9.5 3.8 11.24 2.28C11.678 1.906 12.322 1.906 12.76 2.28C14.51 3.81 17 5 19 5C19.552 5 20 5.448 20 6ZM9 12L11 14L15 10",
+                              "viewBox": [0, 0, 24, 24],
+                              "source": "lucide/shield-check"
+                            },
+                            {
+                              "type": "text",
+                              "id": "gigHYIrJ7h",
+                              "name": "Protected",
+                              "runs": [{"text": "Protected"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "path",
+                          "id": "sVFq26ZnKc",
+                          "name": "Audio playing",
+                          "width": 16,
+                          "height": 16,
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1.5, "align": "center"}],
+                          "d": "M11 4.702C11 4.417 10.828 4.161 10.565 4.052C10.301 3.943 9.999 4.003 9.797 4.204L6.413 7.587C6.149 7.852 5.79 8.001 5.416 8L3 8C2.448 8 2 8.448 2 9L2 15C2 15.552 2.448 16 3 16L5.416 16C5.79 15.999 6.149 16.148 6.413 16.413L9.796 19.797C9.998 19.999 10.301 20.06 10.565 19.95C10.829 19.841 11 19.583 11 19.298ZM16 9C17.333 10.778 17.333 13.222 16 15M19.364 18.364C21.052 16.676 22 14.387 22 12C22 9.613 21.052 7.324 19.364 5.636",
+                          "viewBox": [0, 0, 24, 24],
+                          "source": "lucide/volume-2"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "krBZdOhNX9",
+                      "name": "Web content",
+                      "width": "fill",
+                      "height": "fill",
+                      "fills": [{"type": "linear", "stops": [{"color": "#0d2b3a", "at": 0}, {"color": "#1b1740", "at": 0.6}, {"color": "#07070c", "at": 1}], "angle": 160}, {"type": "radial", "stops": [{"color": "#ffb86b59", "at": 0}, {"color": "#ffb86b00", "at": 0.5}], "center": [0.7, 0.3]}],
+                      "layout": "flex",
+                      "flexDirection": "column",
+                      "justifyContent": "end",
+                      "clip": true,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "7COH8bZeK2",
+                          "name": "Player controls",
+                          "width": "fill",
+                          "height": "hug",
+                          "fills": [{"type": "linear", "stops": [{"color": "#00000000", "at": 0}, {"color": "#000000cc", "at": 1}]}],
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 12,
+                          "padding": 16,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "R0bF7oA1qn",
+                              "name": "Now playing",
+                              "width": "fill",
+                              "height": "hug",
+                              "layout": "flex",
+                              "flexDirection": "column",
+                              "gap": 4,
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "u79pCng9wr",
+                                  "name": "Night Harbor",
+                                  "runs": [{"text": "Night Harbor"}],
+                                  "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#ffffff"}]}
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "VrixdwTudi",
+                                  "name": "S1 · E4  —  Low Tide",
+                                  "runs": [{"text": "S1 · E4  —  Low Tide"}],
+                                  "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "#ffffffcc"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "Zg0pVDvLx0",
+                              "name": "Progress track",
+                              "width": "fill",
+                              "height": 4,
+                              "fills": [{"type": "solid", "color": "#ffffff40"}],
+                              "layout": "flex",
+                              "cornerRadius": 2,
+                              "children": [
+                                {
+                                  "type": "frame",
+                                  "id": "pI5buYGkPg",
+                                  "name": "Progress",
+                                  "width": "38%",
+                                  "height": 4,
+                                  "fills": [{"type": "solid", "color": "#ffffff"}],
+                                  "cornerRadius": 2
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "pPTZTvkGka",
+                              "name": "Transport row",
+                              "width": "fill",
+                              "height": "hug",
+                              "layout": "flex",
+                              "gap": 16,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "path",
+                                  "id": "Wl8n2czUMs",
+                                  "name": "pause",
+                                  "width": 16,
+                                  "height": 16,
+                                  "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 1.5, "align": "center"}],
+                                  "d": "M15 3L18 3C18.552 3 19 3.448 19 4L19 20C19 20.552 18.552 21 18 21L15 21C14.448 21 14 20.552 14 20L14 4C14 3.448 14.448 3 15 3ZM6 3L9 3C9.552 3 10 3.448 10 4L10 20C10 20.552 9.552 21 9 21L6 21C5.448 21 5 20.552 5 20L5 4C5 3.448 5.448 3 6 3Z",
+                                  "viewBox": [0, 0, 24, 24],
+                                  "source": "lucide/pause"
+                                },
+                                {
+                                  "type": "path",
+                                  "id": "bSOzsngRFB",
+                                  "name": "skip-forward",
+                                  "width": 16,
+                                  "height": 16,
+                                  "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 1.5, "align": "center"}],
+                                  "d": "M21 4L21 20M6.029 4.285C5.411 3.914 4.642 3.905 4.015 4.26C3.388 4.615 3 5.279 3 6L3 18C3 18.721 3.388 19.385 4.015 19.74C4.642 20.095 5.411 20.086 6.029 19.715L16.026 13.717C16.63 13.356 17 12.705 17 12.002C17.001 11.299 16.632 10.647 16.029 10.285Z",
+                                  "viewBox": [0, 0, 24, 24],
+                                  "source": "lucide/skip-forward"
+                                },
+                                {
+                                  "type": "path",
+                                  "id": "uSbpbxipyN",
+                                  "name": "volume-2",
+                                  "width": 16,
+                                  "height": 16,
+                                  "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 1.5, "align": "center"}],
+                                  "d": "M11 4.702C11 4.417 10.828 4.161 10.565 4.052C10.301 3.943 9.999 4.003 9.797 4.204L6.413 7.587C6.149 7.852 5.79 8.001 5.416 8L3 8C2.448 8 2 8.448 2 9L2 15C2 15.552 2.448 16 3 16L5.416 16C5.79 15.999 6.149 16.148 6.413 16.413L9.796 19.797C9.998 19.999 10.301 20.06 10.565 19.95C10.829 19.841 11 19.583 11 19.298ZM16 9C17.333 10.778 17.333 13.222 16 15M19.364 18.364C21.052 16.676 22 14.387 22 12C22 9.613 21.052 7.324 19.364 5.636",
+                                  "viewBox": [0, 0, 24, 24],
+                                  "source": "lucide/volume-2"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "rH2XPJmpyA",
+                                  "name": "18:42 / 47:10",
+                                  "runs": [{"text": "18:42 / 47:10"}],
+                                  "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fontFeatures": {"tnum": 1}, "fills": [{"type": "solid", "color": "#ffffffcc"}]}
+                                },
+                                {
+                                  "type": "frame",
+                                  "id": "RLASUHw723",
+                                  "name": "Spacer",
+                                  "width": "fill",
+                                  "height": 4
+                                },
+                                {
+                                  "type": "path",
+                                  "id": "IN3iVPoor9",
+                                  "name": "captions",
+                                  "width": 16,
+                                  "height": 16,
+                                  "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 1.5, "align": "center"}],
+                                  "d": "M5 5L19 5C20.105 5 21 5.895 21 7L21 17C21 18.105 20.105 19 19 19L5 19C3.895 19 3 18.105 3 17L3 7C3 5.895 3.895 5 5 5ZM7 15L11 15M15 15L17 15M7 11L9 11M13 11L17 11",
+                                  "viewBox": [0, 0, 24, 24],
+                                  "source": "lucide/captions"
+                                },
+                                {
+                                  "type": "path",
+                                  "id": "LZOkEhg9lJ",
+                                  "name": "maximize-2",
+                                  "width": 16,
+                                  "height": 16,
+                                  "strokes": [{"paint": {"type": "solid", "color": "#ffffff"}, "width": 1.5, "align": "center"}],
+                                  "d": "M15 3L21 3L21 9M21 3L14 10M3 21L10 14M9 21L3 21L3 15",
+                                  "viewBox": [0, 0, 24, 24],
+                                  "source": "lucide/maximize-2"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "iP7Zw9q6qw",
+              "name": "Traffic lights",
+              "x": 20,
+              "y": 16,
+              "position": "absolute",
+              "width": "hug",
+              "height": "hug",
+              "layout": "flex",
+              "gap": 8,
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "VpJLKoj5sV",
+                  "name": "Close",
+                  "width": 12,
+                  "height": 12,
+                  "fills": [{"type": "solid", "color": "#ff5f57"}],
+                  "cornerRadius": "50%"
+                },
+                {
+                  "type": "frame",
+                  "id": "GAENmVvK25",
+                  "name": "Minimize",
+                  "width": 12,
+                  "height": 12,
+                  "fills": [{"type": "solid", "color": "#febc2e"}],
+                  "cornerRadius": "50%"
+                },
+                {
+                  "type": "frame",
+                  "id": "rxJNydnbFU",
+                  "name": "Zoom",
+                  "width": 12,
+                  "height": 12,
+                  "fills": [{"type": "solid", "color": "#28c840"}],
+                  "cornerRadius": "50%"
                 }
               ]
             }
