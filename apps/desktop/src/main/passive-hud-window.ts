@@ -70,7 +70,7 @@ export interface PassiveHudControllerOptions {
   createWindow?: (options: BrowserWindowConstructorOptions) => PassiveHudWindowLike;
 }
 
-const DEFAULT_FADE_OUT_HIDE_DELAY_MS = 220;
+const DEFAULT_FADE_OUT_HIDE_DELAY_MS = 95;
 
 export const PASSIVE_HUD_HTML = `<!doctype html>
 <html>
@@ -124,14 +124,15 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     letter-spacing: -0.01em;
     -webkit-font-smoothing: antialiased;
     opacity: 0;
-    transform: translate3d(0, 3px, 0);
-    transition: opacity 130ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform: translate3d(0, 2px, 0);
+    transition: opacity 70ms cubic-bezier(0.4, 0, 1, 1), transform 70ms cubic-bezier(0.4, 0, 1, 1);
     visibility: hidden;
   }
   #hover-pill.is-visible {
     opacity: 1;
     transform: translate3d(0, 0, 0);
     visibility: visible;
+    transition: opacity 100ms cubic-bezier(0.2, 0, 0, 1), transform 100ms cubic-bezier(0.2, 0, 0, 1);
   }
   #hover-pill.is-fading {
     visibility: visible;
@@ -187,7 +188,7 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     letter-spacing: -0.005em;
     line-height: 1.3;
     -webkit-font-smoothing: antialiased;
-    animation: toast-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: toast-in 100ms cubic-bezier(0.2, 0, 0, 1) both;
   }
   .toast-icon {
     display: inline-flex;
@@ -208,7 +209,7 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     overflow-wrap: anywhere;
   }
   @keyframes toast-in {
-    from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.98); }
+    from { opacity: 0; transform: translate3d(0, 3px, 0) scale(0.985); }
     to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -296,7 +297,7 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
             hoverPill.classList.remove('is-fading');
             hoverHead.textContent = '';
             hoverTail.textContent = '';
-          }, 160);
+          }, 75);
         }
       }
     }

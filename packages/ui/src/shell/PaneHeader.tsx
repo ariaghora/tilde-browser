@@ -184,11 +184,11 @@ function useLoadingProgressBar(
       fadeTimerRef.current = window.setTimeout(() => {
         fadeTimerRef.current = null;
         setBar((prev) => (prev.visible ? { ...prev, fading: true } : prev));
-      }, 120);
+      }, 80);
       hideTimerRef.current = window.setTimeout(() => {
         hideTimerRef.current = null;
         setBar({ visible: false, fading: false, progress: null });
-      }, 400);
+      }, 160);
     }
   }, [paneId, isActivelyLoading, hasDeterminate, loadingProgress]);
 

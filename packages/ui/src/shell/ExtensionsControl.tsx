@@ -176,7 +176,7 @@ function ExtensionsManagerPopover({
     reloadTimerRef.current = window.setTimeout(() => {
       reloadTimerRef.current = null;
       setReloadingId((current) => (current === ext.id ? null : current));
-    }, 520);
+    }, 380);
     void runExtensionMutation(
       bridge.reloadExtension ? () => bridge.reloadExtension!(ext.id) : undefined,
     );

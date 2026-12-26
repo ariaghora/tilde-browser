@@ -31,7 +31,7 @@ interface GuardedView {
   setBackgroundColor?: (color: string) => void;
 }
 
-const FADE_DETACH_MS = 220;
+const FADE_DETACH_MS = 90;
 
 const FALLBACK_SWIPE_HTML = `<!doctype html>
 <html>
@@ -50,7 +50,7 @@ const FALLBACK_SWIPE_HTML = `<!doctype html>
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14);
     color: rgba(237, 237, 240, 0.82);
     will-change: transform, opacity;
-    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+    transition: background-color 60ms cubic-bezier(0.2, 0, 0, 1), border-color 60ms cubic-bezier(0.2, 0, 0, 1), color 60ms cubic-bezier(0.2, 0, 0, 1), box-shadow 60ms cubic-bezier(0.2, 0, 0, 1);
     opacity: 0;
   }
   #pill.is-ready {
@@ -60,7 +60,7 @@ const FALLBACK_SWIPE_HTML = `<!doctype html>
     box-shadow: 0 10px 28px rgba(122, 162, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.28);
   }
   #pill.is-closing {
-    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+    transition: transform 70ms cubic-bezier(0.4, 0, 1, 1), opacity 70ms cubic-bezier(0.4, 0, 1, 1);
     opacity: 0 !important;
   }
 </style>

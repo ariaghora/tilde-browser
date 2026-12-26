@@ -292,7 +292,7 @@ export interface CommandBarControllerOptions {
 }
 
 /** Matches `EXIT_DURATION_MS` in `packages/ui/src/command/CommandBar.tsx` + 15ms buffer. */
-const DETACH_DELAY_MS = 135;
+const DETACH_DELAY_MS = 85;
 /** Brief guard after opening so focus handoff blur events do not immediately re-close. */
 const OPEN_BLUR_GUARD_MS = 160;
 

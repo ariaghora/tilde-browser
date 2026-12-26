@@ -85,7 +85,7 @@ export interface CommandBarProps {
   standalone?: boolean;
 }
 
-const EXIT_DURATION_MS = 120;
+const EXIT_DURATION_MS = 70;
 
 export function CommandBar({ bridge: propBridge, standalone = false }: CommandBarProps) {
   const bridge = propBridge ?? getCommandBridge();

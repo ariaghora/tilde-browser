@@ -3977,7 +3977,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   /** Floating pane titlebar shown above the page views while auto-hide is on. */
   readonly header: FloatingHeaderController;
 
-  private static readonly LAYOUT_ANIMATION_MS = 220;
+  private static readonly LAYOUT_ANIMATION_MS = 130;
   private static readonly LAYOUT_FRAME_MS = 16;
 
   private readonly animateLayout: boolean;

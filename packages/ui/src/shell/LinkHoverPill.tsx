@@ -8,7 +8,7 @@ export interface LinkHoverPillProps {
   style?: CSSProperties;
 }
 
-const FADE_OUT_MS = 180;
+const FADE_OUT_MS = 75;
 const MIDDLE_ELLIPSIS_THRESHOLD = 64;
 const MIDDLE_ELLIPSIS_TAIL_CHARS = 18;
 

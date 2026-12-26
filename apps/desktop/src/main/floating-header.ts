@@ -28,13 +28,13 @@ import { resolveUiEntryPath } from './paths';
 
 /** Height of the strip along a pane's top edge that reveals the titlebar. */
 const HOT_ZONE_HEIGHT = 10;
-const POLL_MS = 50;
+const POLL_MS = 40;
 /** The cursor must rest in the hot zone this long, so crossing it does not flash the titlebar. */
-const REVEAL_DWELL_MS = 80;
+const REVEAL_DWELL_MS = 55;
 /** Time the cursor may be away before the titlebar hides. */
-const HIDE_GRACE_MS = 220;
-/** Matches the fade-out of `.floating-header` in shell.css. */
-const FADE_OUT_MS = 180;
+const HIDE_GRACE_MS = 140;
+/** Matches the fade-out (`--dur-exit: 70ms`) of `.floating-header` in shell.css + 15ms buffer. */
+const FADE_OUT_MS = 85;
 /** Slack around the titlebar that still counts as hovering it. */
 const KEEP_MARGIN = 6;
 
