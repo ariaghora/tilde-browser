@@ -28,7 +28,10 @@ import {
   type ExtensionManager,
 } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
-import { paneViewBoundsFor } from './pane-view-manager';
+import {
+  paneViewBoundsFor,
+  resolvePaneViewBorderRadius,
+} from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
 import {
   createPermissionManager,
@@ -485,6 +488,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let paneHeaderAutoHideDefault = false;
   let paneHeaderPinnedGeometry = false;
   let paneHeaderToggleRestores = false;
+  let floatingPaneBorderRadiusZero = false;
+  let tiledRoundedWhileFloating = false;
+  let floatingChromeBackdropDark = false;
+  let dockedPaneBorderRadiusRestored = false;
+  let postFullscreenFloatingRadiusZero = false;
+  let postWakePinnedRadiusZero = false;
+  let postWakeFloatingRadiusZero = false;
+  let postWakeAutoHideRadius11 = false;
+  let reloadedPinnedAndFloatingRadiusZero = false;
+  let paneCornerRadiusPolicyVerified = false;
+  let paneCornerRadiusReport: Record<string, unknown> = {};
   let glassBackend = 'unknown';
   let emeResult: EmeResult = { supported: false, reason: 'not run' };
   let appliedUserAgent = '';
@@ -665,7 +679,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       });
     notes.push(
       paneCapabilities.borderRadiusSupported && paneCapabilities.borderRadiusApplied
-        ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied. Auto-hide titlebars: the page view fills the island interior and all four corners follow the 12 pt island frame. Pinned titlebars: the view begins below the 28 pt header and the chrome view paints the page colour behind its top corners.`
+        ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied via unified resolvePaneViewBorderRadius policy. Auto-hide tiled panes fill the island interior with 11 pt radius; floating panes, pinned-header tiled panes, and HTML5 fullscreen panes use 0 pt radius so upper corners never round below a titlebar.`
         : 'WebContentsView.setBorderRadius support could not be confirmed on this Electron build.',
     );
 
@@ -737,12 +751,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       snapshot.panes.every((pane) => {
         const applied = mainWindow?.paneViews.getAppliedBounds(pane.id) ?? null;
         const top = topInset(pane);
+        const expectedRadius = resolvePaneViewBorderRadius({
+          isFloating: false,
+          paneHeaderAutoHide: snapshot.paneHeaderAutoHide === true,
+          isHtmlFullScreen: false,
+          pane,
+          islandRadius: paneCapabilities.borderRadiusRadius,
+        });
+        const appliedRadius = mainWindow?.paneViews.getAppliedBorderRadius(pane.id) ?? null;
+        const radiusMatches =
+          !paneCapabilities.borderRadiusSupported || appliedRadius === expectedRadius;
         return (
           applied !== null &&
           applied.x === pane.rect.x + 1 &&
           applied.y === pane.rect.y + top &&
           applied.width === pane.rect.width - 2 &&
-          applied.height === pane.rect.height - top - 1
+          applied.height === pane.rect.height - top - 1 &&
+          radiusMatches
         );
       });
     paneHeaderAutoHideDefault =
@@ -1009,6 +1034,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           floatingChromeView !== null &&
           rectMatches(floatingChromeView.getBounds(), floatingChromeBoundsFor(floated.rect)),
       );
+      floatingPaneBorderRadiusZero =
+        !paneCapabilities.borderRadiusSupported ||
+        mainWindow.paneViews.getAppliedBorderRadius(floatTargetPane.id) === 0;
+      tiledRoundedWhileFloating =
+        afterFloat.panes.length > 0 &&
+        afterFloat.panes.every(
+          (pane) =>
+            !paneCapabilities.borderRadiusSupported ||
+            mainWindow?.paneViews.getAppliedBorderRadius(pane.id) ===
+              paneCapabilities.borderRadiusRadius,
+        );
 
       const childrenAfterFloat = win.contentView.children;
       const chromeIdx = childrenAfterFloat.indexOf(mainWindow.chromeView);
@@ -1040,6 +1076,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             3000,
             50,
           );
+          const contentBg = await evaluate<string>(
+            floatingChromeView.webContents,
+            "(() => { const el = document.querySelector('.floating-pane__content'); return el ? getComputedStyle(el).backgroundColor : ''; })()",
+          );
+          floatingChromeBackdropDark =
+            contentBg === 'rgb(22, 23, 26)' || contentBg === '#16171a';
         }
 
         // Move floating pane
@@ -1184,6 +1226,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 paneViewBoundsFor(dockedPrimary),
               ) &&
               win.contentView.children.length === 1 + afterDock.panes.length,
+          );
+          dockedPaneBorderRadiusRestored = Boolean(
+            dockedPrimary &&
+              dockedSecondary &&
+              (!paneCapabilities.borderRadiusSupported ||
+                (mainWindow.paneViews.getAppliedBorderRadius(floatTargetPane.id) ===
+                  paneCapabilities.borderRadiusRadius &&
+                  mainWindow.paneViews.getAppliedBorderRadius(secondFloatCandidate.id) ===
+                    paneCapabilities.borderRadiusRadius)),
           );
         }
       }
@@ -3133,7 +3184,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             const radiusRestoredOk =
               !paneCapabilities.borderRadiusSupported ||
-              fsRadiusAfter === paneCapabilities.borderRadiusRadius;
+              fsRadiusAfter ===
+                resolvePaneViewBorderRadius({
+                  isFloating: false,
+                  paneHeaderAutoHide: afterFsSnap.paneHeaderAutoHide === true,
+                  isHtmlFullScreen: false,
+                  pane: restoredFsPane,
+                  islandRadius: paneCapabilities.borderRadiusRadius,
+                });
 
             htmlFullScreenTakeoverAndRestore = Boolean(
               enteredDom &&
@@ -3173,6 +3231,73 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               boundsRestoredOk,
               radiusRestoredOk,
             };
+
+            // Verify floating pane HTML5 fullscreen enter & exit keeps radius === 0
+            // (never blindly restores 11 after fullscreen exit while autoHide=true).
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.floatPane(${JSON.stringify(fsPane.id)}, ${JSON.stringify({
+                x: 200,
+                y: 120,
+                width: 520,
+                height: 360,
+              })})`,
+            );
+            await delay(60);
+            const floatRadiusBeforeFs = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+            let floatWinEnteredFs = win.isFullScreen();
+            const onFloatWinEnterFs = (): void => {
+              floatWinEnteredFs = true;
+            };
+            win.once('enter-full-screen', onFloatWinEnterFs);
+            await withTimeout(
+              evaluate<boolean>(
+                fsPaneWc,
+                '(async () => { const el = document.getElementById("video-stage") || document.documentElement; await el.requestFullscreen(); return document.fullscreenElement !== null; })()',
+              ),
+              5000,
+              false,
+            );
+            await waitFor(() => mainWindow?.getHtmlFullScreenPaneId() === fsPane!.id, 5000, 50);
+            await waitFor(() => floatWinEnteredFs, 2000, 50);
+            win.off('enter-full-screen', onFloatWinEnterFs);
+            await delay(100);
+            const floatRadiusDuringFs = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+            try {
+              await withTimeout(
+                evaluate<void>(
+                  fsPaneWc,
+                  '(async () => { if (document.fullscreenElement) { await document.exitFullscreen(); } })()',
+                ),
+                5000,
+                undefined,
+              );
+            } catch {
+              // ignore
+            }
+            await waitFor(() => mainWindow?.getHtmlFullScreenPaneId() === null, 5000, 50);
+            await waitFor(
+              () => !win.isFullScreen() && !mainWindow?.isFullScreenActive(),
+              4000,
+              50,
+            );
+            await delay(120);
+            const floatRadiusAfterFs = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+            const siblingRadiusAfterFloatFs = mainWindow.paneViews.getAppliedBorderRadius(
+              siblingPane.id,
+            );
+            postFullscreenFloatingRadiusZero =
+              !paneCapabilities.borderRadiusSupported ||
+              (floatRadiusBeforeFs === 0 &&
+                floatRadiusDuringFs === 0 &&
+                floatRadiusAfterFs === 0 &&
+                siblingRadiusAfterFloatFs === paneCapabilities.borderRadiusRadius);
+            // Dock the floating pane back so downstream checks start with the same tiled grid.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.dockFloatingPane(${JSON.stringify(fsPane.id)}, ${JSON.stringify(siblingPane.id)}, 'left')`,
+            );
+            await delay(60);
           }
         }
       }
@@ -4045,6 +4170,63 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               mainWindow.paneViews.isSleeping(ddPaneB.id) === false &&
               mainWindow.paneViews.isMounted(ddPaneB.id) === true,
           );
+          postWakeAutoHideRadius11 =
+            !paneCapabilities.borderRadiusSupported ||
+            mainWindow.paneViews.getAppliedBorderRadius(ddPaneB.id) ===
+              paneCapabilities.borderRadiusRadius;
+
+          // Also verify sleep -> wake under pinned titlebars (paneHeaderAutoHide = false)
+          // keeps radius === 0 on the recreated WebContentsView.
+          await evaluate<void>(chromeWc, 'window.tilde.setPaneHeaderAutoHide(false)');
+          await delay(40);
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.sleepPane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.wakePane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          await waitForPaneWebContents(mainWindow, ddPaneB.id, 4000);
+          await delay(40);
+          postWakePinnedRadiusZero =
+            !paneCapabilities.borderRadiusSupported ||
+            mainWindow.paneViews.getAppliedBorderRadius(ddPaneB.id) === 0;
+          await evaluate<void>(chromeWc, 'window.tilde.setPaneHeaderAutoHide(true)');
+          await delay(40);
+
+          // And sleep -> wake on a floating pane (while autoHide=true) must wake with radius === 0.
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.floatPane(${JSON.stringify(ddPaneB.id)}, ${JSON.stringify({ x: 220, y: 140, width: 460, height: 300 })})`,
+          );
+          await delay(40);
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.sleepPane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.wakePane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          await waitForPaneWebContents(mainWindow, ddPaneB.id, 4000);
+          await delay(40);
+          postWakeFloatingRadiusZero =
+            !paneCapabilities.borderRadiusSupported ||
+            mainWindow.paneViews.getAppliedBorderRadius(ddPaneB.id) === 0;
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.dockFloatingPane(${JSON.stringify(ddPaneB.id)}, ${JSON.stringify(ddPaneA.id)}, 'right')`,
+          );
+          await delay(40);
           dailyDriverMemorySaver = sleptOk && wokeOk;
 
           // 7. #settings and #top-popover top-layer WebContentsViews mount strictly above
@@ -4876,6 +5058,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               applied.y === pane.rect.y + pane.headerRect.height
             );
           });
+        reloadedPinnedAndFloatingRadiusZero = Boolean(
+          reloadedFp &&
+            reloadedSnap.panes.length > 0 &&
+            (!paneCapabilities.borderRadiusSupported ||
+              (reloadedWindow.paneViews.getAppliedBorderRadius(reloadedFp.id) === 0 &&
+                reloadedSnap.panes.every(
+                  (pane) => reloadedWindow?.paneViews.getAppliedBorderRadius(pane.id) === 0,
+                ))),
+        );
         const browsingPersisted =
           reloadedBrowsingStore.isBookmarked(alphaUrl) &&
           reloadedBrowsingStore.getHistoryEntry(alphaUrl)?.title === 'Alpha Research Hub' &&
@@ -5150,6 +5341,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     paneHeaderAutoHideDefault,
     paneHeaderPinnedGeometry,
     paneHeaderToggleRestores,
+    paneCornerRadiusPolicyVerified: (paneCornerRadiusPolicyVerified =
+      paneHeaderAutoHideDefault &&
+      paneHeaderPinnedGeometry &&
+      paneHeaderToggleRestores &&
+      floatingPaneBorderRadiusZero &&
+      tiledRoundedWhileFloating &&
+      floatingChromeBackdropDark &&
+      dockedPaneBorderRadiusRestored &&
+      postFullscreenFloatingRadiusZero &&
+      postWakeAutoHideRadius11 &&
+      postWakePinnedRadiusZero &&
+      postWakeFloatingRadiusZero &&
+      reloadedPinnedAndFloatingRadiusZero),
     overlayCreated,
     overlayIgnoreMouseEventsAvailable,
     componentsReady: drm.componentsReady && drm.widevine.ready,
@@ -5224,6 +5428,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     browserIdentity: browserIdentityReport,
     htmlFullScreen: htmlFullScreenReport,
     dailyDriver: dailyDriverReport,
+    paneCornerRadius: (paneCornerRadiusReport = {
+      ok: paneCornerRadiusPolicyVerified,
+      paneHeaderAutoHideDefault,
+      paneHeaderPinnedGeometry,
+      paneHeaderToggleRestores,
+      floatingPaneBorderRadiusZero,
+      tiledRoundedWhileFloating,
+      floatingChromeBackdropDark,
+      dockedPaneBorderRadiusRestored,
+      postFullscreenFloatingRadiusZero,
+      postWakeAutoHideRadius11,
+      postWakePinnedRadiusZero,
+      postWakeFloatingRadiusZero,
+      reloadedPinnedAndFloatingRadiusZero,
+    }),
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
