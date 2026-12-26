@@ -87,7 +87,7 @@ import type {
 } from './SiteInfoPopover';
 import { ToastStack } from './ToastStack';
 import type { ToastItem, ToastTone } from './ToastStack';
-import { buildLocalUrlSuggestions } from './UrlAutocompletePopover';
+import { buildLocalUrlSuggestions, dedupeAndCapSuggestions } from './UrlAutocompletePopover';
 import './top-popover-host.css';
 
 export interface TopPopoverHostProps {
@@ -454,11 +454,44 @@ function HighlightedText({ text, query }: { text: string; query: string }) {
   if (!trimmed) {
     return <>{text}</>;
   }
-  const match = fuzzyMatch(trimmed, text);
-  if (!match || match.indices.length === 0) {
+  const needle = trimmed.toLowerCase();
+  const lower = text.toLowerCase();
+  let indices: number[] = [];
+
+  // Prefer contiguous substring matches (favoring word-boundary starts) over
+  // scattered fuzzy character highlights.
+  const firstSub = lower.indexOf(needle);
+  if (firstSub !== -1) {
+    let bestPos = firstSub;
+    const isBoundary = (pos: number): boolean =>
+      pos === 0 || /[\s\-_/.:?&#|]/.test(lower[pos - 1] ?? '');
+    if (!isBoundary(bestPos)) {
+      let searchFrom = firstSub + 1;
+      while (searchFrom < lower.length) {
+        const nextPos = lower.indexOf(needle, searchFrom);
+        if (nextPos === -1) break;
+        if (isBoundary(nextPos)) {
+          bestPos = nextPos;
+          break;
+        }
+        searchFrom = nextPos + 1;
+      }
+    }
+    indices = Array.from({ length: needle.length }, (_, i) => bestPos + i);
+  } else if (needle.length >= 2) {
+    const match = fuzzyMatch(needle, text);
+    if (match && match.indices.length > 0) {
+      const span = match.indices[match.indices.length - 1] - match.indices[0] + 1;
+      if (span <= Math.max(needle.length * 4, needle.length + 10)) {
+        indices = match.indices;
+      }
+    }
+  }
+
+  if (indices.length === 0) {
     return <>{text}</>;
   }
-  const segments = splitHighlightSegments(text, match.indices);
+  const segments = splitHighlightSegments(text, indices);
   return (
     <>
       {segments.map((segment, index) =>
@@ -720,8 +753,14 @@ function TopUrlAutocompletePopover({
   const [selectedIndex, setSelectedIndex] = useState<number>(() =>
     hasSyncedSelection ? topPopover.selectedIndex! : -1,
   );
+  const selectedIndexRef = useRef<number>(selectedIndex);
+  selectedIndexRef.current = selectedIndex;
+  const topPopoverRef = useRef<TopPopoverState>(topPopover);
+  topPopoverRef.current = topPopover;
+  const supersededRemoteIndexRef = useRef<number | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const activatedByPointerRef = useRef<string | null>(null);
+  const lastQueryRef = useRef<string>(query);
 
   useEffect(() => {
     if (hasSyncedSuggestions || !bridge.queryUrlSuggestions) {
@@ -746,14 +785,33 @@ function TopUrlAutocompletePopover({
       });
   }, [hasSyncedSuggestions, query, currentUrl, paneId, bridge]);
 
-  const suggestions = hasSyncedSuggestions
+  const rawSuggestions = hasSyncedSuggestions
     ? topPopover.suggestions!
     : remoteSuggestions && remoteSuggestions.length > 0
       ? remoteSuggestions
       : localSuggestions;
+  const suggestions = useMemo(
+    () => dedupeAndCapSuggestions(rawSuggestions),
+    [rawSuggestions],
+  );
+
+  useEffect(() => {
+    if (lastQueryRef.current !== query) {
+      lastQueryRef.current = query;
+      supersededRemoteIndexRef.current = null;
+    }
+  }, [query]);
 
   useEffect(() => {
     if (typeof topPopover.selectedIndex === 'number') {
+      if (
+        supersededRemoteIndexRef.current !== null &&
+        topPopover.selectedIndex === supersededRemoteIndexRef.current
+      ) {
+        // Ignore in-flight broadcast of the pre-hover selection index.
+        return;
+      }
+      supersededRemoteIndexRef.current = null;
       setSelectedIndex(topPopover.selectedIndex);
     }
   }, [topPopover.selectedIndex]);
@@ -794,17 +852,26 @@ function TopUrlAutocompletePopover({
 
   const handleItemMouseEnter = useCallback(
     (index: number): void => {
+      if (selectedIndexRef.current === index) {
+        return;
+      }
+      const current = topPopoverRef.current;
+      if (typeof current.selectedIndex === 'number' && current.selectedIndex !== index) {
+        supersededRemoteIndexRef.current = current.selectedIndex;
+      }
       setSelectedIndex(index);
-      if (bridge.openTopPopover && topPopover.selectedIndex !== index) {
+      if (bridge.openTopPopover && current.kind === 'url-autocomplete') {
         invoke(
           bridge.openTopPopover({
-            ...topPopover,
+            kind: 'url-autocomplete',
+            ...(current.paneId ? { paneId: current.paneId } : {}),
+            ...(current.query !== undefined ? { query: current.query } : {}),
             selectedIndex: index,
           }),
         );
       }
     },
-    [bridge, topPopover],
+    [bridge],
   );
 
   useEffect(() => {

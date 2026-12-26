@@ -128,6 +128,7 @@ import {
 import {
   DEFAULT_TILDE_SETTINGS,
   normalizeOrigin,
+  normalizeUrlKey,
   type BrowsingStore,
   type OpenSuggestionTarget,
   type SettingsStore,
@@ -1472,13 +1473,17 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const trimmed = query.trim();
     const results: UrlSuggestion[] = [];
     const seenUrls = new Set<string>();
+    const seenIds = new Set<string>();
     const searchOpts = this.getSearchUrlOptions();
 
     if (trimmed && looksLikeNavigableInput(trimmed)) {
       const normalized = normalizeAddressInput(trimmed, searchOpts);
-      seenUrls.add(normalized.toLowerCase());
+      const urlKey = normalizeUrlKey(normalized) || normalized.toLowerCase();
+      const id = `url:${normalized}`;
+      seenUrls.add(urlKey);
+      seenIds.add(id);
       results.push({
-        id: `url:${normalized}`,
+        id,
         kind: 'url',
         title: normalized,
         url: normalized,
@@ -1505,9 +1510,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
       const ranked = this.browsingStore.querySuggestions(trimmed, openTargets, 8);
       for (const item of ranked) {
-        const urlKey = item.url.toLowerCase();
-        if (seenUrls.has(urlKey)) continue;
+        const urlKey = normalizeUrlKey(item.url) || item.url.toLowerCase();
+        if (seenUrls.has(urlKey) || seenIds.has(item.id)) continue;
         seenUrls.add(urlKey);
+        seenIds.add(item.id);
         if (item.kind === 'open-pane') {
           results.push({
             id: item.id,
@@ -1795,10 +1801,84 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return { ...this.topPopoverState };
   }
 
+  private static urlSuggestionsEqual(
+    a: readonly UrlSuggestion[] | undefined,
+    b: readonly UrlSuggestion[] | undefined,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const left = a[i]!;
+      const right = b[i]!;
+      if (
+        left.id !== right.id ||
+        left.kind !== right.kind ||
+        left.title !== right.title ||
+        left.url !== right.url ||
+        left.faviconUrl !== right.faviconUrl ||
+        left.badge !== right.badge ||
+        left.paneId !== right.paneId ||
+        left.tabId !== right.tabId
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static topPopoverStatesEqual(a: TopPopoverState, b: TopPopoverState): boolean {
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'none') return true;
+    const rectA = a.anchorRect;
+    const rectB = b.anchorRect;
+    const rectsMatch =
+      rectA === rectB ||
+      (Boolean(rectA) &&
+        Boolean(rectB) &&
+        rectA!.x === rectB!.x &&
+        rectA!.y === rectB!.y &&
+        rectA!.width === rectB!.width &&
+        rectA!.height === rectB!.height);
+    return (
+      rectsMatch &&
+      a.paneId === b.paneId &&
+      a.tabId === b.tabId &&
+      a.groupId === b.groupId &&
+      a.placement === b.placement &&
+      a.query === b.query &&
+      a.selectedIndex === b.selectedIndex &&
+      a.siteInfo === b.siteInfo &&
+      MainWindow.urlSuggestionsEqual(a.suggestions, b.suggestions)
+    );
+  }
+
   openTopPopover(state: TopPopoverState): void {
   if (this.disposed || this.htmlFullScreenPaneId) return;
   if (!state || state.kind === 'none') {
     this.closeTopPopover();
+    return;
+  }
+  let nextState: TopPopoverState = { ...state };
+  if (
+    state.kind === 'url-autocomplete' &&
+    state.anchorRect === undefined &&
+    state.suggestions === undefined
+  ) {
+    // Selection-only hover sync from `#top-popover`: preserve authoritative query,
+    // anchorRect, and suggestions, and drop stale-query hover messages.
+    if (this.topPopoverState.kind !== 'url-autocomplete') return;
+    if (state.paneId && this.topPopoverState.paneId && state.paneId !== this.topPopoverState.paneId) {
+      return;
+    }
+    if (state.query !== undefined && state.query !== this.topPopoverState.query) {
+      return;
+    }
+    nextState = {
+      ...this.topPopoverState,
+      ...(state.selectedIndex !== undefined ? { selectedIndex: state.selectedIndex } : {}),
+    };
+  }
+  if (MainWindow.topPopoverStatesEqual(this.topPopoverState, nextState)) {
     return;
   }
   this.paneViews.clearPendingFocus();
@@ -1810,14 +1890,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.extensionsManagerState = null;
   }
   if (
-    state.kind === 'url-autocomplete' &&
-    state.paneId &&
-    this.controller.getSnapshot().activePaneId !== state.paneId
+    nextState.kind === 'url-autocomplete' &&
+    nextState.paneId &&
+    this.controller.getSnapshot().activePaneId !== nextState.paneId
   ) {
     // Keep active pane metadata aligned without stealing native focus from the URL input.
-    this.controller.focusPane(state.paneId);
+    this.controller.focusPane(nextState.paneId);
   }
-  this.topPopoverState = { ...state };
+  this.topPopoverState = nextState;
   this.refresh(false);
 
   if (
@@ -5516,14 +5596,17 @@ export function registerShellIpcHandlers(): void {
       'search',
     ]);
     const out: UrlSuggestion[] = [];
-    for (const raw of value.slice(0, 16)) {
+    const seenIds = new Set<string>();
+    for (const raw of value) {
+      if (out.length >= 8) break;
       if (!raw || typeof raw !== 'object') continue;
       const rec = raw as Record<string, unknown>;
       const id = asOptionalString(rec.id);
       const kind = rec.kind as UrlSuggestion['kind'];
       const title = asOptionalString(rec.title);
       const url = asOptionalString(rec.url);
-      if (!id || !validKinds.has(kind) || title === undefined || url === undefined) continue;
+      if (!id || seenIds.has(id) || !validKinds.has(kind) || title === undefined || url === undefined) continue;
+      seenIds.add(id);
       out.push({
         id,
         kind,

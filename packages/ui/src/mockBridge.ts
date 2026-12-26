@@ -2241,26 +2241,49 @@ function buildMockUrlSuggestions(
   const trimmed = query.trim();
   const results: UrlSuggestion[] = [];
   const seenUrls = new Set<string>();
+  const seenIds = new Set<string>();
+  const scoreField = (needle: string, field: string, isUrl: boolean): number | null => {
+    if (!field) return null;
+    const lower = field.toLowerCase();
+    const stripped = isUrl ? lower.replace(/^https?:\/\/(?:www\.)?/, '') : lower;
+    if (stripped === needle) return isUrl ? 180 : 160;
+    if (stripped.startsWith(needle)) return isUrl ? 145 : 125;
+    const subIdx = stripped.indexOf(needle);
+    if (subIdx !== -1) {
+      const prev = subIdx > 0 ? stripped[subIdx - 1] : ' ';
+      const atBoundary = /[\s\-_/.:?&#|]/.test(prev);
+      return (atBoundary ? 92 : 48) - Math.min(12, subIdx * 0.2);
+    }
+    if (needle.length < 2) return null;
+    const fuzzy = fuzzyMatch(needle, stripped);
+    if (!fuzzy || fuzzy.indices.length === 0) return null;
+    const span = fuzzy.indices[fuzzy.indices.length - 1] - fuzzy.indices[0] + 1;
+    if (span > Math.max(needle.length * 4, needle.length + 10)) return null;
+    return Math.min(34, Math.max(8, fuzzy.score * 0.35));
+  };
   const scoreOf = (title: string, url: string, boost: number): number | null => {
     if (!trimmed) {
       return boost;
     }
-    const t = fuzzyMatch(trimmed, title);
-    const u = fuzzyMatch(trimmed, url);
-    const best = Math.max(t ? t.score + 12 : -Infinity, u ? u.score : -Infinity);
-    return Number.isFinite(best) ? best + boost : null;
+    const needle = trimmed.toLowerCase().replace(/^https?:\/\/(?:www\.)?/, '');
+    if (!needle) return boost;
+    const t = scoreField(needle, title, false);
+    const u = scoreField(needle, url, true);
+    const best = Math.max(t ?? -Infinity, u ?? -Infinity);
+    return Number.isFinite(best) ? best * 10 + boost : null;
   };
 
   if (trimmed && looksLikeNavigableUrl(trimmed)) {
     const normalized = normalizeAddressInput(trimmed);
     seenUrls.add(normalized.url.toLowerCase());
+    seenIds.add(`url:${normalized.url}`);
     results.push({
       id: `url:${normalized.url}`,
       kind: 'url',
       title: normalized.url,
       url: normalized.url,
       badge: 'Go',
-      score: 1000,
+      score: 10_000,
     });
   }
 
@@ -2275,12 +2298,14 @@ function buildMockUrlSuggestions(
         continue;
       }
       const key = pane.url.toLowerCase();
-      if (seenUrls.has(key)) {
+      const id = tab.id === store.activeTabId ? `pane:${pane.id}` : `open-tab:${tab.id}:${pane.id}`;
+      if (seenUrls.has(key) || seenIds.has(id)) {
         continue;
       }
       seenUrls.add(key);
+      seenIds.add(id);
       results.push({
-        id: `pane:${pane.id}`,
+        id,
         kind: tab.id === store.activeTabId ? 'pane' : 'tab',
         title: pane.title || deriveTitleForUrl(pane.url),
         url: pane.url,
@@ -2294,7 +2319,8 @@ function buildMockUrlSuggestions(
 
   for (const bookmark of store.bookmarks) {
     const key = bookmark.url.toLowerCase();
-    if (seenUrls.has(key)) {
+    const id = `bm:${bookmark.id}`;
+    if (seenUrls.has(key) || seenIds.has(id)) {
       continue;
     }
     const score = scoreOf(bookmark.title, bookmark.url, 32);
@@ -2302,8 +2328,9 @@ function buildMockUrlSuggestions(
       continue;
     }
     seenUrls.add(key);
+    seenIds.add(id);
     results.push({
-      id: `bm:${bookmark.id}`,
+      id,
       kind: 'bookmark',
       title: bookmark.title,
       url: bookmark.url,
@@ -2315,7 +2342,8 @@ function buildMockUrlSuggestions(
 
   for (const entry of store.history) {
     const key = entry.url.toLowerCase();
-    if (seenUrls.has(key)) {
+    const id = `hist:${entry.url}`;
+    if (seenUrls.has(key) || seenIds.has(id)) {
       continue;
     }
     const score = scoreOf(entry.title, entry.url, 18);
@@ -2323,8 +2351,9 @@ function buildMockUrlSuggestions(
       continue;
     }
     seenUrls.add(key);
+    seenIds.add(id);
     results.push({
-      id: `hist:${entry.url}`,
+      id,
       kind: 'history',
       title: entry.title,
       url: entry.url,
@@ -4246,6 +4275,26 @@ export function createMockShellBridge(): TildeShellBridge {
     async openTopPopover(state: TopPopoverState) {
       if (state.kind === 'none') {
         store.topPopover = { kind: 'none' };
+        emit();
+        return;
+      }
+      if (
+        state.kind === 'url-autocomplete' &&
+        state.anchorRect === undefined &&
+        state.suggestions === undefined
+      ) {
+        if (store.topPopover.kind !== 'url-autocomplete') return;
+        if (state.paneId && store.topPopover.paneId && state.paneId !== store.topPopover.paneId) {
+          return;
+        }
+        if (state.query !== undefined && state.query !== store.topPopover.query) {
+          return;
+        }
+        if (state.selectedIndex === store.topPopover.selectedIndex) return;
+        store.topPopover = {
+          ...store.topPopover,
+          ...(state.selectedIndex !== undefined ? { selectedIndex: state.selectedIndex } : {}),
+        };
         emit();
         return;
       }

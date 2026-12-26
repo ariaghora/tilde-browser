@@ -21,6 +21,41 @@ export interface UseUrlSuggestionsOptions {
 }
 
 const EMPTY_SUGGESTIONS: UrlSuggestion[] = [];
+const MAX_URL_SUGGESTIONS = 8;
+
+function normalizeSuggestionUrlKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const pathname =
+      parsed.pathname === '/' && !parsed.search && !parsed.hash ? '' : parsed.pathname;
+    return `${protocol}//${host}${pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+/**
+ * Enforces strictly unique suggestion IDs and bounds the list to `MAX_URL_SUGGESTIONS`
+ * so React list reconciliation can never collide sibling keys or orphan DOM rows.
+ */
+export function dedupeAndCapSuggestions(
+  items: readonly UrlSuggestion[],
+  limit = MAX_URL_SUGGESTIONS,
+): UrlSuggestion[] {
+  const out: UrlSuggestion[] = [];
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (out.length >= limit) break;
+    if (!item || !item.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
 
 function suggestionListSignature(items: readonly UrlSuggestion[]): string {
   return items
@@ -60,30 +95,54 @@ export function buildLocalUrlSuggestions(
   const effectiveQuery = isUntouchedCurrent ? '' : raw;
   const results: UrlSuggestion[] = [];
   const seenUrls = new Set<string>();
+  const seenIds = new Set<string>();
+
+  const scoreField = (needle: string, field: string, isUrl: boolean): number | null => {
+    if (!field) return null;
+    const lower = field.toLowerCase();
+    const stripped = isUrl ? lower.replace(/^https?:\/\/(?:www\.)?/, '') : lower;
+    if (stripped === needle) return isUrl ? 180 : 160;
+    if (stripped.startsWith(needle)) return isUrl ? 145 : 125;
+    const subIdx = stripped.indexOf(needle);
+    if (subIdx !== -1) {
+      const prev = subIdx > 0 ? stripped[subIdx - 1] : ' ';
+      const atBoundary = /[\s\-_/.:?&#|]/.test(prev);
+      return (atBoundary ? 92 : 48) - Math.min(12, subIdx * 0.2);
+    }
+    if (needle.length < 2) return null;
+    const fuzzy = fuzzyMatch(needle, stripped);
+    if (!fuzzy || fuzzy.indices.length === 0) return null;
+    const span = fuzzy.indices[fuzzy.indices.length - 1] - fuzzy.indices[0] + 1;
+    if (span > Math.max(needle.length * 4, needle.length + 10)) return null;
+    return Math.min(34, Math.max(8, fuzzy.score * 0.35));
+  };
 
   const scoreItem = (title: string, url: string, boost: number): number | null => {
     if (!effectiveQuery) {
       return boost;
     }
-    const titleMatch = fuzzyMatch(effectiveQuery, title);
-    const urlMatch = fuzzyMatch(effectiveQuery, url);
-    const best = Math.max(
-      titleMatch ? titleMatch.score + 12 : -Infinity,
-      urlMatch ? urlMatch.score : -Infinity,
-    );
-    return Number.isFinite(best) ? best + boost : null;
+    const needle = effectiveQuery.toLowerCase().replace(/^https?:\/\/(?:www\.)?/, '');
+    if (!needle) return boost;
+    const titleScore = scoreField(needle, title, false);
+    const urlScore = scoreField(needle, url, true);
+    const best = Math.max(titleScore ?? -Infinity, urlScore ?? -Infinity);
+    if (!Number.isFinite(best)) return null;
+    return best * 10 + boost;
   };
 
   if (effectiveQuery && looksLikeNavigableUrl(effectiveQuery)) {
     const normalized = normalizeAddressInput(effectiveQuery);
-    seenUrls.add(normalized.url.toLowerCase());
+    const urlKey = normalizeSuggestionUrlKey(normalized.url);
+    const id = `url:${normalized.url}`;
+    seenUrls.add(urlKey);
+    seenIds.add(id);
     results.push({
-      id: `url:${normalized.url}`,
+      id,
       kind: 'url',
       title: normalized.url,
       url: normalized.url,
       badge: 'Go',
-      score: 1000,
+      score: 10_000,
     });
   }
 
@@ -97,8 +156,9 @@ export function buildLocalUrlSuggestions(
       if (pane.id === paneId) {
         continue;
       }
-      const key = pane.url.toLowerCase();
-      if (!pane.url || seenUrls.has(key)) {
+      const key = normalizeSuggestionUrlKey(pane.url);
+      const id = `pane:${pane.id}`;
+      if (!pane.url || seenUrls.has(key) || seenIds.has(id)) {
         continue;
       }
       const title = displayTitle(pane);
@@ -107,8 +167,9 @@ export function buildLocalUrlSuggestions(
         continue;
       }
       seenUrls.add(key);
+      seenIds.add(id);
       results.push({
-        id: `pane:${pane.id}`,
+        id,
         kind: 'pane',
         title,
         url: pane.url,
@@ -123,12 +184,15 @@ export function buildLocalUrlSuggestions(
       if (tab.isActive) {
         continue;
       }
+      const id = `tab:${tab.id}`;
+      if (seenIds.has(id)) continue;
       const score = scoreItem(tab.title, tab.group, 36);
       if (score === null) {
         continue;
       }
+      seenIds.add(id);
       results.push({
-        id: `tab:${tab.id}`,
+        id,
         kind: 'tab',
         title: tab.title || 'Untitled',
         url: tab.group
@@ -142,8 +206,9 @@ export function buildLocalUrlSuggestions(
     }
 
     for (const bookmark of workspace.bookmarks ?? []) {
-      const key = bookmark.url.toLowerCase();
-      if (seenUrls.has(key)) {
+      const key = normalizeSuggestionUrlKey(bookmark.url);
+      const id = `bm:${bookmark.id}`;
+      if (seenUrls.has(key) || seenIds.has(id)) {
         continue;
       }
       const score = scoreItem(bookmark.title, bookmark.url, 32);
@@ -151,8 +216,9 @@ export function buildLocalUrlSuggestions(
         continue;
       }
       seenUrls.add(key);
+      seenIds.add(id);
       results.push({
-        id: `bm:${bookmark.id}`,
+        id,
         kind: 'bookmark',
         title: bookmark.title,
         url: bookmark.url,
@@ -163,8 +229,9 @@ export function buildLocalUrlSuggestions(
     }
 
     for (const entry of workspace.history ?? []) {
-      const key = entry.url.toLowerCase();
-      if (seenUrls.has(key)) {
+      const key = normalizeSuggestionUrlKey(entry.url);
+      const id = `hist:${key || entry.url}`;
+      if (seenUrls.has(key) || seenIds.has(id)) {
         continue;
       }
       const score = scoreItem(entry.title, entry.url, 18);
@@ -172,8 +239,9 @@ export function buildLocalUrlSuggestions(
         continue;
       }
       seenUrls.add(key);
+      seenIds.add(id);
       results.push({
-        id: `hist:${entry.url}`,
+        id,
         kind: 'history',
         title: entry.title,
         url: entry.url,
@@ -209,6 +277,9 @@ export function useUrlSuggestions({
   workspace,
   bridge,
 }: UseUrlSuggestionsOptions): UrlSuggestion[] {
+  const rawTrimmed = query.trim();
+  const effectiveQuery = rawTrimmed === currentUrl.trim() ? '' : rawTrimmed;
+  const queryKey = `${paneId}\0${effectiveQuery}`;
   const localSuggestions = useMemo(
     () =>
       open
@@ -216,7 +287,10 @@ export function useUrlSuggestions({
         : EMPTY_SUGGESTIONS,
     [open, query, currentUrl, paneId, workspace],
   );
-  const [remoteSuggestions, setRemoteSuggestions] = useState<UrlSuggestion[] | null>(null);
+  const [remoteState, setRemoteState] = useState<{
+    key: string;
+    items: UrlSuggestion[];
+  } | null>(null);
   const requestSeqRef = useRef(0);
   const queryUrlSuggestionsRef = useRef(bridge.queryUrlSuggestions);
   queryUrlSuggestionsRef.current = bridge.queryUrlSuggestions;
@@ -224,7 +298,7 @@ export function useUrlSuggestions({
 
   useEffect(() => {
     if (!open || !hasQueryUrlSuggestions) {
-      setRemoteSuggestions((prev) => (prev === null ? prev : null));
+      setRemoteState((prev) => (prev === null ? prev : null));
       return;
     }
     const queryFn = queryUrlSuggestionsRef.current;
@@ -233,17 +307,20 @@ export function useUrlSuggestions({
     }
     let cancelled = false;
     const seq = ++requestSeqRef.current;
-    const raw = query.trim();
-    const effective = raw === currentUrl.trim() ? '' : raw;
-    queryFn(effective, paneId)
+    queryFn(effectiveQuery, paneId)
       .then((items) => {
         if (cancelled || requestSeqRef.current !== seq) {
           return;
         }
         if (Array.isArray(items) && items.length > 0) {
-          setRemoteSuggestions((prev) => (suggestionsEqual(prev, items) ? prev : items));
+          const cleaned = dedupeAndCapSuggestions(items);
+          setRemoteState((prev) =>
+            prev && prev.key === queryKey && suggestionsEqual(prev.items, cleaned)
+              ? prev
+              : { key: queryKey, items: cleaned },
+          );
         } else {
-          setRemoteSuggestions((prev) => (prev === null ? prev : null));
+          setRemoteState((prev) => (prev === null ? prev : null));
         }
       })
       .catch(() => {
@@ -252,12 +329,13 @@ export function useUrlSuggestions({
     return () => {
       cancelled = true;
     };
-  }, [open, query, currentUrl, paneId, hasQueryUrlSuggestions]);
+  }, [open, effectiveQuery, queryKey, paneId, hasQueryUrlSuggestions]);
 
+  const matchedRemote = remoteState && remoteState.key === queryKey ? remoteState.items : null;
   const candidateSuggestions = !open
     ? EMPTY_SUGGESTIONS
-    : remoteSuggestions && remoteSuggestions.length > 0
-      ? remoteSuggestions
+    : matchedRemote && matchedRemote.length > 0
+      ? matchedRemote
       : localSuggestions;
 
   const stableSuggestionsRef = useRef<UrlSuggestion[]>(EMPTY_SUGGESTIONS);
@@ -325,6 +403,7 @@ export function UrlAutocompletePopover({
   const lastSentSelectionRef = useRef<number>(selectedIndex);
   const prevRemoteSelectionRef = useRef<number | undefined>(activeTopPopover?.selectedIndex);
   const lastPayloadSigRef = useRef<string>('');
+  const lastBaseSigRef = useRef<string>('');
 
   const useTopLayer = Boolean(paneId) && typeof bridge?.openTopPopover === 'function';
   const suggestionSig = useMemo(() => suggestionListSignature(suggestions), [suggestions]);
@@ -375,6 +454,11 @@ export function UrlAutocompletePopover({
         remoteIdx !== selectedIndexRef.current
       ) {
         lastSentSelectionRef.current = remoteIdx;
+        // Update lastPayloadSigRef for the remote-originated selection so the
+        // resulting re-render does NOT echo `openTopPopover` back to main.
+        if (lastBaseSigRef.current) {
+          lastPayloadSigRef.current = `${lastBaseSigRef.current}|${remoteIdx}`;
+        }
         onSelectIndexRef.current(remoteIdx);
       }
     }
@@ -405,6 +489,7 @@ export function UrlAutocompletePopover({
       observedOpenRef.current = false;
       openedTopPopoverRef.current = false;
       lastPayloadSigRef.current = '';
+      lastBaseSigRef.current = '';
       clearPendingTopClose();
       onExternalCloseRef.current?.();
     }
@@ -417,6 +502,7 @@ export function UrlAutocompletePopover({
     if (!open) {
       observedOpenRef.current = false;
       lastPayloadSigRef.current = '';
+      lastBaseSigRef.current = '';
       if (openedTopPopoverRef.current) {
         openedTopPopoverRef.current = false;
         clearPendingTopClose();
@@ -447,10 +533,12 @@ export function UrlAutocompletePopover({
       };
       const currentSuggestions = suggestionsRef.current;
       const currentSuggestionSig = suggestionListSignature(currentSuggestions);
-      const payloadSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${selectedIndex}|${currentSuggestionSig}`;
+      const baseSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${currentSuggestionSig}`;
+      const payloadSig = `${baseSig}|${selectedIndex}`;
       if (openedTopPopoverRef.current && payloadSig === lastPayloadSigRef.current) {
         return;
       }
+      lastBaseSigRef.current = baseSig;
       lastPayloadSigRef.current = payloadSig;
       lastSentSelectionRef.current = selectedIndex;
       openedTopPopoverRef.current = true;

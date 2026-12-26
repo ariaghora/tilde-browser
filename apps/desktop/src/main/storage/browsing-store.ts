@@ -452,8 +452,27 @@ function matchTokenInField(
 
   for (let i = 0; i < token.length; i += 1) {
     const ch = token[i]!;
-    const found = lower.indexOf(ch, cursor);
+    let found = lower.indexOf(ch, cursor);
     if (found === -1) return null;
+
+    // For non-consecutive jumps past 2 chars, require landing on a word/path boundary
+    // so scattered interior-letter accidents (e.g. "net" in "news.ycombinator.com")
+    // do not pollute autocomplete with unrelated pages.
+    if (i > 0 && found > cursor + 2 && !isWordBoundary(original, found)) {
+      let searchFrom = found + 1;
+      let boundaryPos = -1;
+      while (searchFrom < lower.length) {
+        const nextPos = lower.indexOf(ch, searchFrom);
+        if (nextPos === -1) break;
+        if (isWordBoundary(original, nextPos)) {
+          boundaryPos = nextPos;
+          break;
+        }
+        searchFrom = nextPos + 1;
+      }
+      if (boundaryPos === -1) return null;
+      found = boundaryPos;
+    }
 
     if (i > 0 && found === cursor) {
       consecutive += 1;
@@ -473,8 +492,10 @@ function matchTokenInField(
   }
 
   const span = indices[indices.length - 1]! - indices[0]! + 1;
-  const tightness = Math.max(0, 12 - (span - token.length) * 0.7);
-  const clamped = Math.max(12, Math.min(56, 14 + score * 0.55 + tightness));
+  const maxSpan = Math.max(token.length * 4, token.length + 10);
+  if (span > maxSpan) return null;
+  const tightness = Math.max(0, 10 - (span - token.length) * 0.8);
+  const clamped = Math.max(10, Math.min(36, 10 + score * 0.4 + tightness));
   const multiplier = kind === 'folder' ? 0.7 : 1;
   return { score: clamped * multiplier, indices };
 }
@@ -1064,6 +1085,7 @@ export class BrowsingStore {
     const results: SuggestionItem[] = [];
     const seenOpenUrlKeys = new Set<string>();
     const seenBookmarkUrlKeys = new Set<string>();
+    const seenIds = new Set<string>();
 
     // 1. Open tabs / panes (enriched with bookmark & history frecency).
     for (let i = 0; i < openTargets.length; i += 1) {
@@ -1072,9 +1094,20 @@ export class BrowsingStore {
       if (!url) continue;
       const title = target.title?.trim() || formatDisplayUrl(url) || url;
       const index = buildSearchIndex(url, title, target.group ?? '');
+      if (seenOpenUrlKeys.has(index.urlKey)) continue;
 
       const match = scoreCandidateQuery(tokens, lowerQuery, title, target.group ?? '', index);
       if (!match) continue;
+
+      const kind: SuggestionKind =
+        target.kind ?? (target.paneId ? 'open-pane' : 'open-tab');
+      const id =
+        kind === 'open-pane'
+          ? `open-pane:${target.paneId ?? i}`
+          : target.paneId
+            ? `open-tab:${target.tabId ?? 'tab'}:${target.paneId}`
+            : `open-tab:${target.tabId ?? i}`;
+      if (seenIds.has(id)) continue;
 
       const historyRec = this.historyByKey.get(index.urlKey);
       const bookmarkRec = this.firstBookmarkRecordByKey(index.urlKey);
@@ -1093,17 +1126,12 @@ export class BrowsingStore {
         frecencyScore += BOOKMARK_FRECENCY_BONUS * 0.35;
       }
 
-      const kind: SuggestionKind =
-        target.kind ?? (target.paneId ? 'open-pane' : 'open-tab');
-      const id =
-        kind === 'open-pane'
-          ? `open-pane:${target.paneId ?? i}`
-          : `open-tab:${target.tabId ?? i}`;
-
-      const score = match.matchScore * 8 + frecencyScore;
+      const score = match.matchScore * 12 + frecencyScore;
       const faviconUrl =
         target.faviconUrl ?? bookmarkRec?.entry.faviconUrl ?? historyRec?.entry.faviconUrl;
 
+      seenIds.add(id);
+      seenOpenUrlKeys.add(index.urlKey);
       results.push({
         id,
         kind,
@@ -1134,7 +1162,6 @@ export class BrowsingStore {
             }
           : {}),
       });
-      seenOpenUrlKeys.add(index.urlKey);
     }
 
     // 2. Bookmarks (not already represented by an open target).
@@ -1143,6 +1170,8 @@ export class BrowsingStore {
       if (seenOpenUrlKeys.has(index.urlKey) || seenBookmarkUrlKeys.has(index.urlKey)) {
         continue;
       }
+      const id = `bookmark:${entry.id}`;
+      if (seenIds.has(id)) continue;
 
       const match = scoreCandidateQuery(tokens, lowerQuery, entry.title, entry.folder, index);
       if (!match) continue;
@@ -1153,11 +1182,13 @@ export class BrowsingStore {
         : 0;
       const createdRecency = computeFrecencyScore(1, entry.createdAt, now) * 0.15;
       const frecencyScore = BOOKMARK_FRECENCY_BONUS + historyFrecency + createdRecency;
-      const score = match.matchScore * 8 + frecencyScore;
+      const score = match.matchScore * 12 + frecencyScore;
       const faviconUrl = entry.faviconUrl ?? historyRec?.entry.faviconUrl;
 
+      seenIds.add(id);
+      seenBookmarkUrlKeys.add(index.urlKey);
       results.push({
-        id: `bookmark:${entry.id}`,
+        id,
         kind: 'bookmark',
         url: entry.url,
         title: entry.title,
@@ -1178,7 +1209,6 @@ export class BrowsingStore {
             }
           : {}),
       });
-      seenBookmarkUrlKeys.add(index.urlKey);
     }
 
     // 3. History entries (not already represented by an open target or bookmark).
@@ -1187,15 +1217,18 @@ export class BrowsingStore {
       if (seenOpenUrlKeys.has(index.urlKey) || seenBookmarkUrlKeys.has(index.urlKey)) {
         continue;
       }
+      const id = `history:${index.urlKey}`;
+      if (seenIds.has(id)) continue;
 
       const match = scoreCandidateQuery(tokens, lowerQuery, entry.title, '', index);
       if (!match) continue;
 
       const frecencyScore = computeFrecencyScore(entry.visitCount, entry.lastVisitedAt, now);
-      const score = match.matchScore * 8 + frecencyScore;
+      const score = match.matchScore * 12 + frecencyScore;
 
+      seenIds.add(id);
       results.push({
-        id: `history:${index.urlKey}`,
+        id,
         kind: 'history',
         url: entry.url,
         title: entry.title,
