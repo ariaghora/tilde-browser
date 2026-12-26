@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -9,7 +8,6 @@ import type {
   Rect,
   SiteSecurityState,
   TildeShellBridge,
-  UrlSuggestion,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { invoke } from '../bridge';
@@ -31,7 +29,7 @@ import {
 } from '../shared/icons';
 import {
   UrlAutocompletePopover,
-  useUrlSuggestions,
+  useOmniboxInput,
 } from './UrlAutocompletePopover';
 import './pane-header-milestone.css';
 
@@ -223,9 +221,6 @@ export function PaneHeader({
   const cleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
   const blurTimerRef = useRef<number | null>(null);
-  const prevEditingRef = useRef(false);
-  const [draft, setDraft] = useState(pane.url);
-  const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isDragging, setIsDragging] = useState(false);
 
   const useTopLayerAutocomplete = typeof bridge.openTopPopover === 'function';
@@ -234,47 +229,47 @@ export function PaneHeader({
     workspace.topPopover.paneId === pane.id;
   const progressBar = useLoadingProgressBar(pane.id, pane.isLoading, pane.loadingProgress);
 
-  const suggestions = useUrlSuggestions({
-    open: editingUrl,
-    query: draft,
-    currentUrl: pane.url,
-    paneId: pane.id,
-    workspace,
-    bridge,
-  });
-
-  const clearBlurTimer = (): void => {
+  const clearBlurTimer = useCallback((): void => {
     if (blurTimerRef.current !== null) {
       window.clearTimeout(blurTimerRef.current);
       blurTimerRef.current = null;
     }
-  };
+  }, []);
 
-  useEffect(() => {
-    const wasEditing = prevEditingRef.current;
-    prevEditingRef.current = editingUrl;
-    if (!editingUrl) {
-      clearBlurTimer();
-      setSelectedSuggestionIndex(-1);
+  const closeTopAutocompleteImmediately = useCallback((): void => {
+    if (!useTopLayerAutocomplete) {
       return;
     }
-    if (!wasEditing) {
-      clearBlurTimer();
-      setDraft(pane.url);
-      setSelectedSuggestionIndex(-1);
-      const input = inputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
+    const top = workspace?.topPopover;
+    if (top && top.kind !== 'none' && top.kind !== 'url-autocomplete') {
+      return;
     }
-  }, [editingUrl, pane.url]);
+    invoke(bridge.closeTopPopover?.());
+  }, [useTopLayerAutocomplete, workspace?.topPopover, bridge]);
 
-  useEffect(() => {
-    if (selectedSuggestionIndex >= suggestions.length) {
-      setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
-    }
-  }, [selectedSuggestionIndex, suggestions.length]);
+  const {
+    typedQuery,
+    inputValue,
+    suggestions,
+    selectedSuggestionIndex,
+    handleExternalSelectIndex,
+    handleInputChange,
+    handleInputKeyDown,
+    handleCompositionStart,
+    handleCompositionEnd,
+    activateSuggestion,
+    cancelUrl,
+  } = useOmniboxInput({
+    paneId: pane.id,
+    paneUrl: pane.url,
+    editingUrl,
+    bridge,
+    workspace,
+    inputRef,
+    clearBlurTimer,
+    closeTopAutocompleteImmediately,
+    onStopUrlEdit,
+  });
 
   useEffect(() => {
     if (editingUrl && overflowMenuOpen) {
@@ -357,50 +352,7 @@ export function PaneHeader({
       }
     };
   }, [bridge]);
-
-  const closeTopAutocompleteImmediately = (): void => {
-    if (!useTopLayerAutocomplete) {
-      return;
-    }
-    const top = workspace?.topPopover;
-    if (top && top.kind !== 'none' && top.kind !== 'url-autocomplete') {
-      return;
-    }
-    invoke(bridge.closeTopPopover?.());
-  };
-
-  const commitUrl = (): void => {
-    clearBlurTimer();
-    const value = draft.trim();
-    if (value) {
-      invoke(bridge.navigatePane(pane.id, value));
-    }
-    closeTopAutocompleteImmediately();
-    onStopUrlEdit();
-  };
-
-  const activateSuggestion = (suggestion: UrlSuggestion): void => {
-    clearBlurTimer();
-    if (suggestion.kind === 'pane' && suggestion.paneId) {
-      invoke(bridge.focusPane(suggestion.paneId));
-    } else if (suggestion.kind === 'tab' && suggestion.tabId) {
-      invoke(bridge.selectTab(suggestion.tabId));
-    } else if (suggestion.url) {
-      invoke(bridge.navigatePane(pane.id, suggestion.url));
-    }
-    closeTopAutocompleteImmediately();
-    onStopUrlEdit();
-  };
-
-  const cancelUrl = (immediateClose = false): void => {
-    clearBlurTimer();
-    setDraft(pane.url);
-    setSelectedSuggestionIndex(-1);
-    if (immediateClose) {
-      closeTopAutocompleteImmediately();
-    }
-    onStopUrlEdit();
-  };
+  
 
   const handleInputBlur = (): void => {
     if (!useTopLayerAutocomplete) {
@@ -415,53 +367,6 @@ export function PaneHeader({
       blurTimerRef.current = null;
       cancelUrl(false);
     }, 180);
-  };
-
-  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) =>
-          prev < 0 ? 0 : (prev + 1) % suggestions.length,
-        );
-      }
-      return;
-    }
-    if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) =>
-          prev <= 0 ? suggestions.length - 1 : prev - 1,
-        );
-      }
-      return;
-    }
-    if (event.key === 'Tab' && suggestions.length > 0) {
-      const target =
-        selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
-      if (target && target.kind !== 'tab' && target.kind !== 'search' && target.url) {
-        event.preventDefault();
-        event.stopPropagation();
-        setDraft(target.url);
-        setSelectedSuggestionIndex(-1);
-      }
-      return;
-    }
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (selectedSuggestionIndex >= 0 && suggestions[selectedSuggestionIndex]) {
-        activateSuggestion(suggestions[selectedSuggestionIndex]);
-        return;
-      }
-      commitUrl();
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      cancelUrl(true);
-    }
   };
 
   const handleHeaderPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -687,7 +592,7 @@ export function PaneHeader({
             ref={inputRef}
             className="pane-url-input"
             type="text"
-            value={draft}
+            value={inputValue}
             spellCheck={false}
             autoComplete="off"
             autoCorrect="off"
@@ -695,12 +600,11 @@ export function PaneHeader({
             aria-label="Pane URL"
             aria-autocomplete="list"
             aria-expanded={suggestions.length > 0}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setSelectedSuggestionIndex(-1);
-            }}
+            onChange={handleInputChange}
             onFocus={clearBlurTimer}
             onKeyDown={handleInputKeyDown}
+            onCompositionStart={handleCompositionStart}
+            onCompositionEnd={handleCompositionEnd}
             onBlur={handleInputBlur}
             onPointerDown={(event) => event.stopPropagation()}
           />
@@ -811,11 +715,11 @@ export function PaneHeader({
       <UrlAutocompletePopover
         open={editingUrl}
         anchorRef={urlFieldRef}
-        query={draft}
+        query={typedQuery}
         currentUrl={pane.url}
         suggestions={suggestions}
         selectedIndex={selectedSuggestionIndex}
-        onSelectIndex={setSelectedSuggestionIndex}
+        onSelectIndex={handleExternalSelectIndex}
         onActivate={activateSuggestion}
         paneId={pane.id}
         bridge={bridge}

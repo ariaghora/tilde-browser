@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ChangeEvent as ReactChangeEvent,
+  CompositionEvent as ReactCompositionEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  RefObject,
+} from 'react';
 import type {
   Rect,
+  SearchEnginePreset,
   TildeShellBridge,
   TopPopoverState,
   UrlSuggestion,
@@ -22,6 +28,161 @@ export interface UseUrlSuggestionsOptions {
 
 const EMPTY_SUGGESTIONS: UrlSuggestion[] = [];
 const MAX_URL_SUGGESTIONS = 8;
+
+/** Human-readable search engine label matching desktop SettingsStore presets. */
+export function formatSearchEngineLabel(preset?: SearchEnginePreset): string {
+  switch (preset) {
+    case 'duckduckgo':
+      return 'DuckDuckGo Search';
+    case 'kagi':
+      return 'Kagi Search';
+    case 'brave':
+      return 'Brave Search';
+    case 'perplexity':
+      return 'Perplexity Search';
+    case 'custom':
+      return 'Web Search';
+    case 'google':
+    default:
+      return 'Google Search';
+  }
+}
+
+/** Builds the configured search engine URL for local instant suggestions. */
+export function buildSearchUrlForSettings(
+  query: string,
+  settings?: WorkspaceSnapshot['settings'],
+): string {
+  const encoded = encodeURIComponent(query);
+  const preset = settings?.searchEngine;
+  switch (preset) {
+    case 'duckduckgo':
+      return `https://duckduckgo.com/?q=${encoded}`;
+    case 'kagi':
+      return `https://kagi.com/search?q=${encoded}`;
+    case 'brave':
+      return `https://search.brave.com/search?q=${encoded}`;
+    case 'perplexity':
+      return `https://www.perplexity.ai/search?q=${encoded}`;
+    case 'custom': {
+      const tmpl = settings?.customSearchUrl?.trim() ?? '';
+      if (/^https?:\/\//i.test(tmpl) && tmpl.includes('%s')) {
+        return tmpl.split('%s').join(encoded);
+      }
+      return `https://www.google.com/search?q=${encoded}`;
+    }
+    case 'google':
+    default:
+      return `https://www.google.com/search?q=${encoded}`;
+  }
+}
+
+/**
+ * Recommendation-first omnibox ordering:
+ * - When `searchSuggestion` is present and >= 1 recommendation matches:
+ *   index 0 = top recommendation, index 1 = opt-in search, index 2+ = remaining recommendations.
+ * - When `searchSuggestion` is present and 0 recommendations match:
+ *   index 0 = search suggestion.
+ * - When `searchSuggestion` is null: ranked recommendations capped at `limit`.
+ */
+export function placeOptInSearchSuggestion<T>(
+  recommendations: readonly T[],
+  searchSuggestion: T | null,
+  limit = MAX_URL_SUGGESTIONS,
+): T[] {
+  if (limit <= 0) return [];
+  if (!searchSuggestion) {
+    return recommendations.slice(0, limit);
+  }
+  if (recommendations.length === 0) {
+    return [searchSuggestion];
+  }
+  return [recommendations[0]!, searchSuggestion, ...recommendations.slice(1, Math.max(1, limit - 1))];
+}
+
+/**
+ * Returns the initial draft value when entering URL edit mode:
+ * empty string for blank tabs (`about:blank` / empty), otherwise the pane URL.
+ */
+export function initialDraftForUrl(url: string): string {
+  const trimmed = (url ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'about:blank') {
+    return '';
+  }
+  return url;
+}
+
+/**
+ * Computes an inline prefix completion for the URL input (e.g. `youtu` -> `youtube.com`)
+ * when the top recommendation has a host or host+path prefix matching `typedQuery`.
+ */
+export function computeInlineAutocomplete(
+  typedQuery: string,
+  topSuggestion?: UrlSuggestion | null,
+): string | null {
+  if (
+    !typedQuery ||
+    !topSuggestion ||
+    topSuggestion.kind === 'search' ||
+    !topSuggestion.url ||
+    /\s/.test(typedQuery)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(topSuggestion.url);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return null;
+  }
+  const rawHost = parsed.host.toLowerCase();
+  const bareHost = rawHost.replace(/^www\./, '');
+  const pathAndRest =
+    parsed.pathname === '/' && !parsed.search && !parsed.hash
+      ? ''
+      : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const typedLower = typedQuery.toLowerCase();
+  const hasScheme = /^https?:\/\//i.test(typedQuery);
+  const hasSlashAfterHost = hasScheme
+    ? typedLower.replace(/^https?:\/\//, '').includes('/')
+    : typedLower.includes('/');
+
+  const candidates: string[] = [];
+  if (hasScheme) {
+    if (hasSlashAfterHost) {
+      candidates.push(`${protocol}//${rawHost}${pathAndRest}`);
+      if (bareHost !== rawHost) {
+        candidates.push(`${protocol}//${bareHost}${pathAndRest}`);
+      }
+    } else {
+      candidates.push(`${protocol}//${rawHost}`);
+      if (bareHost !== rawHost) {
+        candidates.push(`${protocol}//${bareHost}`);
+      }
+    }
+  } else if (typedLower.startsWith('www.')) {
+    if (hasSlashAfterHost) {
+      candidates.push(`${rawHost}${pathAndRest}`);
+    } else {
+      candidates.push(rawHost);
+    }
+  } else if (hasSlashAfterHost) {
+    candidates.push(`${bareHost}${pathAndRest}`);
+  } else {
+    candidates.push(bareHost);
+  }
+
+  for (const candidate of candidates) {
+    if (candidate.length > typedQuery.length && candidate.toLowerCase().startsWith(typedLower)) {
+      return typedQuery + candidate.slice(typedQuery.length);
+    }
+  }
+  return null;
+}
 
 function normalizeSuggestionUrlKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -280,20 +441,18 @@ export function buildLocalUrlSuggestions(
   }
 
   results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-  const top = results.slice(0, 7);
+  const searchSuggestion: UrlSuggestion | null = effectiveQuery
+    ? {
+        id: `search:${effectiveQuery}`,
+        kind: 'search',
+        title: effectiveQuery,
+        url: buildSearchUrlForSettings(effectiveQuery, workspace?.settings),
+        badge: formatSearchEngineLabel(workspace?.settings?.searchEngine),
+        score: -10,
+      }
+    : null;
 
-  if (effectiveQuery) {
-    top.push({
-      id: `search:${effectiveQuery}`,
-      kind: 'search',
-      title: `Search the web for “${effectiveQuery}”`,
-      url: `https://duckduckgo.com/?q=${encodeURIComponent(effectiveQuery)}`,
-      badge: 'Search',
-      score: -10,
-    });
-  }
-
-  return top;
+  return placeOptInSearchSuggestion(results, searchSuggestion, MAX_URL_SUGGESTIONS);
 }
 
 export function useUrlSuggestions({
@@ -370,6 +529,364 @@ export function useUrlSuggestions({
     stableSuggestionsRef.current = candidateSuggestions;
   }
   return stableSuggestionsRef.current;
+}
+
+export interface UseOmniboxInputOptions {
+  paneId: string;
+  paneUrl: string;
+  editingUrl: boolean;
+  bridge: TildeShellBridge;
+  workspace?: WorkspaceSnapshot | null;
+  inputRef: RefObject<HTMLInputElement | null>;
+  clearBlurTimer: () => void;
+  closeTopAutocompleteImmediately: () => void;
+  onStopUrlEdit: () => void;
+}
+
+export interface UseOmniboxInputResult {
+  /** Raw typed query (source of truth for suggestions & opt-in search). */
+  typedQuery: string;
+  /** Value rendered in the URL `<input>` (includes inline completion suffix when active). */
+  inputValue: string;
+  suggestions: UrlSuggestion[];
+  selectedSuggestionIndex: number;
+  handleExternalSelectIndex: (index: number) => void;
+  handleInputChange: (event: ReactChangeEvent<HTMLInputElement>) => void;
+  handleInputKeyDown: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
+  handleCompositionStart: () => void;
+  handleCompositionEnd: (event: ReactCompositionEvent<HTMLInputElement>) => void;
+  activateSuggestion: (suggestion: UrlSuggestion) => void;
+  cancelUrl: (immediateClose?: boolean) => void;
+}
+
+/**
+ * Shared omnibox input controller used identically by `PaneHeader` (tiled &
+ * auto-hide `#pane-header`) and `FloatingPaneIsland` (floating panes).
+ */
+export function useOmniboxInput({
+  paneId,
+  paneUrl,
+  editingUrl,
+  bridge,
+  workspace,
+  inputRef,
+  clearBlurTimer,
+  closeTopAutocompleteImmediately,
+  onStopUrlEdit,
+}: UseOmniboxInputOptions): UseOmniboxInputResult {
+  const prevEditingRef = useRef(false);
+  const allowInlineCompletionRef = useRef(false);
+  const isComposingRef = useRef(false);
+  const userNavigatedRef = useRef(false);
+  const wasDeleteKeyRef = useRef(false);
+  const lastEffectiveQueryRef = useRef('');
+
+  const [typedQuery, setTypedQuery] = useState(() => initialDraftForUrl(paneUrl));
+  const [inlineCompletion, setInlineCompletion] = useState<string | null>(null);
+  const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
+
+  const rawTrimmed = typedQuery.trim();
+  const effectiveQuery = rawTrimmed === paneUrl.trim() ? '' : rawTrimmed;
+
+  const suggestions = useUrlSuggestions({
+    open: editingUrl,
+    query: typedQuery,
+    currentUrl: paneUrl,
+    paneId,
+    workspace,
+    bridge,
+  });
+
+  // Entering/exiting URL edit mode.
+  useEffect(() => {
+    const wasEditing = prevEditingRef.current;
+    prevEditingRef.current = editingUrl;
+    if (!editingUrl) {
+      clearBlurTimer();
+      setSelectedSuggestionIndex(-1);
+      setInlineCompletion(null);
+      allowInlineCompletionRef.current = false;
+      userNavigatedRef.current = false;
+      wasDeleteKeyRef.current = false;
+      lastEffectiveQueryRef.current = '';
+      return;
+    }
+    if (!wasEditing) {
+      clearBlurTimer();
+      const initial = initialDraftForUrl(paneUrl);
+      setTypedQuery(initial);
+      setInlineCompletion(null);
+      setSelectedSuggestionIndex(-1);
+      allowInlineCompletionRef.current = false;
+      userNavigatedRef.current = false;
+      wasDeleteKeyRef.current = false;
+      lastEffectiveQueryRef.current = '';
+      const input = inputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    }
+  }, [editingUrl, paneUrl, clearBlurTimer, inputRef]);
+
+  // Default selection to index 0 whenever the user has typed a non-empty effectiveQuery
+  // and >= 1 suggestion exists; reset to 0 on every keystroke, or -1 when empty/untouched.
+  useEffect(() => {
+    if (!editingUrl) {
+      return;
+    }
+    if (effectiveQuery !== lastEffectiveQueryRef.current) {
+      lastEffectiveQueryRef.current = effectiveQuery;
+      userNavigatedRef.current = false;
+      setSelectedSuggestionIndex(effectiveQuery && suggestions.length > 0 ? 0 : -1);
+      return;
+    }
+    if (!effectiveQuery) {
+      if (!userNavigatedRef.current && selectedSuggestionIndex !== -1) {
+        setSelectedSuggestionIndex(-1);
+      } else if (selectedSuggestionIndex >= suggestions.length) {
+        setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
+      }
+      return;
+    }
+    if (suggestions.length === 0) {
+      if (selectedSuggestionIndex !== -1) {
+        setSelectedSuggestionIndex(-1);
+      }
+      return;
+    }
+    if (!userNavigatedRef.current && selectedSuggestionIndex !== 0) {
+      setSelectedSuggestionIndex(0);
+    } else if (selectedSuggestionIndex >= suggestions.length) {
+      setSelectedSuggestionIndex(suggestions.length - 1);
+    }
+  }, [editingUrl, effectiveQuery, suggestions.length, selectedSuggestionIndex]);
+
+  // Inline prefix autocompletion (e.g. `youtu` -> `youtu[be.com]`) while forward-typing at end.
+  const topSuggestion = suggestions[0];
+  useEffect(() => {
+    if (
+      !editingUrl ||
+      !effectiveQuery ||
+      !allowInlineCompletionRef.current ||
+      isComposingRef.current ||
+      selectedSuggestionIndex !== 0
+    ) {
+      setInlineCompletion(null);
+      return;
+    }
+    setInlineCompletion(computeInlineAutocomplete(typedQuery, topSuggestion));
+  }, [editingUrl, effectiveQuery, typedQuery, topSuggestion, selectedSuggestionIndex]);
+
+  // Highlight the autocompleted suffix inline so typing replaces it seamlessly.
+  useLayoutEffect(() => {
+    if (!editingUrl || !inlineCompletion || isComposingRef.current) {
+      return;
+    }
+    if (inlineCompletion.length <= typedQuery.length) {
+      return;
+    }
+    const input = inputRef.current;
+    if (input && document.activeElement === input) {
+      input.setSelectionRange(typedQuery.length, inlineCompletion.length);
+    }
+  }, [editingUrl, inlineCompletion, typedQuery, inputRef]);
+
+  const commitUrl = useCallback((): void => {
+    clearBlurTimer();
+    const value = typedQuery.trim();
+    if (value) {
+      invoke(bridge.navigatePane(paneId, value));
+    }
+    closeTopAutocompleteImmediately();
+    onStopUrlEdit();
+  }, [clearBlurTimer, typedQuery, bridge, paneId, closeTopAutocompleteImmediately, onStopUrlEdit]);
+
+  const activateSuggestion = useCallback(
+    (suggestion: UrlSuggestion): void => {
+      clearBlurTimer();
+      if (suggestion.kind === 'pane' && suggestion.paneId) {
+        invoke(bridge.focusPane(suggestion.paneId));
+      } else if (suggestion.kind === 'tab' && suggestion.tabId) {
+        invoke(bridge.selectTab(suggestion.tabId));
+      } else if (suggestion.url) {
+        invoke(bridge.navigatePane(paneId, suggestion.url));
+      }
+      closeTopAutocompleteImmediately();
+      onStopUrlEdit();
+    },
+    [clearBlurTimer, bridge, paneId, closeTopAutocompleteImmediately, onStopUrlEdit],
+  );
+
+  const cancelUrl = useCallback(
+    (immediateClose = false): void => {
+      clearBlurTimer();
+      setTypedQuery(initialDraftForUrl(paneUrl));
+      setInlineCompletion(null);
+      setSelectedSuggestionIndex(-1);
+      allowInlineCompletionRef.current = false;
+      userNavigatedRef.current = false;
+      if (immediateClose) {
+        closeTopAutocompleteImmediately();
+      }
+      onStopUrlEdit();
+    },
+    [clearBlurTimer, paneUrl, closeTopAutocompleteImmediately, onStopUrlEdit],
+  );
+
+  const handleExternalSelectIndex = useCallback((index: number): void => {
+    userNavigatedRef.current = true;
+    if (index !== 0) {
+      allowInlineCompletionRef.current = false;
+      setInlineCompletion(null);
+    }
+    setSelectedSuggestionIndex(index);
+  }, []);
+
+  const handleInputChange = useCallback(
+    (event: ReactChangeEvent<HTMLInputElement>): void => {
+      const nextValue = event.target.value;
+      const native = event.nativeEvent as InputEvent | Event;
+      const inputType =
+        'inputType' in native && typeof native.inputType === 'string' ? native.inputType : '';
+      const isDeleting = inputType
+        ? inputType.startsWith('delete')
+        : wasDeleteKeyRef.current || nextValue.length < typedQuery.length;
+      wasDeleteKeyRef.current = false;
+      const selStart = event.target.selectionStart;
+      const selEnd = event.target.selectionEnd;
+      const caretAtEnd =
+        selStart === null || (selStart === nextValue.length && selEnd === nextValue.length);
+      const canComplete =
+        !isDeleting && !isComposingRef.current && caretAtEnd && nextValue.trim().length > 0;
+      allowInlineCompletionRef.current = canComplete;
+      if (!canComplete) {
+        setInlineCompletion(null);
+      }
+      setTypedQuery(nextValue);
+      userNavigatedRef.current = false;
+      const nextTrimmed = nextValue.trim();
+      const nextEffective = nextTrimmed === paneUrl.trim() ? '' : nextTrimmed;
+      lastEffectiveQueryRef.current = nextEffective;
+      setSelectedSuggestionIndex(nextEffective ? 0 : -1);
+    },
+    [typedQuery.length, paneUrl],
+  );
+
+  const handleCompositionStart = useCallback((): void => {
+    isComposingRef.current = true;
+    allowInlineCompletionRef.current = false;
+    setInlineCompletion(null);
+  }, []);
+
+  const handleCompositionEnd = useCallback((event: ReactCompositionEvent<HTMLInputElement>): void => {
+    isComposingRef.current = false;
+    const nextValue = event.currentTarget.value;
+    setTypedQuery(nextValue);
+  }, []);
+
+  const handleInputKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        wasDeleteKeyRef.current = true;
+        allowInlineCompletionRef.current = false;
+        return;
+      }
+      if ((event.key === 'ArrowRight' || event.key === 'End') && inlineCompletion) {
+        allowInlineCompletionRef.current = false;
+        setTypedQuery(inlineCompletion);
+        setInlineCompletion(null);
+        return;
+      }
+      if (event.key === 'ArrowLeft' || event.key === 'Home') {
+        allowInlineCompletionRef.current = false;
+        if (inlineCompletion) {
+          setInlineCompletion(null);
+        }
+        return;
+      }
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        event.stopPropagation();
+        userNavigatedRef.current = true;
+        allowInlineCompletionRef.current = false;
+        setInlineCompletion(null);
+        if (suggestions.length > 0) {
+          setSelectedSuggestionIndex((prev) =>
+            prev < 0 ? 0 : (prev + 1) % suggestions.length,
+          );
+        }
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        userNavigatedRef.current = true;
+        allowInlineCompletionRef.current = false;
+        setInlineCompletion(null);
+        if (suggestions.length > 0) {
+          setSelectedSuggestionIndex((prev) =>
+            prev <= 0 ? suggestions.length - 1 : prev - 1,
+          );
+        }
+        return;
+      }
+      if (event.key === 'Tab' && suggestions.length > 0) {
+        const target =
+          selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
+        if (target && target.kind !== 'tab' && target.kind !== 'search' && target.url) {
+          event.preventDefault();
+          event.stopPropagation();
+          allowInlineCompletionRef.current = false;
+          setInlineCompletion(null);
+          setTypedQuery(target.url);
+          userNavigatedRef.current = true;
+          setSelectedSuggestionIndex(-1);
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        if (isComposingRef.current || event.nativeEvent.isComposing) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (selectedSuggestionIndex >= 0 && suggestions[selectedSuggestionIndex]) {
+          activateSuggestion(suggestions[selectedSuggestionIndex]);
+          return;
+        }
+        commitUrl();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelUrl(true);
+      }
+    },
+    [
+      inlineCompletion,
+      suggestions,
+      selectedSuggestionIndex,
+      activateSuggestion,
+      commitUrl,
+      cancelUrl,
+    ],
+  );
+
+  const inputValue = inlineCompletion ?? typedQuery;
+
+  return {
+    typedQuery,
+    inputValue,
+    suggestions,
+    selectedSuggestionIndex,
+    handleExternalSelectIndex,
+    handleInputChange,
+    handleInputKeyDown,
+    handleCompositionStart,
+    handleCompositionEnd,
+    activateSuggestion,
+    cancelUrl,
+  };
 }
 
 export interface UrlAutocompletePopoverProps {

@@ -2392,21 +2392,34 @@ function buildMockUrlSuggestions(
   }
 
   results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-  const top = results.slice(0, 7);
-
-  if (trimmed) {
-    const searchUrl = buildSearchUrl(trimmed, store.settings);
-    top.push({
-      id: `search:${trimmed}`,
-      kind: 'search',
-      title: `Search the web for “${trimmed}”`,
-      url: searchUrl,
-      badge: 'Search',
-      score: -10,
-    });
+  if (!trimmed) {
+    return results.slice(0, 8);
   }
 
-  return top;
+  const engineLabel =
+    store.settings.searchEngine === 'duckduckgo'
+      ? 'DuckDuckGo Search'
+      : store.settings.searchEngine === 'kagi'
+        ? 'Kagi Search'
+        : store.settings.searchEngine === 'brave'
+          ? 'Brave Search'
+          : store.settings.searchEngine === 'perplexity'
+            ? 'Perplexity Search'
+            : store.settings.searchEngine === 'custom'
+              ? 'Web Search'
+              : 'Google Search';
+  const searchSuggestion: UrlSuggestion = {
+    id: `search:${trimmed}`,
+    kind: 'search',
+    title: trimmed,
+    url: buildSearchUrl(trimmed, store.settings),
+    badge: engineLabel,
+    score: -10,
+  };
+  if (results.length === 0) {
+    return [searchSuggestion];
+  }
+  return [results[0]!, searchSuggestion, ...results.slice(1, 7)];
 }
 
 function closeTabInternal(store: MockStore, tabId: string): void {

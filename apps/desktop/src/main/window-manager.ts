@@ -101,7 +101,15 @@ import {
   type ActiveTabTarget,
   type ExtensionManager,
 } from './extensions';
-import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl, type SearchUrlOptions } from './url';
+import {
+  formatSearchEngineLabel,
+  hostnameOf,
+  isWebUrl,
+  normalizeAddressInput,
+  placeOptInSearchSuggestion,
+  searchUrl,
+  type SearchUrlOptions,
+} from './url';
 import {
   isDevToolsPaneUrl,
   makeDevToolsPaneUrl,
@@ -1675,18 +1683,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       }
     }
 
-    const capped = results.slice(0, 7);
-    if (trimmed) {
-      capped.push({
-        id: `search:${trimmed}`,
-        kind: 'search',
-        title: `Search the web for “${trimmed}”`,
-        url: searchUrl(trimmed, searchOpts),
-        badge: 'Search',
-        score: -10,
-      });
-    }
-    return capped;
+    results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    const searchSuggestion: UrlSuggestion | null = trimmed
+      ? {
+          id: `search:${trimmed}`,
+          kind: 'search',
+          title: trimmed,
+          url: searchUrl(trimmed, searchOpts),
+          badge: formatSearchEngineLabel(searchOpts.searchEngine),
+          score: -10,
+        }
+      : null;
+    return placeOptInSearchSuggestion(results, searchSuggestion, 8);
   }
 
   getWindowBounds(): Rect {

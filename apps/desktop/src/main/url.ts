@@ -133,3 +133,114 @@ export function hostnameOf(url: string): string {
 export function isWebUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
+
+/** Human-readable search engine label for omnibox opt-in search rows. */
+export function formatSearchEngineLabel(engine?: SearchEngineId): string {
+  switch (engine) {
+    case 'duckduckgo':
+      return 'DuckDuckGo Search';
+    case 'kagi':
+      return 'Kagi Search';
+    case 'brave':
+      return 'Brave Search';
+    case 'perplexity':
+      return 'Perplexity Search';
+    case 'custom':
+      return 'Web Search';
+    case 'google':
+    default:
+      return 'Google Search';
+  }
+}
+
+/**
+ * Recommendation-first omnibox ordering:
+ * - When `searchSuggestion` is present and >= 1 recommendation matches:
+ *   index 0 = top recommendation, index 1 = opt-in search, index 2+ = remaining recommendations.
+ * - When `searchSuggestion` is present and 0 recommendations match:
+ *   index 0 = search suggestion.
+ * - When `searchSuggestion` is null (empty/untouched query):
+ *   returns ranked recommendations capped at `limit`.
+ */
+export function placeOptInSearchSuggestion<T>(
+  recommendations: readonly T[],
+  searchSuggestion: T | null,
+  limit = 8,
+): T[] {
+  if (limit <= 0) return [];
+  if (!searchSuggestion) {
+    return recommendations.slice(0, limit);
+  }
+  if (recommendations.length === 0) {
+    return [searchSuggestion];
+  }
+  return [recommendations[0]!, searchSuggestion, ...recommendations.slice(1, Math.max(1, limit - 1))];
+}
+
+/**
+ * Computes an inline prefix completion for the URL input (e.g. `youtu` -> `youtube.com`)
+ * when the top recommendation has a host or host+path prefix matching `typedQuery`.
+ * Returns null if no strict prefix match exists or if `typedQuery` contains whitespace.
+ */
+export function computeInlineUrlCompletion(
+  typedQuery: string,
+  topUrl: string | undefined,
+  topKind?: string,
+): string | null {
+  if (!typedQuery || !topUrl || topKind === 'search' || /\s/.test(typedQuery)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(topUrl);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return null;
+  }
+  const rawHost = parsed.host.toLowerCase();
+  const bareHost = rawHost.replace(/^www\./, '');
+  const pathAndRest =
+    parsed.pathname === '/' && !parsed.search && !parsed.hash
+      ? ''
+      : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const typedLower = typedQuery.toLowerCase();
+  const hasScheme = /^https?:\/\//i.test(typedQuery);
+  const hasSlashAfterHost = hasScheme
+    ? typedLower.replace(/^https?:\/\//, '').includes('/')
+    : typedLower.includes('/');
+
+  const candidates: string[] = [];
+  if (hasScheme) {
+    if (hasSlashAfterHost) {
+      candidates.push(`${protocol}//${rawHost}${pathAndRest}`);
+      if (bareHost !== rawHost) {
+        candidates.push(`${protocol}//${bareHost}${pathAndRest}`);
+      }
+    } else {
+      candidates.push(`${protocol}//${rawHost}`);
+      if (bareHost !== rawHost) {
+        candidates.push(`${protocol}//${bareHost}`);
+      }
+    }
+  } else if (typedLower.startsWith('www.')) {
+    if (hasSlashAfterHost) {
+      candidates.push(`${rawHost}${pathAndRest}`);
+    } else {
+      candidates.push(rawHost);
+    }
+  } else if (hasSlashAfterHost) {
+    candidates.push(`${bareHost}${pathAndRest}`);
+  } else {
+    candidates.push(bareHost);
+  }
+
+  for (const candidate of candidates) {
+    if (candidate.length > typedQuery.length && candidate.toLowerCase().startsWith(typedLower)) {
+      return typedQuery + candidate.slice(typedQuery.length);
+    }
+  }
+  return null;
+}

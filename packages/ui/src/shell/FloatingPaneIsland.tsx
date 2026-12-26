@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -9,7 +8,6 @@ import type {
   PaneErrorSnapshot as BridgePaneErrorSnapshot,
   Rect,
   TildeShellBridge,
-  UrlSuggestion,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { invoke } from '../bridge';
@@ -34,7 +32,7 @@ import {
 import { PaneSleepCard } from './PaneSleepCard';
 import {
   UrlAutocompletePopover,
-  useUrlSuggestions,
+  useOmniboxInput,
 } from './UrlAutocompletePopover';
 
 export interface FloatingPaneIslandProps {
@@ -82,9 +80,6 @@ export function FloatingPaneIsland({
   const rafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const blurTimerRef = useRef<number | null>(null);
-  const prevEditingRef = useRef(false);
-  const [draft, setDraft] = useState(pane.url);
-  const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isMoving, setIsMoving] = useState(false);
   const [resizingDir, setResizingDir] = useState<ResizeDirection | null>(null);
   const [busyAction, setBusyAction] = useState<'reload' | 'clear-site-data' | null>(null);
@@ -93,12 +88,12 @@ export function FloatingPaneIsland({
     workspace?.topPopover?.kind === 'pane-overflow-menu' &&
     workspace.topPopover.paneId === pane.id;
 
-  const clearBlurTimer = (): void => {
+  const clearBlurTimer = useCallback((): void => {
     if (blurTimerRef.current !== null) {
       window.clearTimeout(blurTimerRef.current);
       blurTimerRef.current = null;
     }
-  };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -111,40 +106,38 @@ export function FloatingPaneIsland({
     setBusyAction(null);
   }, [pane.error?.occurredAt, pane.error?.url, pane.error?.code]);
 
-  const suggestions = useUrlSuggestions({
-    open: editingUrl,
-    query: draft,
-    currentUrl: pane.url,
-    paneId: pane.id,
-    workspace,
-    bridge,
-  });
-
-  useEffect(() => {
-    const wasEditing = prevEditingRef.current;
-    prevEditingRef.current = editingUrl;
-    if (!editingUrl) {
-      clearBlurTimer();
-      setSelectedSuggestionIndex(-1);
+  const closeTopAutocompleteImmediately = useCallback((): void => {
+    if (!useTopLayerAutocomplete) {
       return;
     }
-    if (!wasEditing) {
-      clearBlurTimer();
-      setDraft(pane.url);
-      setSelectedSuggestionIndex(-1);
-      const input = inputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
+    if (workspace?.topPopover?.kind === 'url-autocomplete') {
+      invoke(bridge.closeTopPopover?.());
     }
-  }, [editingUrl, pane.url]);
+  }, [useTopLayerAutocomplete, workspace?.topPopover?.kind, bridge]);
 
-  useEffect(() => {
-    if (selectedSuggestionIndex >= suggestions.length) {
-      setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
-    }
-  }, [selectedSuggestionIndex, suggestions.length]);
+  const {
+    typedQuery,
+    inputValue,
+    suggestions,
+    selectedSuggestionIndex,
+    handleExternalSelectIndex,
+    handleInputChange,
+    handleInputKeyDown,
+    handleCompositionStart,
+    handleCompositionEnd,
+    activateSuggestion,
+    cancelUrl,
+  } = useOmniboxInput({
+    paneId: pane.id,
+    paneUrl: pane.url,
+    editingUrl,
+    bridge,
+    workspace,
+    inputRef,
+    clearBlurTimer,
+    closeTopAutocompleteImmediately,
+    onStopUrlEdit,
+  });
 
   useEffect(() => {
     if (editingUrl && overflowMenuOpen) {
@@ -189,43 +182,6 @@ export function FloatingPaneIsland({
     }
   };
 
-  const commitUrl = (): void => {
-    clearBlurTimer();
-    const value = draft.trim();
-    if (value) {
-      invoke(bridge.navigatePane(pane.id, value));
-    }
-    if (workspace?.topPopover?.kind === 'url-autocomplete') {
-      invoke(bridge.closeTopPopover?.());
-    }
-    onStopUrlEdit();
-  };
-
-  const activateSuggestion = (suggestion: UrlSuggestion): void => {
-    clearBlurTimer();
-    if (suggestion.kind === 'pane' && suggestion.paneId) {
-      invoke(bridge.focusPane(suggestion.paneId));
-    } else if (suggestion.kind === 'tab' && suggestion.tabId) {
-      invoke(bridge.selectTab(suggestion.tabId));
-    } else if (suggestion.url) {
-      invoke(bridge.navigatePane(pane.id, suggestion.url));
-    }
-    if (workspace?.topPopover?.kind === 'url-autocomplete') {
-      invoke(bridge.closeTopPopover?.());
-    }
-    onStopUrlEdit();
-  };
-
-  const cancelUrl = (immediateClose = false): void => {
-    clearBlurTimer();
-    setDraft(pane.url);
-    setSelectedSuggestionIndex(-1);
-    if (immediateClose && workspace?.topPopover?.kind === 'url-autocomplete') {
-      invoke(bridge.closeTopPopover?.());
-    }
-    onStopUrlEdit();
-  };
-
   const handleInputBlur = (): void => {
     if (!useTopLayerAutocomplete) {
       cancelUrl(false);
@@ -236,53 +192,6 @@ export function FloatingPaneIsland({
       blurTimerRef.current = null;
       cancelUrl(false);
     }, 180);
-  };
-
-  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) =>
-          prev < 0 ? 0 : (prev + 1) % suggestions.length,
-        );
-      }
-      return;
-    }
-    if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (suggestions.length > 0) {
-        setSelectedSuggestionIndex((prev) =>
-          prev <= 0 ? suggestions.length - 1 : prev - 1,
-        );
-      }
-      return;
-    }
-    if (event.key === 'Tab' && suggestions.length > 0) {
-      const target =
-        selectedSuggestionIndex >= 0 ? suggestions[selectedSuggestionIndex] : suggestions[0];
-      if (target && target.kind !== 'tab' && target.kind !== 'search' && target.url) {
-        event.preventDefault();
-        event.stopPropagation();
-        setDraft(target.url);
-        setSelectedSuggestionIndex(-1);
-      }
-      return;
-    }
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (selectedSuggestionIndex >= 0 && suggestions[selectedSuggestionIndex]) {
-        activateSuggestion(suggestions[selectedSuggestionIndex]);
-        return;
-      }
-      commitUrl();
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      cancelUrl(true);
-    }
   };
 
   /**
@@ -713,7 +622,7 @@ export function FloatingPaneIsland({
               ref={inputRef}
               className="pane-url-input"
               type="text"
-              value={draft}
+              value={inputValue}
               spellCheck={false}
               autoComplete="off"
               autoCorrect="off"
@@ -721,12 +630,11 @@ export function FloatingPaneIsland({
               aria-label="Floating pane URL"
               aria-autocomplete="list"
               aria-expanded={suggestions.length > 0}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                setSelectedSuggestionIndex(-1);
-              }}
+              onChange={handleInputChange}
               onFocus={clearBlurTimer}
               onKeyDown={handleInputKeyDown}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
               onBlur={handleInputBlur}
               onPointerDown={(event) => event.stopPropagation()}
             />
@@ -786,11 +694,11 @@ export function FloatingPaneIsland({
         <UrlAutocompletePopover
           open={editingUrl}
           anchorRef={urlFieldRef}
-          query={draft}
+          query={typedQuery}
           currentUrl={pane.url}
           suggestions={suggestions}
           selectedIndex={selectedSuggestionIndex}
-          onSelectIndex={setSelectedSuggestionIndex}
+          onSelectIndex={handleExternalSelectIndex}
           onActivate={activateSuggestion}
           paneId={pane.id}
           bridge={bridge}

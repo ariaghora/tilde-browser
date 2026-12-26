@@ -10,7 +10,6 @@ import type {
   ProfileAvatarIcon,
   ProfileSummary,
   Rect,
-  SearchEnginePreset,
   SiteInfoSnapshot as BridgeSiteInfoSnapshot,
   SitePermissionKind,
   SiteSecurityState as BridgeSiteSecurityState,
@@ -90,7 +89,11 @@ import type {
 } from './SiteInfoPopover';
 import { ToastStack } from './ToastStack';
 import type { ToastItem, ToastTone } from './ToastStack';
-import { buildLocalUrlSuggestions, dedupeAndCapSuggestions } from './UrlAutocompletePopover';
+import {
+  buildLocalUrlSuggestions,
+  dedupeAndCapSuggestions,
+  formatSearchEngineLabel,
+} from './UrlAutocompletePopover';
 import './top-popover-host.css';
 
 export interface TopPopoverHostProps {
@@ -257,24 +260,6 @@ function mapToastTone(tone?: ToastSnapshot['tone']): ToastTone {
       return 'error';
     default:
       return 'info';
-  }
-}
-
-function formatSearchEngineLabel(preset?: SearchEnginePreset): string {
-  switch (preset) {
-    case 'google':
-      return 'Google Search';
-    case 'kagi':
-      return 'Kagi Search';
-    case 'brave':
-      return 'Brave Search';
-    case 'perplexity':
-      return 'Perplexity Search';
-    case 'custom':
-      return 'Web Search';
-    case 'duckduckgo':
-    default:
-      return 'DuckDuckGo Search';
   }
 }
 
@@ -769,6 +754,7 @@ function TopUrlAutocompletePopover({
   const targetPane = findPaneById(workspace, paneId);
   const currentUrl = targetPane?.url ?? '';
   const query = topPopover.query ?? '';
+  const effectiveQuery = query.trim() === currentUrl.trim() ? '' : query.trim();
   const hasSyncedSuggestions = Array.isArray(topPopover.suggestions);
   const hasSyncedSelection = typeof topPopover.selectedIndex === 'number';
 
@@ -779,7 +765,11 @@ function TopUrlAutocompletePopover({
   const [remoteSuggestions, setRemoteSuggestions] = useState<UrlSuggestion[] | null>(null);
   const requestSeqRef = useRef(0);
   const [selectedIndex, setSelectedIndex] = useState<number>(() =>
-    hasSyncedSelection ? topPopover.selectedIndex! : -1,
+    hasSyncedSelection
+      ? topPopover.selectedIndex!
+      : effectiveQuery
+        ? 0
+        : -1,
   );
   const selectedIndexRef = useRef<number>(selectedIndex);
   selectedIndexRef.current = selectedIndex;
@@ -827,8 +817,13 @@ function TopUrlAutocompletePopover({
     if (lastQueryRef.current !== query) {
       lastQueryRef.current = query;
       supersededRemoteIndexRef.current = null;
+      if (typeof topPopover.selectedIndex === 'number') {
+        setSelectedIndex(topPopover.selectedIndex);
+      } else {
+        setSelectedIndex(effectiveQuery && suggestions.length > 0 ? 0 : -1);
+      }
     }
-  }, [query]);
+  }, [query, topPopover.selectedIndex, effectiveQuery, suggestions.length]);
 
   useEffect(() => {
     if (typeof topPopover.selectedIndex === 'number') {
@@ -846,9 +841,9 @@ function TopUrlAutocompletePopover({
 
   useEffect(() => {
     if (!hasSyncedSelection) {
-      setSelectedIndex(-1);
+      setSelectedIndex(effectiveQuery && suggestions.length > 0 ? 0 : -1);
     }
-  }, [hasSyncedSelection, query, paneId]);
+  }, [hasSyncedSelection, effectiveQuery, suggestions.length, paneId]);
 
   useEffect(() => {
     if (suggestions.length === 0 || selectedIndex < 0) {
@@ -972,11 +967,13 @@ function TopUrlAutocompletePopover({
           const isSelected = index === selectedIndex;
           const displayUrl =
             item.kind === 'search'
-              ? searchEngineLabel
+              ? item.badge || searchEngineLabel
               : formatAutocompleteDisplayUrl(item.url);
           const showDisplayUrl =
-            Boolean(displayUrl) &&
-            displayUrl.toLowerCase() !== item.title.trim().toLowerCase();
+            item.kind === 'search'
+              ? Boolean(displayUrl)
+              : Boolean(displayUrl) &&
+                displayUrl.toLowerCase() !== item.title.trim().toLowerCase();
           return (
             <button
               key={item.id}
@@ -1028,11 +1025,19 @@ function TopUrlAutocompletePopover({
               </span>
               <span className="url-ac__body">
                 <span className="url-ac__title">
-                  <HighlightedText text={item.title} query={highlightQuery} />
+                  {item.kind === 'search' ? (
+                    item.title
+                  ) : (
+                    <HighlightedText text={item.title} query={highlightQuery} />
+                  )}
                 </span>
                 {showDisplayUrl ? (
                   <span className="url-ac__url">
-                    <HighlightedText text={displayUrl} query={highlightQuery} />
+                    {item.kind === 'search' ? (
+                      displayUrl
+                    ) : (
+                      <HighlightedText text={displayUrl} query={highlightQuery} />
+                    )}
                   </span>
                 ) : null}
               </span>
@@ -1044,6 +1049,11 @@ function TopUrlAutocompletePopover({
               ) : item.kind === 'pane' ? (
                 <span className="url-ac__meta">
                   <span>{item.badge === 'Floating' ? 'Floating Pane' : 'Switch to Pane'}</span>
+                  <ArrowUpRightIcon size={11} />
+                </span>
+              ) : item.kind === 'url' ? (
+                <span className="url-ac__meta">
+                  <span>Go</span>
                   <ArrowUpRightIcon size={11} />
                 </span>
               ) : item.kind === 'bookmark' ? (
@@ -1380,8 +1390,8 @@ function TopPaneOverflowMenu({
         icon={<Columns2Icon size={16} />}
         shortcut="⌘D"
         onClick={() => {
-          invoke(bridge.splitPane(pane.id, 'right'));
           onClose();
+          invoke(bridge.splitPane(pane.id, 'right'));
         }}
       >
         Split Right
@@ -1390,8 +1400,8 @@ function TopPaneOverflowMenu({
         icon={<Rows2Icon size={16} />}
         shortcut="⇧⌘D"
         onClick={() => {
-          invoke(bridge.splitPane(pane.id, 'bottom'));
           onClose();
+          invoke(bridge.splitPane(pane.id, 'bottom'));
         }}
       >
         Split Down
