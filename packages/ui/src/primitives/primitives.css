@@ -1,0 +1,775 @@
+/*
+ * Tilde Native macOS UI Primitives
+ * Consumes strictly canonical tokens from ../tokens.css and DESIGN.md.
+ */
+
+/* -------------------------------------------------------------------------- */
+/* 1. Surfaces                                                                */
+/* -------------------------------------------------------------------------- */
+
+.tilde-popover {
+  border-radius: var(--radius-popover);
+  background: var(--color-surface-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-hud);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
+}
+
+.tilde-sheet {
+  border-radius: var(--radius-sheet);
+  background: var(--color-surface-sheet);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-sheet);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
+}
+
+.tilde-scrim {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-scrim);
+}
+
+.tilde-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-gutter);
+  border-radius: var(--radius-popover);
+  background: var(--color-surface-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  line-height: 1.3;
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-hud);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
+}
+
+.tilde-hud-pill[data-shape='pill'] {
+  border-radius: var(--radius-pill);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Buttons                                                                 */
+/* -------------------------------------------------------------------------- */
+
+.tilde-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--size-control);
+  min-height: var(--size-control);
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-control);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    filter var(--dur-hover) var(--ease-fast-out),
+    opacity var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-btn[data-size='sm'] {
+  height: var(--size-btn);
+  min-height: var(--size-btn);
+  padding: 0 8px;
+  font-size: var(--font-size-sm);
+}
+
+.tilde-btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.tilde-btn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-btn:disabled,
+.tilde-btn[aria-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+/* Default / primary macOS system blue push button */
+.tilde-btn--default {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.tilde-btn--default:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.tilde-btn--default:active:not(:disabled) {
+  filter: brightness(0.92);
+  transition-duration: var(--dur-press);
+}
+
+/* Secondary neutral push button with inset surface hairline */
+.tilde-btn--secondary {
+  background: var(--color-hover);
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+}
+
+.tilde-btn--secondary:hover:not(:disabled) {
+  background: var(--color-pressed);
+}
+
+.tilde-btn--secondary:active:not(:disabled) {
+  background: var(--color-pressed);
+  box-shadow: inset 0 0 0 1px var(--hairline-pane);
+  transition-duration: var(--dur-press);
+}
+
+/* Quiet borderless button */
+.tilde-btn--quiet {
+  background: transparent;
+  color: var(--color-text);
+}
+
+.tilde-btn--quiet:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.tilde-btn--quiet:active:not(:disabled) {
+  background: var(--color-pressed);
+  transition-duration: var(--dur-press);
+}
+
+/* Destructive button (subtle danger fill by default, or solid/quiet emphasis) */
+.tilde-btn--destructive {
+  background: var(--color-danger-fill);
+  color: var(--color-danger);
+}
+
+.tilde-btn--destructive:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.tilde-btn--destructive:active:not(:disabled) {
+  filter: brightness(0.92);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-btn--destructive[data-emphasis='solid'] {
+  background: var(--color-danger);
+  color: var(--color-on-accent);
+}
+
+.tilde-btn--destructive[data-emphasis='quiet'] {
+  background: transparent;
+  color: var(--color-danger);
+}
+
+.tilde-btn--destructive[data-emphasis='quiet']:hover:not(:disabled) {
+  background: var(--color-danger-fill);
+  filter: none;
+}
+
+.tilde-btn--destructive[data-emphasis='quiet']:active:not(:disabled) {
+  background: var(--color-danger-fill);
+  filter: brightness(0.92);
+  transition-duration: var(--dur-press);
+}
+
+/* Compact 24x24 icon button */
+.tilde-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--size-btn);
+  height: var(--size-btn);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    opacity var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-icon-btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.tilde-icon-btn:hover:not(:disabled) {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.tilde-icon-btn:active:not(:disabled) {
+  background: var(--color-pressed);
+  color: var(--color-text);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-icon-btn[data-active='true'],
+.tilde-icon-btn[aria-pressed='true'] {
+  background: var(--color-accent-fill);
+  color: var(--color-accent);
+}
+
+.tilde-icon-btn[data-tone='destructive'] {
+  color: var(--color-danger);
+}
+
+.tilde-icon-btn[data-tone='destructive']:hover:not(:disabled),
+.tilde-icon-btn[data-tone='destructive']:active:not(:disabled) {
+  background: var(--color-danger-fill);
+  color: var(--color-danger);
+}
+
+.tilde-icon-btn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-icon-btn:disabled,
+.tilde-icon-btn[aria-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Menus (Top-Layer Overlay Hosts)                                         */
+/* -------------------------------------------------------------------------- */
+
+.tilde-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 180px;
+  padding: 4px;
+  border-radius: var(--radius-popover);
+  background: var(--color-surface-popover);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-hud);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
+  outline: none;
+}
+
+.tilde-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-gutter);
+  width: 100%;
+  height: var(--size-menu-row);
+  min-height: var(--size-menu-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  text-align: left;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  box-shadow: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-menu-item:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.tilde-menu-item:active:not(:disabled) {
+  background: var(--color-pressed);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-menu-item[data-selected='true'],
+.tilde-menu-item[data-highlighted='true'],
+.tilde-menu-item:focus-visible {
+  background: var(--color-accent-fill);
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+.tilde-menu-item--destructive,
+.tilde-menu-item[data-tone='destructive'] {
+  color: var(--color-danger);
+}
+
+.tilde-menu-item--destructive .tilde-menu-item-icon,
+.tilde-menu-item[data-tone='destructive'] .tilde-menu-item-icon {
+  color: var(--color-danger);
+}
+
+.tilde-menu-item--destructive:hover:not(:disabled),
+.tilde-menu-item--destructive[data-selected='true'],
+.tilde-menu-item--destructive[data-highlighted='true'],
+.tilde-menu-item--destructive:focus-visible,
+.tilde-menu-item[data-tone='destructive']:hover:not(:disabled),
+.tilde-menu-item[data-tone='destructive'][data-selected='true'],
+.tilde-menu-item[data-tone='destructive'][data-highlighted='true'],
+.tilde-menu-item[data-tone='destructive']:focus-visible {
+  background: var(--color-danger-fill);
+  color: var(--color-danger);
+}
+
+.tilde-menu-item:disabled,
+.tilde-menu-item[aria-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-menu-item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.tilde-menu-item-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.tilde-menu-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tilde-menu-item-shortcut {
+  margin-left: auto;
+  padding-left: 16px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-regular);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.tilde-menu-item-trailing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding-left: 8px;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.tilde-menu-item-trailing svg {
+  width: 14px;
+  height: 14px;
+}
+
+.tilde-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  border: none;
+  background: var(--hairline-divider);
+  flex-shrink: 0;
+}
+
+.tilde-menu-label {
+  padding: 6px 8px 3px;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.2;
+  color: var(--color-text-muted);
+  user-select: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. List Rows                                                               */
+/* -------------------------------------------------------------------------- */
+
+.tilde-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-gutter);
+  width: 100%;
+  height: var(--size-list-row);
+  min-height: var(--size-list-row);
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  text-align: left;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  box-shadow: none;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-list-row:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.tilde-list-row:active:not(:disabled) {
+  background: var(--color-pressed);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-list-row[data-selected='true'],
+.tilde-list-row[aria-selected='true'] {
+  background: var(--color-accent-fill);
+  box-shadow: none;
+  outline: none;
+}
+
+.tilde-list-row:disabled,
+.tilde-list-row[aria-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5. Controls: Switch, Select, SegmentedControl, TextField                   */
+/* -------------------------------------------------------------------------- */
+
+/* Native macOS Pill Switch */
+.tilde-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--color-pressed);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition: background-color var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-switch:hover:not(:disabled):not([aria-checked='true']) {
+  background: var(--hairline-pane);
+}
+
+.tilde-switch[aria-checked='true'],
+.tilde-switch[data-checked='true'] {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.tilde-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background: var(--color-on-accent);
+  transform: translateX(0);
+  transition: transform var(--dur-control) var(--ease-fast-out);
+  pointer-events: none;
+}
+
+.tilde-switch[aria-checked='true'] .tilde-switch-thumb,
+.tilde-switch[data-checked='true'] .tilde-switch-thumb {
+  transform: translateX(14px);
+}
+
+.tilde-switch:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 2px;
+}
+
+.tilde-switch:disabled,
+.tilde-switch[aria-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+/* Native macOS Pop-Up Select Button */
+.tilde-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tilde-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: var(--size-control);
+  min-height: var(--size-control);
+  padding: 0 28px 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: var(--color-hover);
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  cursor: default;
+  outline: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-select:hover:not(:disabled) {
+  background: var(--color-pressed);
+}
+
+.tilde-select:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-select:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-select option {
+  background: var(--color-island);
+  color: var(--color-text);
+}
+
+.tilde-select-chevron {
+  position: absolute;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.tilde-select:disabled + .tilde-select-chevron {
+  opacity: 0.42;
+}
+
+/* Native macOS Segmented Control */
+.tilde-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--size-control);
+  min-height: var(--size-control);
+  padding: 2px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  user-select: none;
+}
+
+.tilde-segmented[data-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-segmented-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--size-btn);
+  min-height: var(--size-btn);
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-keycap);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+  outline: none;
+  transition:
+    background-color var(--dur-control) var(--ease-fast-out),
+    color var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-segmented-item svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.tilde-segmented-item:hover:not(:disabled):not([aria-checked='true']) {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.tilde-segmented-item:active:not(:disabled):not([aria-checked='true']) {
+  background: var(--color-pressed);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-segmented-item[aria-checked='true'],
+.tilde-segmented-item[data-selected='true'] {
+  background: var(--color-accent-fill);
+  color: var(--color-text);
+}
+
+.tilde-segmented-item:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-segmented-item:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+/* Native macOS Text Input */
+.tilde-input {
+  width: 100%;
+  height: var(--size-control);
+  min-height: var(--size-control);
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: var(--color-backdrop);
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  cursor: text;
+  outline: none;
+  transition:
+    box-shadow var(--dur-control) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-input::placeholder {
+  color: var(--color-text-muted);
+}
+
+.tilde-input:focus,
+.tilde-input:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.tilde-input[data-invalid='true'],
+.tilde-input[aria-invalid='true'] {
+  box-shadow: inset 0 0 0 1px var(--color-danger);
+}
+
+.tilde-input[data-mono='true'] {
+  font-family: var(--font-mono);
+}
+
+.tilde-input:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+  cursor: default;
+}
+
+/* Adorned TextField wrapper (when leading/trailing slots are provided) */
+.tilde-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: var(--size-control);
+  min-height: var(--size-control);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-backdrop);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+  transition: box-shadow var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-input-wrap:focus-within {
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.tilde-input-wrap[data-invalid='true'] {
+  box-shadow: inset 0 0 0 1px var(--color-danger);
+}
+
+.tilde-input-wrap[data-disabled='true'] {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-input-wrap .tilde-input--embedded {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.tilde-input-wrap .tilde-input--embedded:focus,
+.tilde-input-wrap .tilde-input--embedded:focus-visible,
+.tilde-input-wrap .tilde-input--embedded[data-invalid='true'],
+.tilde-input-wrap .tilde-input--embedded[aria-invalid='true'] {
+  box-shadow: none;
+}
+
+.tilde-input-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.tilde-input-slot svg {
+  width: 14px;
+  height: 14px;
+}
