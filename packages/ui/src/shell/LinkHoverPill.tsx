@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { HudPill } from '../primitives';
 import './hud-overlays.css';
 
 export interface LinkHoverPillProps {
@@ -13,7 +14,7 @@ const MIDDLE_ELLIPSIS_THRESHOLD = 64;
 const MIDDLE_ELLIPSIS_TAIL_CHARS = 18;
 
 /**
- * Compact, non-interactive Liquid Glass URL preview pill anchored bottom-left.
+ * Compact, non-interactive native macOS URL preview pill anchored bottom-left.
  * Preserves the last hovered URL during its fade-out transition when `url`
  * becomes empty or null.
  */
@@ -53,7 +54,7 @@ export function LinkHoverPill({ url, className, style }: LinkHoverPillProps) {
     : '';
 
   return (
-    <div
+    <HudPill
       role="status"
       aria-live="off"
       aria-hidden={!isVisible}
@@ -70,6 +71,6 @@ export function LinkHoverPill({ url, className, style }: LinkHoverPillProps) {
           <span className="tilde-hover-pill__text">{displayUrl}</span>
         )}
       </span>
-    </div>
+    </HudPill>
   );
 }

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { Button, IconButton, SheetSurface, TextField } from '../primitives';
 import { LockIcon, XIcon } from '../shared/icons';
 import './hud-overlays.css';
 
@@ -137,7 +138,10 @@ export function HttpAuthPrompt({
   }
 
   const hostPort = formatHostPort(prompt.host, prompt.port);
-  const realm = prompt.realm.trim();
+  const realm = prompt.realm
+    .trim()
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .trim();
   const scheme = prompt.scheme.trim();
   const metaLine = [
     hostPort,
@@ -154,11 +158,11 @@ export function HttpAuthPrompt({
 
   return (
     <div
-      className="tilde-http-auth-backdrop"
+      className="tilde-scrim tilde-http-auth-backdrop"
       data-no-drag
       onPointerDown={(event) => event.stopPropagation()}
     >
-      <div
+      <SheetSurface
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -169,30 +173,28 @@ export function HttpAuthPrompt({
           <div className="tilde-http-auth-heading">
             <div className="tilde-http-auth-title-row">
               <span className="tilde-http-auth-icon" aria-hidden="true">
-                <LockIcon size={15} strokeWidth={1.7} />
+                <LockIcon size={16} strokeWidth={1.5} />
               </span>
               <h2 id={titleId} className="tilde-http-auth-title">
-                {prompt.isProxy ? 'Proxy authentication' : 'Sign in'}
+                {prompt.isProxy ? 'Proxy Authentication' : 'Sign In'}
               </h2>
             </div>
             <p className="tilde-http-auth-origin">{metaLine}</p>
           </div>
-          <button
-            type="button"
-            className="tilde-http-auth-close"
+          <IconButton
+            label="Cancel Authentication"
             title="Cancel (Esc)"
-            aria-label="Cancel authentication"
             onClick={onCancel}
           >
             <XIcon size={14} />
-          </button>
+          </IconButton>
         </div>
 
         <p id={descriptionId} className="tilde-http-auth-realm">
           {realm ? (
             <>
               <span className="tilde-http-auth-realm-label">Realm: </span>
-              <span className="tilde-http-auth-realm-value">“{realm}”</span>
+              <span className="tilde-http-auth-realm-value">{`“${realm}”`}</span>
             </>
           ) : (
             <span>
@@ -208,72 +210,58 @@ export function HttpAuthPrompt({
             <label htmlFor={usernameId} className="tilde-http-auth-label">
               Username
             </label>
-            <div className="tilde-http-auth-input-wrap">
-              <input
-                ref={usernameRef}
-                id={usernameId}
-                name="username"
-                type="text"
-                className="tilde-http-auth-input"
-                value={username}
-                placeholder="Username"
-                autoComplete="username"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                onChange={(event) => setUsername(event.target.value)}
-              />
-            </div>
+            <TextField
+              ref={usernameRef}
+              id={usernameId}
+              name="username"
+              type="text"
+              value={username}
+              placeholder="Username"
+              autoComplete="username"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              onValueChange={setUsername}
+            />
           </div>
 
           <div className="tilde-http-auth-field">
             <label htmlFor={passwordId} className="tilde-http-auth-label">
               Password
             </label>
-            <div className="tilde-http-auth-input-wrap">
-              <input
-                id={passwordId}
-                name="password"
-                type={showPassword ? 'text' : 'password'}
-                className="tilde-http-auth-input tilde-http-auth-input--password"
-                value={password}
-                placeholder="Password"
-                autoComplete="current-password"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                onChange={(event) => setPassword(event.target.value)}
-              />
-              <button
-                type="button"
-                className="tilde-http-auth-toggle"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                aria-pressed={showPassword}
-                title={showPassword ? 'Hide password' : 'Show password'}
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? <EyeOffIcon /> : <EyeIcon />}
-              </button>
-            </div>
+            <TextField
+              id={passwordId}
+              name="password"
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              placeholder="Password"
+              autoComplete="current-password"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              onValueChange={setPassword}
+              trailing={
+                <IconButton
+                  label={showPassword ? 'Hide Password' : 'Show Password'}
+                  active={showPassword}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                >
+                  {showPassword ? <EyeOffIcon /> : <EyeIcon />}
+                </IconButton>
+              }
+            />
           </div>
 
           <div className="tilde-http-auth-actions">
-            <button
-              type="button"
-              className="tilde-http-auth-btn tilde-http-auth-btn--secondary"
-              onClick={onCancel}
-            >
+            <Button variant="secondary" onClick={onCancel}>
               Cancel
-            </button>
-            <button
-              type="submit"
-              className="tilde-http-auth-btn tilde-http-auth-btn--primary"
-            >
-              Sign in
-            </button>
+            </Button>
+            <Button variant="default" type="submit">
+              Sign In
+            </Button>
           </div>
         </form>
-      </div>
+      </SheetSurface>
     </div>
   );
 }

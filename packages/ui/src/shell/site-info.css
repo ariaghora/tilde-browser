@@ -372,38 +372,14 @@
   transform: translateX(-50%);
   z-index: 97;
   isolation: isolate;
-  display: inline-flex;
-  align-items: center;
   gap: 10px;
   max-width: calc(100vw - 24px);
-  min-height: 40px;
+  min-height: var(--size-settings-row);
   padding: 6px 8px 6px 12px;
-  border-radius: 11px;
-  font-family: var(--font-ui);
-  color: var(--color-text);
-  background: rgba(28, 29, 33, 0.95);
-  box-shadow:
-    inset 0 0 0 1px var(--color-hairline-strong),
-    var(--shadow-hud);
-  -webkit-backdrop-filter: blur(24px) saturate(1.3);
-  backdrop-filter: blur(24px) saturate(1.3);
   -webkit-font-smoothing: antialiased;
   animation: tilde-permission-pill-in var(--dur-enter) var(--ease-fast-out) both;
   user-select: none;
   -webkit-user-select: none;
-}
-
-.tilde-permission-pill button {
-  font: inherit;
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-.tilde-permission-pill button:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
 }
 
 .tilde-permission-pill__icon {
@@ -411,27 +387,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
 }
 
 .tilde-permission-pill__message {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--font-size-md);
   line-height: 1.3;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .tilde-permission-pill__origin {
-  font-weight: 600;
+  font-weight: var(--font-weight-semibold);
   color: var(--color-text);
 }
 
 .tilde-permission-pill__permission {
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--color-text);
 }
 
@@ -439,83 +415,7 @@
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-
-.tilde-permission-pill__btn {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 26px;
-  white-space: nowrap;
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out),
-    transform var(--dur-press) var(--ease-fast-out);
-}
-
-.tilde-permission-pill__btn:active {
-  transform: scale(0.98);
-}
-
-.tilde-permission-pill__btn--allow {
-  background: var(--color-accent);
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
-  color: #08090b;
-  font-weight: 550;
-}
-
-.tilde-permission-pill__btn--allow:hover {
-  background: var(--color-accent-hover);
-}
-
-.tilde-permission-pill__btn--once {
-  background: var(--color-control-bg);
-  color: var(--color-text);
-  box-shadow: inset 0 0 0 1px var(--color-control-border);
-}
-
-.tilde-permission-pill__btn--once:hover {
-  background: var(--color-control-hover);
-}
-
-.tilde-permission-pill__btn--block {
-  background: var(--color-control-bg);
-  color: var(--color-text-muted);
-  box-shadow: inset 0 0 0 1px var(--color-control-border);
-}
-
-.tilde-permission-pill__btn--block:hover {
-  background: var(--color-control-hover);
-  color: var(--color-text);
-}
-
-.tilde-permission-pill__divider {
-  width: 1px;
-  height: 16px;
-  margin: 0 1px;
-  background: var(--color-hairline);
-}
-
-.tilde-permission-pill__dismiss {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--color-text-muted);
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-permission-pill__dismiss:hover {
-  background: var(--color-control-bg);
-  color: var(--color-text);
+  gap: 4px;
 }
 
 /* ----------------------------------------------------------------------------
@@ -525,22 +425,22 @@
 @keyframes tilde-site-info-in {
   from {
     opacity: 0;
-    transform: translateY(-3px) scale(0.985);
+    transform: translateY(-2px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
 @keyframes tilde-permission-pill-in {
   from {
     opacity: 0;
-    transform: translateX(-50%) translateY(-4px) scale(0.985);
+    transform: translateX(-50%) translateY(-3px);
   }
   to {
     opacity: 1;
-    transform: translateX(-50%) translateY(0) scale(1);
+    transform: translateX(-50%) translateY(0);
   }
 }
 

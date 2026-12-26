@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Button, IconButton, PopoverSurface, Select } from '../primitives';
+import type { SelectOption } from '../primitives';
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -173,9 +175,9 @@ const PERMISSION_ITEMS: readonly PermissionMeta[] = [
   { type: 'media', label: 'Media', icon: renderSitePermissionIcon('media') },
 ];
 
-const DECISION_OPTIONS: readonly { value: PermissionDecision; label: string }[] = [
-  { value: 'allow', label: 'Allow' },
+const DECISION_OPTIONS: readonly SelectOption<PermissionDecision>[] = [
   { value: 'ask', label: 'Ask' },
+  { value: 'allow', label: 'Allow' },
   { value: 'block', label: 'Block' },
 ];
 
@@ -445,7 +447,7 @@ export function SiteInfoPopover({
   };
 
   const card = (
-    <div
+    <PopoverSurface
       ref={cardRef}
       role="dialog"
       aria-label={`Site information for ${displayHost}`}
@@ -460,15 +462,13 @@ export function SiteInfoPopover({
             {displayHost}
           </div>
 
-          <button
-            type="button"
-            className="tilde-site-info-close"
-            title="Close site info (Esc)"
-            aria-label="Close site info"
+          <IconButton
+            label="Close Site Info"
+            title="Close Site Info (Esc)"
             onClick={onClose}
           >
-            <XIcon size={13} />
-          </button>
+            <XIcon size={14} />
+          </IconButton>
         </div>
 
         <div className="tilde-site-info-identity">
@@ -508,27 +508,13 @@ export function SiteInfoPopover({
                   <span className="tilde-site-info-perm-icon">{item.icon}</span>
                   <span className="tilde-site-info-perm-name">{item.label}</span>
                 </div>
-                <div
-                  className="tilde-site-info-segment"
-                  role="radiogroup"
+                <Select<PermissionDecision>
+                  value={activeDecision}
+                  options={DECISION_OPTIONS}
                   aria-label={`${item.label} permission`}
-                >
-                  {DECISION_OPTIONS.map((option) => {
-                    const isActive = activeDecision === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={isActive}
-                        className={`tilde-site-info-segment-btn tilde-site-info-segment-btn--${option.value}${isActive ? ' is-active' : ''}`}
-                        onClick={() => handlePermissionSelect(item.type, option.value)}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                  className="tilde-site-info-perm-select"
+                  onValueChange={(decision) => handlePermissionSelect(item.type, decision)}
+                />
               </div>
             );
           })}
@@ -536,22 +522,22 @@ export function SiteInfoPopover({
       </div>
 
       <div className="tilde-site-info-footer">
-        <button
-          type="button"
+        <Button
+          variant="quiet"
           className="tilde-site-info-settings-link"
           onClick={() => {
             onOpenSitePermissionsSettings?.(siteInfo.origin);
           }}
         >
           <span className="tilde-site-info-settings-link-left">
-            <SlidersHorizontalIcon size={13} />
-            <span>Site Permissions in Settings</span>
+            <SlidersHorizontalIcon size={14} />
+            <span>Site Permissions in Settings…</span>
           </span>
-          <ChevronRightIcon size={13} />
-        </button>
+          <ChevronRightIcon size={14} />
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          variant={clearState === 'loading' || clearState === 'done' ? 'secondary' : 'destructive'}
           className={`tilde-site-info-clear-btn${clearState !== 'idle' ? ` is-${clearState}` : ''}`}
           disabled={clearState === 'loading'}
           aria-busy={clearState === 'loading'}
@@ -561,21 +547,21 @@ export function SiteInfoPopover({
           {clearState === 'loading' ? (
             <>
               <span className="tilde-site-info-spinner" aria-hidden="true" />
-              <span>Clearing &amp; reloading…</span>
+              <span>Clearing and reloading…</span>
             </>
           ) : clearState === 'done' ? (
             <>
-              <CheckIcon size={14} strokeWidth={2} />
-              <span>Cleared &amp; reloaded</span>
+              <CheckIcon size={14} strokeWidth={1.75} />
+              <span>Cleared and reloaded</span>
             </>
           ) : clearState === 'error' ? (
             <span>Could not clear site data</span>
           ) : (
             <span>Clear Site Data &amp; Reload</span>
           )}
-        </button>
+        </Button>
       </div>
-    </div>
+    </PopoverSurface>
   );
 
   return usePortal ? createPortal(card, document.body) : card;

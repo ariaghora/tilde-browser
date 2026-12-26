@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import type { CSSProperties } from 'react';
-import { XIcon } from '../shared/icons';
+import { Button, HudPill } from '../primitives';
 import { renderSitePermissionIcon, type SitePermissionType } from './SiteInfoPopover';
 import './site-info.css';
 
@@ -27,7 +27,7 @@ export interface PermissionPromptPillProps {
   style?: CSSProperties;
   className?: string;
   onAllow: (requestId: string) => void;
-  onAllowOnce: (requestId: string) => void;
+  onAllowOnce?: (requestId: string) => void;
   onBlock: (requestId: string) => void;
   onDismiss: (requestId: string) => void;
 }
@@ -86,7 +86,6 @@ export function PermissionPromptPill({
   style,
   className,
   onAllow,
-  onAllowOnce,
   onBlock,
   onDismiss,
 }: PermissionPromptPillProps) {
@@ -123,7 +122,7 @@ export function PermissionPromptPill({
   };
 
   return (
-    <div
+    <HudPill
       role="alertdialog"
       aria-live="polite"
       aria-label={fullLabel}
@@ -133,7 +132,7 @@ export function PermissionPromptPill({
       onPointerDown={(event) => event.stopPropagation()}
     >
       <span className="tilde-permission-pill__icon" aria-hidden="true">
-        {renderSitePermissionIcon(prompt.permission, 14)}
+        {renderSitePermissionIcon(prompt.permission, 16)}
       </span>
 
       <span className="tilde-permission-pill__message" title={fullLabel}>
@@ -143,40 +142,28 @@ export function PermissionPromptPill({
       </span>
 
       <div className="tilde-permission-pill__actions">
-        <button
-          type="button"
-          className="tilde-permission-pill__btn tilde-permission-pill__btn--block"
+        <Button
+          variant="quiet"
+          size="sm"
           onClick={() => onBlock(prompt.requestId)}
         >
           Block
-        </button>
-        <button
-          type="button"
-          className="tilde-permission-pill__btn tilde-permission-pill__btn--once"
-          onClick={() => onAllowOnce(prompt.requestId)}
+        </Button>
+        <Button
+          variant="quiet"
+          size="sm"
+          onClick={() => onDismiss(prompt.requestId)}
         >
-          Allow Once
-        </button>
-        <button
-          type="button"
-          className="tilde-permission-pill__btn tilde-permission-pill__btn--allow"
+          Not Now
+        </Button>
+        <Button
+          variant="default"
+          size="sm"
           onClick={() => onAllow(prompt.requestId)}
         >
           Allow
-        </button>
-
-        <span className="tilde-permission-pill__divider" aria-hidden="true" />
-
-        <button
-          type="button"
-          className="tilde-permission-pill__dismiss"
-          title="Dismiss (Esc)"
-          aria-label="Dismiss permission request"
-          onClick={() => onDismiss(prompt.requestId)}
-        >
-          <XIcon size={13} />
-        </button>
+        </Button>
       </div>
-    </div>
+    </HudPill>
   );
 }
