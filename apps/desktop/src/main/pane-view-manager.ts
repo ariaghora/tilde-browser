@@ -663,6 +663,7 @@ export class PaneViewManager {
   private borderRadiusRadius: number = PANE_VIEW_RADIUS;
   private borderRadiusChecked = false;
   private setVisibleSupported = false;
+  private pendingFocusPaneId: string | null = null;
 
   constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
@@ -872,13 +873,48 @@ export class PaneViewManager {
     return null;
   }
 
+  /** Returns true if the pane's WebContents currently holds native focus. */
+  isPaneFocused(paneId: string): boolean {
+    const record = this.records.get(paneId);
+    if (!record || !record.mounted) return false;
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return false;
+    try {
+      return typeof wc.isFocused === 'function' ? wc.isFocused() : false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Clears any deferred focus target (e.g. when a modal overlay or URL bar takes focus). */
+  clearPendingFocus(): void {
+    this.pendingFocusPaneId = null;
+  }
+
+  getPendingFocusPaneId(): string | null {
+    return this.pendingFocusPaneId;
+  }
+
   focusPaneView(paneId: string): void {
     if (this.sleepingPanes.has(paneId)) {
       this.wakePaneView(paneId);
     }
     const record = this.records.get(paneId);
     this.recordFocusActivity(paneId, true);
-    if (!record || !record.mounted) return;
+    if (!record || !record.mounted) {
+      this.pendingFocusPaneId = paneId;
+      return;
+    }
+    const bounds = record.appliedBounds;
+    const hasNonZeroBounds = Boolean(bounds && bounds.width > 0 && bounds.height > 0);
+    if (!hasNonZeroBounds) {
+      // Frame 0 of a split layout animation may start collapsed (width/height 0).
+      // Retain pending focus so the pane receives native focus as soon as it
+      // gets non-zero bounds on the next animation frame.
+      this.pendingFocusPaneId = paneId;
+    } else {
+      this.pendingFocusPaneId = null;
+    }
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
     try {
@@ -1689,6 +1725,9 @@ export class PaneViewManager {
         record.disposing = true;
         this.disposeRecord(record);
         this.records.delete(paneId);
+        if (this.pendingFocusPaneId === paneId) {
+          this.pendingFocusPaneId = null;
+        }
         this.resilience.clearPane(paneId);
         this.paneActivity.delete(paneId);
       }
@@ -2039,6 +2078,9 @@ export class PaneViewManager {
     if (isDevToolsHost) {
       wc.on('focus', () => {
         if (!record.mounted || record.disposing) return;
+        if (this.pendingFocusPaneId && this.pendingFocusPaneId !== paneId) {
+          this.pendingFocusPaneId = null;
+        }
         this.callbacks.onFocus(paneId);
       });
       wc.on('render-process-gone', (_event, details) => {
@@ -2452,6 +2494,9 @@ export class PaneViewManager {
 
     wc.on('focus', () => {
       if (!record.mounted || record.disposing) return;
+      if (this.pendingFocusPaneId && this.pendingFocusPaneId !== paneId) {
+        this.pendingFocusPaneId = null;
+      }
       this.recordFocusActivity(paneId, true);
       this.resilience.setActivePane(paneId);
       this.callbacks.onFocus(paneId);
@@ -2751,6 +2796,22 @@ export class PaneViewManager {
     } catch (error) {
       this.log(`setBounds failed for pane ${record.paneId}: ${String(error)}`);
     }
+    if (
+      this.pendingFocusPaneId === record.paneId &&
+      record.mounted &&
+      width > 0 &&
+      height > 0
+    ) {
+      this.pendingFocusPaneId = null;
+      const wc = record.view.webContents;
+      if (!wc.isDestroyed()) {
+        try {
+          wc.focus();
+        } catch (error) {
+          this.log(`deferred focus failed for pane ${record.paneId}: ${String(error)}`);
+        }
+      }
+    }
   }
 
   private applyBorderRadius(record: PaneViewRecord, radius: number): void {
@@ -2794,12 +2855,32 @@ export class PaneViewManager {
     if (record.mounted) {
       return false;
     }
+    // Mark mounted synchronously before addChildView so any synchronous focus
+    // event emitted during attach is never dropped.
+    record.mounted = true;
     try {
       this.contentView.addChildView(record.view);
-      record.mounted = true;
       this.setVisible(record.view, true);
+      const bounds = record.appliedBounds;
+      if (
+        this.pendingFocusPaneId === record.paneId &&
+        bounds &&
+        bounds.width > 0 &&
+        bounds.height > 0
+      ) {
+        this.pendingFocusPaneId = null;
+        const wc = record.view.webContents;
+        if (!wc.isDestroyed()) {
+          try {
+            wc.focus();
+          } catch {
+            // ignore
+          }
+        }
+      }
       return true;
     } catch (error) {
+      record.mounted = false;
       this.log(`mount failed for pane ${record.paneId}: ${String(error)}`);
       return false;
     }
@@ -2846,7 +2927,8 @@ export class PaneViewManager {
       event.reason === 'hover' ||
       event.reason === 'pane-switch' ||
       event.reason === 'window-blur' ||
-      event.reason === 'pane-cleared'
+      event.reason === 'pane-cleared' ||
+      event.reason === 'navigation-start'
     ) {
       this.callbacks.onHoverUrlChange?.(event.paneId ?? null, event.snapshot.hoverUrl);
     }

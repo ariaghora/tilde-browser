@@ -1,13 +1,21 @@
 /**
- * Top-layer floating popover & HUD overlay host.
+ * Top-layer floating interactive popover & modal overlay host.
  *
- * Hosts `packages/ui/dist/index.html#top-popover` inside a dedicated full-window
- * transparent `WebContentsView` stacked ABOVE all tiled and floating pane
- * `WebContentsView`s so popovers (Downloads, URL autocomplete, Site Info),
- * permission prompts, HTTP auth dialogs, hovered-link status bubbles, and
- * toast notifications render with zero occlusion from live Chromium web views.
+ * Hosts `packages/ui/dist/index.html#top-popover` inside a dedicated transparent
+ * `WebContentsView` stacked ABOVE all tiled and floating pane `WebContentsView`s
+ * ONLY for interactive top-layer surfaces:
+ * - Full-window bounds strictly for backdrop-dismissed interactive popovers
+ *   (Downloads, URL autocomplete, Site Info, Tab Context Menu, Tab Group Menu,
+ *   Pane DevTools Menu) and modal HTTP Basic Auth dialogs.
+ * - Tight compact top-center pill bounds when ONLY a `pendingPermission` prompt
+ *   is visible, so the rest of the web page stays 100% clickable and hoverable.
  *
- * When no top-layer surface is active, the view is detached cleanly from
+ * Passive non-blocking HUD surfaces (`hoveredLinkUrl`, `toasts`) NEVER mount
+ * `#top-popover`; they are hosted in `PassiveHudController` (click-through child
+ * `BrowserWindow`) so hovering links or displaying toasts never intercepts
+ * native AppKit pointer events over live web panes.
+ *
+ * When no interactive top-layer surface is active, the view is detached cleanly from
  * `window.contentView` so it consumes zero compositing, GPU, or hit-testing
  * overhead while idle.
  */
@@ -64,26 +72,113 @@ function rectsEqual(a: Rect | null, b: Rect): boolean {
 }
 
 /**
- * Returns true when at least one top-layer popover or HUD surface is active
- * in `snapshot` and requires the `#top-popover` overlay view to be mounted.
+ * Returns true ONLY when an interactive modal/backdrop-dismissed overlay
+ * requires `#top-popover` to cover the full window content area.
  */
-export function hasActiveTopLayerSurface(snapshot: WorkspaceSnapshot): boolean {
+export function requiresFullWindowTopLayerSurface(snapshot: WorkspaceSnapshot): boolean {
   if (snapshot.topPopover && snapshot.topPopover.kind !== 'none') {
-    return true;
-  }
-  if (snapshot.pendingPermission) {
     return true;
   }
   if (snapshot.pendingHttpAuth) {
     return true;
   }
-  if (typeof snapshot.hoveredLinkUrl === 'string' && snapshot.hoveredLinkUrl.trim().length > 0) {
+  return false;
+}
+
+/**
+ * Returns true when at least one interactive top-layer surface is active
+ * in `snapshot` and requires `#top-popover` to be mounted.
+ *
+ * Passive surfaces (`hoveredLinkUrl`, `toasts`) intentionally return `false`
+ * so hovering a link or showing a toast NEVER mounts a hit-blocking
+ * `WebContentsView` over web panes.
+ */
+export function hasActiveTopLayerSurface(snapshot: WorkspaceSnapshot): boolean {
+  if (requiresFullWindowTopLayerSurface(snapshot)) {
     return true;
   }
-  if (Array.isArray(snapshot.toasts) && snapshot.toasts.length > 0) {
+  if (snapshot.pendingPermission) {
     return true;
   }
   return false;
+}
+
+const PERMISSION_OVERLAY_MAX_WIDTH = 580;
+const PERMISSION_OVERLAY_MIN_WIDTH = 320;
+const PERMISSION_OVERLAY_HEIGHT = 96;
+const PERMISSION_OVERLAY_MARGIN = 8;
+
+/**
+ * Computes tight compact bounds strictly enclosing the top-center permission
+ * prompt pill for `snapshot.pendingPermission`, leaving the rest of the web
+ * page completely clickable, scrollable, and hoverable.
+ */
+export function computePermissionOverlayBounds(
+  snapshot: WorkspaceSnapshot,
+  windowSize: { width: number; height: number },
+): Rect {
+  const winW = Math.max(0, Math.round(windowSize.width));
+  const winH = Math.max(0, Math.round(windowSize.height));
+  if (winW <= 0 || winH <= 0) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+
+  const width = Math.min(
+    PERMISSION_OVERLAY_MAX_WIDTH,
+    Math.max(Math.min(PERMISSION_OVERLAY_MIN_WIDTH, winW), winW - PERMISSION_OVERLAY_MARGIN * 2),
+  );
+  const height = Math.min(PERMISSION_OVERLAY_HEIGHT, winH);
+
+  const paneId = snapshot.pendingPermission?.paneId;
+  const pane =
+    snapshot.panes.find((candidate) => candidate.id === paneId) ??
+    (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === paneId) ??
+    null;
+
+  const anchorRect = pane ? (pane.contentRect ?? pane.rect) : snapshot.workspaceRect;
+  const centerX = anchorRect ? anchorRect.x + anchorRect.width / 2 : winW / 2;
+  const maxX = Math.max(0, winW - width);
+  const minX = Math.min(PERMISSION_OVERLAY_MARGIN, maxX);
+  const x = Math.max(minX, Math.min(Math.max(minX, winW - width - PERMISSION_OVERLAY_MARGIN), Math.round(centerX - width / 2)));
+  const rawY = anchorRect ? Math.round(anchorRect.y) : 0;
+  const y = Math.max(0, Math.min(rawY, Math.max(0, winH - height)));
+
+  return normalizeRect({ x, y, width, height });
+}
+
+/**
+ * Translates `snapshot` into the local coordinate space of a compact
+ * permission-only `#top-popover` view so `TopPopoverHost`'s
+ * `computePermissionPillStyle` centers the pill cleanly inside `compactBounds`
+ * without clipping and without rendering passive hover/toast HUD elements.
+ */
+export function buildLocalizedPermissionSnapshot(
+  snapshot: WorkspaceSnapshot,
+  compactBounds: Rect,
+): WorkspaceSnapshot {
+  const localRect: Rect = {
+    x: 0,
+    y: 0,
+    width: compactBounds.width,
+    height: compactBounds.height,
+  };
+  const targetPaneId = snapshot.pendingPermission?.paneId;
+  return {
+    ...snapshot,
+    hoveredLinkUrl: null,
+    toasts: [],
+    workspaceRect: localRect,
+    panes: snapshot.panes.map((pane) =>
+      pane.id === targetPaneId
+        ? { ...pane, rect: localRect, contentRect: localRect }
+        : pane,
+    ),
+    floatingPanes: (snapshot.floatingPanes ?? []).map((pane) =>
+      pane.id === targetPaneId
+        ? { ...pane, rect: localRect, contentRect: localRect }
+        : pane,
+    ),
+  };
 }
 
 export class TopPopoverController {
@@ -170,7 +265,7 @@ export class TopPopoverController {
     }
 
     this.active = true;
-    const bounds = this.resolveTargetBounds();
+    const bounds = this.resolveTargetBounds(snapshot);
     if (bounds.width <= 0 || bounds.height <= 0) {
       this.unmount();
       return false;
@@ -179,7 +274,7 @@ export class TopPopoverController {
     this.applyBounds(bounds);
     this.mount();
     if (this.loaded) {
-      this.push(snapshot);
+      this.push(this.prepareSnapshotForView(snapshot, bounds));
     }
     return this.mounted;
   }
@@ -203,13 +298,22 @@ export class TopPopoverController {
 
   syncBounds(): void {
     if (!this.mounted || this.disposed || this.window.isDestroyed()) return;
-    const bounds = this.window.getContentBounds();
-    this.setBounds({
-      x: 0,
-      y: 0,
-      width: Math.max(0, bounds.width),
-      height: Math.max(0, bounds.height),
-    });
+    const snapshot = this.pendingSnapshot;
+    if (!snapshot) return;
+    this.explicitBounds = null;
+    const target = this.resolveTargetBounds(snapshot);
+    if (target.width <= 0 || target.height <= 0) {
+      this.unmount();
+      return;
+    }
+    this.applyBounds(target);
+    if (this.loaded && !requiresFullWindowTopLayerSurface(snapshot) && snapshot.pendingPermission) {
+      this.push(this.prepareSnapshotForView(snapshot, target));
+    }
+  }
+
+  getAppliedBounds(): Rect | null {
+    return this.appliedBounds ? { ...this.appliedBounds } : null;
   }
 
   getView(): WebContentsView | null {
@@ -247,8 +351,9 @@ export class TopPopoverController {
   pushState(snapshot: WorkspaceSnapshot): void {
     if (this.disposed) return;
     this.pendingSnapshot = snapshot;
-    if (this.loaded) {
-      this.push(snapshot);
+    if (this.loaded && this.mounted) {
+      const bounds = this.appliedBounds ?? this.resolveTargetBounds(snapshot);
+      this.push(this.prepareSnapshotForView(snapshot, bounds));
     }
   }
 
@@ -269,17 +374,39 @@ export class TopPopoverController {
 
   // ---------------------------------------------------------------- internals
 
-  private resolveTargetBounds(): Rect {
+  private resolveTargetBounds(snapshot?: WorkspaceSnapshot | null): Rect {
+    const winBounds = this.window.getContentBounds();
+    const windowSize = {
+      width: Math.max(0, winBounds.width),
+      height: Math.max(0, winBounds.height),
+    };
+    if (
+      snapshot &&
+      !requiresFullWindowTopLayerSurface(snapshot) &&
+      snapshot.pendingPermission
+    ) {
+      return computePermissionOverlayBounds(snapshot, windowSize);
+    }
     if (this.explicitBounds) {
       return this.explicitBounds;
     }
-    const bounds = this.window.getContentBounds();
     return normalizeRect({
       x: 0,
       y: 0,
-      width: Math.max(0, bounds.width),
-      height: Math.max(0, bounds.height),
+      width: windowSize.width,
+      height: windowSize.height,
     });
+  }
+
+  private prepareSnapshotForView(snapshot: WorkspaceSnapshot, bounds: Rect): WorkspaceSnapshot {
+    if (!requiresFullWindowTopLayerSurface(snapshot) && snapshot.pendingPermission) {
+      return buildLocalizedPermissionSnapshot(snapshot, bounds);
+    }
+    // Passive hover pill & toasts are rendered in PassiveHudController.
+    return {
+      ...snapshot,
+      hoveredLinkUrl: null,
+    };
   }
 
   private loadDocument(): void {

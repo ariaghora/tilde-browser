@@ -937,5 +937,6 @@ export const IPC_CHANNELS = {
     navState: 'tilde:pane-nav-state',
     scrollTouchPhase: 'tilde:pane-scroll-touch-phase',
     swipeGesture: 'tilde:pane-swipe-gesture',
+    pointerDown: 'tilde:pane-pointer-down',
   },
 } as const;

@@ -86,6 +86,7 @@ import { FindBarController } from './find-bar-window';
 import { ExtensionsManagerController } from './extensions-manager-window';
 import { SettingsOverlayController } from './settings-window';
 import { TopPopoverController } from './top-popover-window';
+import { PassiveHudController } from './passive-hud-window';
 import { DownloadManager } from './download-manager';
 import { SwipeIndicatorController } from './swipe-indicator-window';
 import { installAppMenu } from './app-menu';
@@ -525,6 +526,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   readonly extensionsManagerOverlay: ExtensionsManagerController;
   readonly settingsOverlay: SettingsOverlayController;
   readonly topPopoverOverlay: TopPopoverController;
+  readonly passiveHud: PassiveHudController;
   readonly downloads: DownloadManager;
   readonly swipeIndicator: SwipeIndicatorController;
   readonly overlay: OverlayWindowController;
@@ -596,6 +598,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly syncingSleepPaneIds = new Set<string>();
   private siteInfoRequestSeq = 0;
   private lastFocusedBrowsingPaneId: string | null = null;
+  private knownPaneIds = new Set<string>();
+  private lastUrlFocusRequestId: string | number | undefined;
   private armedLinkDrag: {
     sourcePaneId: string;
     url: string;
@@ -719,6 +723,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         },
         onRequestNewTab: (url: string) => {
           this.controller.createTab({ url });
+          const activePaneId = this.controller.getSnapshot().activePaneId;
+          if (activePaneId) this.paneViews.focusPaneView(activePaneId);
         },
         onRequestSplit: (paneId: string, direction: DockDirection, url: string) => {
           const snap = this.controller.getSnapshot();
@@ -732,6 +738,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
             }
           }
           this.controller.createTab({ url });
+          const activePaneId = this.controller.getSnapshot().activePaneId;
+          if (activePaneId) this.paneViews.focusPaneView(activePaneId);
         },
         onFocus: (paneId: string) => {
           this.controller.focusPane(paneId);
@@ -905,6 +913,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
     });
 
+    // 7b2b. Native click-through passive HUD child window (link hover pill & toasts).
+    this.passiveHud = new PassiveHudController({
+      window: this.window,
+      log: options.log,
+    });
+
     // 7b3. Dedicated top-layer Settings overlay host (#settings), stacked above popovers & extensions manager.
     this.settingsOverlay = new SettingsOverlayController({
       window: this.window,
@@ -961,6 +975,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           }
         }
         this.controller.createTab({ url });
+        const activePaneId = this.controller.getSnapshot().activePaneId;
+        if (activePaneId) this.paneViews.focusPaneView(activePaneId);
       },
       show: this.shouldShow,
       log: options.log,
@@ -1018,6 +1034,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.window.on('resize', () => this.handleWindowMetrics());
     this.window.on('move', () => {
       this.overlay.syncBounds();
+      this.passiveHud.syncBounds();
       this.notifyWindowBounds();
     });
     this.window.on('focus', () => {
@@ -1029,6 +1046,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.controller.setWindowFocused(false);
       this.header.setWindowActive(false);
       this.paneViews.handleWindowBlur();
+      this.setHoveredLinkUrl(null);
       if (this.commandBar.isOpen()) {
         this.commandBar.close({ immediate: true, restoreFocus: false });
       }
@@ -1085,6 +1103,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     mainWindowRegistry.register(this);
     if (this.isFullScreen) {
       this.overlay.syncSpaceBehavior(true);
+      this.passiveHud.syncSpaceBehavior(true);
       this.extensionPopup.syncSpaceBehavior(true);
     }
 
@@ -1104,8 +1123,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   // ----------------------------------------------------------- public actions
 
-  createTab(url?: string): void {
-    this.controller.createTab(url !== undefined ? { url } : undefined);
+  createTab(url?: string, options?: { group?: string }): void {
+    this.controller.createTab(
+      url !== undefined || options?.group ? { ...(url !== undefined ? { url } : {}), ...(options?.group ? { group: options.group } : {}) } : undefined,
+    );
+    const activePaneId = this.controller.getSnapshot().activePaneId;
+    if (activePaneId) this.paneViews.focusPaneView(activePaneId);
   }
 
   requestNewWindow(): void {
@@ -1184,6 +1207,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   focusActiveUrlBar(): void {
     const snapshot = this.controller.getSnapshot();
     if (!snapshot.activePaneId) return;
+    this.paneViews.clearPendingFocus();
     const activeIsFloating = (snapshot.floatingPanes ?? []).some(
       (pane) => pane.id === snapshot.activePaneId,
     );
@@ -1672,6 +1696,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   openSettings(section?: string): void {
     if (this.disposed || this.htmlFullScreenPaneId) return;
+    this.paneViews.clearPendingFocus();
+    this.setHoveredLinkUrl(null);
     if (this.commandBar.isOpen()) {
       this.commandBar.close({ immediate: true, restoreFocus: false });
     }
@@ -1737,6 +1763,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.closeTopPopover();
       return;
     }
+    this.paneViews.clearPendingFocus();
+    this.setHoveredLinkUrl(null);
     if (this.extensionPopup.isOpen()) {
       this.extensionPopup.close({ restoreFocus: false });
     }
@@ -2214,7 +2242,21 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const normalized = typeof url === 'string' && url.trim().length > 0 ? url.trim() : null;
     if (normalized === this.hoveredLinkUrl) return;
     this.hoveredLinkUrl = normalized;
-    this.refresh(false);
+    const htmlFsActive = shouldSuppressChromeForHtmlFullScreen(this.htmlFullScreenPaneId);
+    const effectiveUrl = htmlFsActive ? null : normalized;
+    if (this.presented) {
+      this.presented = {
+        ...this.presented,
+        hoveredLinkUrl: effectiveUrl,
+      };
+    }
+    // Update the native click-through HUD directly — NEVER call refresh(),
+    // syncPanes(), reconcileViewStack(), or mount #top-popover on link hover.
+    const workspaceLeft = this.presented?.workspaceRect?.x ?? 0;
+    this.passiveHud.setHoveredLinkUrl(
+      this.isPassiveHudSuppressed() ? null : effectiveUrl,
+      workspaceLeft,
+    );
   }
 
   pushToast(
@@ -2298,6 +2340,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.topPopoverState.kind !== 'none') {
       this.topPopoverState = { kind: 'none' };
     }
+    this.paneViews.clearPendingFocus();
     if (snapshot.tabBarMode === 'hidden') {
       this.controller.toggleTabBar();
     }
@@ -2319,6 +2362,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.topPopoverState.kind !== 'none') {
       this.topPopoverState = { kind: 'none' };
     }
+    this.paneViews.clearPendingFocus();
     const snapshot = this.controller.getSnapshot();
     if (snapshot.tabBarMode !== 'side') {
       this.controller.setTabBarMode('side');
@@ -2956,7 +3000,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (!commit) {
       this.linkDragCanceledByEscape = true;
     }
-    this.controller.endLinkDrag(commit, payload);
+    const changed = this.controller.endLinkDrag(commit, payload);
+    if (commit && changed) {
+      const activePaneId = this.controller.getSnapshot().activePaneId;
+      if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+    }
   }
 
   private startLinkDragPolling(): void {
@@ -3166,7 +3214,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           (current.activeDrop.kind === 'float-detach' || dropEffect !== 'none') &&
           this.isCursorInsideWindow();
         if (shouldCommitFallback) {
-          this.controller.endLinkDrag(true, {
+          const changed = this.controller.endLinkDrag(true, {
             pointerX: current.pointer.x,
             pointerY: current.pointer.y,
             altPressed:
@@ -3174,6 +3222,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
               payload.altKey === true ||
               this.altKeyHeldFromKeyboard === true,
           });
+          if (changed) {
+            const activePaneId = this.controller.getSnapshot().activePaneId;
+            if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+          }
         } else {
           this.controller.cancelLinkDrag();
         }
@@ -3230,6 +3282,39 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
+  /**
+   * Handles capture-phase `pointerdown` / `mousedown` notifications from live
+   * web pane preloads so clicking anywhere inside a pane reliably updates
+   * `activePaneId` AND transfers native focus even when Electron's
+   * `wc.on('focus')` does not fire (e.g. newly opened pages, about:blank, or
+   * stale Chromium focus state).
+   */
+  handlePanePointerDown(paneId: string): void {
+    if (this.disposed) return;
+    if (
+      this.dragActive ||
+      this.commandBar.isOpen() ||
+      this.settingsOverlay.isOpen() ||
+      this.extensionsManagerState?.open ||
+      this.topPopoverState.kind !== 'none'
+    ) {
+      return;
+    }
+    const snapshot = this.controller.getSnapshot();
+    const isVisiblePane =
+      snapshot.panes.some((pane) => pane.id === paneId) ||
+      (snapshot.floatingPanes ?? []).some((pane) => pane.id === paneId);
+    if (!isVisiblePane) return;
+
+    const needsActiveSwitch = snapshot.activePaneId !== paneId;
+    if (needsActiveSwitch) {
+      this.controller.focusPane(paneId);
+    }
+    if (!this.armedLinkDrag && (needsActiveSwitch || !this.paneViews.isPaneFocused(paneId))) {
+      this.paneViews.focusPaneView(paneId);
+    }
+  }
+
   handleShellStartLinkDrag(payload: LinkDragStartPayload): void {
     if (this.disposed) return;
     const activeDrag = this.controller.getDragState();
@@ -3255,6 +3340,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   openCommandBar(initialQuery?: string, commandsOnly = false): void {
     if (this.disposed || this.htmlFullScreenPaneId) return;
+    this.paneViews.clearPendingFocus();
+    this.setHoveredLinkUrl(null);
     if (this.controller.getDragState()?.active) {
       this.controller.cancelPaneDrag();
     }
@@ -3583,6 +3670,16 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.window.show();
       this.window.focus();
       this.header.setWindowActive(this.window.isFocused());
+      const activePaneId = this.controller.getSnapshot().activePaneId;
+      if (
+        activePaneId &&
+        !this.commandBar.isOpen() &&
+        !this.settingsOverlay.isOpen() &&
+        !this.extensionsManagerState?.open &&
+        this.topPopoverState.kind === 'none'
+      ) {
+        this.paneViews.focusPaneView(activePaneId);
+      }
     } catch (error) {
       this.log(`show failed: ${String(error)}`);
     }
@@ -3615,6 +3712,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.topPopoverOverlay.syncBounds();
     this.settingsOverlay.syncBounds();
     this.overlay.syncBounds();
+    this.passiveHud.syncBounds();
     this.notifyWindowBounds();
   }
 
@@ -3626,6 +3724,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.trafficLightMode = null;
     const effectiveFullScreen = this.isFullScreen || this.htmlFullScreenPaneId !== null;
     this.overlay.syncSpaceBehavior(effectiveFullScreen);
+    this.passiveHud.syncSpaceBehavior(effectiveFullScreen);
     this.extensionPopup.syncSpaceBehavior(effectiveFullScreen);
     if (!effectiveFullScreen) {
       this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
@@ -3652,6 +3751,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.stopLayoutAnimation();
       this.trafficLightMode = null;
       this.overlay.syncSpaceBehavior(true);
+      this.passiveHud.syncSpaceBehavior(true);
       this.extensionPopup.syncSpaceBehavior(true);
       this.runInstantLayout(() => {
         this.handleWindowMetrics();
@@ -3681,6 +3781,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (entering) {
       this.trafficLightMode = null;
       this.overlay.syncSpaceBehavior(true);
+      this.passiveHud.syncSpaceBehavior(true);
       this.extensionPopup.syncSpaceBehavior(true);
       this.stopLayoutAnimation();
       this.runInstantLayout(() => {
@@ -3718,6 +3819,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.topPopoverState = { kind: 'none' };
     }
     this.hoveredLinkUrl = null;
+    this.passiveHud.syncState({ hoveredLinkUrl: null, toasts: [], suppressed: true }, true);
     if (this.findState?.open) {
       this.paneViews.stopFindInPage(this.findState.paneId, true);
       this.findState = null;
@@ -3746,6 +3848,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.stopLayoutAnimation();
     this.trafficLightMode = null;
     this.overlay.syncSpaceBehavior(this.isFullScreen);
+    this.passiveHud.syncSpaceBehavior(this.isFullScreen);
     this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
     if (!this.isFullScreen) {
       this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
@@ -3777,6 +3880,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.stopLayoutAnimation();
         this.trafficLightMode = null;
         this.overlay.syncSpaceBehavior(this.isFullScreen);
+        this.passiveHud.syncSpaceBehavior(this.isFullScreen);
         this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
         if (!this.isFullScreen) {
           this.syncTrafficLightPosition(snapshot.tabBarMode);
@@ -4495,6 +4599,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       toasts: htmlFsActive ? [] : [...this.toasts],
     };
 
+    const currentAllPaneIds = this.controller.getAllPaneIds();
+    const activePaneId = snapshot.activePaneId;
+    const isNewlyCreatedActivePane =
+      Boolean(activePaneId) &&
+      this.knownPaneIds.size > 0 &&
+      !this.knownPaneIds.has(activePaneId);
+    this.knownPaneIds = new Set(currentAllPaneIds);
+
     this.floatingChrome.sync(floatingPanes, { suppressed: htmlFsActive });
     this.syncPanes(snapshot);
     this.findBar.sync(snapshot);
@@ -4505,6 +4617,32 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.swipeIndicator.hideImmediate();
     }
     this.reconcileViewStack(snapshot);
+
+    this.passiveHud.syncState({
+      hoveredLinkUrl: htmlFsActive ? null : this.hoveredLinkUrl,
+      toasts: htmlFsActive ? [] : this.toasts,
+      workspaceLeftOffset: snapshot.workspaceRect.x,
+      suppressed: this.isPassiveHudSuppressed(),
+    });
+
+    const urlFocusJustRequested =
+      snapshot.urlFocusRequestId !== undefined &&
+      snapshot.urlFocusRequestId !== this.lastUrlFocusRequestId;
+    this.lastUrlFocusRequestId = snapshot.urlFocusRequestId;
+
+    if (
+      isNewlyCreatedActivePane &&
+      activePaneId &&
+      !this.dragActive &&
+      !this.commandBar.isOpen() &&
+      !this.settingsOverlay.isOpen() &&
+      !this.extensionsManagerState?.open &&
+      this.topPopoverState.kind === 'none' &&
+      !urlFocusJustRequested
+    ) {
+      this.paneViews.focusPaneView(activePaneId);
+    }
+
     const activeBrowsingId = this.resolveActiveBrowsingPaneId(snapshot);
     if (activeBrowsingId) {
       this.lastFocusedBrowsingPaneId = activeBrowsingId;
@@ -4512,6 +4650,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.extensionPopup.syncActiveTabTarget(this.resolveActiveBrowsingTarget());
     this.presented = snapshot;
     this.sendState(snapshot);
+  }
+
+  private isPassiveHudSuppressed(): boolean {
+    return Boolean(
+      this.dragActive ||
+        this.htmlFullScreenPaneId ||
+        this.commandBar.isOpen() ||
+        this.settingsOverlay.isOpen() ||
+        this.extensionsManagerState?.open ||
+        this.topPopoverState.kind !== 'none' ||
+        this.topPopoverOverlay.isMounted(),
+    );
   }
 
   /** Applies a presented snapshot to the page views; true when one was newly attached. */
@@ -4675,6 +4825,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (active && this.commandBar.isOpen()) {
       this.commandBar.close({ immediate: true, restoreFocus: false });
     }
+    if (active) {
+      this.setHoveredLinkUrl(null);
+    }
     if (!active) {
       this.clearPendingLinkDragEnd();
       this.lastOverlayLinkDragAt = 0;
@@ -4739,6 +4892,23 @@ export class MainWindow implements RegistrableWindow<WebContents> {
    */
   private attachGlobalKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
+      // Belt-and-suspenders pane focus sync: if keyboard input arrives inside a
+      // live web pane whose `activePaneId` drifted out of sync (and no modal
+      // overlay is open), immediately bring `WorkspaceController.activePaneId`
+      // in sync with the pane receiving input.
+      if (
+        input.type === 'keyDown' &&
+        !this.dragActive &&
+        !this.commandBar.isOpen() &&
+        !this.settingsOverlay.isOpen() &&
+        !this.extensionsManagerState?.open &&
+        this.topPopoverState.kind === 'none'
+      ) {
+        const inputPaneId = this.paneViews.getPaneIdForWebContents(wc);
+        if (inputPaneId && this.controller.getSnapshot().activePaneId !== inputPaneId) {
+          this.controller.focusPane(inputPaneId);
+        }
+      }
       const mod = input.meta || input.control;
       const isEscape =
         input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc');
@@ -5178,6 +5348,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.extensionsManagerOverlay.dispose();
     this.settingsOverlay.dispose();
     this.topPopoverOverlay.dispose();
+    this.passiveHud.dispose();
     this.swipeIndicator.dispose();
     if (this.ownsDownloadManager) {
       this.downloads.dispose();
@@ -5273,6 +5444,8 @@ export function registerShellIpcHandlers(): void {
     S.createTab,
     shellHandler((win, options?: unknown) => {
       win.controller.createTab(sanitizeCreateTabOptions(options));
+      const activePaneId = win.controller.getSnapshot().activePaneId;
+      if (activePaneId) win.paneViews.focusPaneView(activePaneId);
     }),
   );
 
@@ -6320,6 +6493,9 @@ export function registerShellIpcHandlers(): void {
   });
   paneListener(P.swipeGesture, (win, paneId, payload) => {
     win.handlePaneSwipeGesture(paneId, payload);
+  });
+  paneListener(P.pointerDown, (win, paneId) => {
+    win.handlePanePointerDown(paneId);
   });
 
   // Command Bar (`⌘K`) IPC handlers.

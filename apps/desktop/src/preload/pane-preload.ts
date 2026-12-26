@@ -30,6 +30,7 @@ const CH_LINK_CLICK = 'tilde:pane-link-click';
 const CH_NAV_STATE = 'tilde:pane-nav-state';
 const CH_SCROLL_TOUCH_PHASE = 'tilde:pane-scroll-touch-phase';
 const CH_SWIPE_GESTURE = 'tilde:pane-swipe-gesture';
+const CH_PANE_POINTER_DOWN = 'tilde:pane-pointer-down';
 
 const EXTERNAL_EDGE_MARGIN = 44;
 const MOVE_THROTTLE_MS = 16;
@@ -190,6 +191,7 @@ if (window === window.top) {
   let canceledByEscape = false;
   let lastMoveSentAt = 0;
   let lastExternalSentAt = 0;
+  let lastPointerDownSentAt = 0;
 
 // Main notifies mounted panes when Tilde's docking overlay is awake so that if
 // macOS AppKit keeps routing a mid-drag NSDraggingSession to a pane view instead
@@ -198,6 +200,24 @@ if (window === window.top) {
 ipcRenderer.on(CH_LINK_DRAG_OVERLAY_ACTIVE, (_event, active: unknown) => {
   overlayActive = active === true;
 });
+
+// 0. Capture-phase pointer/mouse down notification so clicking anywhere inside
+// a web pane reliably gives that pane focus in main even when Electron's
+// `wc.on('focus')` does not re-fire (e.g. newly opened pages, about:blank,
+// non-focusable page regions, or stale Chromium focus state).
+const notifyPanePointerDown = (event: Event): void => {
+  if (overlayActive) return;
+  const now = performance.now();
+  if (now - lastPointerDownSentAt < 25) return;
+  lastPointerDownSentAt = now;
+  const button =
+    'button' in event && typeof (event as MouseEvent).button === 'number'
+      ? (event as MouseEvent).button
+      : 0;
+  ipcRenderer.send(CH_PANE_POINTER_DOWN, { button });
+};
+window.addEventListener('pointerdown', notifyPanePointerDown, true);
+window.addEventListener('mousedown', notifyPanePointerDown, true);
 
 // 1. ⌥-click (new vertical split) and ⌥⇧-click (new floating peek pane) on links.
 // Preserves normal click, ⌘-click, middle-click, right-click, and target="_blank".
