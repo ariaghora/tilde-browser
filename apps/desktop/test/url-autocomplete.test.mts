@@ -7,6 +7,7 @@ import Module, { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import type * as ContractModule from '../src/shared/contract';
 import type * as BrowsingStoreModule from '../src/main/storage/browsing-store';
+import type * as UrlModule from '../src/main/url';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
 import type * as PathsModule from '../src/main/paths';
 
@@ -85,6 +86,7 @@ const browsingStoreMod = require(
   '../dist/main/storage/browsing-store.js',
 ) as typeof BrowsingStoreModule;
 const pathsMod = require('../dist/main/paths.js') as typeof PathsModule;
+const urlMod = require('../dist/main/url.js') as typeof UrlModule;
 
 function makeBaseSnapshot(
   overrides: Partial<ContractModule.WorkspaceSnapshot> = {},
@@ -435,6 +437,197 @@ test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive ta
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('placeOptInSearchSuggestion ranks recommendation-first with opt-in search at index 1, search fallback at index 0 when 0 match, and caps to 8', () => {
+  const recs: ContractModule.UrlSuggestion[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `hist:${i}`,
+    kind: 'history',
+    title: `Rec ${i}`,
+    url: `https://example${i}.com/`,
+    score: 100 - i,
+  }));
+  const searchEntry: ContractModule.UrlSuggestion = {
+    id: 'search:youtu',
+    kind: 'search',
+    title: 'youtu',
+    url: 'https://www.google.com/search?q=youtu',
+    badge: 'Google Search',
+    score: -10,
+  };
+
+  // >= 1 recommendation: index 0 = top rec, index 1 = opt-in search, index 2..7 = remaining recs (8 total).
+  const withRecs = urlMod.placeOptInSearchSuggestion(recs, searchEntry, 8);
+  assert.equal(withRecs.length, 8);
+  assert.equal(withRecs[0]?.id, 'hist:0');
+  assert.equal(withRecs[1]?.id, 'search:youtu');
+  assert.equal(withRecs[1]?.kind, 'search');
+  assert.equal(withRecs[2]?.id, 'hist:1');
+  assert.equal(withRecs[7]?.id, 'hist:6');
+
+  // Exactly 1 recommendation: [rec0, search].
+  const singleRec = urlMod.placeOptInSearchSuggestion([recs[0]!], searchEntry, 8);
+  assert.equal(singleRec.length, 2);
+  assert.equal(singleRec[0]?.id, 'hist:0');
+  assert.equal(singleRec[1]?.id, 'search:youtu');
+
+  // 0 recommendations: [search] at index 0 so Return searches as usual.
+  const zeroRecs = urlMod.placeOptInSearchSuggestion([], searchEntry, 8);
+  assert.equal(zeroRecs.length, 1);
+  assert.equal(zeroRecs[0]?.id, 'search:youtu');
+
+  // Empty/untouched query (searchSuggestion = null): no search row, capped at 8.
+  const emptyQuery = urlMod.placeOptInSearchSuggestion(recs, null, 8);
+  assert.equal(emptyQuery.length, 8);
+  assert.equal(emptyQuery.some((item) => item.kind === 'search'), false);
+  assert.equal(emptyQuery[0]?.id, 'hist:0');
+
+  // formatSearchEngineLabel covers all presets cleanly.
+  assert.equal(urlMod.formatSearchEngineLabel('google'), 'Google Search');
+  assert.equal(urlMod.formatSearchEngineLabel('duckduckgo'), 'DuckDuckGo Search');
+  assert.equal(urlMod.formatSearchEngineLabel('kagi'), 'Kagi Search');
+  assert.equal(urlMod.formatSearchEngineLabel('brave'), 'Brave Search');
+  assert.equal(urlMod.formatSearchEngineLabel('perplexity'), 'Perplexity Search');
+  assert.equal(urlMod.formatSearchEngineLabel('custom'), 'Web Search');
+  assert.equal(urlMod.formatSearchEngineLabel(undefined), 'Google Search');
+});
+
+test('computeInlineUrlCompletion handles host, host+path, casing, scheme, and non-completable edge cases', () => {
+  // Bare host prefix (matches screenshot: youtu -> youtube.com)
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtu', 'https://www.youtube.com/', 'tab'),
+    'youtube.com',
+  );
+  // Preserves user's typed prefix casing
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('YouTu', 'https://www.youtube.com/', 'tab'),
+    'YouTube.com',
+  );
+  // Bare host prefix on deep URL completes host cleanly
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtu', 'https://www.youtube.com/watch?v=123', 'history'),
+    'youtube.com',
+  );
+  // Host + path prefix completes full host+path
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtube.com/wa', 'https://www.youtube.com/watch?v=123', 'history'),
+    'youtube.com/watch?v=123',
+  );
+  // Explicit www. prefix
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('www.youtu', 'https://www.youtube.com/', 'bookmark'),
+    'www.youtube.com',
+  );
+  // Explicit scheme prefix
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('https://youtu', 'https://www.youtube.com/', 'history'),
+    'https://youtube.com',
+  );
+  // Exact full match needs no suffix
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtube.com', 'https://www.youtube.com/', 'tab'),
+    null,
+  );
+  // Whitespace query never inline-completes
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtube music', 'https://www.youtube.com/', 'history'),
+    null,
+  );
+  // Search row never inline-completes
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('youtu', 'https://www.google.com/search?q=youtu', 'search'),
+    null,
+  );
+  // Mid-host substring is not a prefix
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('tube', 'https://www.youtube.com/', 'tab'),
+    null,
+  );
+  // Non-http(s) URL never inline-completes
+  assert.equal(
+    urlMod.computeInlineUrlCompletion('about', 'about:blank', 'pane'),
+    null,
+  );
+});
+
+test('omnibox parity & blank new tab/pane auto-focus wiring hold across desktop main and UI shell', () => {
+  const windowManagerSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'main', 'window-manager.ts'),
+    'utf8',
+  );
+  const floatingHeaderSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'main', 'floating-header.ts'),
+    'utf8',
+  );
+  const commandBarWindowSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'main', 'command-bar-window.ts'),
+    'utf8',
+  );
+  const paneHeaderSrc = fs.readFileSync(path.join(SHELL_UI_DIR, 'PaneHeader.tsx'), 'utf8');
+  const floatingIslandSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'FloatingPaneIsland.tsx'),
+    'utf8',
+  );
+  const coordinatorSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'UrlAutocompletePopover.tsx'),
+    'utf8',
+  );
+  const mockBridgeSrc = fs.readFileSync(
+    path.join(REPO_ROOT, 'packages', 'ui', 'src', 'mockBridge.ts'),
+    'utf8',
+  );
+
+  // All three suggestion producers use recommendation-first + index-1 opt-in search placement.
+  assert.match(
+    windowManagerSrc,
+    /placeOptInSearchSuggestion\(results,\s*searchSuggestion,\s*8\)/,
+    'MainWindow.queryUrlSuggestions must use placeOptInSearchSuggestion',
+  );
+  assert.match(
+    coordinatorSrc,
+    /placeOptInSearchSuggestion\(results,\s*searchSuggestion,\s*MAX_URL_SUGGESTIONS\)/,
+    'buildLocalUrlSuggestions must use placeOptInSearchSuggestion',
+  );
+  assert.match(
+    mockBridgeSrc,
+    /return \[results\[0\]!,\s*searchSuggestion,\s*\.\.\.results\.slice\(1,\s*7\)\];/,
+    'buildMockUrlSuggestions must place opt-in search at index 1 when >= 1 recommendation matches',
+  );
+
+  // Both tiled/auto-hide PaneHeader and FloatingPaneIsland share useOmniboxInput.
+  assert.match(paneHeaderSrc, /useOmniboxInput\(/, 'PaneHeader must use shared useOmniboxInput hook');
+  assert.match(
+    floatingIslandSrc,
+    /useOmniboxInput\(/,
+    'FloatingPaneIsland must use shared useOmniboxInput hook',
+  );
+  assert.match(
+    coordinatorSrc,
+    /input\.setSelectionRange\(typedQuery\.length,\s*inlineCompletion\.length\)/,
+    'useOmniboxInput must select inline completion suffix with setSelectionRange',
+  );
+
+  // Blank new tab / split pane auto-focus suppresses pane focus-steal and guards unfocused windows.
+  assert.match(
+    windowManagerSrc,
+    /suppressAutoFocusNewPane\s*=\s*true/,
+    'MainWindow must suppress isNewlyCreatedActivePane pane focus-steal when focusing address bar',
+  );
+  assert.match(
+    windowManagerSrc,
+    /if \(this\.isWindowFocused\(\)\) \{\s*try \{\s*this\.chromeView\.webContents\.focus\(\)/,
+    'MainWindow.focusActiveUrlBar must guard chromeView.webContents.focus() with isWindowFocused()',
+  );
+  assert.match(
+    floatingHeaderSrc,
+    /consumePendingFocus\(\)/,
+    'FloatingHeaderController must support deferred focus across animated split frame 0',
+  );
+  assert.match(
+    commandBarWindowSrc,
+    /case 'new-tab':[\s\S]{0,80}restoreFocus:\s*false/,
+    'Command Bar new-tab action must not restore focus back into the blank web pane',
+  );
 });
 
 test('hover selection updates use selection-only IPC without ping-pong echoes, stale-query clobber, or duplicate keys', () => {

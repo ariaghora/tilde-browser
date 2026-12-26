@@ -713,6 +713,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverMemorySaver = false;
   let dailyDriverTopLayerOverlays = false;
   let dailyDriverTabNamingAndRename = false;
+  let omniboxRecommendationFirstE2eOk = false;
+  let omniboxRecommendationFirstReport: Record<string, unknown> = {};
+  let newPaneTabAddressBarFocusE2eOk = false;
+  let newPaneTabAddressBarFocusReport: Record<string, unknown> = {};
   let pointerFocusAndHoverZeroOcclusion = false;
   let unfocusedHoverNoFocusSteal = false;
   let unfocusedHoverNoFocusStealReport: Record<string, unknown> = {};
@@ -6218,6 +6222,480 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             notes.push(`url-autocomplete smoke failed: ${String(error)}`);
           }
 
+          // -----------------------------------------------------------------
+          // Live castLabs Electron E2E: Omnibox recommendation-first Return,
+          // index-1 opt-in search, and inline prefix autocompletion (real
+          // sendInputEvent keystrokes).
+          // -----------------------------------------------------------------
+          try {
+            const omniboxFixtureUrl = `${ddOriginA}/alpha-note`;
+            browsingStore?.recordVisit({
+              url: 'https://www.youtube.com/',
+              title: 'YouTube',
+            });
+            browsingStore?.recordVisit({
+              url: omniboxFixtureUrl,
+              title: 'Omnibox Target Guide',
+            });
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+            );
+            await delay(50);
+
+            const resolveOmniboxEditorWc = () =>
+              mainWindow?.isPaneHeaderAutoHide()
+                ? (mainWindow.header.getView()?.webContents ?? chromeWc)
+                : chromeWc;
+
+            const sendRealText = async (targetWc: Electron.WebContents, text: string): Promise<void> => {
+              for (const ch of text) {
+                targetWc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+                targetWc.sendInputEvent({ type: 'char', keyCode: ch });
+                targetWc.sendInputEvent({ type: 'keyUp', keyCode: ch });
+                await delay(25);
+              }
+            };
+
+            // Trigger ⌘L via real sendInputEvent on the active pane WebContents.
+            const activePaneWcForCmdL = mainWindow.paneViews.getWebContents(ddPaneA.id) ?? chromeWc;
+            activePaneWcForCmdL.sendInputEvent({
+              type: 'keyDown',
+              keyCode: 'l',
+              modifiers: ['meta'],
+            });
+            activePaneWcForCmdL.sendInputEvent({
+              type: 'keyUp',
+              keyCode: 'l',
+              modifiers: ['meta'],
+            });
+
+            const cmdLReady = await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  resolveOmniboxEditorWc(),
+                  "Boolean(document.activeElement?.classList.contains('pane-url-input'))",
+                ),
+              4000,
+              40,
+            );
+
+            // Type "youtu" using real sendInputEvent keystrokes.
+            const editorWcOmnibox = resolveOmniboxEditorWc();
+            await sendRealText(editorWcOmnibox, 'youtu');
+
+            const acWcOmnibox = mainWindow.topPopoverOverlay.getWebContents();
+            const inlineCompletedState = await waitForAsync(
+              async () => {
+                const inputState = await evaluate<{
+                  value: string;
+                  start: number | null;
+                  end: number | null;
+                } | null>(
+                  editorWcOmnibox,
+                  `(() => {
+                    const el = document.querySelector('.pane-url-input');
+                    if (!(el instanceof HTMLInputElement)) return null;
+                    return { value: el.value, start: el.selectionStart, end: el.selectionEnd };
+                  })()`,
+                );
+                return Boolean(
+                  inputState &&
+                    inputState.value === 'youtube.com' &&
+                    inputState.start === 5 &&
+                    inputState.end === 11,
+                );
+              },
+              4000,
+              40,
+            );
+
+            const youtuRows = acWcOmnibox
+              ? await evaluate<
+                  Array<{ kind: string | null; selected: boolean; title: string; url: string }>
+                >(
+                  acWcOmnibox,
+                  `Array.from(document.querySelectorAll('.url-ac__item')).map((el) => ({
+                    kind: el.getAttribute('data-suggestion-kind'),
+                    selected: el.getAttribute('aria-selected') === 'true',
+                    title: el.querySelector('.url-ac__title')?.textContent || '',
+                    url: el.querySelector('.url-ac__url')?.textContent || '',
+                  }))`,
+                )
+              : [];
+            const row0IsYoutubeSelected = Boolean(
+              youtuRows[0] &&
+                youtuRows[0].selected &&
+                youtuRows[0].kind !== 'search' &&
+                youtuRows[0].url.includes('youtube.com'),
+            );
+            const row1IsOptInSearch = Boolean(
+              youtuRows[1] &&
+                !youtuRows[1].selected &&
+                youtuRows[1].kind === 'search' &&
+                youtuRows[1].title === 'youtu' &&
+                youtuRows[1].url.includes('Google Search'),
+            );
+
+            // Backspace deletes inline completion cleanly without fighting / re-completing.
+            editorWcOmnibox.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+            editorWcOmnibox.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+            const backspaceCleanOk = await waitForAsync(
+              async () => {
+                const st = await evaluate<{ value: string; start: number | null; end: number | null } | null>(
+                  editorWcOmnibox,
+                  `(() => {
+                    const el = document.querySelector('.pane-url-input');
+                    if (!(el instanceof HTMLInputElement)) return null;
+                    return { value: el.value, start: el.selectionStart, end: el.selectionEnd };
+                  })()`,
+                );
+                return Boolean(st && st.value === 'youtu' && st.start === 5 && st.end === 5);
+              },
+              3000,
+              40,
+            );
+
+            // ArrowDown once moves selection 0 -> 1 (opt-in search), Return navigates to search URL for raw "youtu".
+            editorWcOmnibox.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+            editorWcOmnibox.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+            const arrowDownSelectedSearch = acWcOmnibox
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      acWcOmnibox,
+                      "document.querySelectorAll('.url-ac__item')[1]?.getAttribute('aria-selected') === 'true'",
+                    ),
+                  3000,
+                  40,
+                )
+              : false;
+            editorWcOmnibox.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+            editorWcOmnibox.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+            const arrowDownReturnSearched = await waitForAsync(
+              async () => {
+                const snap = await getShellState();
+                const p = snap.panes.find((candidate) => candidate.id === ddPaneA.id);
+                return Boolean(
+                  p?.url === 'https://www.google.com/search?q=youtu' &&
+                    !mainWindow?.topPopoverOverlay.isMounted(),
+                );
+              },
+              4000,
+              50,
+            );
+
+            // Now verify Return opens row 0 by default (no ArrowDown!) using local loopback recommendation.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(ddPaneA.id)}, ${JSON.stringify(alphaUrl)})`,
+            );
+            await delay(80);
+            mainWindow.focusActiveUrlBar();
+            const returnDefaultInputReady = await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  resolveOmniboxEditorWc(),
+                  "Boolean(document.activeElement?.classList.contains('pane-url-input'))",
+                ),
+              4000,
+              40,
+            );
+            const editorWcOmnibox2 = resolveOmniboxEditorWc();
+            await sendRealText(editorWcOmnibox2, 'omnibox');
+            const acWcOmnibox2 = mainWindow.topPopoverOverlay.getWebContents();
+            const omniboxRow0Ready = acWcOmnibox2
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      acWcOmnibox2,
+                      `(() => {
+                        const rows = Array.from(document.querySelectorAll('.url-ac__item'));
+                        return Boolean(
+                          rows[0]?.getAttribute('aria-selected') === 'true' &&
+                            (rows[0]?.querySelector('.url-ac__title')?.textContent || '').includes('Omnibox Target Guide') &&
+                            rows[1]?.getAttribute('data-suggestion-kind') === 'search' &&
+                            (rows[1]?.querySelector('.url-ac__title')?.textContent || '') === 'omnibox',
+                        );
+                      })()`,
+                    ),
+                  4000,
+                  40,
+                )
+              : false;
+            editorWcOmnibox2.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+            editorWcOmnibox2.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+            const returnOpenedRow0 = await waitForAsync(
+              async () => {
+                const snap = await getShellState();
+                const p = snap.panes.find((candidate) => candidate.id === ddPaneA.id);
+                return Boolean(
+                  p?.url === omniboxFixtureUrl && !mainWindow?.topPopoverOverlay.isMounted(),
+                );
+              },
+              4000,
+              50,
+            );
+
+            omniboxRecommendationFirstE2eOk = Boolean(
+              cmdLReady &&
+                inlineCompletedState &&
+                row0IsYoutubeSelected &&
+                row1IsOptInSearch &&
+                backspaceCleanOk &&
+                arrowDownSelectedSearch &&
+                arrowDownReturnSearched &&
+                returnDefaultInputReady &&
+                omniboxRow0Ready &&
+                returnOpenedRow0,
+            );
+            omniboxRecommendationFirstReport = {
+              cmdLReady,
+              inlineCompletedState,
+              row0IsYoutubeSelected,
+              row1IsOptInSearch,
+              backspaceCleanOk,
+              arrowDownSelectedSearch,
+              arrowDownReturnSearched,
+              returnDefaultInputReady,
+              omniboxRow0Ready,
+              returnOpenedRow0,
+              youtuRows,
+            };
+            if (!omniboxRecommendationFirstE2eOk) {
+              notes.push(
+                `omnibox recommendation-first E2E failed: ${JSON.stringify(omniboxRecommendationFirstReport)}`,
+              );
+            }
+
+            // Restore ddPaneA back to alphaUrl.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(ddPaneA.id)}, ${JSON.stringify(alphaUrl)})`,
+            );
+            await delay(60);
+          } catch (error) {
+            notes.push(`omnibox recommendation-first E2E threw: ${String(error)}`);
+          }
+
+          // -----------------------------------------------------------------
+          // Live castLabs Electron E2E: Auto-focus address bar on ⌘T (new tab)
+          // and ⌘D (new split pane) in BOTH pinned & auto-hide header modes,
+          // plus explicit-URL opens MUST NOT hijack focus into the address bar.
+          // -----------------------------------------------------------------
+          try {
+            const origAutoHide = mainWindow.isPaneHeaderAutoHide();
+            const origTabId = (await getShellState()).activeTabId;
+            const createdTabIds: string[] = [];
+            const modeResults: Record<string, Record<string, unknown>> = {};
+
+            const sendRealChars = async (targetWc: Electron.WebContents, text: string): Promise<void> => {
+              for (const ch of text) {
+                targetWc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+                targetWc.sendInputEvent({ type: 'char', keyCode: ch });
+                targetWc.sendInputEvent({ type: 'keyUp', keyCode: ch });
+                await delay(25);
+              }
+            };
+
+            try {
+              for (const autoHideMode of [false, true] as const) {
+                const modeKey = autoHideMode ? 'autoHide' : 'pinned';
+                if (mainWindow.isPaneHeaderAutoHide() !== autoHideMode) {
+                  await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+                  await waitForAsync(
+                    async () => mainWindow?.isPaneHeaderAutoHide() === autoHideMode,
+                    3000,
+                    40,
+                  );
+                }
+
+                const resolveEditorWc = () =>
+                  autoHideMode
+                    ? (mainWindow?.header.getView()?.webContents ?? chromeWc)
+                    : chromeWc;
+
+                // Focus a regular web pane before pressing ⌘T.
+                mainWindow.controller.selectTab(origTabId);
+                mainWindow.paneViews.focusPaneView(ddPaneA.id);
+                await delay(60);
+                const sourceWc = mainWindow.paneViews.getWebContents(ddPaneA.id) ?? chromeWc;
+                const tabsBeforeCmdT = (await getShellState()).tabs.length;
+
+                // 1. Real ⌘T -> new blank tab, address bar focused & ready to type immediately.
+                sourceWc.sendInputEvent({ type: 'keyDown', keyCode: 't', modifiers: ['meta'] });
+                sourceWc.sendInputEvent({ type: 'keyUp', keyCode: 't', modifiers: ['meta'] });
+
+                const cmdTCreatedTab = await waitForAsync(
+                  async () => (await getShellState()).tabs.length === tabsBeforeCmdT + 1,
+                  3000,
+                  40,
+                );
+                const afterCmdTSnap = await getShellState();
+                const newTabId = afterCmdTSnap.activeTabId;
+                const newTabPaneId = afterCmdTSnap.activePaneId;
+                if (newTabId && newTabId !== origTabId) {
+                  createdTabIds.push(newTabId);
+                }
+
+                const cmdTInputFocused = await waitForAsync(
+                  async () => {
+                    const edWc = resolveEditorWc();
+                    if (autoHideMode && !mainWindow?.header.getView()) return false;
+                    return evaluate<boolean>(
+                      edWc,
+                      "Boolean(document.activeElement?.classList.contains('pane-url-input') && document.activeElement instanceof HTMLInputElement && document.activeElement.value === '')",
+                    );
+                  },
+                  4000,
+                  40,
+                );
+                const edWcCmdT = resolveEditorWc();
+                await sendRealChars(edWcCmdT, 'abc');
+                const cmdTTypedInUrlBar = await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      edWcCmdT,
+                      "Boolean(document.activeElement instanceof HTMLInputElement && document.activeElement.classList.contains('pane-url-input') && document.activeElement.value.startsWith('abc'))",
+                    ),
+                  3000,
+                  40,
+                );
+                // Escape exits editing cleanly.
+                edWcCmdT.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+                edWcCmdT.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+                const cmdTEscExited = await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      edWcCmdT,
+                      "!document.querySelector('.pane-url-input')",
+                    ),
+                  3000,
+                  40,
+                );
+
+                // 2. Real ⌘D -> new split pane, address bar focused & ready to type immediately.
+                const panesBeforeCmdD = (await getShellState()).panes.length;
+                const splitSourceWc =
+                  mainWindow.paneViews.getWebContents(newTabPaneId) ?? chromeWc;
+                splitSourceWc.sendInputEvent({ type: 'keyDown', keyCode: 'd', modifiers: ['meta'] });
+                splitSourceWc.sendInputEvent({ type: 'keyUp', keyCode: 'd', modifiers: ['meta'] });
+
+                const cmdDCreatedSplit = await waitForAsync(
+                  async () => (await getShellState()).panes.length === panesBeforeCmdD + 1,
+                  3000,
+                  40,
+                );
+                const cmdDInputFocused = await waitForAsync(
+                  async () => {
+                    const edWc = resolveEditorWc();
+                    if (autoHideMode && !mainWindow?.header.getView()) return false;
+                    return evaluate<boolean>(
+                      edWc,
+                      "Boolean(document.activeElement?.classList.contains('pane-url-input'))",
+                    );
+                  },
+                  4000,
+                  40,
+                );
+                const edWcCmdD = resolveEditorWc();
+                await sendRealChars(edWcCmdD, 'xyz');
+                const cmdDTypedInUrlBar = await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      edWcCmdD,
+                      "Boolean(document.activeElement instanceof HTMLInputElement && document.activeElement.classList.contains('pane-url-input') && document.activeElement.value.startsWith('xyz'))",
+                    ),
+                  3000,
+                  40,
+                );
+                edWcCmdD.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+                edWcCmdD.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+                await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(edWcCmdD, "!document.querySelector('.pane-url-input')"),
+                  3000,
+                  40,
+                );
+
+                // 3. Explicit URL open in new tab & split MUST NOT hijack focus into address bar.
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.createTab(${JSON.stringify({ url: alphaNoteUrl })})`,
+                );
+                await delay(140);
+                const explicitTabSnap = await getShellState();
+                if (explicitTabSnap.activeTabId && explicitTabSnap.activeTabId !== origTabId) {
+                  createdTabIds.push(explicitTabSnap.activeTabId);
+                }
+                const explicitTabNoHijack = await evaluate<boolean>(
+                  resolveEditorWc(),
+                  "!document.querySelector('.pane-url-input')",
+                );
+
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.splitPane(${JSON.stringify(explicitTabSnap.activePaneId)}, 'right', ${JSON.stringify(betaUrl)})`,
+                );
+                await delay(140);
+                const explicitSplitNoHijack = await evaluate<boolean>(
+                  resolveEditorWc(),
+                  "!document.querySelector('.pane-url-input')",
+                );
+
+                modeResults[modeKey] = {
+                  cmdTCreatedTab,
+                  cmdTInputFocused,
+                  cmdTTypedInUrlBar,
+                  cmdTEscExited,
+                  cmdDCreatedSplit,
+                  cmdDInputFocused,
+                  cmdDTypedInUrlBar,
+                  explicitTabNoHijack,
+                  explicitSplitNoHijack,
+                  ok: Boolean(
+                    cmdTCreatedTab &&
+                      cmdTInputFocused &&
+                      cmdTTypedInUrlBar &&
+                      cmdTEscExited &&
+                      cmdDCreatedSplit &&
+                      cmdDInputFocused &&
+                      cmdDTypedInUrlBar &&
+                      explicitTabNoHijack &&
+                      explicitSplitNoHijack,
+                  ),
+                };
+              }
+            } finally {
+              for (const tabId of new Set(createdTabIds)) {
+                mainWindow.controller.closeTab(tabId);
+              }
+              mainWindow.controller.selectTab(origTabId);
+              mainWindow.controller.focusPane(ddPaneA.id);
+              if (mainWindow.isPaneHeaderAutoHide() !== origAutoHide) {
+                await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+                await waitForAsync(
+                  async () => mainWindow?.isPaneHeaderAutoHide() === origAutoHide,
+                  3000,
+                  40,
+                );
+              }
+              await delay(60);
+            }
+
+            newPaneTabAddressBarFocusE2eOk = Boolean(
+              modeResults.pinned?.ok === true && modeResults.autoHide?.ok === true,
+            );
+            newPaneTabAddressBarFocusReport = modeResults;
+            if (!newPaneTabAddressBarFocusE2eOk) {
+              notes.push(
+                `new pane/tab address-bar auto-focus E2E failed: ${JSON.stringify(modeResults)}`,
+              );
+            }
+          } catch (error) {
+            notes.push(`new pane/tab address-bar auto-focus E2E threw: ${String(error)}`);
+          }
+
           const settingsIdleDetached =
             !mainWindow.settingsOverlay.isOpen() && !mainWindow.settingsOverlay.isMounted();
           await evaluate<void>(chromeWc, "window.tilde.openSettings('privacy')");
@@ -8268,6 +8746,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriverMemorySaver,
     dailyDriverTopLayerOverlays,
     dailyDriverTabNamingAndRename,
+    omniboxRecommendationFirstE2eOk,
+    newPaneTabAddressBarFocusE2eOk,
     pointerFocusAndHoverZeroOcclusion,
     unfocusedHoverNoFocusSteal,
     keyboardNavigationE2e,
