@@ -105,6 +105,7 @@ interface MockTabState {
   group: string;
   pinned?: boolean;
   root: MockNode | null;
+  paneFocusOrder?: string[];
 }
 
 interface MockStore {
@@ -406,6 +407,7 @@ function createTabState(group: string, url?: string, zoomLevel = 1): MockTabStat
     group,
     pinned: false,
     root: { kind: 'pane', pane },
+    paneFocusOrder: [pane.id],
   };
 }
 
@@ -1109,6 +1111,26 @@ function getActiveTab(store: MockStore): MockTabState {
   return created;
 }
 
+function recordMockPaneFocus(tab: MockTabState, paneId: string): void {
+  if (!paneId) return;
+  const prev = tab.paneFocusOrder ?? [];
+  tab.paneFocusOrder = [paneId, ...prev.filter((id) => id !== paneId)];
+}
+
+function pickMockNextActivePane(store: MockStore, tab: MockTabState): string {
+  const tiledIds = collectPanes(tab.root).map((pane) => pane.id);
+  const floatingIds = store.floatingPanes
+    .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
+    .sort((a, b) => a.zIndex - b.zIndex)
+    .map((entry) => entry.pane.id);
+  const valid = new Set([...tiledIds, ...floatingIds]);
+  const pruned = (tab.paneFocusOrder ?? []).filter((id) => valid.has(id));
+  tab.paneFocusOrder = pruned;
+  const next = pruned[0] ?? floatingIds[floatingIds.length - 1] ?? tiledIds[tiledIds.length - 1] ?? '';
+  if (next) recordMockPaneFocus(tab, next);
+  return next;
+}
+
 function ensureActivePane(store: MockStore): void {
   const tab = getActiveTab(store);
   const panes = collectPanes(tab.root);
@@ -1117,12 +1139,13 @@ function ensureActivePane(store: MockStore): void {
     const pane = makePane(nextId('pane'), 'about:blank', 'New tab');
     tab.root = { kind: 'pane', pane };
     store.activePaneId = pane.id;
+    recordMockPaneFocus(tab, pane.id);
     return;
   }
   const matchesTiled = panes.some((pane) => pane.id === store.activePaneId);
   const matchesFloating = floating.some((entry) => entry.pane.id === store.activePaneId);
   if (!matchesTiled && !matchesFloating) {
-    store.activePaneId = panes[0]?.id ?? floating[floating.length - 1]?.pane.id ?? '';
+    store.activePaneId = pickMockNextActivePane(store, tab);
   }
 }
 
@@ -2020,6 +2043,7 @@ function applyMockDrop(
     }
     activeTab.root = swapPanesInTree(activeTab.root, draggedPane, targetPane);
     store.activePaneId = draggedPaneId;
+    recordMockPaneFocus(activeTab, draggedPaneId);
     return;
   }
 
@@ -2039,6 +2063,7 @@ function applyMockDrop(
       insertFirst,
     );
     store.activePaneId = draggedPaneId;
+    recordMockPaneFocus(activeTab, draggedPaneId);
     return;
   }
 
@@ -2059,6 +2084,7 @@ function applyMockDrop(
     insertFirst,
   );
   store.activePaneId = draggedPaneId;
+  recordMockPaneFocus(activeTab, draggedPaneId);
 }
 
 function floatPaneInStore(store: MockStore, paneId: string, rect?: Rect): void {
@@ -2071,6 +2097,7 @@ function floatPaneInStore(store: MockStore, paneId: string, rect?: Rect): void {
     store.zCounter += 1;
     existing.zIndex = store.zCounter;
     store.activePaneId = paneId;
+    recordMockPaneFocus(getActiveTab(store), paneId);
     return;
   }
   const location = findPaneLocation(store, paneId);
@@ -2096,6 +2123,7 @@ function floatPaneInStore(store: MockStore, paneId: string, rect?: Rect): void {
     alwaysOnTop: true,
   });
   store.activePaneId = paneId;
+  recordMockPaneFocus(tab, paneId);
 }
 
 function dockFloatingPaneInStore(
@@ -2113,6 +2141,7 @@ function dockFloatingPaneInStore(
   if (!tab.root) {
     tab.root = { kind: 'pane', pane: floating.pane };
     store.activePaneId = floating.pane.id;
+    recordMockPaneFocus(tab, floating.pane.id);
     return;
   }
   const tiledPanes = collectPanes(tab.root);
@@ -2134,6 +2163,7 @@ function dockFloatingPaneInStore(
     );
   }
   store.activePaneId = floating.pane.id;
+  recordMockPaneFocus(tab, floating.pane.id);
 }
 
 function recordHistory(store: MockStore, url: string, title: string): void {
@@ -2338,7 +2368,7 @@ function closeTabInternal(store: MockStore, tabId: string): void {
   if (wasActive) {
     const nextTab = store.tabs[Math.min(index, store.tabs.length - 1)];
     store.activeTabId = nextTab.id;
-    store.activePaneId = collectPanes(nextTab.root)[0]?.id ?? '';
+    store.activePaneId = pickMockNextActivePane(store, nextTab);
   }
 }
 
@@ -2726,7 +2756,9 @@ export function createMockShellBridge(): TildeShellBridge {
       store.activeTabId = tab.id;
       const panes = collectPanes(tab.root);
       if (!panes.some((pane) => pane.id === store.activePaneId)) {
-        store.activePaneId = panes[0]?.id ?? '';
+        store.activePaneId = pickMockNextActivePane(store, tab);
+      } else {
+        recordMockPaneFocus(tab, store.activePaneId);
       }
       emit();
     },
@@ -2767,6 +2799,7 @@ export function createMockShellBridge(): TildeShellBridge {
       }
       store.activeTabId = location.tab.id;
       store.activePaneId = paneId;
+      recordMockPaneFocus(location.tab, paneId);
       emit();
     },
 
@@ -2863,6 +2896,7 @@ export function createMockShellBridge(): TildeShellBridge {
       );
       store.activeTabId = tab.id;
       store.activePaneId = newPane.id;
+      recordMockPaneFocus(tab, newPane.id);
       store.zoomedPaneId = null;
       emit();
     },
@@ -2886,11 +2920,16 @@ export function createMockShellBridge(): TildeShellBridge {
       }
       if (location.floating) {
         store.floatingPanes = store.floatingPanes.filter((entry) => entry.pane.id !== paneId);
+        for (const tabEntry of store.tabs) {
+          if (tabEntry.paneFocusOrder) {
+            tabEntry.paneFocusOrder = tabEntry.paneFocusOrder.filter((id) => id !== paneId);
+          }
+        }
         if (store.activePaneId === paneId) {
           const activeTab = getActiveTab(store);
           store.activePaneId =
-            collectPanes(activeTab.root)[0]?.id ??
-            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ??
+            pickMockNextActivePane(store, activeTab) ||
+            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ||
             '';
         }
         emit();
@@ -2902,10 +2941,13 @@ export function createMockShellBridge(): TildeShellBridge {
         closeTabInternal(store, tab.id);
       } else {
         tab.root = nextRoot;
+        if (tab.paneFocusOrder) {
+          tab.paneFocusOrder = tab.paneFocusOrder.filter((id) => id !== paneId);
+        }
         if (store.activePaneId === paneId) {
           store.activePaneId =
-            collectPanes(nextRoot)[0]?.id ??
-            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ??
+            pickMockNextActivePane(store, tab) ||
+            store.floatingPanes[store.floatingPanes.length - 1]?.pane.id ||
             '';
         }
       }
@@ -2980,6 +3022,7 @@ export function createMockShellBridge(): TildeShellBridge {
       store.zCounter += 1;
       floating.zIndex = store.zCounter;
       store.activePaneId = paneId;
+      recordMockPaneFocus(getActiveTab(store), paneId);
       emit();
     },
 
@@ -2993,6 +3036,7 @@ export function createMockShellBridge(): TildeShellBridge {
       store.zCounter += 1;
       floating.zIndex = store.zCounter;
       store.activePaneId = paneId;
+      recordMockPaneFocus(getActiveTab(store), paneId);
       emit();
     },
 
@@ -3005,6 +3049,7 @@ export function createMockShellBridge(): TildeShellBridge {
       floating.zIndex = store.zCounter;
       store.activePaneId = paneId;
       store.activeTabId = floating.alwaysOnTop ? store.activeTabId : floating.tabId;
+      recordMockPaneFocus(getActiveTab(store), paneId);
       emit();
     },
 
@@ -3445,6 +3490,7 @@ export function createMockShellBridge(): TildeShellBridge {
         const pane = makePane(nextId('pane'), optionsUrl, `${ext.name} — Options`);
         activeTab.root = splitPaneInTree(activeTab.root, targetId, pane, 'horizontal', false);
         store.activePaneId = pane.id;
+        recordMockPaneFocus(activeTab, pane.id);
         emit();
       }
     },
@@ -3476,6 +3522,7 @@ export function createMockShellBridge(): TildeShellBridge {
         const existingLoc = findPaneLocation(store, pane.devToolsCompanionPaneId);
         if (existingLoc && pane.devToolsMode === mode) {
           store.activePaneId = existingLoc.pane.id;
+          recordMockPaneFocus(existingLoc.tab, existingLoc.pane.id);
           emit();
           return;
         }
@@ -3495,6 +3542,7 @@ export function createMockShellBridge(): TildeShellBridge {
         pane.devToolsCompanionPaneId = devPane.id;
         store.activeTabId = tab.id;
         store.activePaneId = devPane.id;
+        recordMockPaneFocus(tab, devPane.id);
         emit();
         return;
       }
@@ -3516,6 +3564,7 @@ export function createMockShellBridge(): TildeShellBridge {
       pane.devToolsMode = 'detached';
       pane.devToolsCompanionPaneId = devPane.id;
       store.activePaneId = devPane.id;
+      recordMockPaneFocus(tab, devPane.id);
       emit();
     },
 
@@ -3887,6 +3936,7 @@ export function createMockShellBridge(): TildeShellBridge {
         tab.root = splitPaneInTree(tab.root, pane.id, sourcePane, 'horizontal', false);
         store.activeTabId = tab.id;
         store.activePaneId = sourcePane.id;
+        recordMockPaneFocus(tab, sourcePane.id);
         store.zoomedPaneId = null;
       } else {
         const newTab: MockTabState = {
@@ -3895,6 +3945,7 @@ export function createMockShellBridge(): TildeShellBridge {
           group: tab.group,
           pinned: false,
           root: { kind: 'pane', pane: sourcePane },
+          paneFocusOrder: [sourcePane.id],
         };
         store.tabs.push(newTab);
         store.activeTabId = newTab.id;
@@ -3959,6 +4010,7 @@ export function createMockShellBridge(): TildeShellBridge {
       }
       store.activeTabId = location.tab.id;
       store.activePaneId = targetId;
+      recordMockPaneFocus(location.tab, targetId);
       store.zoomedPaneId = targetId;
       emit();
     },
@@ -4077,6 +4129,7 @@ export function createMockShellBridge(): TildeShellBridge {
       store.tabs.splice(insertAt, 0, duplicated);
       store.activeTabId = duplicated.id;
       store.activePaneId = collectPanes(duplicated.root)[0]?.id ?? '';
+      if (store.activePaneId) recordMockPaneFocus(duplicated, store.activePaneId);
       store.zoomedPaneId = null;
       emit();
     },
@@ -4109,6 +4162,7 @@ export function createMockShellBridge(): TildeShellBridge {
           alwaysOnTop: location.floating.alwaysOnTop,
         });
         store.activePaneId = cloned.id;
+        recordMockPaneFocus(location.tab, cloned.id);
         emit();
         return;
       }
@@ -4124,6 +4178,7 @@ export function createMockShellBridge(): TildeShellBridge {
       );
       store.activeTabId = location.tab.id;
       store.activePaneId = cloned.id;
+      recordMockPaneFocus(location.tab, cloned.id);
       store.zoomedPaneId = null;
       emit();
     },
@@ -4305,6 +4360,7 @@ export function createMockCommandBridge(): TildeCommandBridge {
           alwaysOnTop: true,
         });
         store.activePaneId = pane.id;
+        recordMockPaneFocus(getActiveTab(store), pane.id);
         store.commandBarOpen = false;
         emit();
         return;

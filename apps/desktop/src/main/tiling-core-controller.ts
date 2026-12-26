@@ -9,6 +9,8 @@ import {
   normalizeSplitTree,
   normalizeWeights,
   parseDroppedLinkUrl,
+  prunePaneFocusOrder,
+  recordPaneFocus,
   sanitizeHttpUrl,
   type ActiveDrop as CoreActiveDrop,
   type DragOverlaySnapshot as CoreDragOverlaySnapshot,
@@ -184,6 +186,16 @@ export function createWorkspaceStateFromTabTransfer(
     })
     .filter((entry): entry is FloatingPaneState => entry !== null);
 
+  const validTabPaneIds = new Set<string>([
+    ...collectLeafIds(mappedRoot),
+    ...floatingPanes.map((fp) => fp.paneId),
+  ]);
+  const mappedFocusOrder = prunePaneFocusOrder(
+    payload.paneFocusOrder
+      ?.map((oldId) => idMap.get(oldId))
+      .filter((id): id is string => Boolean(id)),
+    validTabPaneIds,
+  );
   const customTitle = payload.customTitle?.trim() || undefined;
   const tabBase = {
     id: tabId,
@@ -193,6 +205,7 @@ export function createWorkspaceStateFromTabTransfer(
     ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
     root: mappedRoot,
     activePaneId: mappedActivePaneId,
+    paneFocusOrder: recordPaneFocus(mappedFocusOrder, mappedActivePaneId),
   };
   const tab = {
     ...tabBase,
@@ -1124,6 +1137,9 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       ...(tab.faviconUrl ? { faviconUrl: tab.faviconUrl } : {}),
       root: cloneSplitTree(tab.root),
       activePaneId: tab.activePaneId,
+      ...(tab.paneFocusOrder && tab.paneFocusOrder.length > 0
+        ? { paneFocusOrder: [...tab.paneFocusOrder] }
+        : {}),
       panes,
       floatingPanes: floatingEntries.map((fp) => ({
         paneId: fp.paneId,
@@ -1194,6 +1210,16 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       .filter((entry): entry is FloatingPaneState => entry !== null);
 
     const nextFloatingPanes = [...this.state.floatingPanes, ...importedFloating];
+    const validImportedIds = new Set<string>([
+      ...collectLeafIds(mappedRoot),
+      ...importedFloating.map((fp) => fp.paneId),
+    ]);
+    const mappedFocusOrder = prunePaneFocusOrder(
+      payload.paneFocusOrder
+        ?.map((oldId) => idMap.get(oldId))
+        .filter((id): id is string => Boolean(id)),
+      validImportedIds,
+    );
     const customTitle = payload.customTitle?.trim() || undefined;
     const newTabBase = {
       id: newTabId,
@@ -1203,6 +1229,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
       root: mappedRoot,
       activePaneId: mappedActivePaneId,
+      paneFocusOrder: recordPaneFocus(mappedFocusOrder, mappedActivePaneId),
     };
     const newTab = {
       ...newTabBase,

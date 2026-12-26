@@ -117,6 +117,7 @@ export interface TransferredTabPayload {
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
+  paneFocusOrder?: string[];
   panes: Record<string, TransferredPanePayload>;
   floatingPanes: TransferredFloatingPaneEntry[];
 }
@@ -293,6 +294,7 @@ interface TabState {
   group: string;
   layout: LayoutNode;
   activePaneId: string;
+  paneFocusOrder: string[];
   pinned: boolean;
 }
 
@@ -900,6 +902,22 @@ class FallbackWorkspaceController implements WorkspaceController {
     return this.tabs.find((tab) => collectLeafIds(tab.layout).includes(paneId));
   }
 
+  private recordTabFocus(tab: TabState, paneId: string): void {
+    if (!paneId) return;
+    tab.paneFocusOrder = [paneId, ...tab.paneFocusOrder.filter((id) => id !== paneId)];
+  }
+
+  private pickNextTabPane(tab: TabState): string {
+    const ids = collectLeafIds(tab.layout);
+    const valid = new Set(ids);
+    tab.paneFocusOrder = tab.paneFocusOrder.filter((id) => valid.has(id));
+    const next = tab.paneFocusOrder[0] ?? ids[ids.length - 1] ?? '';
+    if (next) {
+      this.recordTabFocus(tab, next);
+    }
+    return next;
+  }
+
   private makePane(url: string, title?: string, faviconUrl?: string): PaneState {
     const id = this.nextPaneId();
     const state: PaneState = {
@@ -926,6 +944,7 @@ class FallbackWorkspaceController implements WorkspaceController {
       group: 'default',
       layout: leaf(pane.id),
       activePaneId: pane.id,
+      paneFocusOrder: [pane.id],
       pinned: false,
     };
     this.tabs.push(tab);
@@ -1291,12 +1310,16 @@ class FallbackWorkspaceController implements WorkspaceController {
     }
     const clonedLayout = cloneLayoutWithMap(sourceTab.layout, idMap, () => this.nextSplitId());
     const clonedActive = idMap.get(sourceTab.activePaneId) ?? firstLeafId(clonedLayout);
+    const clonedOrder = sourceTab.paneFocusOrder
+      .map((oldId) => idMap.get(oldId))
+      .filter((id): id is string => Boolean(id));
     const newTab: TabState = {
       id: this.nextTabId(),
       ...(sourceTab.customTitle ? { customTitle: sourceTab.customTitle } : {}),
       group: sourceTab.group,
       layout: clonedLayout,
       activePaneId: clonedActive,
+      paneFocusOrder: [clonedActive, ...clonedOrder.filter((id) => id !== clonedActive)],
       pinned: false,
     };
     const pinnedCount = this.tabs.filter((candidate) => candidate.pinned).length;
@@ -1348,6 +1371,10 @@ class FallbackWorkspaceController implements WorkspaceController {
     let changed = false;
     if (tab.activePaneId !== paneId) {
       tab.activePaneId = paneId;
+      changed = true;
+    }
+    if (tab.paneFocusOrder[0] !== paneId) {
+      this.recordTabFocus(tab, paneId);
       changed = true;
     }
     if (this.activeTabId !== tab.id) {
@@ -1413,6 +1440,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     }
     tab.layout = result.node;
     tab.activePaneId = newPane.id;
+    this.recordTabFocus(tab, newPane.id);
     this.activeTabId = tab.id;
     this.zoomedPaneId = null;
     this.emit();
@@ -1441,6 +1469,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     }
     tab.layout = result.node;
     tab.activePaneId = newPane.id;
+    this.recordTabFocus(tab, newPane.id);
     this.activeTabId = tab.id;
     this.zoomedPaneId = null;
     this.emit();
@@ -1460,7 +1489,10 @@ class FallbackWorkspaceController implements WorkspaceController {
     tab.layout = result.node;
     this.panes.delete(paneId);
     if (this.zoomedPaneId === paneId) this.zoomedPaneId = null;
-    if (tab.activePaneId === paneId) tab.activePaneId = firstLeafId(tab.layout);
+    tab.paneFocusOrder = tab.paneFocusOrder.filter((id) => id !== paneId);
+    if (tab.activePaneId === paneId) {
+      tab.activePaneId = this.pickNextTabPane(tab);
+    }
     this.emit();
   }
 
@@ -1964,11 +1996,20 @@ class FallbackWorkspaceController implements WorkspaceController {
       if (targetTab.id === sourceTab.id) {
         sourceTab.layout = swapLeaves(sourceTab.layout, paneId, targetPaneId);
         sourceTab.activePaneId = paneId;
+        this.recordTabFocus(sourceTab, paneId);
       } else {
         sourceTab.layout = remapLeaf(sourceTab.layout, paneId, targetPaneId);
         targetTab.layout = remapLeaf(targetTab.layout, targetPaneId, paneId);
-        if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = targetPaneId;
+        sourceTab.paneFocusOrder = sourceTab.paneFocusOrder.map((id) =>
+          id === paneId ? targetPaneId : id,
+        );
+        if (sourceTab.activePaneId === paneId) {
+          sourceTab.activePaneId = targetPaneId;
+          this.recordTabFocus(sourceTab, targetPaneId);
+        }
+        targetTab.paneFocusOrder = targetTab.paneFocusOrder.filter((id) => id !== targetPaneId);
         targetTab.activePaneId = paneId;
+        this.recordTabFocus(targetTab, paneId);
         this.activeTabId = targetTab.id;
       }
       return true;
@@ -2011,7 +2052,8 @@ class FallbackWorkspaceController implements WorkspaceController {
         this.tabs = this.tabs.filter((tab) => tab.id !== sourceTab.id);
       } else {
         sourceTab.layout = removal.node;
-        if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = firstLeafId(removal.node);
+        sourceTab.paneFocusOrder = sourceTab.paneFocusOrder.filter((id) => id !== paneId);
+        if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = this.pickNextTabPane(sourceTab);
       }
     }
 
@@ -2028,6 +2070,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     if (!split.found) return false;
     targetTab.layout = split.node;
     targetTab.activePaneId = paneId;
+    this.recordTabFocus(targetTab, paneId);
     this.activeTabId = targetTab.id;
     return true;
   }
@@ -2053,6 +2096,7 @@ class FallbackWorkspaceController implements WorkspaceController {
         () => this.nextSplitId(),
       );
       workspaceTab.activePaneId = paneId;
+      this.recordTabFocus(workspaceTab, paneId);
       return true;
     }
 
@@ -2062,7 +2106,8 @@ class FallbackWorkspaceController implements WorkspaceController {
       this.tabs = this.tabs.filter((tab) => tab.id !== sourceTab.id);
     } else {
       sourceTab.layout = removal.node;
-      if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = firstLeafId(removal.node);
+      sourceTab.paneFocusOrder = sourceTab.paneFocusOrder.filter((id) => id !== paneId);
+      if (sourceTab.activePaneId === paneId) sourceTab.activePaneId = this.pickNextTabPane(sourceTab);
     }
 
     const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
@@ -2075,6 +2120,7 @@ class FallbackWorkspaceController implements WorkspaceController {
       () => this.nextSplitId(),
     );
     workspaceTab.activePaneId = paneId;
+    this.recordTabFocus(workspaceTab, paneId);
     this.activeTabId = workspaceTab.id;
     return true;
   }
