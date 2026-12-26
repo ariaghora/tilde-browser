@@ -223,6 +223,7 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
     group: 'READING',
     root: { type: 'leaf', paneId: 'pane-1' },
     activePaneId: 'pane-1',
+    paneFocusOrder: ['pane-1'],
     isPinned: false,
   });
   assert.equal(next.panes['pane-1'].url, 'https://example.com');
