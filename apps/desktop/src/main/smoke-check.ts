@@ -6775,10 +6775,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       targetWc: WebContents,
       selector: string,
     ): Promise<boolean> => {
-      await evaluate<void>(
-        targetWc,
-        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
-      );
       const point = await evaluate<{ x: number; y: number } | null>(
         targetWc,
         `(() => {
@@ -6815,10 +6811,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       selector: string,
       textIncludes: string,
     ): Promise<boolean> => {
-      await evaluate<void>(
-        targetWc,
-        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
-      );
       const point = await evaluate<{ x: number; y: number } | null>(
         targetWc,
         `(() => {
