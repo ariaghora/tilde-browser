@@ -22,25 +22,43 @@ import {
   normalizeRequestHeaders,
 } from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
-import { createExtensionManager, type ExtensionManager } from './extensions';
+import {
+  createExtensionManager,
+  SHELL_SESSION_PARTITION,
+  type ExtensionManager,
+} from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import { paneViewBoundsFor } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
+import {
+  createPermissionManager,
+  isAutoAllowedElectronPermission,
+  type PermissionManager,
+} from './permission-manager';
 import { attachRendererDiagnostics, createRendererDiagnostics } from './renderer-diagnostics';
+import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
 import {
   createBrowsingStore,
+  createPermissionsStore,
+  createSettingsStore,
   createWorkspaceStore,
   type BrowsingStore,
+  type PermissionsStore,
   type PersistedWorkspaceExtras,
+  type SettingsStore,
   type WorkspaceStore,
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
 import type {
+  ClearBrowsingDataResult,
   CommandBarSnapshot,
   DragOverlaySnapshot,
   ExtensionLoadResult,
   ExtensionSnapshot,
+  SiteInfoSnapshot,
+  SitePermissionEntry,
+  TildeSettings,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -166,8 +184,24 @@ async function waitForPaneWebContents(
 
 function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return new Promise((resolve, reject) => {
+    let flakyAttempts = 0;
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
+      if (urlPath === '/flaky-recover') {
+        flakyAttempts += 1;
+        if (flakyAttempts === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          '<!doctype html><html><head><meta charset="utf-8"><title>Recovered Page</title></head><body><h1>Recovered Page</h1></body></html>',
+        );
+        return;
+      }
       if (urlPath === '/identity-fetch') {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -227,6 +261,19 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
         title = 'Fullscreen Video Stage';
         body =
           '<div id="video-stage" style="width:100vw;height:100vh;background:#101114;color:#fff;">Fullscreen Stage</div>';
+      } else if (urlPath === '/site-data') {
+        title = 'Site Data Lab';
+        body = '<h1>Site Data Lab</h1><p>Cookie and localStorage verification</p>';
+      } else if (urlPath === '/hover-page') {
+        title = 'Hover Target Lab';
+        body =
+          '<a id="hover-link" href="/hover-destination" style="position:fixed;inset:0;display:block;width:100vw;height:100vh;">Hover Destination</a>';
+      } else if (urlPath === '/hover-destination') {
+        title = 'Hover Destination';
+        body = '<h1>Hover Destination</h1>';
+      } else if (urlPath === '/search') {
+        title = 'Custom Search Results';
+        body = '<h1>Custom Search Results</h1>';
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(
@@ -258,8 +305,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let workspaceStore: WorkspaceStore | null = null;
   let browsingStore: BrowsingStore | null = null;
   let extensionManager: ExtensionManager | null = null;
+  let settingsStore: SettingsStore | null = null;
+  let permissionsStore: PermissionsStore | null = null;
+  let permissionManager: PermissionManager | null = null;
+  let detachPermissionSession: (() => void) | null = null;
+  let siteDataManager: SiteDataManager | null = null;
   let reloadedWorkspaceStore: WorkspaceStore | null = null;
   let reloadedBrowsingStore: BrowsingStore | null = null;
+  let reloadedSettingsStore: SettingsStore | null = null;
   let localServer: http.Server | null = null;
   let baseWindowCreated = false;
   let webContentsViewCreated = false;
@@ -354,6 +407,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track3Report: Record<string, unknown> = {};
   let htmlFullScreenTakeoverAndRestore = false;
   let htmlFullScreenReport: Record<string, unknown> = {};
+  let dailyDriverSettingsAndSearch = false;
+  let dailyDriverClearSiteData = false;
+  let dailyDriverClearBrowsingData = false;
+  let dailyDriverPermissions = false;
+  let dailyDriverResilienceAndHover = false;
+  let dailyDriverTilingErgonomics = false;
+  let dailyDriverMemorySaver = false;
+  let dailyDriverTopLayerOverlays = false;
+  let dailyDriverReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -379,6 +441,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     loadFailures: [],
   };
   let extensionPopupDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let settingsDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let topPopoverDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -437,6 +509,24 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       log,
     });
     await extensionManager.initialize();
+    settingsStore = createSettingsStore({
+      dataDir: tempDataDir,
+      log,
+    });
+    permissionsStore = createPermissionsStore({
+      dataDir: tempDataDir,
+      log,
+    });
+    permissionManager = createPermissionManager({
+      store: permissionsStore,
+      log,
+    });
+    siteDataManager = createSiteDataManager({
+      session: session.defaultSession,
+      forbiddenSessions: [session.fromPartition(SHELL_SESSION_PARTITION)],
+      browsingStore,
+      log,
+    });
     const resolvedTempDataDir = path.resolve(tempDataDir);
     track2IsolatedDataDir =
       workspaceStore.dataDir === resolvedTempDataDir &&
@@ -484,6 +574,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       userAgent: drm.userAgent,
       browsingStore,
       extensionManager,
+      settingsStore,
+      siteDataManager,
+      permissionManager,
       onPaneHeaderAutoHideChange: (enabled) => {
         latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
         const state = controller.getWorkspaceState?.();
@@ -494,6 +587,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       log,
     });
     setActiveMainWindow(mainWindow);
+    detachPermissionSession = permissionManager.attachToSession(
+      session.defaultSession,
+      (wc) => {
+        if (!wc || !mainWindow || mainWindow.isDestroyed()) return null;
+        return mainWindow.paneViews.getPaneIdForWebContents(wc as WebContents);
+      },
+    );
     registerShellIpcHandlers();
     const initialFindWc = mainWindow.findBar.getWebContents();
     if (initialFindWc) {
@@ -3054,6 +3154,812 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         }
       }
 
+      // -----------------------------------------------------------------------
+      // Daily-Driver & Polish Milestone verification:
+      // Settings & live search template, per-site & ranged clear data,
+      // persistent PermissionManager + auto-allow, resilience & hover URL,
+      // tiling ergonomics, Memory Saver sleep/wake, and #settings / #top-popover
+      // top-layer overlay z-order + clean detach.
+      // -----------------------------------------------------------------------
+      {
+        const dismissAllToasts = async (): Promise<void> => {
+          const snap = await getShellState();
+          for (const toast of snap.toasts ?? []) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.dismissToast(${JSON.stringify(toast.id)})`,
+            );
+          }
+          await delay(30);
+        };
+
+        const ddOriginA = baseUrl;
+        const ddOriginB = baseUrl.replace('127.0.0.1', 'localhost');
+        const ddSiteDataUrlA = `${ddOriginA}/site-data`;
+        const ddSiteDataUrlB = `${ddOriginB}/site-data`;
+        const ddFlakyUrl = `${ddOriginA}/flaky-recover`;
+        const ddHoverUrl = `${ddOriginA}/hover-page`;
+        const ddHoverDestUrl = `${ddOriginA}/hover-destination`;
+        const ddOldHistoryUrl = `${ddOriginA}/old-history-entry`;
+
+        // Ensure we start from a clean 2-pane split tab on alphaUrl / betaUrl.
+        const ddStartSnap = await getShellState();
+        const ddPaneA = ddStartSnap.panes[0];
+        let ddPaneB: WorkspaceSnapshot['panes'][number] | undefined = ddStartSnap.panes[1];
+        if (ddPaneA && !ddPaneB) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.splitPane(${JSON.stringify(ddPaneA.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+          );
+          const splitSnap = await getShellState();
+          ddPaneB = splitSnap.panes.find((p) => p.id !== ddPaneA.id);
+        }
+
+        if (ddPaneA && ddPaneB) {
+          // 1. Settings persistence & live search template updates
+          const customTemplate = `${ddOriginA}/search?q=%s`;
+          const updatedSettings = await evaluate<TildeSettings>(
+            chromeWc,
+            `window.tilde.updateSettings(${JSON.stringify({
+              searchEngine: 'custom',
+              customSearchUrl: customTemplate,
+              memorySaverIdleMinutes: 45,
+              defaultZoomLevel: 1.1,
+            })})`,
+          );
+          const fetchedSettings = await evaluate<TildeSettings>(
+            chromeWc,
+            'window.tilde.getSettings()',
+          );
+          const customSuggestions = await evaluate<UrlSuggestion[]>(
+            chromeWc,
+            "window.tilde.queryUrlSuggestions('tilde layout')",
+          );
+          const customSearchSuggestion = customSuggestions.find((s) => s.kind === 'search');
+
+          const freshSettingsCheck = createSettingsStore({ dataDir: tempDataDir, log });
+          const persistedSettings = freshSettingsCheck.get();
+          freshSettingsCheck.dispose();
+
+          await evaluate<TildeSettings>(
+            chromeWc,
+            `window.tilde.updateSettings(${JSON.stringify({ searchEngine: 'duckduckgo' })})`,
+          );
+          const ddgSuggestions = await evaluate<UrlSuggestion[]>(
+            chromeWc,
+            "window.tilde.queryUrlSuggestions('tilde layout')",
+          );
+          const ddgSearchSuggestion = ddgSuggestions.find((s) => s.kind === 'search');
+
+          const resetSettings = await evaluate<TildeSettings>(
+            chromeWc,
+            'window.tilde.resetSettings()',
+          );
+          const settingsAfterReset = await getShellState();
+          dailyDriverSettingsAndSearch = Boolean(
+            updatedSettings.searchEngine === 'custom' &&
+              updatedSettings.customSearchUrl === customTemplate &&
+              updatedSettings.memorySaverIdleMinutes === 45 &&
+              fetchedSettings.searchEngine === 'custom' &&
+              fetchedSettings.customSearchUrl === customTemplate &&
+              customSearchSuggestion?.url === `${ddOriginA}/search?q=tilde%20layout` &&
+              persistedSettings.general.searchEngine === 'custom' &&
+              persistedSettings.general.customSearchUrl === customTemplate &&
+              persistedSettings.memorySaver.idleTimeoutMinutes === 45 &&
+              ddgSearchSuggestion?.url === 'https://duckduckgo.com/?q=tilde%20layout' &&
+              resetSettings.searchEngine === 'google' &&
+              settingsAfterReset.settings?.searchEngine === 'google',
+          );
+
+          // 2. Per-site clearSiteData and ranged clearBrowsingData (preserves bookmarks, workspace, extensions)
+          const ddSampleExtDir = path.resolve(__dirname, '../../test/fixtures/sample-mv3-ext');
+          let ddExtId: string | null = null;
+          if (existsSync(path.join(ddSampleExtDir, 'manifest.json'))) {
+            const extLoad = await evaluate<ExtensionLoadResult>(
+              chromeWc,
+              `window.tilde.loadExtension(${JSON.stringify(ddSampleExtDir)})`,
+            );
+            ddExtId = extLoad?.extension?.id ?? null;
+          }
+          if (!browsingStore.isBookmarked(alphaUrl)) {
+            browsingStore.addBookmark({ url: alphaUrl, title: 'Alpha Research Hub' });
+          }
+          browsingStore.recordVisit({
+            url: ddOldHistoryUrl,
+            title: 'Old History Entry',
+            visitedAt: Date.now() - 48 * 3_600_000,
+          });
+
+          const snapBeforeClear = await getShellState();
+          const tabsCountBeforeClear = snapBeforeClear.tabs.length;
+          const panesCountBeforeClear = snapBeforeClear.panes.length;
+
+          const ddWcA = await navigateAndWait(ddPaneA.id, ddSiteDataUrlA, 'Site Data Lab');
+          const ddWcB = await navigateAndWait(ddPaneB.id, ddSiteDataUrlB, 'Site Data Lab');
+          if (ddWcA && ddWcB) {
+            await evaluate<void>(
+              ddWcA,
+              "document.cookie = 'tilde_site_a=1; path=/'; localStorage.setItem('tilde_ls_a', 'alive');",
+            );
+            await evaluate<void>(
+              ddWcB,
+              "document.cookie = 'tilde_site_b=1; path=/'; localStorage.setItem('tilde_ls_b', 'alive');",
+            );
+            await delay(60);
+
+            const cookiesABefore = await session.defaultSession.cookies.get({ url: ddOriginA });
+            const cookiesBBefore = await session.defaultSession.cookies.get({ url: ddOriginB });
+            const siteInfoA = await evaluate<SiteInfoSnapshot | null>(
+              chromeWc,
+              `window.tilde.getSiteInfo(${JSON.stringify(ddPaneA.id)})`,
+            );
+
+            const siteClearRes = await evaluate<ClearBrowsingDataResult>(
+              chromeWc,
+              `window.tilde.clearSiteData(${JSON.stringify(ddOriginA)}, ${JSON.stringify(ddPaneA.id)})`,
+            );
+            await waitFor(() => !ddWcA.isLoading(), 5000, 50);
+            await delay(60);
+
+            const cookiesAAfterSiteClear = await session.defaultSession.cookies.get({
+              url: ddOriginA,
+            });
+            const cookiesBAfterSiteClear = await session.defaultSession.cookies.get({
+              url: ddOriginB,
+            });
+            const lsAAfterSiteClear = await evaluate<string | null>(
+              ddWcA,
+              "localStorage.getItem('tilde_ls_a')",
+            );
+            const lsBAfterSiteClear = await evaluate<string | null>(
+              ddWcB,
+              "localStorage.getItem('tilde_ls_b')",
+            );
+            const snapAfterSiteClear = await getShellState();
+            const extPreservedAfterSiteClear =
+              !ddExtId || extensionManager.listExtensions().some((ext) => ext.id === ddExtId);
+
+            dailyDriverClearSiteData = Boolean(
+              cookiesABefore.length >= 1 &&
+                cookiesBBefore.length >= 1 &&
+                (siteInfoA?.cookieCount ?? 0) >= 1 &&
+                siteClearRes.ok === true &&
+                cookiesAAfterSiteClear.length === 0 &&
+                lsAAfterSiteClear === null &&
+                cookiesBAfterSiteClear.length >= 1 &&
+                lsBAfterSiteClear === 'alive' &&
+                browsingStore.isBookmarked(alphaUrl) &&
+                snapAfterSiteClear.tabs.length === tabsCountBeforeClear &&
+                snapAfterSiteClear.panes.length === panesCountBeforeClear &&
+                extPreservedAfterSiteClear,
+            );
+
+            const rangeClearRes = await evaluate<ClearBrowsingDataResult>(
+              chromeWc,
+              `window.tilde.clearBrowsingData(${JSON.stringify({
+                range: 'hour',
+                categories: {
+                  cookiesAndSiteData: true,
+                  history: true,
+                  cache: true,
+                },
+              })})`,
+            );
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.reloadPane(${JSON.stringify(ddPaneB.id)})`,
+            );
+            await waitFor(() => !ddWcB.isLoading(), 5000, 50);
+            await delay(60);
+
+            const cookiesBAfterRangeClear = await session.defaultSession.cookies.get({
+              url: ddOriginB,
+            });
+            const lsBAfterRangeClear = await evaluate<string | null>(
+              ddWcB,
+              "localStorage.getItem('tilde_ls_b')",
+            );
+            const recentHistoryWiped =
+              !browsingStore.getHistoryEntry(ddSiteDataUrlB) &&
+              !browsingStore.getHistoryEntry(ddSiteDataUrlA);
+            const oldHistoryPreserved = Boolean(browsingStore.getHistoryEntry(ddOldHistoryUrl));
+            const snapAfterRangeClear = await getShellState();
+            const extPreservedAfterRangeClear =
+              !ddExtId || extensionManager.listExtensions().some((ext) => ext.id === ddExtId);
+
+            dailyDriverClearBrowsingData = Boolean(
+              rangeClearRes.ok === true &&
+                rangeClearRes.clearedHistoryCount > 0 &&
+                cookiesBAfterRangeClear.length === 0 &&
+                lsBAfterRangeClear === null &&
+                recentHistoryWiped &&
+                oldHistoryPreserved &&
+                browsingStore.isBookmarked(alphaUrl) &&
+                snapAfterRangeClear.tabs.length === tabsCountBeforeClear &&
+                snapAfterRangeClear.panes.length === panesCountBeforeClear &&
+                extPreservedAfterRangeClear,
+            );
+          }
+
+          if (ddExtId) {
+            await evaluate<boolean>(
+              chromeWc,
+              `window.tilde.removeExtension(${JSON.stringify(ddExtId)})`,
+            );
+            await delay(40);
+          }
+
+          // Restore alphaUrl & betaUrl into panes + browsing history for remaining checks & reload.
+          const ddRestoredWcA = await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
+          const ddRestoredWcB = await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
+
+          // 3. Persistent PermissionManager allow / deny / prompt / auto-allow (mediaKeySystem, fullscreen)
+          const autoAllowOk =
+            isAutoAllowedElectronPermission('mediaKeySystem') &&
+            isAutoAllowedElectronPermission('fullscreen') &&
+            emeResult.supported === true &&
+            htmlFullScreenTakeoverAndRestore === true;
+
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.setSitePermission(${JSON.stringify(ddOriginA)}, 'notifications', 'allow')`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.setSitePermission(${JSON.stringify(ddOriginA)}, 'geolocation', 'deny')`,
+          );
+          const listedPerms = await evaluate<SitePermissionEntry[]>(
+            chromeWc,
+            'window.tilde.listSitePermissions()',
+          );
+          const freshPermsStore = createPermissionsStore({ dataDir: tempDataDir, log });
+          const persistedAllow = freshPermsStore.getDecision(ddOriginA, 'notifications') === 'allow';
+          const persistedDeny = freshPermsStore.getDecision(ddOriginA, 'geolocation') === 'deny';
+          freshPermsStore.dispose();
+
+          let liveAllowOk = false;
+          let liveDenyOk = false;
+          let livePromptRememberOk = false;
+          if (ddRestoredWcA) {
+            const permWhenAllowed = await evaluate<string>(
+              ddRestoredWcA,
+              'Notification.requestPermission()',
+            );
+            liveAllowOk = permWhenAllowed === 'granted';
+
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.setSitePermission(${JSON.stringify(ddOriginA)}, 'notifications', 'deny')`,
+            );
+            const permWhenDenied = await evaluate<string>(
+              ddRestoredWcA,
+              'Notification.requestPermission()',
+            );
+            liveDenyOk = permWhenDenied === 'denied';
+
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.clearSitePermissions(${JSON.stringify(ddOriginA)})`,
+            );
+            const pendingReqPromise = evaluate<string>(
+              ddRestoredWcA,
+              'Notification.requestPermission()',
+            );
+            const promptAppeared = await waitForAsync(async () => {
+              const s = await getShellState();
+              return Boolean(
+                s.pendingPermission && s.pendingPermission.permission === 'notifications',
+              );
+            }, 3000, 40);
+            const promptSnap = await getShellState();
+            const promptId = promptSnap.pendingPermission?.id ?? '';
+            if (promptAppeared && promptId) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.respondPermissionPrompt(${JSON.stringify(promptId)}, 'allow', true)`,
+              );
+            }
+            const permAfterPrompt = await withTimeout(pendingReqPromise, 3000, 'timeout');
+            livePromptRememberOk = Boolean(
+              promptAppeared &&
+                permAfterPrompt === 'granted' &&
+                permissionsStore.getDecision(ddOriginA, 'notifications') === 'allow',
+            );
+          }
+          await evaluate<void>(chromeWc, 'window.tilde.clearSitePermissions()');
+          dailyDriverPermissions = Boolean(
+            autoAllowOk &&
+              listedPerms.some(
+                (p) =>
+                  p.origin === ddOriginA &&
+                  p.permission === 'notifications' &&
+                  p.decision === 'allow',
+              ) &&
+              listedPerms.some(
+                (p) =>
+                  p.origin === ddOriginA &&
+                  p.permission === 'geolocation' &&
+                  p.decision === 'deny',
+              ) &&
+              persistedAllow &&
+              persistedDeny &&
+              liveAllowOk &&
+              liveDenyOk &&
+              livePromptRememberOk,
+          );
+
+          // 4. Pane resilience load error / recovery state and update-target-url hover propagation
+          let loadErrorDetected = false;
+          let loadErrorRecovered = false;
+          let hoverPropagated = false;
+          let hoverCleared = false;
+
+          if (ddRestoredWcB) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(ddPaneB.id)}, ${JSON.stringify(ddFlakyUrl)})`,
+            );
+            loadErrorDetected = await waitForAsync(async () => {
+              const s = await getShellState();
+              const err = s.panes.find((p) => p.id === ddPaneB.id)?.error;
+              return Boolean(err && err.url.includes('/flaky-recover'));
+            }, 5000, 50);
+
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.retryPane(${JSON.stringify(ddPaneB.id)})`,
+            );
+            loadErrorRecovered = await waitForAsync(async () => {
+              const s = await getShellState();
+              const paneState = s.panes.find((p) => p.id === ddPaneB.id);
+              return Boolean(
+                paneState &&
+                  paneState.error == null &&
+                  !ddRestoredWcB.isLoading() &&
+                  ddRestoredWcB.getTitle() === 'Recovered Page',
+              );
+            }, 5000, 50);
+            await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
+          }
+
+          const hoverWc = await navigateAndWait(ddPaneA.id, ddHoverUrl, 'Hover Target Lab');
+          if (hoverWc) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+            );
+            hoverWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
+            hoverPropagated = await waitForAsync(
+              async () => (await getShellState()).hoveredLinkUrl === ddHoverDestUrl,
+              600,
+              40,
+            );
+            if (!hoverPropagated) {
+              // Hidden windows on macOS may skip pointer hit-testing; emit the real
+              // Electron WebContents `update-target-url` event to verify propagation end-to-end.
+              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                'update-target-url',
+                {},
+                ddHoverDestUrl,
+              );
+              hoverPropagated = await waitForAsync(
+                async () => (await getShellState()).hoveredLinkUrl === ddHoverDestUrl,
+                2000,
+                40,
+              );
+            }
+            (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+              'update-target-url',
+              {},
+              '',
+            );
+            hoverCleared = await waitForAsync(
+              async () => (await getShellState()).hoveredLinkUrl == null,
+              2000,
+              40,
+            );
+            await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
+          }
+          dailyDriverResilienceAndHover =
+            loadErrorDetected && loadErrorRecovered && hoverPropagated && hoverCleared;
+
+          // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
+          // setTabPinned, duplicatePane, duplicateTab
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.toggleZoomPane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          const zoomedSnap = await getShellState();
+          const zoomOnOk = Boolean(
+            zoomedSnap.zoomedPaneId === ddPaneA.id &&
+              zoomedSnap.panes.find((p) => p.id === ddPaneA.id)?.isZoomed === true &&
+              mainWindow.paneViews.isMounted(ddPaneA.id) === true &&
+              mainWindow.paneViews.isMounted(ddPaneB.id) === false &&
+              mainWindow.paneViews.getWebContents(ddPaneB.id) !== null,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.toggleZoomPane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          const unzoomedSnap = await getShellState();
+          const zoomOffOk = Boolean(
+            unzoomedSnap.zoomedPaneId == null &&
+              mainWindow.paneViews.isMounted(ddPaneA.id) === true &&
+              mainWindow.paneViews.isMounted(ddPaneB.id) === true,
+          );
+
+          let equalizeOk = false;
+          let rotateOk = false;
+          const gutterBeforeEq = unzoomedSnap.gutters[0];
+          if (gutterBeforeEq) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.resizeGutter(${JSON.stringify(gutterBeforeEq.splitPath)}, 100)`,
+            );
+            const skewedSnap = await getShellState();
+            const skewedRatio = skewedSnap.gutters[0]?.ratio ?? 0.5;
+            await evaluate<void>(chromeWc, 'window.tilde.equalizeSplits()');
+            const equalizedSnap = await getShellState();
+            const equalizedRatio = equalizedSnap.gutters[0]?.ratio ?? 0;
+            equalizeOk =
+              Math.abs(skewedRatio - 0.5) > 0.04 && Math.abs(equalizedRatio - 0.5) < 0.01;
+
+            const dirBeforeRotate = equalizedSnap.gutters[0]?.direction;
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.rotateSplit(${JSON.stringify(ddPaneA.id)})`,
+            );
+            const rotatedSnap = await getShellState();
+            const dirAfterRotate = rotatedSnap.gutters[0]?.direction;
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.rotateSplit(${JSON.stringify(ddPaneA.id)})`,
+            );
+            const restoredRotateSnap = await getShellState();
+            rotateOk = Boolean(
+              dirBeforeRotate &&
+                dirAfterRotate &&
+                dirAfterRotate !== dirBeforeRotate &&
+                restoredRotateSnap.gutters[0]?.direction === dirBeforeRotate,
+            );
+          }
+
+          const beforeSwapSnap = await getShellState();
+          const swapA = beforeSwapSnap.panes.find((p) => p.id === ddPaneA.id);
+          const swapB = beforeSwapSnap.panes.find((p) => p.id === ddPaneB.id);
+          let swapOk = false;
+          if (swapA && swapB) {
+            const dir =
+              swapB.rect.x > swapA.rect.x
+                ? 'right'
+                : swapB.rect.x < swapA.rect.x
+                  ? 'left'
+                  : swapB.rect.y > swapA.rect.y
+                    ? 'down'
+                    : 'up';
+            const reverseDir =
+              dir === 'right' ? 'left' : dir === 'left' ? 'right' : dir === 'down' ? 'up' : 'down';
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.swapPane(${JSON.stringify(dir)}, ${JSON.stringify(ddPaneA.id)})`,
+            );
+            const afterSwapSnap = await getShellState();
+            const swappedA = afterSwapSnap.panes.find((p) => p.id === ddPaneA.id);
+            const swappedB = afterSwapSnap.panes.find((p) => p.id === ddPaneB.id);
+            swapOk = Boolean(
+              swappedA &&
+                swappedB &&
+                rectMatches(swappedA.rect, swapB.rect) &&
+                rectMatches(swappedB.rect, swapA.rect),
+            );
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.swapPane(${JSON.stringify(reverseDir)}, ${JSON.stringify(ddPaneA.id)})`,
+            );
+          }
+
+          const pinTabId = (await getShellState()).activeTabId;
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.setTabPinned(${JSON.stringify(pinTabId)}, true)`,
+          );
+          const pinnedTabSnap = await getShellState();
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.setTabPinned(${JSON.stringify(pinTabId)}, false)`,
+          );
+          const unpinnedTabSnap = await getShellState();
+          const tabPinnedOk = Boolean(
+            pinnedTabSnap.tabs.find((t) => t.id === pinTabId)?.pinned === true &&
+              unpinnedTabSnap.tabs.find((t) => t.id === pinTabId)?.pinned !== true,
+          );
+
+          const beforeDupPane = await getShellState();
+          const beforeDupPaneIds = new Set(beforeDupPane.panes.map((p) => p.id));
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.duplicatePane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          const afterDupPane = await getShellState();
+          const duplicatedPane = afterDupPane.panes.find((p) => !beforeDupPaneIds.has(p.id));
+          const duplicatePaneOk = Boolean(
+            duplicatedPane &&
+              duplicatedPane.url === alphaUrl &&
+              afterDupPane.panes.length === beforeDupPane.panes.length + 1,
+          );
+          if (duplicatedPane) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(duplicatedPane.id)})`,
+            );
+          }
+
+          const beforeDupTab = await getShellState();
+          const beforeDupTabIds = new Set(beforeDupTab.tabs.map((t) => t.id));
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.duplicateTab(${JSON.stringify(beforeDupTab.activeTabId)})`,
+          );
+          const afterDupTab = await getShellState();
+          const duplicatedTab = afterDupTab.tabs.find((t) => !beforeDupTabIds.has(t.id));
+          const duplicateTabOk = Boolean(
+            duplicatedTab &&
+              afterDupTab.tabs.length === beforeDupTab.tabs.length + 1 &&
+              afterDupTab.panes.length === beforeDupTab.panes.length,
+          );
+          if (duplicatedTab) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closeTab(${JSON.stringify(duplicatedTab.id)})`,
+            );
+          }
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.selectTab(${JSON.stringify(beforeDupTab.activeTabId)})`,
+          );
+          dailyDriverTilingErgonomics =
+            zoomOnOk &&
+            zoomOffOk &&
+            equalizeOk &&
+            rotateOk &&
+            swapOk &&
+            tabPinnedOk &&
+            duplicatePaneOk &&
+            duplicateTabOk;
+
+          // 6. Memory Saver: sleepPane discards WebContentsView, wakePane restores cleanly
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+          );
+          await delay(40);
+          const sleepWcBefore = mainWindow.paneViews.getWebContents(ddPaneB.id);
+          const sleepViewBefore = mainWindow.paneViews.getView(ddPaneB.id);
+          const sleepWcIdBefore = sleepWcBefore?.id ?? null;
+
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.sleepPane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          const sleptSnap = await getShellState();
+          const sleptOk = Boolean(
+            sleepWcIdBefore !== null &&
+              sleptSnap.panes.find((p) => p.id === ddPaneB.id)?.isSleeping === true &&
+              mainWindow.paneViews.isSleeping(ddPaneB.id) === true &&
+              mainWindow.paneViews.getView(ddPaneB.id) === null &&
+              mainWindow.paneViews.getWebContents(ddPaneB.id) === null &&
+              (!sleepViewBefore || !win.contentView.children.includes(sleepViewBefore)),
+          );
+
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.wakePane(${JSON.stringify(ddPaneB.id)})`,
+          );
+          const wokenWc = await waitForPaneWebContents(mainWindow, ddPaneB.id, 4000);
+          const wokenLoaded = wokenWc
+            ? await waitFor(
+                () => !wokenWc.isLoading() && wokenWc.getURL() === betaUrl,
+                6000,
+                50,
+              )
+            : false;
+          const wokenSnap = await getShellState();
+          const wokeOk = Boolean(
+            wokenWc &&
+              wokenLoaded &&
+              wokenWc.id !== sleepWcIdBefore &&
+              wokenSnap.panes.find((p) => p.id === ddPaneB.id)?.isSleeping !== true &&
+              mainWindow.paneViews.isSleeping(ddPaneB.id) === false &&
+              mainWindow.paneViews.isMounted(ddPaneB.id) === true,
+          );
+          dailyDriverMemorySaver = sleptOk && wokeOk;
+
+          // 7. #settings and #top-popover top-layer WebContentsViews mount strictly above
+          // all tiled and floating web panes and detach cleanly on close.
+          await dismissAllToasts();
+          const beforeOverlayIds = new Set((await getShellState()).panes.map((p) => p.id));
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.splitPane(${JSON.stringify(ddPaneB.id)}, 'right', ${JSON.stringify(floatNoteUrl)})`,
+          );
+          const afterTempSplit = await getShellState();
+          const tempFloatCandidate = afterTempSplit.panes.find((p) => !beforeOverlayIds.has(p.id));
+          if (tempFloatCandidate) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.floatPane(${JSON.stringify(tempFloatCandidate.id)}, ${JSON.stringify({
+                x: 240,
+                y: 160,
+                width: 420,
+                height: 280,
+              })})`,
+            );
+          }
+          await delay(60);
+          const overlayBaseSnap = await getShellState();
+          const maxPaneViewChildIndex = (): number => {
+            const children = win.contentView.children;
+            const indices: number[] = [];
+            for (const pane of overlayBaseSnap.panes) {
+              const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+              if (v) indices.push(children.indexOf(v));
+            }
+            for (const fp of overlayBaseSnap.floatingPanes) {
+              const webV = mainWindow?.paneViews.getView(fp.id) ?? null;
+              const chromeV = mainWindow?.floatingChrome.getView(fp.id) ?? null;
+              if (webV) indices.push(children.indexOf(webV));
+              if (chromeV) indices.push(children.indexOf(chromeV));
+            }
+            return indices.length > 0 ? Math.max(...indices) : -1;
+          };
+
+          const topPopoverIdleDetached = !mainWindow.topPopoverOverlay.isMounted();
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.openTopPopover(${JSON.stringify({
+              kind: 'site-info',
+              paneId: ddPaneA.id,
+              anchorRect: { x: 140, y: 48, width: 24, height: 24 },
+              placement: 'below',
+            })})`,
+          );
+          await delay(80);
+          const topPopoverView = mainWindow.topPopoverOverlay.getView();
+          const topPopoverWc = mainWindow.topPopoverOverlay.getWebContents();
+          const topPopoverChildren = win.contentView.children;
+          const topPopoverIdx = topPopoverView ? topPopoverChildren.indexOf(topPopoverView) : -1;
+          const topPopoverAboveAllPanes =
+            topPopoverIdx > maxPaneViewChildIndex() && maxPaneViewChildIndex() > 0;
+          const topPopoverUrlOk = Boolean(topPopoverWc?.getURL().endsWith('#top-popover'));
+          const topPopoverRendered = topPopoverWc
+            ? await waitForAsync(
+                async () =>
+                  evaluate<boolean>(
+                    topPopoverWc,
+                    "Boolean(document.querySelector('.tilde-top-popover-host[data-popover-kind=\"site-info\"]'))",
+                  ),
+                4000,
+                50,
+              )
+            : false;
+          await evaluate<void>(chromeWc, 'window.tilde.closeTopPopover()');
+          await delay(50);
+          const topPopoverDetachedOnClose = Boolean(
+            !mainWindow.topPopoverOverlay.isMounted() &&
+              (!topPopoverView || !win.contentView.children.includes(topPopoverView)),
+          );
+
+          const settingsIdleDetached =
+            !mainWindow.settingsOverlay.isOpen() && !mainWindow.settingsOverlay.isMounted();
+          await evaluate<void>(chromeWc, "window.tilde.openSettings('privacy')");
+          await delay(80);
+          const settingsOpenSnap = await getShellState();
+          const settingsView = mainWindow.settingsOverlay.getView();
+          const settingsWc = mainWindow.settingsOverlay.getWebContents();
+          const settingsChildren = win.contentView.children;
+          const settingsIdx = settingsView ? settingsChildren.indexOf(settingsView) : -1;
+          const settingsAboveAllPanes =
+            settingsIdx > maxPaneViewChildIndex() && maxPaneViewChildIndex() > 0;
+          const settingsUrlOk = Boolean(settingsWc?.getURL().endsWith('#settings'));
+          const settingsRendered = settingsWc
+            ? await waitForAsync(
+                async () =>
+                  evaluate<boolean>(
+                    settingsWc,
+                    "Boolean(document.querySelector('.tilde-settings-dialog'))",
+                  ),
+                4000,
+                50,
+              )
+            : false;
+          await evaluate<void>(chromeWc, 'window.tilde.closeSettings()');
+          await delay(50);
+          const settingsAfterCloseSnap = await getShellState();
+          const settingsDetachedOnClose = Boolean(
+            !mainWindow.settingsOverlay.isOpen() &&
+              !mainWindow.settingsOverlay.isMounted() &&
+              settingsAfterCloseSnap.settingsOpen !== true &&
+              (!settingsView || !win.contentView.children.includes(settingsView)),
+          );
+
+          if (tempFloatCandidate) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(tempFloatCandidate.id)})`,
+            );
+            await delay(40);
+          }
+          await dismissAllToasts();
+
+          dailyDriverTopLayerOverlays = Boolean(
+            overlayBaseSnap.floatingPanes.length >= 1 &&
+              topPopoverIdleDetached &&
+              topPopoverAboveAllPanes &&
+              topPopoverUrlOk &&
+              topPopoverRendered &&
+              topPopoverDetachedOnClose &&
+              settingsIdleDetached &&
+              settingsOpenSnap.settingsOpen === true &&
+              settingsOpenSnap.settingsSection === 'privacy' &&
+              settingsAboveAllPanes &&
+              settingsUrlOk &&
+              settingsRendered &&
+              settingsDetachedOnClose,
+          );
+
+          dailyDriverReport = {
+            settingsAndSearch: dailyDriverSettingsAndSearch,
+            clearSiteData: dailyDriverClearSiteData,
+            clearBrowsingData: dailyDriverClearBrowsingData,
+            permissions: {
+              ok: dailyDriverPermissions,
+              autoAllowOk,
+              persistedAllow,
+              persistedDeny,
+              liveAllowOk,
+              liveDenyOk,
+              livePromptRememberOk,
+            },
+            resilienceAndHover: {
+              ok: dailyDriverResilienceAndHover,
+              loadErrorDetected,
+              loadErrorRecovered,
+              hoverPropagated,
+              hoverCleared,
+            },
+            tilingErgonomics: {
+              ok: dailyDriverTilingErgonomics,
+              zoomOnOk,
+              zoomOffOk,
+              equalizeOk,
+              rotateOk,
+              swapOk,
+              tabPinnedOk,
+              duplicatePaneOk,
+              duplicateTabOk,
+            },
+            memorySaver: {
+              ok: dailyDriverMemorySaver,
+              sleptOk,
+              wokeOk,
+            },
+            topLayerOverlays: {
+              ok: dailyDriverTopLayerOverlays,
+              topPopoverIdleDetached,
+              topPopoverAboveAllPanes,
+              topPopoverUrlOk,
+              topPopoverRendered,
+              topPopoverDetachedOnClose,
+              settingsIdleDetached,
+              settingsAboveAllPanes,
+              settingsUrlOk,
+              settingsRendered,
+              settingsDetachedOnClose,
+            },
+          };
+        }
+      }
+
       await evaluate<void>(chromeWc, "window.tilde.createTabGroup('Research')");
       await evaluate<void>(chromeWc, "window.tilde.renameTabGroup('Research', 'Track2 Group')");
       await evaluate<void>(
@@ -3138,6 +4044,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         pageCrashes: [...mainWindow.extensionPopup.diagnostics.pageCrashes],
         loadFailures: [...mainWindow.extensionPopup.diagnostics.loadFailures],
       };
+      settingsDiagnostics = {
+        consoleErrors: [...mainWindow.settingsOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.settingsOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.settingsOverlay.diagnostics.loadFailures],
+      };
+      topPopoverDiagnostics = {
+        consoleErrors: [...mainWindow.topPopoverOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.topPopoverOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.topPopoverOverlay.diagnostics.loadFailures],
+      };
       primaryDiagnosticsCaptured = true;
 
       // Capture overlay metrics before destroying the first window
@@ -3178,6 +4094,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         autoBindBeforeQuit: false,
         log,
       });
+      reloadedSettingsStore = createSettingsStore({
+        dataDir: tempDataDir,
+        log,
+      });
       const restoredWorkspace = reloadedWorkspaceStore.load();
       if (restoredWorkspace) {
         const reloadedController = createTilingCoreWorkspaceController({
@@ -3191,6 +4111,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           panePreloadPath: options.panePreloadPath,
           userAgent: drm.userAgent,
           browsingStore: reloadedBrowsingStore,
+          settingsStore: reloadedSettingsStore,
           initialWindowBounds: restoredWorkspace.windowBounds,
           show: false,
           animateLayout: false,
@@ -3357,6 +4278,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         pageCrashes: [...mainWindow.extensionPopup.diagnostics.pageCrashes],
         loadFailures: [...mainWindow.extensionPopup.diagnostics.loadFailures],
       };
+      settingsDiagnostics = {
+        consoleErrors: [...mainWindow.settingsOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.settingsOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.settingsOverlay.diagnostics.loadFailures],
+      };
+      topPopoverDiagnostics = {
+        consoleErrors: [...mainWindow.topPopoverOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.topPopoverOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.topPopoverOverlay.diagnostics.loadFailures],
+      };
     }
     if (reloadedWindow) {
       reloadedShellDiagnostics = {
@@ -3384,11 +4315,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       // ignore
     }
     try {
+      detachPermissionSession?.();
+      permissionManager?.dispose();
+      permissionsStore?.dispose();
+      settingsStore?.dispose();
+      siteDataManager = null;
       workspaceStore?.dispose();
       browsingStore?.dispose();
       extensionManager?.dispose();
       reloadedWorkspaceStore?.dispose();
       reloadedBrowsingStore?.dispose();
+      reloadedSettingsStore?.dispose();
     } catch {
       // ignore
     }
@@ -3424,12 +4361,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     commandConsoleClean: commandDiagnostics.consoleErrors.length === 0,
     findBarConsoleClean: findBarDiagnostics.consoleErrors.length === 0,
     extensionPopupConsoleClean: extensionPopupDiagnostics.consoleErrors.length === 0,
+    settingsConsoleClean: settingsDiagnostics.consoleErrors.length === 0,
+    topPopoverConsoleClean: topPopoverDiagnostics.consoleErrors.length === 0,
     reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
     findBarNoPageCrash: findBarDiagnostics.pageCrashes.length === 0,
     extensionPopupNoPageCrash: extensionPopupDiagnostics.pageCrashes.length === 0,
+    settingsNoPageCrash: settingsDiagnostics.pageCrashes.length === 0,
+    topPopoverNoPageCrash: topPopoverDiagnostics.pageCrashes.length === 0,
     reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
@@ -3437,6 +4378,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       commandDiagnostics.loadFailures.length === 0 &&
       findBarDiagnostics.loadFailures.length === 0 &&
       extensionPopupDiagnostics.loadFailures.length === 0 &&
+      settingsDiagnostics.loadFailures.length === 0 &&
+      topPopoverDiagnostics.loadFailures.length === 0 &&
       reloadedShellDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
@@ -3496,6 +4439,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track3CompanionDevToolsCleanup,
     track3DetachedDevToolsToggle,
     htmlFullScreenTakeoverAndRestore,
+    dailyDriverSettingsAndSearch,
+    dailyDriverClearSiteData,
+    dailyDriverClearBrowsingData,
+    dailyDriverPermissions,
+    dailyDriverResilienceAndHover,
+    dailyDriverTilingErgonomics,
+    dailyDriverMemorySaver,
+    dailyDriverTopLayerOverlays,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -3560,6 +4511,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       command: commandDiagnostics,
       findBar: findBarDiagnostics,
       extensionPopup: extensionPopupDiagnostics,
+      settings: settingsDiagnostics,
+      topPopover: topPopoverDiagnostics,
       reloadedShell: reloadedShellDiagnostics,
     },
     shellIpc: {
@@ -3579,6 +4532,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track3: track3Report,
     browserIdentity: browserIdentityReport,
     htmlFullScreen: htmlFullScreenReport,
+    dailyDriver: dailyDriverReport,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
