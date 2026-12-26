@@ -82,6 +82,18 @@ if [[ -n "${EVS_PASSWD:-}" ]]; then
   EVS_AUTH_ARGS+=(-P "${EVS_PASSWD}")
 fi
 
+# castlabs_evs.vmp sign-pkg / verify-pkg expect the parent directory containing
+# the .app bundle (plus -H <name-hint>), not the .app directory itself.
+NORMALIZED_TARGET="${TARGET%/}"
+EVS_TARGET_ARGS=()
+if [[ "${NORMALIZED_TARGET}" == *.app ]]; then
+  APP_NAME_HINT="$(basename "${NORMALIZED_TARGET}" .app)"
+  APP_PARENT_DIR="$(dirname "${NORMALIZED_TARGET}")"
+  EVS_TARGET_ARGS=(-H "${APP_NAME_HINT}" "${APP_PARENT_DIR}")
+else
+  EVS_TARGET_ARGS=("${NORMALIZED_TARGET}")
+fi
+
 EVS_CMD=()
 EVS_CMD_DISPLAY=""
 
@@ -143,11 +155,11 @@ resolve_evs_cmd() {
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   resolve_evs_cmd_dry_run
   if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
-    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
+    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg ${EVS_TARGET_ARGS[*]}"
   else
-    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp sign-pkg ${EVS_AUTH_ARGS[*]:+<auth-args> }\"${TARGET}\""
+    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp sign-pkg ${EVS_AUTH_ARGS[*]:+<auth-args> }${EVS_TARGET_ARGS[*]}"
     if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
-      echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
+      echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg ${EVS_TARGET_ARGS[*]}"
     fi
   fi
   exit 0
@@ -162,20 +174,20 @@ resolve_evs_cmd
 
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
   echo "==> Verifying VMP signature (${EVS_CMD_DISPLAY}): ${TARGET}"
-  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${EVS_TARGET_ARGS[@]}"
   exit 0
 fi
 
 echo "==> VMP-signing (BEFORE Apple codesign, via ${EVS_CMD_DISPLAY}): ${TARGET}"
 if [[ "${#EVS_AUTH_ARGS[@]}" -gt 0 ]]; then
-  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${EVS_AUTH_ARGS[@]}" "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${EVS_AUTH_ARGS[@]}" "${EVS_TARGET_ARGS[@]}"
 else
-  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${EVS_TARGET_ARGS[@]}"
 fi
 
 if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
   echo "==> Verifying VMP signature"
-  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${EVS_TARGET_ARGS[@]}"
 fi
 
 echo "==> EVS VMP signing complete. Continue with Apple codesign + notarization."

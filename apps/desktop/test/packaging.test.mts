@@ -377,11 +377,11 @@ exit 0
     });
     const uvLog = readFileSync(logFile, 'utf8');
     assert.ok(
-      uvLog.includes('uv:run --with castlabs-evs python -m castlabs_evs.vmp sign-pkg'),
+      uvLog.includes(`uv:run --with castlabs-evs python -m castlabs_evs.vmp sign-pkg -H Tilde ${tempRoot}`),
       `expected uv sign-pkg call, got: ${uvLog}`,
     );
     assert.ok(
-      uvLog.includes('uv:run --with castlabs-evs python -m castlabs_evs.vmp verify-pkg'),
+      uvLog.includes(`uv:run --with castlabs-evs python -m castlabs_evs.vmp verify-pkg -H Tilde ${tempRoot}`),
       `expected uv verify-pkg call, got: ${uvLog}`,
     );
 
@@ -392,7 +392,7 @@ exit 0
     });
     const combinedLog = readFileSync(logFile, 'utf8');
     assert.ok(
-      combinedLog.includes(`custom:-m castlabs_evs.vmp verify-pkg ${targetApp}`),
+      combinedLog.includes(`custom:-m castlabs_evs.vmp verify-pkg -H Tilde ${tempRoot}`),
       `expected explicit CASTLABS_EVS_PYTHON to override uv, got: ${combinedLog}`,
     );
   } finally {

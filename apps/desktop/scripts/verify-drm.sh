@@ -163,7 +163,13 @@ if [[ "${DEV_MODE}" -eq 0 ]]; then
   echo "2) castLabs EVS VMP Signature"
   SIG_COUNT="$(find "${APP_PATH}" -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
   if resolve_evs_cmd; then
-    if "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${APP_PATH}" >/dev/null 2>&1; then
+    NORMALIZED_APP_PATH="${APP_PATH%/}"
+    if [[ "${NORMALIZED_APP_PATH}" == *.app ]]; then
+      EVS_VERIFY_ARGS=(-H "$(basename "${NORMALIZED_APP_PATH}" .app)" "$(dirname "${NORMALIZED_APP_PATH}")")
+    else
+      EVS_VERIFY_ARGS=("${NORMALIZED_APP_PATH}")
+    fi
+    if "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${EVS_VERIFY_ARGS[@]}" >/dev/null 2>&1; then
       VMP_STATUS="verified"
       pass "castLabs EVS VMP signature verified (${SIG_COUNT} .sig files, via ${EVS_CMD_DISPLAY})"
     else
