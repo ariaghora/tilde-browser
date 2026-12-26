@@ -2634,7 +2634,7 @@ export class PaneViewManager {
       ) {
         return;
       }
-      if (finishedUrl) {
+      if (finishedUrl && !wc.isDestroyed() && !wc.isLoading()) {
         record.requestedUrl = finishedUrl;
       }
       const liveTitle = resolveLivePageTitle(wc, finishedUrl, false);

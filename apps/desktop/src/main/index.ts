@@ -613,6 +613,26 @@ async function bootstrap(): Promise<void> {
   const drmStatus = await initDrm({ log: (message) => console.log(`[tilde:drm] ${message}`) });
 
   if (SMOKE_CHECK) {
+    const rawTimeoutMs = Number(process.env.TILDE_SMOKE_TIMEOUT_MS);
+    const smokeTimeoutMs =
+      Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 10_000 ? rawTimeoutMs : 180_000;
+    const cleanupSmokeDir = (): void => {
+      if (isolatedSmokeUserDataDir) {
+        try {
+          rmSync(isolatedSmokeUserDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const watchdog = setTimeout(() => {
+      console.error(
+        `[tilde:smoke] FATAL: smoke-check exceeded ${smokeTimeoutMs}ms watchdog timeout; exiting.`,
+      );
+      cleanupSmokeDir();
+      app.exit(124);
+    }, smokeTimeoutMs);
+
     let ok = false;
     try {
       ok = await runSmokeCheck({
@@ -623,13 +643,8 @@ async function bootstrap(): Promise<void> {
         panePreloadPath: panePreloadPath(),
       });
     } finally {
-      if (isolatedSmokeUserDataDir) {
-        try {
-          rmSync(isolatedSmokeUserDataDir, { recursive: true, force: true });
-        } catch {
-          // ignore
-        }
-      }
+      clearTimeout(watchdog);
+      cleanupSmokeDir();
     }
     app.exit(ok ? 0 : 1);
     return;

@@ -17,6 +17,7 @@ const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
 class FakeWebContents extends EventEmitter {
   destroyed = false;
   focused = false;
+  loading = false;
   lastUrl = '';
   loadCalls: string[] = [];
   nextLoadError: Error | null = null;
@@ -45,7 +46,7 @@ class FakeWebContents extends EventEmitter {
   }
 
   isLoading(): boolean {
-    return false;
+    return this.loading;
   }
 
   isAudioMuted(): boolean {
@@ -961,6 +962,22 @@ test('PaneViewManager does not re-trigger loadURL after server redirects / did-f
     );
     await new Promise((r) => setImmediate(r));
     assert.equal(logs.some((m) => m.includes('failed to load')), false);
+
+    // A stale did-finish-load from the previous page while a newer navigation is in-flight
+    // must NOT clobber requestedUrl backwards or re-trigger loadURL on the next sync().
+    const watchUrl = 'https://www.netflix.com/watch/81234567';
+    const callsBeforeStaleFinish = view.webContents.loadCalls.length;
+    view.webContents.lastUrl = redirectedUrl;
+    view.webContents.loading = true;
+    view.webContents.emit('did-finish-load');
+    manager.sync(
+      makeSnapshot({
+        panes: [makePane('pane-nf', { url: watchUrl, autoHide: true })],
+        activePaneId: 'pane-nf',
+      }),
+      { openPaneIds: new Set(['pane-nf']) },
+    );
+    assert.equal(view.webContents.loadCalls.length, callsBeforeStaleFinish);
   } finally {
     manager.disposeAll();
   }

@@ -128,8 +128,9 @@ async function waitForAsync(
 ): Promise<boolean> {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
+    const remainingMs = Math.max(50, timeoutMs - (Date.now() - started));
     try {
-      if (await predicate()) return true;
+      if (await withTimeout(predicate(), remainingMs, false)) return true;
     } catch {
       // keep polling
     }
@@ -154,8 +155,21 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: 
   });
 }
 
-async function evaluate<T>(wc: WebContents, script: string): Promise<T> {
-  return (await wc.executeJavaScript(script, true)) as T;
+async function evaluate<T>(wc: WebContents, script: string, timeoutMs = 15_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      wc.executeJavaScript(script, true) as Promise<T>,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const snippet = script.replace(/\s+/g, ' ').trim().slice(0, 80);
+          reject(new Error(`evaluate timed out after ${timeoutMs}ms: ${snippet}`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 async function requestWidevine(wc: WebContents): Promise<EmeResult> {
@@ -2425,6 +2439,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const expectedIdentity = buildBrowserIdentityProfile();
         const identityUrl = `${baseUrl}/identity-check`;
         const identityPane = afterReopenTab.panes[0];
+        if (identityPane) {
+          const reopenedWc = await waitForPaneWebContents(mainWindow!, identityPane.id, 4000);
+          if (reopenedWc) {
+            await waitFor(
+              () => !reopenedWc.isLoading() && reopenedWc.getURL() === reopenTabUrl,
+              4000,
+              50,
+            );
+          }
+        }
         const identityWc = identityPane
           ? await navigateAndWait(identityPane.id, identityUrl, 'Identity Check')
           : null;
