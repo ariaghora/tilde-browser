@@ -317,7 +317,8 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'tab-context-menu' ||
     value === 'pane-devtools-menu' ||
     value === 'pane-overflow-menu' ||
-    value === 'tabbar-overflow-menu'
+    value === 'tabbar-overflow-menu' ||
+    value === 'profile-switcher'
     ? value
     : 'none';
 }

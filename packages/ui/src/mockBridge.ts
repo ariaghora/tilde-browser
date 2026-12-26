@@ -4373,6 +4373,13 @@ export function createMockShellBridge(): TildeShellBridge {
           ...(anchorRect ? { anchorRect } : {}),
           placement: state.placement ?? (store.tabBarMode === 'side' ? 'side' : 'top'),
         };
+      } else if (state.kind === 'profile-switcher') {
+        store.topPopover = {
+          ...state,
+          kind: 'profile-switcher',
+          ...(anchorRect ? { anchorRect } : {}),
+          placement: state.placement ?? (store.tabBarMode === 'side' ? 'side' : 'top'),
+        };
       } else {
         store.topPopover = {
           ...state,
@@ -4493,9 +4500,16 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!target) {
         return;
       }
+      const prev = store.profiles.find((entry) => entry.id === store.activeProfileId);
+      if (prev && prev.id !== target.id) {
+        prev.tabCount = store.tabs.length;
+      }
       store.activeProfileId = target.id;
       target.openWindowCount = Math.max(1, target.openWindowCount);
       target.lastUsedAt = Date.now();
+      if (store.topPopover.kind === 'profile-switcher') {
+        store.topPopover = { kind: 'none' };
+      }
       emit();
     },
 
@@ -4506,6 +4520,10 @@ export function createMockShellBridge(): TildeShellBridge {
       }
       target.openWindowCount += 1;
       target.lastUsedAt = Date.now();
+      if (store.topPopover.kind === 'profile-switcher') {
+        store.topPopover = { kind: 'none' };
+      }
+      pushToast(`Opened “${target.name}” window`, 'neutral');
       emit();
     },
   };
@@ -4733,6 +4751,31 @@ export function createMockCommandBridge(): TildeCommandBridge {
           break;
         case 'sleep-inactive-panes':
           await shell.sleepInactivePanesNow?.();
+          break;
+        case 'switch-profile':
+          if (request.input) {
+            await shell.switchProfile?.(request.input);
+          } else {
+            await shell.openTopPopover?.({
+              kind: 'profile-switcher',
+              placement: store.tabBarMode === 'side' ? 'side' : 'top',
+            });
+          }
+          break;
+        case 'new-profile-window':
+          if (request.input) {
+            await shell.openProfileWindow?.(request.input);
+          } else if (store.profiles.length > 1) {
+            await shell.openTopPopover?.({
+              kind: 'profile-switcher',
+              placement: store.tabBarMode === 'side' ? 'side' : 'top',
+            });
+          } else {
+            await shell.openProfileWindow?.(store.activeProfileId);
+          }
+          break;
+        case 'manage-profiles':
+          await shell.openSettings?.('profiles');
           break;
         default:
           break;

@@ -355,6 +355,14 @@ async function runAll(): Promise<void> {
           placement: 'top',
         },
       },
+      {
+        kind: 'profile-switcher',
+        payload: {
+          kind: 'profile-switcher',
+          anchorRect: { x: 16, y: 760, width: 120, height: 24 },
+          placement: 'side',
+        },
+      },
     ];
 
     for (const item of payloads) {
@@ -708,6 +716,10 @@ test('React StrictMode dev-render: App, SettingsModal, TopPopoverHost, CommandBa
     assert.equal(report.scenarios.app.urlAutocompleteTyped, true, 'App scenario must exercise typing in URL autocomplete');
     assert.equal(report.scenarios.settingsModal.ok, true, `SettingsModal scenario failed: ${JSON.stringify(report.scenarios.settingsModal)}`);
     assert.equal(report.scenarios.topPopoverHost.ok, true, `TopPopoverHost scenario failed: ${JSON.stringify(report.scenarios.topPopoverHost)}`);
+    assert.ok(
+      report.scenarios.topPopoverHost.kindsVerified.includes('profile-switcher'),
+      `TopPopoverHost scenario must verify 'profile-switcher': ${JSON.stringify(report.scenarios.topPopoverHost)}`,
+    );
     assert.equal(report.scenarios.commandBar.ok, true, `CommandBar scenario failed: ${JSON.stringify(report.scenarios.commandBar)}`);
     assert.equal(report.scenarios.extensionsControl.ok, true, `ExtensionsControl scenario failed: ${JSON.stringify(report.scenarios.extensionsControl)}`);
 

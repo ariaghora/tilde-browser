@@ -36,6 +36,7 @@ import {
   PinOffIcon,
   PlusIcon,
   PrinterIcon,
+  ProfileGlyph,
   ReloadIcon,
   RotateCwIcon,
   Rows2Icon,
@@ -44,6 +45,7 @@ import {
   StarIcon,
   Trash2Icon,
   TrashIcon,
+  UsersIcon,
   XIcon,
 } from '../shared/icons';
 import { fuzzyMatch, looksLikeNavigableUrl, splitHighlightSegments } from './fuzzy';
@@ -309,8 +311,12 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
 
     // 2. Actions
     const actionDefs: Array<{
+      id?: string;
       actionId: string;
+      input?: string;
       title: string;
+      subtitle?: string;
+      meta?: string;
       keywords: string;
       shortcut?: string;
       icon: ReactNode;
@@ -536,7 +542,46 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
           'sleep discard suspend hibernate freeze memory saver inactive background panes ram',
         icon: <MoonIcon size={16} />,
       },
+      {
+        actionId: 'switch-profile',
+        title: 'Switch Profile…',
+        keywords: 'profile switch account session workspace personal work isolated',
+        icon: <UsersIcon size={16} />,
+      },
+      {
+        actionId: 'new-profile-window',
+        title: 'New Profile Window…',
+        keywords: 'new profile window open account session isolated',
+        icon: <ExternalLinkIcon size={16} />,
+      },
+      {
+        actionId: 'manage-profiles',
+        title: 'Manage Profiles…',
+        keywords: 'manage profiles settings create rename delete account session',
+        icon: <SettingsIcon size={16} />,
+      },
     ];
+
+    const workspaceProfiles = workspace.profiles ?? [];
+    const activeProfileId = workspace.activeProfile?.id;
+    for (const profile of workspaceProfiles) {
+      if (profile.id === activeProfileId) {
+        continue;
+      }
+      actionDefs.push({
+        id: `action-switch-profile-${profile.id}`,
+        actionId: 'switch-profile',
+        input: profile.id,
+        title: `Switch to Profile: ${profile.name}`,
+        subtitle: profile.isDefault ? 'Default profile' : 'Isolated session',
+        meta:
+          profile.openWindowCount > 0
+            ? `${profile.openWindowCount} ${profile.openWindowCount === 1 ? 'window' : 'windows'}`
+            : undefined,
+        keywords: `profile switch ${profile.name} account session`,
+        icon: <ProfileGlyph icon={profile.icon} size={16} />,
+      });
+    }
 
     const actionItems: CommandResultItem[] = [];
     for (const def of actionDefs) {
@@ -546,14 +591,20 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         continue;
       }
       actionItems.push({
-        id: `action-${def.actionId}`,
+        id: def.id ?? `action-${def.actionId}`,
         group: 'actions',
         title: def.title,
+        subtitle: def.subtitle,
+        meta: def.meta,
         shortcut: def.shortcut,
         icon: def.icon,
         matchIndices: titleMatch?.indices ?? [],
         score: titleMatch?.score ?? (keywordMatch ? keywordMatch.score * 0.65 : 0),
-        request: { kind: 'action', actionId: def.actionId },
+        request: {
+          kind: 'action',
+          actionId: def.actionId,
+          ...(def.input ? { input: def.input } : {}),
+        },
       });
     }
     if (normalizedQuery) {
