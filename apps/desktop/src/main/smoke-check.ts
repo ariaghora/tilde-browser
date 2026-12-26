@@ -2490,9 +2490,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const histIdx = alphaSuggestions.findIndex(
         (s) => s.kind === 'history' && s.url === alphaNoteUrl,
       );
-      const searchFallback =
-        alphaSuggestions.length > 0 &&
-        alphaSuggestions[alphaSuggestions.length - 1]?.kind === 'search';
+      const zeroMatchSuggestions = await evaluate<UrlSuggestion[]>(
+        chromeWc,
+        `window.tilde.queryUrlSuggestions('zzz_no_match_omnibox_probe', ${JSON.stringify(paneA.id)})`,
+      );
+      const searchPlacementOk =
+        bmIdx === 0 &&
+        alphaSuggestions[1]?.kind === 'search' &&
+        zeroMatchSuggestions.length === 1 &&
+        zeroMatchSuggestions[0]?.kind === 'search';
       const betaSuggestions = commandWc
         ? await evaluate<UrlSuggestion[]>(
             commandWc,
@@ -2512,7 +2518,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         bmIdx !== -1 &&
           histIdx !== -1 &&
           bmIdx < histIdx &&
-          searchFallback &&
+          searchPlacementOk &&
           openPaneTop &&
           directUrlTop,
       );
@@ -6284,21 +6290,29 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const editorWcOmnibox = resolveOmniboxEditorWc();
             await sendRealText(editorWcOmnibox, 'youtu');
 
-            const acWcOmnibox = mainWindow.topPopoverOverlay.getWebContents();
+            const readOmniboxInputState = async () =>
+              evaluate<{
+                value: string;
+                start: number | null;
+                end: number | null;
+                activeClass: string;
+              } | null>(
+                editorWcOmnibox,
+                `(() => {
+                  const el = document.querySelector('.pane-url-input');
+                  if (!(el instanceof HTMLInputElement)) return null;
+                  return {
+                    value: el.value,
+                    start: el.selectionStart,
+                    end: el.selectionEnd,
+                    activeClass: document.activeElement?.className || '',
+                  };
+                })()`,
+              );
+
             const inlineCompletedState = await waitForAsync(
               async () => {
-                const inputState = await evaluate<{
-                  value: string;
-                  start: number | null;
-                  end: number | null;
-                } | null>(
-                  editorWcOmnibox,
-                  `(() => {
-                    const el = document.querySelector('.pane-url-input');
-                    if (!(el instanceof HTMLInputElement)) return null;
-                    return { value: el.value, start: el.selectionStart, end: el.selectionEnd };
-                  })()`,
-                );
+                const inputState = await readOmniboxInputState();
                 return Boolean(
                   inputState &&
                     inputState.value === 'youtube.com' &&
@@ -6309,6 +6323,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               4000,
               40,
             );
+            const afterYoutuInputState = await readOmniboxInputState();
+            const afterYoutuTopPopover = mainWindow.getTopPopoverState();
+            const afterYoutuEditorFocused = editorWcOmnibox.isFocused();
+            const afterYoutuPaneFocused = mainWindow.paneViews.isPaneFocused(ddPaneA.id);
+            const acWcOmnibox = mainWindow.topPopoverOverlay.getWebContents();
 
             const youtuRows = acWcOmnibox
               ? await evaluate<
@@ -6460,6 +6479,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               returnDefaultInputReady,
               omniboxRow0Ready,
               returnOpenedRow0,
+              afterYoutuInputState,
+              afterYoutuTopPopover,
+              afterYoutuEditorFocused,
+              afterYoutuPaneFocused,
               youtuRows,
             };
             if (!omniboxRecommendationFirstE2eOk) {
