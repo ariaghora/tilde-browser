@@ -64,7 +64,14 @@ moduleInternals._load = function patchedLoad(
   isMain: boolean,
 ): unknown {
   if (request === 'electron') {
-    return { WebContentsView: FakeWebContentsView };
+    return {
+      WebContentsView: FakeWebContentsView,
+      app: {
+        isPackaged: false,
+        getPath: () => '/tmp',
+        getAppPath: () => process.cwd(),
+      },
+    };
   }
   return originalModuleLoad.call(this, request, parent, isMain);
 };
