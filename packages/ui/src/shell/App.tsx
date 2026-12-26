@@ -2,10 +2,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type {
   ClearBrowsingDataRequest,
   ClearBrowsingDataResult,
+  CreateProfileInput,
   PermissionDecision,
+  ProfileSummary,
   SitePermissionEntry,
   SitePermissionKind,
   TildeSettingsPatch,
+  UpdateProfileInput,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
@@ -23,6 +26,7 @@ import { TopPopoverHost } from './TopPopoverHost';
 
 const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectionId>([
   'general',
+  'profiles',
   'appearance',
   'privacy',
   'permissions',
@@ -76,6 +80,7 @@ export function App() {
   const [editingPaneId, setEditingPaneId] = useState<string | null>(null);
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [mockPermissions, setMockPermissions] = useState<SitePermissionEntry[]>([]);
+  const [mockProfiles, setMockProfiles] = useState<ProfileSummary[]>([]);
   const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
   const [mockClearBusy, setMockClearBusy] = useState(false);
   const [mockClearResult, setMockClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -137,6 +142,20 @@ export function App() {
     }
   }, [bridge, mockMode]);
 
+  const refreshMockProfiles = useCallback(async (): Promise<void> => {
+    if (!mockMode || !bridge.listProfiles) {
+      return;
+    }
+    try {
+      const entries = await bridge.listProfiles();
+      if (Array.isArray(entries)) {
+        setMockProfiles(entries);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list profiles', error);
+    }
+  }, [bridge, mockMode]);
+
   useEffect(() => {
     if (!mockMode || !state?.settingsOpen) {
       return;
@@ -145,7 +164,8 @@ export function App() {
       setMockSettingsSection(normalizeSettingsSection(state.settingsSection));
     }
     void refreshMockPermissions();
-  }, [mockMode, state?.settingsOpen, state?.settingsSection, refreshMockPermissions]);
+    void refreshMockProfiles();
+  }, [mockMode, state?.settingsOpen, state?.settingsSection, refreshMockPermissions, refreshMockProfiles]);
 
   const urlFocusRequestId = state?.urlFocusRequestId;
   const activePaneId = state?.activePaneId;
@@ -383,6 +403,41 @@ export function App() {
     await bridge.sleepInactivePanesNow?.();
   }, [bridge]);
 
+  const handleCreateProfile = useCallback(
+    async (input: CreateProfileInput): Promise<ProfileSummary | void> => {
+      const created = await bridge.createProfile?.(input);
+      await refreshMockProfiles();
+      return created;
+    },
+    [bridge, refreshMockProfiles],
+  );
+
+  const handleUpdateProfile = useCallback(
+    async (profileId: string, patch: UpdateProfileInput): Promise<ProfileSummary | void> => {
+      const updated = await bridge.updateProfile?.(profileId, patch);
+      await refreshMockProfiles();
+      return updated;
+    },
+    [bridge, refreshMockProfiles],
+  );
+
+  const handleDeleteProfile = useCallback(
+    async (profileId: string): Promise<boolean | void> => {
+      const deleted = await bridge.deleteProfile?.(profileId);
+      await refreshMockProfiles();
+      return deleted;
+    },
+    [bridge, refreshMockProfiles],
+  );
+
+  const handleOpenProfileWindow = useCallback(
+    async (profileId: string): Promise<void> => {
+      await bridge.openProfileWindow?.(profileId);
+      await refreshMockProfiles();
+    },
+    [bridge, refreshMockProfiles],
+  );
+
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
@@ -501,6 +556,12 @@ export function App() {
           onClearAllPermissions={handleClearAllPermissions}
           onSleepInactivePanesNow={handleSleepInactivePanesNow}
           sleepingPaneCount={countSleepingPanes(state)}
+          profiles={mockProfiles.length > 0 ? mockProfiles : (state.profiles ?? [])}
+          activeProfileId={state.activeProfile?.id ?? null}
+          onCreateProfile={handleCreateProfile}
+          onUpdateProfile={handleUpdateProfile}
+          onDeleteProfile={handleDeleteProfile}
+          onOpenProfileWindow={handleOpenProfileWindow}
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}

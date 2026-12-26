@@ -7,21 +7,31 @@ import type {
 } from 'react';
 import type {
   BlankLinkTarget,
+  CreateProfileInput,
   PermissionDecision,
+  ProfileAvatarIcon,
+  ProfileSummary,
   SearchEnginePreset,
   SitePermissionEntry,
   SitePermissionKind,
   TabBarMode,
   TildeSettings,
   TildeSettingsPatch,
+  UpdateProfileInput,
 } from '../bridge-types';
 import {
+  BookOpenIcon,
+  BriefcaseIcon,
+  CircleUserIcon,
+  Code2Icon,
   CommandIcon,
   GlobeIcon,
   LayersIcon,
   LockIcon,
   SearchIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
+  UsersIcon,
   XIcon,
   type IconProps,
 } from '../shared/icons';
@@ -38,6 +48,7 @@ import './settings-modal.css';
 
 export type SettingsSectionId =
   | 'general'
+  | 'profiles'
   | 'appearance'
   | 'privacy'
   | 'permissions'
@@ -79,6 +90,17 @@ export interface SettingsModalProps {
   onSleepInactivePanesNow?: () => Promise<void> | void;
   /** Optional count of currently sleeping panes for subtle status feedback. */
   sleepingPaneCount?: number;
+  /** Saved browser profiles (Personal + isolated custom profiles). */
+  profiles?: ProfileSummary[];
+  /** Currently active profile ID for this window, if known. */
+  activeProfileId?: string | null;
+  onCreateProfile?: (input: CreateProfileInput) => Promise<ProfileSummary | void> | void;
+  onUpdateProfile?: (
+    profileId: string,
+    patch: UpdateProfileInput,
+  ) => Promise<ProfileSummary | void> | void;
+  onDeleteProfile?: (profileId: string) => Promise<boolean | void> | void;
+  onOpenProfileWindow?: (profileId: string) => Promise<void> | void;
 }
 
 interface NavSectionMeta {
@@ -129,12 +151,46 @@ function BoltGaugeIcon({ size = 16, strokeWidth = 1.5, className }: IconProps) {
 
 const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'general', label: 'General', title: 'General', Icon: SlidersHorizontalIcon },
+  { id: 'profiles', label: 'Profiles', title: 'Profiles', Icon: UsersIcon },
   { id: 'appearance', label: 'Appearance', title: 'Appearance', Icon: LayersIcon },
   { id: 'privacy', label: 'Privacy & Data', title: 'Privacy & Data', Icon: LockIcon },
   { id: 'permissions', label: 'Site Permissions', title: 'Site Permissions', Icon: GlobeIcon },
   { id: 'performance', label: 'Performance', title: 'Performance', Icon: BoltGaugeIcon },
   { id: 'shortcuts', label: 'Shortcuts', title: 'Shortcuts', Icon: CommandIcon },
 ];
+
+interface ProfileIconOption {
+  id: ProfileAvatarIcon;
+  label: string;
+  Icon: ComponentType<IconProps>;
+}
+
+const PROFILE_ICON_OPTIONS: ReadonlyArray<ProfileIconOption> = [
+  { id: 'user', label: 'Personal', Icon: CircleUserIcon },
+  { id: 'briefcase', label: 'Work', Icon: BriefcaseIcon },
+  { id: 'code', label: 'Code', Icon: Code2Icon },
+  { id: 'book', label: 'Reading', Icon: BookOpenIcon },
+  { id: 'globe', label: 'Web', Icon: GlobeIcon },
+  { id: 'sparkles', label: 'Creative', Icon: SparklesIcon },
+];
+
+function renderProfileAvatarIcon(icon: ProfileAvatarIcon, size = 16): ReactNode {
+  const match = PROFILE_ICON_OPTIONS.find((option) => option.id === icon) ?? PROFILE_ICON_OPTIONS[0];
+  const AvatarIcon = match.Icon;
+  return <AvatarIcon size={size} />;
+}
+
+function formatWindowCount(count: number): string {
+  if (count <= 0) {
+    return 'No open windows';
+  }
+  return `${count} ${count === 1 ? 'window' : 'windows'}`;
+}
+
+function formatTabCount(count: number): string {
+  const safe = Math.max(0, count);
+  return `${safe} ${safe === 1 ? 'tab' : 'tabs'}`;
+}
 
 const SEARCH_ENGINES: ReadonlyArray<SearchEngineOption> = [
   { id: 'google', label: 'Google' },
@@ -328,6 +384,12 @@ export function SettingsModal({
   onClearAllPermissions,
   onSleepInactivePanesNow,
   sleepingPaneCount,
+  profiles = [],
+  activeProfileId = null,
+  onCreateProfile,
+  onUpdateProfile,
+  onDeleteProfile,
+  onOpenProfileWindow,
 }: SettingsModalProps) {
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(initialSection);
   const [customUrlDraft, setCustomUrlDraft] = useState(settings.customSearchUrl);
@@ -358,6 +420,22 @@ export function SettingsModal({
   // Shortcuts search state
   const [shortcutQuery, setShortcutQuery] = useState('');
 
+  // Profiles management states
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editProfileName, setEditProfileName] = useState('');
+  const [editProfileIcon, setEditProfileIcon] = useState<ProfileAvatarIcon>('user');
+  const [editProfileError, setEditProfileError] = useState<string | null>(null);
+  const [savingProfileId, setSavingProfileId] = useState<string | null>(null);
+  const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
+  const [deletingProfileBusy, setDeletingProfileBusy] = useState(false);
+  const [openingProfileId, setOpeningProfileId] = useState<string | null>(null);
+  const [profileActionError, setProfileActionError] = useState<string | null>(null);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileIcon, setNewProfileIcon] = useState<ProfileAvatarIcon>('briefcase');
+  const [creatingProfile, setCreatingProfile] = useState(false);
+  const [createProfileError, setCreateProfileError] = useState<string | null>(null);
+  const [createProfileNote, setCreateProfileNote] = useState<string | null>(null);
+
   const titleId = useId();
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const wasOpenRef = useRef(false);
@@ -383,6 +461,14 @@ export function SettingsModal({
       setResetDone(false);
       setSleepDone(false);
       setHostError(null);
+      setEditingProfileId(null);
+      setEditProfileError(null);
+      setDeletingProfileId(null);
+      setProfileActionError(null);
+      setNewProfileName('');
+      setNewProfileIcon('briefcase');
+      setCreateProfileError(null);
+      setCreateProfileNote(null);
     }
     wasOpenRef.current = open;
   }, [open, initialSection, activeSection]);
@@ -405,6 +491,15 @@ export function SettingsModal({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        if (editingProfileId !== null) {
+          setEditingProfileId(null);
+          setEditProfileError(null);
+          return;
+        }
+        if (deletingProfileId !== null) {
+          setDeletingProfileId(null);
+          return;
+        }
         onClose();
       }
     };
@@ -412,7 +507,7 @@ export function SettingsModal({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [open, onClose]);
+  }, [open, onClose, editingProfileId, deletingProfileId]);
 
   const customUrlValidation = useMemo(
     () => validateCustomSearchUrl(customUrlDraft),
@@ -493,9 +588,19 @@ export function SettingsModal({
     return [left, right] as const;
   }, [filteredShortcutGroups]);
 
+  const orderedProfiles = useMemo(() => {
+    return [...profiles].sort((a, b) => {
+      if (a.isDefault !== b.isDefault) {
+        return a.isDefault ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [profiles]);
+
   if (!open) {
     return null;
   }
+
 
   const activeSectionMeta =
     NAV_SECTIONS.find((section) => section.id === currentSection) ?? NAV_SECTIONS[0];
@@ -683,6 +788,471 @@ export function SettingsModal({
       setSleepingNow(false);
     }
   };
+
+  const handleStartEditProfile = (profile: ProfileSummary): void => {
+    setDeletingProfileId(null);
+    setProfileActionError(null);
+    setEditingProfileId(profile.id);
+    setEditProfileName(profile.name);
+    setEditProfileIcon(profile.icon);
+    setEditProfileError(null);
+  };
+
+  const handleCancelEditProfile = (): void => {
+    setEditingProfileId(null);
+    setEditProfileError(null);
+  };
+
+  const handleSaveEditProfile = async (
+    event: FormEvent<HTMLFormElement>,
+    profile: ProfileSummary,
+  ): Promise<void> => {
+    event.preventDefault();
+    if (!onUpdateProfile || savingProfileId !== null) {
+      return;
+    }
+    const trimmed = editProfileName.trim();
+    if (!trimmed) {
+      setEditProfileError('Enter a profile name.');
+      return;
+    }
+    const duplicate = profiles.some(
+      (entry) => entry.id !== profile.id && entry.name.trim().toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (duplicate) {
+      setEditProfileError(`A profile named “${trimmed}” already exists.`);
+      return;
+    }
+    if (trimmed === profile.name && editProfileIcon === profile.icon) {
+      setEditingProfileId(null);
+      setEditProfileError(null);
+      return;
+    }
+    setSavingProfileId(profile.id);
+    setEditProfileError(null);
+    try {
+      await onUpdateProfile(profile.id, { name: trimmed, icon: editProfileIcon });
+      setEditingProfileId(null);
+    } catch (error) {
+      setEditProfileError(
+        error instanceof Error ? error.message : 'Could not update profile.',
+      );
+    } finally {
+      setSavingProfileId(null);
+    }
+  };
+
+  const handleOpenProfile = async (profileId: string): Promise<void> => {
+    if (!onOpenProfileWindow || openingProfileId !== null) {
+      return;
+    }
+    setOpeningProfileId(profileId);
+    setProfileActionError(null);
+    try {
+      await onOpenProfileWindow(profileId);
+    } catch (error) {
+      setProfileActionError(
+        error instanceof Error ? error.message : 'Could not open profile window.',
+      );
+    } finally {
+      setOpeningProfileId(null);
+    }
+  };
+
+  const handleConfirmDeleteProfile = async (profile: ProfileSummary): Promise<void> => {
+    if (profile.isDefault || !onDeleteProfile || deletingProfileBusy) {
+      return;
+    }
+    setDeletingProfileBusy(true);
+    setProfileActionError(null);
+    try {
+      await onDeleteProfile(profile.id);
+      setDeletingProfileId(null);
+      if (editingProfileId === profile.id) {
+        setEditingProfileId(null);
+      }
+    } catch (error) {
+      setProfileActionError(
+        error instanceof Error ? error.message : 'Could not delete profile.',
+      );
+    } finally {
+      setDeletingProfileBusy(false);
+    }
+  };
+
+  const handleCreateProfileSubmit = async (
+    event: FormEvent<HTMLFormElement>,
+  ): Promise<void> => {
+    event.preventDefault();
+    if (!onCreateProfile || creatingProfile) {
+      return;
+    }
+    const trimmed = newProfileName.trim();
+    if (!trimmed) {
+      setCreateProfileError('Enter a profile name.');
+      return;
+    }
+    const duplicate = profiles.some(
+      (entry) => entry.name.trim().toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (duplicate) {
+      setCreateProfileError(`A profile named “${trimmed}” already exists.`);
+      return;
+    }
+    setCreatingProfile(true);
+    setCreateProfileError(null);
+    setCreateProfileNote(null);
+    try {
+      await onCreateProfile({
+        name: trimmed,
+        icon: newProfileIcon,
+        openWindow: true,
+      });
+      setNewProfileName('');
+      setNewProfileIcon('briefcase');
+      setCreateProfileNote(`Created “${trimmed}” and opened a window.`);
+    } catch (error) {
+      setCreateProfileError(
+        error instanceof Error ? error.message : 'Could not create profile.',
+      );
+    } finally {
+      setCreatingProfile(false);
+    }
+  };
+
+  const handleIconPickerKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    value: ProfileAvatarIcon,
+    onChange: (next: ProfileAvatarIcon) => void,
+    disabled: boolean,
+  ): void => {
+    if (disabled) {
+      return;
+    }
+    if (
+      event.key !== 'ArrowRight' &&
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const currentIndex = PROFILE_ICON_OPTIONS.findIndex((option) => option.id === value);
+    let nextIndex = currentIndex < 0 ? 0 : currentIndex;
+    if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = PROFILE_ICON_OPTIONS.length - 1;
+    } else if (event.key === 'ArrowRight') {
+      nextIndex = (nextIndex + 1) % PROFILE_ICON_OPTIONS.length;
+    } else {
+      nextIndex = (nextIndex - 1 + PROFILE_ICON_OPTIONS.length) % PROFILE_ICON_OPTIONS.length;
+    }
+    const nextOption = PROFILE_ICON_OPTIONS[nextIndex];
+    if (nextOption) {
+      onChange(nextOption.id);
+      const target = event.currentTarget.querySelector<HTMLButtonElement>(
+        `[data-profile-icon="${nextOption.id}"]`,
+      );
+      target?.focus();
+    }
+  };
+
+  const renderProfileIconPicker = (
+    value: ProfileAvatarIcon,
+    onChange: (next: ProfileAvatarIcon) => void,
+    ariaLabel: string,
+    disabled = false,
+  ) => (
+    <div
+      className="tilde-settings-icon-picker"
+      role="radiogroup"
+      aria-label={ariaLabel}
+      onKeyDown={(event) => handleIconPickerKeyDown(event, value, onChange, disabled)}
+    >
+      {PROFILE_ICON_OPTIONS.map((option) => {
+        const selected = option.id === value;
+        const OptionIcon = option.Icon;
+        return (
+          <button
+            key={option.id}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            aria-label={option.label}
+            title={option.label}
+            data-profile-icon={option.id}
+            data-selected={selected ? 'true' : undefined}
+            tabIndex={selected ? 0 : -1}
+            disabled={disabled}
+            className={`tilde-settings-icon-option${selected ? ' is-selected' : ''}`}
+            onClick={() => {
+              if (!disabled) {
+                onChange(option.id);
+              }
+            }}
+          >
+            <OptionIcon size={16} />
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const renderProfilesSection = () => (
+    <div className="tilde-settings-stack">
+      <div className="tilde-settings-group">
+        <h3 className="tilde-settings-group-title">Saved Profiles</h3>
+        {orderedProfiles.length === 0 ? (
+          <div className="tilde-settings-empty">No profiles available.</div>
+        ) : (
+          <div className="tilde-settings-card" role="list" aria-label="Saved profiles">
+            {orderedProfiles.map((profile) => {
+              const isActive = activeProfileId === profile.id;
+              const isEditing = editingProfileId === profile.id;
+              const isConfirmingDelete = deletingProfileId === profile.id && !profile.isDefault;
+              const isSaving = savingProfileId === profile.id;
+              const isOpening = openingProfileId === profile.id;
+
+              return (
+                <div key={profile.id} className="tilde-settings-profile-item" role="listitem">
+                  {isEditing ? (
+                    <form
+                      className="tilde-settings-profile-editor"
+                      onSubmit={(event) => void handleSaveEditProfile(event, profile)}
+                    >
+                      <div className="tilde-settings-profile-editor-fields">
+                        <TextField
+                          type="text"
+                          value={editProfileName}
+                          maxLength={48}
+                          autoFocus
+                          invalid={Boolean(editProfileError)}
+                          placeholder="Profile name"
+                          aria-label={`Rename ${profile.name}`}
+                          disabled={isSaving}
+                          onValueChange={(value) => {
+                            setEditProfileName(value);
+                            if (editProfileError) setEditProfileError(null);
+                          }}
+                        />
+                        {renderProfileIconPicker(
+                          editProfileIcon,
+                          setEditProfileIcon,
+                          `Choose icon for ${profile.name}`,
+                          isSaving,
+                        )}
+                      </div>
+                      <div className="tilde-settings-profile-editor-footer">
+                        {editProfileError ? (
+                          <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                            {editProfileError}
+                          </p>
+                        ) : (
+                          <span className="tilde-settings-helper">
+                            Choose a name and icon for this profile.
+                          </span>
+                        )}
+                        <div className="tilde-settings-confirm-actions">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={isSaving}
+                            onClick={handleCancelEditProfile}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            type="submit"
+                            variant="default"
+                            size="sm"
+                            disabled={isSaving || !editProfileName.trim()}
+                          >
+                            {isSaving ? 'Saving…' : 'Save'}
+                          </Button>
+                        </div>
+                      </div>
+                    </form>
+                  ) : (
+                    <div className="tilde-settings-profile-row">
+                      <span
+                        className={`tilde-settings-profile-avatar${isActive ? ' is-active' : ''}`}
+                        aria-hidden="true"
+                      >
+                        {renderProfileAvatarIcon(profile.icon, 16)}
+                      </span>
+
+                      <div className="tilde-settings-profile-info">
+                        <div className="tilde-settings-profile-heading">
+                          <span className="tilde-settings-profile-name" title={profile.name}>
+                            {profile.name}
+                          </span>
+                          {profile.isDefault ? (
+                            <span className="tilde-settings-profile-tag">Default</span>
+                          ) : null}
+                          {isActive ? (
+                            <span className="tilde-settings-profile-tag tilde-settings-profile-tag--active">
+                              Active
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="tilde-settings-profile-meta">
+                          <span>{formatWindowCount(profile.openWindowCount)}</span>
+                          <span>{formatTabCount(profile.tabCount)}</span>
+                        </div>
+                      </div>
+
+                      <div className="tilde-settings-profile-actions">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={!onOpenProfileWindow || isOpening}
+                          onClick={() => void handleOpenProfile(profile.id)}
+                        >
+                          {isOpening ? 'Opening…' : 'Open Window'}
+                        </Button>
+                        <Button
+                          variant="quiet"
+                          size="sm"
+                          disabled={!onUpdateProfile || savingProfileId !== null || deletingProfileBusy}
+                          onClick={() => handleStartEditProfile(profile)}
+                        >
+                          Rename
+                        </Button>
+                        {!profile.isDefault ? (
+                          <Button
+                            variant="destructive"
+                            emphasis="quiet"
+                            size="sm"
+                            disabled={
+                              !onDeleteProfile || deletingProfileBusy || isConfirmingDelete
+                            }
+                            onClick={() => {
+                              setEditingProfileId(null);
+                              setEditProfileError(null);
+                              setProfileActionError(null);
+                              setDeletingProfileId(profile.id);
+                            }}
+                          >
+                            Delete…
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+
+                  {isConfirmingDelete ? (
+                    <div className="tilde-settings-confirm-bar" role="alert">
+                      <span>
+                        Delete “{profile.name}”? Cookies, logins, history, bookmarks, permissions,
+                        and extensions for this profile will be permanently deleted.
+                      </span>
+                      <div className="tilde-settings-confirm-actions">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={deletingProfileBusy}
+                          onClick={() => setDeletingProfileId(null)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          emphasis="solid"
+                          size="sm"
+                          disabled={deletingProfileBusy}
+                          onClick={() => void handleConfirmDeleteProfile(profile)}
+                        >
+                          {deletingProfileBusy ? 'Deleting…' : 'Delete Profile'}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {profileActionError ? (
+          <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+            {profileActionError}
+          </p>
+        ) : null}
+      </div>
+
+      <div className="tilde-settings-group">
+        <h3 className="tilde-settings-group-title">Create Profile</h3>
+        <div className="tilde-settings-card">
+          <div className="tilde-settings-row tilde-settings-row--stacked">
+            <form
+              className="tilde-settings-profile-form"
+              onSubmit={(event) => void handleCreateProfileSubmit(event)}
+            >
+              <div className="tilde-settings-profile-form-row">
+                <label className="tilde-settings-row-label" htmlFor="tilde-new-profile-name">
+                  Name
+                </label>
+                <TextField
+                  id="tilde-new-profile-name"
+                  type="text"
+                  value={newProfileName}
+                  maxLength={48}
+                  invalid={Boolean(createProfileError)}
+                  placeholder="Work"
+                  disabled={!onCreateProfile || creatingProfile}
+                  onValueChange={(value) => {
+                    setNewProfileName(value);
+                    if (createProfileError) setCreateProfileError(null);
+                    if (createProfileNote) setCreateProfileNote(null);
+                  }}
+                />
+              </div>
+
+              <div className="tilde-settings-profile-form-row">
+                <span className="tilde-settings-row-label">Icon</span>
+                {renderProfileIconPicker(
+                  newProfileIcon,
+                  (next) => {
+                    setNewProfileIcon(next);
+                    if (createProfileNote) setCreateProfileNote(null);
+                  },
+                  'New profile icon',
+                  !onCreateProfile || creatingProfile,
+                )}
+              </div>
+
+              <div className="tilde-settings-profile-form-footer">
+                <div className="tilde-settings-profile-form-feedback">
+                  {createProfileError ? (
+                    <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                      {createProfileError}
+                    </p>
+                  ) : createProfileNote ? (
+                    <p className="tilde-settings-helper tilde-settings-helper--positive">
+                      {createProfileNote}
+                    </p>
+                  ) : null}
+                </div>
+                <Button
+                  type="submit"
+                  variant="default"
+                  disabled={!onCreateProfile || creatingProfile || !newProfileName.trim()}
+                >
+                  {creatingProfile ? 'Creating…' : 'Create & Open Window'}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <p className="tilde-settings-profiles-note">
+        Each profile keeps separate cookies, logins, history, bookmarks, permissions, and
+        extensions.
+      </p>
+    </div>
+  );
 
   const renderGeneralSection = () => (
     <div className="tilde-settings-stack">
@@ -1368,6 +1938,8 @@ export function SettingsModal({
     switch (currentSection) {
       case 'general':
         return renderGeneralSection();
+      case 'profiles':
+        return renderProfilesSection();
       case 'appearance':
         return renderAppearanceSection();
       case 'privacy':
@@ -1418,7 +1990,9 @@ export function SettingsModal({
               const badgeCount =
                 section.id === 'permissions' && permissions.length > 0
                   ? permissions.length
-                  : null;
+                  : section.id === 'profiles' && profiles.length > 0
+                    ? profiles.length
+                    : null;
               return (
                 <button
                   key={section.id}

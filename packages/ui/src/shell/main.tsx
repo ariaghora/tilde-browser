@@ -7,11 +7,14 @@ import './shell.css';
 import type {
   ClearBrowsingDataRequest,
   ClearBrowsingDataResult,
+  CreateProfileInput,
   PermissionDecision,
+  ProfileSummary,
   SitePermissionEntry,
   SitePermissionKind,
   TildeSettings,
   TildeSettingsPatch,
+  UpdateProfileInput,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
@@ -27,6 +30,7 @@ import { TopPopoverHost } from './TopPopoverHost';
 
 const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectionId>([
   'general',
+  'profiles',
   'appearance',
   'privacy',
   'permissions',
@@ -80,6 +84,7 @@ function SettingsHostApp() {
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [directSettings, setDirectSettings] = useState<TildeSettings | null>(null);
   const [permissions, setPermissions] = useState<SitePermissionEntry[]>([]);
+  const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
   const [clearBusy, setClearBusy] = useState(false);
   const [clearResult, setClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -103,6 +108,20 @@ function SettingsHostApp() {
     }
   }, [bridge]);
 
+  const refreshProfiles = useCallback(async (): Promise<void> => {
+    if (!bridge.listProfiles) {
+      return;
+    }
+    try {
+      const entries = await bridge.listProfiles();
+      if (Array.isArray(entries)) {
+        setProfiles(entries);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list profiles', error);
+    }
+  }, [bridge]);
+
   useEffect(() => {
     let alive = true;
     bridge
@@ -110,6 +129,9 @@ function SettingsHostApp() {
       .then((next) => {
         if (!alive) return;
         setState(next);
+        if (Array.isArray(next.profiles)) {
+          setProfiles(next.profiles);
+        }
         if (next.settingsSection && next.settingsSection !== lastRemoteSectionRef.current) {
           lastRemoteSectionRef.current = next.settingsSection;
           setActiveSection(normalizeSettingsSection(next.settingsSection));
@@ -133,6 +155,9 @@ function SettingsHostApp() {
     const unsubscribe = bridge.onStateChange((next) => {
       if (!alive) return;
       setState(next);
+      if (Array.isArray(next.profiles)) {
+        setProfiles(next.profiles);
+      }
       if (next.settingsSection && next.settingsSection !== lastRemoteSectionRef.current) {
         lastRemoteSectionRef.current = next.settingsSection;
         setActiveSection(normalizeSettingsSection(next.settingsSection));
@@ -165,7 +190,8 @@ function SettingsHostApp() {
       return;
     }
     void refreshPermissions();
-  }, [isOpen, refreshPermissions]);
+    void refreshProfiles();
+  }, [isOpen, refreshPermissions, refreshProfiles]);
 
   const activeSite = useMemo(() => resolveActiveSite(state), [state]);
 
@@ -268,6 +294,41 @@ function SettingsHostApp() {
     await bridge.sleepInactivePanesNow?.();
   }, [bridge]);
 
+  const handleCreateProfile = useCallback(
+    async (input: CreateProfileInput): Promise<ProfileSummary | void> => {
+      const created = await bridge.createProfile?.(input);
+      await refreshProfiles();
+      return created;
+    },
+    [bridge, refreshProfiles],
+  );
+
+  const handleUpdateProfile = useCallback(
+    async (profileId: string, patch: UpdateProfileInput): Promise<ProfileSummary | void> => {
+      const updated = await bridge.updateProfile?.(profileId, patch);
+      await refreshProfiles();
+      return updated;
+    },
+    [bridge, refreshProfiles],
+  );
+
+  const handleDeleteProfile = useCallback(
+    async (profileId: string): Promise<boolean | void> => {
+      const deleted = await bridge.deleteProfile?.(profileId);
+      await refreshProfiles();
+      return deleted;
+    },
+    [bridge, refreshProfiles],
+  );
+
+  const handleOpenProfileWindow = useCallback(
+    async (profileId: string): Promise<void> => {
+      await bridge.openProfileWindow?.(profileId);
+      await refreshProfiles();
+    },
+    [bridge, refreshProfiles],
+  );
+
   if (!settings) {
     return null;
   }
@@ -300,6 +361,12 @@ function SettingsHostApp() {
       onClearAllPermissions={handleClearAllPermissions}
       onSleepInactivePanesNow={handleSleepInactivePanesNow}
       sleepingPaneCount={countSleepingPanes(state)}
+      profiles={profiles.length > 0 ? profiles : (state?.profiles ?? [])}
+      activeProfileId={state?.activeProfile?.id ?? null}
+      onCreateProfile={handleCreateProfile}
+      onUpdateProfile={handleUpdateProfile}
+      onDeleteProfile={handleDeleteProfile}
+      onOpenProfileWindow={handleOpenProfileWindow}
     />
   );
 }

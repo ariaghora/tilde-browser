@@ -254,7 +254,8 @@
 
 .tilde-settings-row + .tilde-settings-row::before,
 .tilde-settings-perm-row + .tilde-settings-perm-row::before,
-.tilde-settings-shortcut-row + .tilde-settings-shortcut-row::before {
+.tilde-settings-shortcut-row + .tilde-settings-shortcut-row::before,
+.tilde-settings-profile-item + .tilde-settings-profile-item::before {
   content: '';
   position: absolute;
   top: 0;
@@ -499,6 +500,219 @@
   color: var(--color-text-muted);
 }
 
+/* Profiles Management ----------------------------------------------------- */
+
+.tilde-settings-profile-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.tilde-settings-profile-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--size-settings-row-desc);
+  padding: 8px 14px;
+}
+
+.tilde-settings-profile-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: var(--size-control);
+  height: var(--size-control);
+  border-radius: var(--radius-control);
+  background: var(--color-hover);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  color: var(--color-text-secondary);
+}
+
+.tilde-settings-profile-avatar.is-active {
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+  color: var(--color-accent);
+}
+
+.tilde-settings-profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tilde-settings-profile-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tilde-settings-profile-name {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-settings-profile-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-keycap);
+  background: var(--color-hover);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-secondary);
+  line-height: 1.4;
+}
+
+.tilde-settings-profile-tag--active {
+  background: var(--color-accent-fill);
+  box-shadow: none;
+  color: var(--color-accent);
+}
+
+.tilde-settings-profile-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  line-height: 1.35;
+}
+
+.tilde-settings-profile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.tilde-settings-profile-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px;
+}
+
+.tilde-settings-profile-editor-fields {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tilde-settings-profile-editor-fields .tilde-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+
+.tilde-settings-profile-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tilde-settings-icon-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.tilde-settings-icon-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-control);
+  height: var(--size-control);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  color: var(--color-text-secondary);
+  cursor: default;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-settings-icon-option:hover:not(:disabled):not(.is-selected) {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.tilde-settings-icon-option:active:not(:disabled) {
+  background: var(--color-pressed);
+}
+
+.tilde-settings-icon-option.is-selected {
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+  color: var(--color-accent);
+}
+
+.tilde-settings-icon-option:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-settings-icon-option:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-settings-profile-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tilde-settings-profile-form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.tilde-settings-profile-form-row .tilde-input {
+  flex: 0 1 260px;
+  width: 260px;
+}
+
+.tilde-settings-profile-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.tilde-settings-profile-form-feedback {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tilde-settings-profiles-note {
+  margin: 0;
+  padding: 0 4px;
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+  color: var(--color-text-muted);
+}
+
 /* Never-Sleep Allowlist --------------------------------------------------- */
 
 .tilde-settings-host-chips {
@@ -660,6 +874,26 @@
 
   .tilde-settings-perm-actions {
     justify-content: space-between;
+  }
+
+  .tilde-settings-profile-row {
+    flex-wrap: wrap;
+  }
+
+  .tilde-settings-profile-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .tilde-settings-profile-form-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .tilde-settings-profile-form-row .tilde-input {
+    width: 100%;
+    flex: 1 1 auto;
   }
 
   .tilde-settings-shortcuts-grid {

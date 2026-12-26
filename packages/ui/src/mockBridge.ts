@@ -5,6 +5,7 @@ import type {
   CommandBarSnapshot,
   CommandExecutionRequest,
   CommandHistoryEntry,
+  CreateProfileInput,
   DevToolsMode,
   DockDirection,
   DockTargetOption,
@@ -20,6 +21,8 @@ import type {
   PaneSnapshot,
   PendingPermissionPrompt,
   PermissionDecision,
+  ProfileAvatarIcon,
+  ProfileSummary,
   Rect,
   SiteInfoSnapshot,
   SitePermissionEntry,
@@ -37,6 +40,7 @@ import type {
   TildeShellBridge,
   ToastSnapshot,
   TopPopoverState,
+  UpdateProfileInput,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from './bridge-types';
@@ -149,6 +153,8 @@ interface MockStore {
   pendingPermission: PendingPermissionPrompt | null;
   pendingHttpAuth: HttpAuthPromptSnapshot | null;
   toasts: ToastSnapshot[];
+  profiles: ProfileSummary[];
+  activeProfileId: string;
 }
 
 interface Geometry {
@@ -755,6 +761,27 @@ function createInitialStore(): MockStore {
     pendingPermission: null,
     pendingHttpAuth: null,
     toasts: [],
+    profiles: [
+      {
+        id: 'default',
+        name: 'Personal',
+        icon: 'user',
+        isDefault: true,
+        openWindowCount: 1,
+        tabCount: tabs.length,
+        lastUsedAt: Date.now(),
+      },
+      {
+        id: 'work',
+        name: 'Work',
+        icon: 'briefcase',
+        isDefault: false,
+        openWindowCount: 0,
+        tabCount: 2,
+        lastUsedAt: Date.now() - 3600_000,
+      },
+    ],
+    activeProfileId: 'default',
   };
 }
 
@@ -1336,6 +1363,14 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     pendingPermission: store.pendingPermission ? { ...store.pendingPermission } : null,
     pendingHttpAuth: store.pendingHttpAuth ? { ...store.pendingHttpAuth } : null,
     toasts: store.toasts.map((toast) => ({ ...toast })),
+    activeProfile: (() => {
+      const found =
+        store.profiles.find((entry) => entry.id === store.activeProfileId) ?? store.profiles[0];
+      return found ? { ...found, tabCount: store.tabs.length } : undefined;
+    })(),
+    profiles: store.profiles.map((entry) =>
+      entry.id === store.activeProfileId ? { ...entry, tabCount: store.tabs.length } : { ...entry },
+    ),
   };
 }
 
@@ -4494,6 +4529,109 @@ export function createMockShellBridge(): TildeShellBridge {
       store.groupRenameCounter += 1;
       store.groupRenameRequestId = store.groupRenameCounter;
       store.groupRenameTargetId = trimmed;
+      emit();
+    },
+
+    async listProfiles(): Promise<ProfileSummary[]> {
+      return store.profiles.map((entry) =>
+        entry.id === store.activeProfileId
+          ? { ...entry, tabCount: store.tabs.length }
+          : { ...entry },
+      );
+    },
+
+    async createProfile(input: CreateProfileInput): Promise<ProfileSummary> {
+      const trimmedName = input.name.trim();
+      if (!trimmedName) {
+        throw new Error('Profile name cannot be empty.');
+      }
+      const duplicate = store.profiles.some(
+        (entry) => entry.name.trim().toLowerCase() === trimmedName.toLowerCase(),
+      );
+      if (duplicate) {
+        throw new Error(`A profile named “${trimmedName}” already exists.`);
+      }
+      const validIcons: ReadonlySet<ProfileAvatarIcon> = new Set([
+        'user',
+        'briefcase',
+        'code',
+        'book',
+        'globe',
+        'sparkles',
+      ]);
+      const icon: ProfileAvatarIcon =
+        input.icon && validIcons.has(input.icon) ? input.icon : 'user';
+      const created: ProfileSummary = {
+        id: nextId('profile'),
+        name: trimmedName,
+        icon,
+        isDefault: false,
+        openWindowCount: input.openWindow === false ? 0 : 1,
+        tabCount: input.openWindow === false ? 0 : 1,
+        lastUsedAt: Date.now(),
+      };
+      store.profiles.push(created);
+      emit();
+      return { ...created };
+    },
+
+    async updateProfile(profileId: string, patch: UpdateProfileInput): Promise<ProfileSummary> {
+      const target = store.profiles.find((entry) => entry.id === profileId);
+      if (!target) {
+        throw new Error('Profile not found.');
+      }
+      if (patch.name !== undefined) {
+        const trimmed = patch.name.trim();
+        if (!trimmed) {
+          throw new Error('Profile name cannot be empty.');
+        }
+        const duplicate = store.profiles.some(
+          (entry) =>
+            entry.id !== profileId && entry.name.trim().toLowerCase() === trimmed.toLowerCase(),
+        );
+        if (duplicate) {
+          throw new Error(`A profile named “${trimmed}” already exists.`);
+        }
+        target.name = trimmed;
+      }
+      if (patch.icon !== undefined) {
+        target.icon = patch.icon;
+      }
+      emit();
+      return { ...target };
+    },
+
+    async deleteProfile(profileId: string): Promise<boolean> {
+      const idx = store.profiles.findIndex((entry) => entry.id === profileId);
+      if (idx < 0 || store.profiles[idx]?.isDefault) {
+        return false;
+      }
+      store.profiles.splice(idx, 1);
+      if (store.activeProfileId === profileId) {
+        store.activeProfileId = store.profiles[0]?.id ?? 'default';
+      }
+      emit();
+      return true;
+    },
+
+    async switchProfile(profileId: string): Promise<void> {
+      const target = store.profiles.find((entry) => entry.id === profileId);
+      if (!target) {
+        return;
+      }
+      store.activeProfileId = target.id;
+      target.openWindowCount = Math.max(1, target.openWindowCount);
+      target.lastUsedAt = Date.now();
+      emit();
+    },
+
+    async openProfileWindow(profileId: string): Promise<void> {
+      const target = store.profiles.find((entry) => entry.id === profileId);
+      if (!target) {
+        return;
+      }
+      target.openWindowCount += 1;
+      target.lastUsedAt = Date.now();
       emit();
     },
   };
