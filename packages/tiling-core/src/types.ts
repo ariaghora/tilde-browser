@@ -59,10 +59,10 @@ export interface LeafNode {
 export interface SplitNode {
   type: 'split';
   direction: SplitDirection;
-  /** Fraction of the usable space (after the gutter) given to `first`. */
-  ratio: number;
-  first: SplitTreeNode;
-  second: SplitTreeNode;
+  /** Ordered child subtrees (invariant: children.length >= 2). */
+  children: SplitTreeNode[];
+  /** Normalized positive weights aligned with `children` (sum === 1). */
+  weights: number[];
 }
 
 export type SplitTreeNode = LeafNode | SplitNode;
@@ -144,13 +144,17 @@ export interface FloatingPaneSnapshot extends PaneSnapshot {
 }
 
 export interface GutterSnapshot {
-  /** '' for the root split, '0'/'1' for children, '0.1' for grandchildren, etc. */
+  /**
+   * Unambiguous gutter address `${nodePath}:${gutterIndex}`, e.g. `':0'`, `':1'`,
+   * `'0:0'`, `'1.2:0'`. (`resizeGutter` also accepts legacy bare `nodePath` as index `0`.)
+   */
   splitPath: string;
   direction: SplitDirection;
-  /** 8 pt visual gutter between the two children. */
+  /** 8 pt visual gutter between the two adjacent children. */
   rect: Rect;
   /** 14 pt hit target centred on the visual gutter. */
   hitRect: Rect;
+  /** Local pair ratio `weights[i] / (weights[i] + weights[i + 1])` between the two adjacent siblings. */
   ratio: number;
 }
 

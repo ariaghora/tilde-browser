@@ -27,9 +27,8 @@ const leaf = (paneId: string): SplitTreeNode => ({ type: 'leaf', paneId });
 const twoPaneRoot: SplitTreeNode = {
   type: 'split',
   direction: 'horizontal',
-  ratio: 0.5,
-  first: leaf('left'),
-  second: leaf('right'),
+  weights: [0.5, 0.5],
+  children: [leaf('left'), leaf('right')],
 };
 
 // ---------------------------------------------------------------------------
@@ -495,4 +494,36 @@ test('computeLinkDragOverlaySnapshot and applyWorkspaceLinkDrop handle splits, n
   assert.equal(externalOverlay.dragKind, 'link');
   assert.equal(externalOverlay.draggedTitle, 'External link');
   assert.equal(externalOverlay.activeDrop?.kind, 'tab-bar');
+});
+
+test('applyWorkspaceLinkDrop into a same-axis horizontal container inserts flat and equalizes to 1/3', () => {
+  let state = createInitialWorkspace();
+  state = WorkspaceEngine.createTab(state, { url: 'https://a.example', title: 'A' });
+  const paneA = state.activePaneId;
+  state = WorkspaceEngine.splitPane(state, paneA, 'horizontal', 'https://b.example');
+  const paneB = state.activePaneId;
+
+  const next = applyWorkspaceLinkDrop(state, 'https://c.example', {
+    kind: 'pane-right',
+    targetPaneId: paneB,
+    previewRect: { x: 0, y: 0, width: 100, height: 100 },
+    label: 'Split right',
+  });
+  const tab = next.tabs.find((t) => t.id === next.activeTabId)!;
+  assert.ok(tab.root && tab.root.type === 'split');
+  assert.equal(tab.root.direction, 'horizontal');
+  assert.equal(tab.root.children.length, 3);
+  assert.ok(tab.root.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
+
+  // Dropping another link onto edge-left prepends flat into the horizontal root -> 4 equal columns
+  const fourth = applyWorkspaceLinkDrop(next, 'https://d.example', {
+    kind: 'edge-left',
+    previewRect: { x: 0, y: 0, width: 100, height: 100 },
+    label: 'Dock to left edge',
+  });
+  const tab4 = fourth.tabs.find((t) => t.id === fourth.activeTabId)!;
+  assert.ok(tab4.root && tab4.root.type === 'split');
+  assert.equal(tab4.root.direction, 'horizontal');
+  assert.equal(tab4.root.children.length, 4);
+  assert.ok(tab4.root.weights.every((w) => Math.abs(w - 0.25) < 1e-12));
 });

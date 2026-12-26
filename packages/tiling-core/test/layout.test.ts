@@ -4,6 +4,7 @@ import {
   GUTTER_SIZE,
   HEADER_HEIGHT,
   clampSidebarWidth,
+  computeSplitChildrenRects,
   computeSplitRects,
   computeWindowLayout,
   findSplitAtPath,
@@ -11,7 +12,9 @@ import {
   layoutSplitTree,
   minimumExtent,
   normalizeRect,
+  normalizeSplitTree,
   splitLengths,
+  splitLengthsN,
 } from '../src/index.ts';
 import type { Rect, SplitTreeNode } from '../src/index.ts';
 
@@ -144,9 +147,8 @@ test('layoutSplitTree lays out two horizontal panes with gutter visual and hit r
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    children: [leaf('a'), leaf('b')],
+    weights: [0.5, 0.5],
   };
   const layout = layoutSplitTree(root, { x: 8, y: 8, width: 1424, height: 884 }, {
     reservesTrafficLights: true,
@@ -168,7 +170,7 @@ test('layoutSplitTree lays out two horizontal panes with gutter visual and hit r
   });
   assert.deepEqual(layout.gutters, [
     {
-      splitPath: '',
+      splitPath: ':0',
       direction: 'horizontal',
       rect: { x: 716, y: 8, width: 8, height: 884 },
       hitRect: { x: 713, y: 8, width: 14, height: 884 },
@@ -181,16 +183,15 @@ test('layoutSplitTree lays out vertical panes with 14 pt vertical hit rects', ()
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('top'),
-    second: leaf('bottom'),
+    children: [leaf('top'), leaf('bottom')],
+    weights: [0.5, 0.5],
   };
   const layout = layoutSplitTree(root, { x: 8, y: 8, width: 1424, height: 884 });
   assert.deepEqual(layout.panes[0].rect, { x: 8, y: 8, width: 1424, height: 438 });
   assert.deepEqual(layout.panes[1].rect, { x: 8, y: 454, width: 1424, height: 438 });
   assert.deepEqual(layout.gutters, [
     {
-      splitPath: '',
+      splitPath: ':0',
       direction: 'vertical',
       rect: { x: 8, y: 446, width: 1424, height: 8 },
       hitRect: { x: 8, y: 443, width: 1424, height: 14 },
@@ -203,15 +204,16 @@ test('layoutSplitTree visits nested trees pre-order with split paths and one tra
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.5,
-      first: leaf('a'),
-      second: leaf('b'),
-    },
-    second: leaf('c'),
+    weights: [0.5, 0.5],
+    children: [
+      {
+        type: 'split',
+        direction: 'vertical',
+        weights: [0.5, 0.5],
+        children: [leaf('a'), leaf('b')],
+      },
+      leaf('c'),
+    ],
   };
   const layout = layoutSplitTree(root, { x: 8, y: 8, width: 1424, height: 884 }, {
     reservesTrafficLights: true,
@@ -221,16 +223,16 @@ test('layoutSplitTree visits nested trees pre-order with split paths and one tra
   assert.deepEqual(layout.panes[1].rect, { x: 8, y: 454, width: 708, height: 438 });
   assert.deepEqual(layout.panes[2].rect, { x: 724, y: 8, width: 708, height: 884 });
   assert.deepEqual(layout.panes.map((p) => p.reservesTrafficLights), [true, false, false]);
-  assert.deepEqual(layout.gutters.map((g) => g.splitPath), ['', '0']);
+  assert.deepEqual(layout.gutters.map((g) => g.splitPath), [':0', '0:0']);
   assert.deepEqual(layout.gutters[0], {
-    splitPath: '',
+    splitPath: ':0',
     direction: 'horizontal',
     rect: { x: 716, y: 8, width: 8, height: 884 },
     hitRect: { x: 713, y: 8, width: 14, height: 884 },
     ratio: 0.5,
   });
   assert.deepEqual(layout.gutters[1], {
-    splitPath: '0',
+    splitPath: '0:0',
     direction: 'vertical',
     rect: { x: 8, y: 446, width: 708, height: 8 },
     hitRect: { x: 8, y: 443, width: 708, height: 14 },
@@ -242,36 +244,40 @@ test('layoutSplitTree derives grandchild paths 0.0, 0.1, 1.0, 1.1', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.5,
-      first: {
+    weights: [0.5, 0.5],
+    children: [
+      {
         type: 'split',
-        direction: 'horizontal',
-        ratio: 0.5,
-        first: leaf('a'),
-        second: leaf('b'),
+        direction: 'vertical',
+        weights: [0.5, 0.5],
+        children: [
+          {
+            type: 'split',
+            direction: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [leaf('a'), leaf('b')],
+          },
+          leaf('c'),
+        ],
       },
-      second: leaf('c'),
-    },
-    second: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.5,
-      first: {
+      {
         type: 'split',
-        direction: 'horizontal',
-        ratio: 0.5,
-        first: leaf('d'),
-        second: leaf('e'),
+        direction: 'vertical',
+        weights: [0.5, 0.5],
+        children: [
+          {
+            type: 'split',
+            direction: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [leaf('d'), leaf('e')],
+          },
+          leaf('f'),
+        ],
       },
-      second: leaf('f'),
-    },
+    ],
   };
   const layout = layoutSplitTree(root, { x: 8, y: 8, width: 1424, height: 884 });
-  assert.deepEqual(layout.gutters.map((g) => g.splitPath), ['', '0', '0.0', '1', '1.0']);
+  assert.deepEqual(layout.gutters.map((g) => g.splitPath), [':0', '0:0', '0.0:0', '1:0', '1.0:0']);
   assert.deepEqual(layout.panes.map((p) => p.paneId), ['a', 'b', 'c', 'd', 'e', 'f']);
 });
 
@@ -279,9 +285,8 @@ test('layoutSplitTree snaps odd widths and custom ratios without overlap', () =>
   const odd: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    children: [leaf('a'), leaf('b')],
+    weights: [0.5, 0.5],
   };
   const oddLayout = layoutSplitTree(odd, { x: 0, y: 0, width: 801, height: 400 });
   assert.deepEqual(oddLayout.panes[0].rect, { x: 0, y: 0, width: 397, height: 400 });
@@ -293,9 +298,8 @@ test('layoutSplitTree snaps odd widths and custom ratios without overlap', () =>
   const custom: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.3,
-    first: leaf('a'),
-    second: leaf('b'),
+    children: [leaf('a'), leaf('b')],
+    weights: [0.3, 0.7],
   };
   const customLayout = layoutSplitTree(custom, { x: 8, y: 8, width: 1424, height: 884 });
   assert.deepEqual(customLayout.panes[0].rect, { x: 8, y: 8, width: 425, height: 884 });
@@ -309,45 +313,56 @@ test('minimumExtent accounts for nested splits along each axis', () => {
   const horizontal: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    children: [leaf('a'), leaf('b')],
+    weights: [0.5, 0.5],
   };
   assert.equal(minimumExtent(horizontal, 'horizontal'), 448);
   assert.equal(minimumExtent(horizontal, 'vertical'), 140);
   const vertical: SplitTreeNode = {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    children: [leaf('a'), leaf('b')],
+    weights: [0.5, 0.5],
   };
   assert.equal(minimumExtent(vertical, 'horizontal'), 220);
   assert.equal(minimumExtent(vertical, 'vertical'), 288);
+  const threeCols: SplitTreeNode = {
+    type: 'split',
+    direction: 'horizontal',
+    children: [leaf('a'), leaf('b'), leaf('c')],
+    weights: [1 / 3, 1 / 3, 1 / 3],
+  };
+  assert.equal(minimumExtent(threeCols, 'horizontal'), 676);
+  assert.equal(minimumExtent(threeCols, 'vertical'), 140);
 });
 
 test('findSplitAtPath resolves root and nested split rects', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.5,
-      first: leaf('a'),
-      second: leaf('b'),
-    },
-    second: leaf('c'),
+    weights: [0.5, 0.5],
+    children: [
+      {
+        type: 'split',
+        direction: 'vertical',
+        weights: [0.5, 0.5],
+        children: [leaf('a'), leaf('b')],
+      },
+      leaf('c'),
+    ],
   };
   const ws = { x: 8, y: 8, width: 1424, height: 884 };
   const rootSplit = findSplitAtPath(root, '', ws);
   assert.ok(rootSplit);
   assert.deepEqual(rootSplit.rect, ws);
+  assert.equal(rootSplit.gutterIndex, 0);
+  assert.deepEqual(findSplitAtPath(root, ':0', ws), rootSplit);
+  assert.equal(findSplitAtPath(root, ':1', ws), null);
   const childSplit = findSplitAtPath(root, '0', ws);
   assert.ok(childSplit);
   assert.deepEqual(childSplit.rect, { x: 8, y: 8, width: 708, height: 884 });
   assert.equal(childSplit.node.direction, 'vertical');
+  assert.deepEqual(findSplitAtPath(root, '0:0', ws), childSplit);
   assert.equal(findSplitAtPath(root, '0.1', ws), null);
   assert.equal(findSplitAtPath(root, '1', ws), null);
   assert.equal(findSplitAtPath(root, 'x', ws), null);
@@ -361,4 +376,76 @@ test('normalizeRect rounds and clamps negative sizes', () => {
     height: 10,
   });
   assert.equal(clampSidebarWidth(0), 180);
+});
+
+test('n-ary layoutSplitTree distributes 3-way and 4-way containers with zero gaps and local pair ratios', () => {
+  const three: SplitTreeNode = {
+    type: 'split',
+    direction: 'horizontal',
+    children: [leaf('a'), leaf('b'), leaf('c')],
+    weights: [1 / 3, 1 / 3, 1 / 3],
+  };
+  const ws = { x: 8, y: 8, width: 1424, height: 884 };
+  const layout3 = layoutSplitTree(three, ws);
+  assert.deepEqual(layout3.panes.map((p) => p.rect.width), [469, 470, 469]);
+  assert.equal(
+    layout3.panes[0]!.rect.width +
+      GUTTER_SIZE +
+      layout3.panes[1]!.rect.width +
+      GUTTER_SIZE +
+      layout3.panes[2]!.rect.width,
+    1424,
+  );
+  assert.deepEqual(layout3.gutters.map((g) => g.splitPath), [':0', ':1']);
+  assert.ok(Math.abs(layout3.gutters[0]!.ratio - 0.5) < 1e-12);
+  assert.ok(Math.abs(layout3.gutters[1]!.ratio - 0.5) < 1e-12);
+  assert.equal(layout3.gutters[0]!.rect.x, layout3.panes[0]!.rect.x + layout3.panes[0]!.rect.width);
+  assert.equal(layout3.panes[1]!.rect.x, layout3.gutters[0]!.rect.x + GUTTER_SIZE);
+  assert.equal(layout3.gutters[1]!.rect.x, layout3.panes[1]!.rect.x + layout3.panes[1]!.rect.width);
+  assert.equal(layout3.panes[2]!.rect.x, layout3.gutters[1]!.rect.x + GUTTER_SIZE);
+
+  const four: SplitTreeNode = {
+    type: 'split',
+    direction: 'horizontal',
+    children: [leaf('a'), leaf('b'), leaf('c'), leaf('d')],
+    weights: [0.25, 0.25, 0.25, 0.25],
+  };
+  const layout4 = layoutSplitTree(four, ws);
+  assert.deepEqual(layout4.panes.map((p) => p.rect.width), [350, 350, 350, 350]);
+  assert.deepEqual(layout4.gutters.map((g) => g.splitPath), [':0', ':1', ':2']);
+  assert.deepEqual(splitLengthsN(1424, [0.25, 0.25, 0.25, 0.25]), [350, 350, 350, 350]);
+  const multi = computeSplitChildrenRects(ws, 'horizontal', [0.5, 0.25, 0.25]);
+  assert.equal(multi.gutters.length, 2);
+  assert.equal(multi.children.length, 3);
+});
+
+test('normalizeSplitTree unwraps single-child splits, collapses empty splits, and flattens same-direction children', () => {
+  assert.equal(
+    normalizeSplitTree({ type: 'split', direction: 'horizontal', children: [], weights: [] }),
+    null,
+  );
+  assert.deepEqual(
+    normalizeSplitTree({ type: 'split', direction: 'horizontal', children: [leaf('a')], weights: [1] }),
+    leaf('a'),
+  );
+  const nestedSameAxis: SplitTreeNode = {
+    type: 'split',
+    direction: 'horizontal',
+    weights: [0.4, 0.6],
+    children: [
+      leaf('a'),
+      {
+        type: 'split',
+        direction: 'horizontal',
+        weights: [0.5, 0.5],
+        children: [leaf('b'), leaf('c')],
+      },
+    ],
+  };
+  const flattened = normalizeSplitTree(nestedSameAxis);
+  assert.ok(flattened && flattened.type === 'split');
+  assert.deepEqual(flattened.children, [leaf('a'), leaf('b'), leaf('c')]);
+  assert.ok(Math.abs(flattened.weights[0]! - 0.4) < 1e-12);
+  assert.ok(Math.abs(flattened.weights[1]! - 0.3) < 1e-12);
+  assert.ok(Math.abs(flattened.weights[2]! - 0.3) < 1e-12);
 });

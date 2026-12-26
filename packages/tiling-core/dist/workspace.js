@@ -326,26 +326,25 @@ function snapshotPaneForHistory(pane) {
 function findParentSplitContext(node, paneId) {
     if (!node || node.type === 'leaf')
         return null;
-    if (node.first.type === 'leaf' && node.first.paneId === paneId) {
-        const siblingLeaves = (0, layout_ts_1.collectLeafIds)(node.second);
+    const directIdx = node.children.findIndex((child) => child.type === 'leaf' && child.paneId === paneId);
+    if (directIdx !== -1) {
+        const siblingNode = node.children[directIdx > 0 ? directIdx - 1 : directIdx + 1];
+        const siblingLeaves = siblingNode ? (0, layout_ts_1.collectLeafIds)(siblingNode) : [];
+        const normWeights = (0, layout_ts_1.normalizeWeights)(node.weights, node.children.length);
+        const splitRatio = node.children.length === 2 ? normWeights[0] : 0.5;
         return {
             ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
             splitDirection: node.direction,
-            splitSide: 'first',
-            splitRatio: node.ratio,
+            splitSide: directIdx === 0 ? 'first' : 'second',
+            splitRatio,
         };
     }
-    if (node.second.type === 'leaf' && node.second.paneId === paneId) {
-        const siblingLeaves = (0, layout_ts_1.collectLeafIds)(node.first);
-        return {
-            ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
-            splitDirection: node.direction,
-            splitSide: 'second',
-            splitRatio: node.ratio,
-        };
+    for (const child of node.children) {
+        const found = findParentSplitContext(child, paneId);
+        if (found)
+            return found;
     }
-    return (findParentSplitContext(node.first, paneId) ??
-        findParentSplitContext(node.second, paneId));
+    return null;
 }
 function cloneSplitTree(node) {
     if (!node)
@@ -355,9 +354,8 @@ function cloneSplitTree(node) {
     return {
         type: 'split',
         direction: node.direction,
-        ratio: node.ratio,
-        first: cloneSplitTree(node.first),
-        second: cloneSplitTree(node.second),
+        children: node.children.map((child) => cloneSplitTree(child)),
+        weights: [...node.weights],
     };
 }
 function remapSplitTree(node, idMap) {
@@ -367,18 +365,26 @@ function remapSplitTree(node, idMap) {
         const mapped = idMap.get(node.paneId);
         return mapped ? { type: 'leaf', paneId: mapped } : null;
     }
-    const first = remapSplitTree(node.first, idMap);
-    const second = remapSplitTree(node.second, idMap);
-    if (first && second) {
-        return {
-            type: 'split',
-            direction: node.direction,
-            ratio: node.ratio,
-            first,
-            second,
-        };
+    const normWeights = (0, layout_ts_1.normalizeWeights)(node.weights, node.children.length);
+    const mappedChildren = [];
+    const mappedWeights = [];
+    for (let i = 0; i < node.children.length; i += 1) {
+        const mapped = remapSplitTree(node.children[i], idMap);
+        if (mapped) {
+            mappedChildren.push(mapped);
+            mappedWeights.push(normWeights[i]);
+        }
     }
-    return first ?? second;
+    if (mappedChildren.length === 0)
+        return null;
+    if (mappedChildren.length === 1)
+        return mappedChildren[0];
+    return (0, layout_ts_1.normalizeSplitTree)({
+        type: 'split',
+        direction: node.direction,
+        children: mappedChildren,
+        weights: mappedWeights,
+    });
 }
 function resolveExistingGroup(state, preferred) {
     const groups = groupsOf(state);
@@ -399,15 +405,16 @@ function createInitialWorkspace() {
     const tileTree = {
         type: 'split',
         direction: 'horizontal',
-        ratio: 0.565,
-        first: {
-            type: 'split',
-            direction: 'vertical',
-            ratio: 0.635,
-            first: makeSplitLeaf('pane-docs'),
-            second: makeSplitLeaf('pane-article'),
-        },
-        second: makeSplitLeaf('pane-video'),
+        weights: [0.565, 0.435],
+        children: [
+            {
+                type: 'split',
+                direction: 'vertical',
+                weights: [0.635, 0.365],
+                children: [makeSplitLeaf('pane-docs'), makeSplitLeaf('pane-article')],
+            },
+            makeSplitLeaf('pane-video'),
+        ],
     };
     const tabs = [
         {
@@ -924,13 +931,7 @@ function splitPane(state, paneId, direction, initialUrl) {
         const tiledLeaves = (0, layout_ts_1.collectLeafIds)(activeTab.root);
         const targetId = tiledLeaves[tiledLeaves.length - 1];
         const nextRoot = activeTab.root && targetId
-            ? (0, layout_ts_1.replaceLeaf)(activeTab.root, targetId, {
-                type: 'split',
-                direction,
-                ratio: 0.5,
-                first: makeSplitLeaf(targetId),
-                second: makeSplitLeaf(newPaneId),
-            })
+            ? (0, layout_ts_1.insertLeafNearTarget)(activeTab.root, targetId, newPaneId, direction, false)
             : makeSplitLeaf(newPaneId);
         const isActiveTab = activeTab.id === state.activeTabId;
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
@@ -948,14 +949,9 @@ function splitPane(state, paneId, direction, initialUrl) {
     }
     const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
     const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
-    const replacement = {
-        type: 'split',
-        direction,
-        ratio: 0.5,
-        first: makeSplitLeaf(paneId),
-        second: makeSplitLeaf(newPaneId),
-    };
-    const root = tab.root ? (0, layout_ts_1.replaceLeaf)(tab.root, paneId, replacement) : makeSplitLeaf(newPaneId);
+    const root = tab.root
+        ? (0, layout_ts_1.insertLeafNearTarget)(tab.root, paneId, newPaneId, direction, false)
+        : makeSplitLeaf(newPaneId);
     const isActiveTab = tab.id === state.activeTabId;
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
     const tabs = state.tabs.map((current) => current.id === tab.id
@@ -1375,12 +1371,8 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
                     ? Math.min(0.95, Math.max(0.05, entry.splitRatio))
                     : 0.5;
                 const placeFirst = entry.splitSide === 'first';
-                nextRoot = (0, layout_ts_1.replaceLeaf)(targetTab.root, anchor, {
-                    type: 'split',
-                    direction,
-                    ratio,
-                    first: placeFirst ? makeSplitLeaf(newPaneId) : makeSplitLeaf(anchor),
-                    second: placeFirst ? makeSplitLeaf(anchor) : makeSplitLeaf(newPaneId),
+                nextRoot = (0, layout_ts_1.insertLeafNearTarget)(targetTab.root, anchor, newPaneId, direction, placeFirst, {
+                    pairFirstWeight: ratio,
                 });
             }
         }
@@ -1580,14 +1572,7 @@ function dockFloatingPane(state, paneId, targetPaneId, direction = 'right') {
         else {
             const splitDirection = direction === 'left' || direction === 'right' ? 'horizontal' : 'vertical';
             const insertFirst = direction === 'left' || direction === 'top';
-            const replacement = {
-                type: 'split',
-                direction: splitDirection,
-                ratio: 0.5,
-                first: insertFirst ? makeSplitLeaf(paneId) : makeSplitLeaf(resolvedTarget),
-                second: insertFirst ? makeSplitLeaf(resolvedTarget) : makeSplitLeaf(paneId),
-            };
-            nextRoot = (0, layout_ts_1.replaceLeaf)(targetTab.root, resolvedTarget, replacement);
+            nextRoot = (0, layout_ts_1.insertLeafNearTarget)(targetTab.root, resolvedTarget, paneId, splitDirection, insertFirst);
         }
     }
     const nextPanes = wakePaneInMap(state.panes, paneId);
@@ -1793,16 +1778,7 @@ function applyWorkspaceLinkDrop(state, url, activeDrop, options = {}) {
             ? 'horizontal'
             : 'vertical';
         const newFirst = activeDrop.kind === 'pane-left' || activeDrop.kind === 'pane-top';
-        const targetLeaf = makeSplitLeaf(targetPaneId);
-        const newLeaf = makeSplitLeaf(newPaneId);
-        const replacement = {
-            type: 'split',
-            direction,
-            ratio: 0.5,
-            first: newFirst ? newLeaf : targetLeaf,
-            second: newFirst ? targetLeaf : newLeaf,
-        };
-        const nextRoot = (0, layout_ts_1.replaceLeaf)(activeTab.root, targetPaneId, replacement);
+        const nextRoot = (0, layout_ts_1.insertLeafNearTarget)(activeTab.root, targetPaneId, newPaneId, direction, newFirst);
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
         const tabs = state.tabs.map((current) => current.id === activeTab.id
             ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
@@ -1822,24 +1798,11 @@ function applyWorkspaceLinkDrop(state, url, activeDrop, options = {}) {
         activeDrop.kind === 'edge-bottom') {
         const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
         const newPane = makePane(newPaneId, sanitizedUrl, title);
-        const newLeaf = makeSplitLeaf(newPaneId);
-        let nextRoot;
-        if (!activeTab.root) {
-            nextRoot = newLeaf;
-        }
-        else {
-            const direction = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-right'
-                ? 'horizontal'
-                : 'vertical';
-            const newFirst = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-top';
-            nextRoot = {
-                type: 'split',
-                direction,
-                ratio: 0.5,
-                first: newFirst ? newLeaf : activeTab.root,
-                second: newFirst ? activeTab.root : newLeaf,
-            };
-        }
+        const direction = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-right'
+            ? 'horizontal'
+            : 'vertical';
+        const newFirst = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-top';
+        const nextRoot = (0, layout_ts_1.insertLeafAtEdge)(activeTab.root, newPaneId, direction, newFirst);
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
         const tabs = state.tabs.map((current) => current.id === activeTab.id
             ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
@@ -2352,10 +2315,11 @@ function updatePaneMeta(state, paneId, patch) {
 }
 /**
  * Resizes the split gutter at `splitPath` by `deltaPx` (positive moves it
- * right/down), clamping the ratio so every pane keeps its minimum size.
+ * right/down), modifying only the two immediate neighboring children while
+ * preserving their combined weight and clamping to each subtree's minimum size.
  */
 function resizeGutter(state, splitPath, deltaPx, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
-    if (!Number.isFinite(deltaPx))
+    if (!Number.isFinite(deltaPx) || deltaPx === 0)
         return state;
     const tab = findTab(state, state.activeTabId);
     if (!tab)
@@ -2364,25 +2328,37 @@ function resizeGutter(state, splitPath, deltaPx, windowSize = layout_ts_1.DEFAUL
     const target = (0, layout_ts_1.findSplitAtPath)(tab.root, splitPath, windowLayout.workspaceRect);
     if (!target)
         return state;
-    const { node, rect } = target;
+    const { node, rect, gutterIndex } = target;
+    const count = node.children.length;
+    if (gutterIndex < 0 || gutterIndex >= count - 1)
+        return state;
     const axis = node.direction;
     const containerExtent = axis === 'horizontal' ? rect.width : rect.height;
-    const available = containerExtent - layout_ts_1.GUTTER_SIZE;
+    const available = containerExtent - (count - 1) * layout_ts_1.GUTTER_SIZE;
     if (available <= 0)
         return state;
-    const minFirst = (0, layout_ts_1.minimumExtent)(node.first, axis);
-    const minSecond = (0, layout_ts_1.minimumExtent)(node.second, axis);
-    if (minFirst + minSecond > available)
+    const normWeights = (0, layout_ts_1.normalizeWeights)(node.weights, count);
+    const leftWeight = normWeights[gutterIndex];
+    const rightWeight = normWeights[gutterIndex + 1];
+    const pairSum = leftWeight + rightWeight;
+    const minLeft = (0, layout_ts_1.minimumExtent)(node.children[gutterIndex], axis);
+    const minRight = (0, layout_ts_1.minimumExtent)(node.children[gutterIndex + 1], axis);
+    if (minLeft + minRight > pairSum * available + 1e-9)
         return state;
-    const minRatio = minFirst / available;
-    const maxRatio = 1 - minSecond / available;
-    const rawRatio = node.ratio + deltaPx / available;
-    const clamped = Math.min(maxRatio, Math.max(minRatio, rawRatio));
-    if (!Number.isFinite(clamped))
+    const minLeftWeight = minLeft / available;
+    const maxLeftWeight = pairSum - minRight / available;
+    if (minLeftWeight > maxLeftWeight + 1e-9)
         return state;
-    if (Math.abs(clamped - node.ratio) < 1e-12)
+    const clampedLeft = Math.min(maxLeftWeight, Math.max(minLeftWeight, leftWeight + deltaPx / available));
+    const clampedRight = pairSum - clampedLeft;
+    if (!Number.isFinite(clampedLeft) || !Number.isFinite(clampedRight))
         return state;
-    const root = (0, layout_ts_1.updateSplitRatioAtPath)(tab.root, splitPath, clamped);
+    if (Math.abs(clampedLeft - leftWeight) < 1e-12)
+        return state;
+    const nextWeights = [...normWeights];
+    nextWeights[gutterIndex] = clampedLeft;
+    nextWeights[gutterIndex + 1] = clampedRight;
+    const root = (0, layout_ts_1.updateSplitWeightsAtPath)(tab.root, splitPath, nextWeights);
     if (!root)
         return state;
     const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root } : current);

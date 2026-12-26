@@ -50,15 +50,19 @@ function makeSampleWorkspaceState(): WorkspaceState {
         root: {
           type: 'split',
           direction: 'horizontal',
-          ratio: 0.6,
-          first: { type: 'leaf', paneId: 'pane-1' },
-          second: {
-            type: 'split',
-            direction: 'vertical',
-            ratio: 0.45,
-            first: { type: 'leaf', paneId: 'pane-2' },
-            second: { type: 'leaf', paneId: 'pane-3' },
-          },
+          weights: [0.6, 0.4],
+          children: [
+            { type: 'leaf', paneId: 'pane-1' },
+            {
+              type: 'split',
+              direction: 'vertical',
+              weights: [0.45, 0.55],
+              children: [
+                { type: 'leaf', paneId: 'pane-2' },
+                { type: 'leaf', paneId: 'pane-3' },
+              ],
+            },
+          ],
         },
       },
       {
@@ -338,8 +342,8 @@ test('WorkspaceStore falls back to null and quarantines corrupt or structurally 
 
     // 4. Direct deserializer rejects invalid ratios and colliding tiled/floating paneIds.
     const valid = serializeWorkspaceState(makeSampleWorkspaceState());
-    const badRatio = structuredClone(valid);
-    badRatio.tabs[0]!.root = {
+    const badRatio = structuredClone(valid) as unknown as Record<string, unknown>;
+    (badRatio.tabs as Array<Record<string, unknown>>)[0]!.root = {
       type: 'split',
       direction: 'horizontal',
       ratio: 1.5,
@@ -347,6 +351,18 @@ test('WorkspaceStore falls back to null and quarantines corrupt or structurally 
       second: { type: 'leaf', paneId: 'pane-2' },
     };
     assert.equal(deserializeWorkspacePayload(badRatio), null);
+
+    const badWeights = structuredClone(valid) as unknown as Record<string, unknown>;
+    (badWeights.tabs as Array<Record<string, unknown>>)[0]!.root = {
+      type: 'split',
+      direction: 'horizontal',
+      weights: [0.5, -0.5],
+      children: [
+        { type: 'leaf', paneId: 'pane-1' },
+        { type: 'leaf', paneId: 'pane-2' },
+      ],
+    };
+    assert.equal(deserializeWorkspacePayload(badWeights), null);
 
     const colliding = structuredClone(valid);
     colliding.floatingPanes.push({
@@ -738,6 +754,78 @@ test('TilingCoreWorkspaceController and WorkspaceStore support auto tab naming, 
 
     hydrated.focusPane(paneA);
     assert.equal(hydrated.getSnapshot().tabs.find((t) => t.id === tabId)?.title, 'MDN Web Docs');
+
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkspaceStore migrates legacy binary workspace.json (first/second/ratio) into normalized n-ary containers preserving proportions', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      autoBindBeforeQuit: false,
+    });
+
+    const legacyBinaryPayload = {
+      tabBarMode: 'top',
+      lastVisibleTabBarMode: 'top',
+      sidebarWidth: 216,
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'Three Cols',
+          group: 'WORK',
+          activePaneId: 'pane-1',
+          root: {
+            type: 'split',
+            direction: 'horizontal',
+            ratio: 0.4,
+            first: { type: 'leaf', paneId: 'pane-1' },
+            second: {
+              type: 'split',
+              direction: 'horizontal',
+              ratio: 0.5,
+              first: { type: 'leaf', paneId: 'pane-2' },
+              second: { type: 'leaf', paneId: 'pane-3' },
+            },
+          },
+        },
+      ],
+      activeTabId: 'tab-1',
+      panes: {
+        'pane-1': { id: 'pane-1', url: 'https://a.example', title: 'A' },
+        'pane-2': { id: 'pane-2', url: 'https://b.example', title: 'B' },
+        'pane-3': { id: 'pane-3', url: 'https://c.example', title: 'C' },
+      },
+      floatingPanes: [],
+      activePaneId: 'pane-1',
+      nextTabSeq: 2,
+      nextPaneSeq: 4,
+    };
+
+    writeJsonAtomicSync(store.filePath, {
+      version: WORKSPACE_SCHEMA_VERSION,
+      savedAt: 1_700_000_000_000,
+      workspace: legacyBinaryPayload,
+    });
+
+    const restored = store.load();
+    assert.ok(restored);
+    const root = restored.state.tabs[0]!.root;
+    assert.ok(root && root.type === 'split');
+    assert.equal(root.direction, 'horizontal');
+    assert.equal(root.children.length, 3);
+    assert.deepEqual(root.children, [
+      { type: 'leaf', paneId: 'pane-1' },
+      { type: 'leaf', paneId: 'pane-2' },
+      { type: 'leaf', paneId: 'pane-3' },
+    ]);
+    assert.ok(Math.abs(root.weights[0]! - 0.4) < 1e-12);
+    assert.ok(Math.abs(root.weights[1]! - 0.3) < 1e-12);
+    assert.ok(Math.abs(root.weights[2]! - 0.3) < 1e-12);
 
     store.dispose();
   } finally {

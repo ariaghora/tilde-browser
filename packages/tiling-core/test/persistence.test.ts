@@ -335,7 +335,8 @@ test('deserializeWorkspace sanitizes corrupt split trees, duplicate panes, bad r
   assert.equal(validTab.root?.type, 'split');
   if (validTab.root?.type === 'split') {
     assert.equal(validTab.root.direction, 'horizontal');
-    assert.equal(validTab.root.ratio, 0.95);
+    assert.ok(Math.abs(validTab.root.weights[0]! - 0.95) < 1e-12);
+    assert.ok(Math.abs(validTab.root.weights[1]! - 0.05) < 1e-12);
     assert.deepEqual(collectLeafIds(validTab.root), ['pane-a', 'pane-b']);
   }
   assert.equal(validTab.activePaneId, 'pane-a');
@@ -454,4 +455,60 @@ test('serializeWorkspace / deserializeWorkspace persists isPinned under schemaVe
       { id: 'tab-u', isPinned: false },
     ],
   );
+});
+
+test('deserializeWorkspace migrates legacy binary split trees (first/second/ratio) into normalized n-ary containers preserving proportions', () => {
+  const legacyBinary = {
+    schemaVersion: 1,
+    tabBarMode: 'top',
+    lastVisibleTabBarMode: 'top',
+    sidebarWidth: 216,
+    tabs: [
+      {
+        id: 'tab-legacy',
+        title: 'Legacy Binary 3-Col',
+        group: 'WORK',
+        activePaneId: 'pane-1',
+        root: {
+          type: 'split',
+          direction: 'horizontal',
+          ratio: 0.4,
+          first: { type: 'leaf', paneId: 'pane-1' },
+          second: {
+            type: 'split',
+            direction: 'horizontal',
+            ratio: 0.5,
+            first: { type: 'leaf', paneId: 'pane-2' },
+            second: { type: 'leaf', paneId: 'pane-3' },
+          },
+        },
+      },
+    ],
+    panes: {
+      'pane-1': { id: 'pane-1', url: 'https://1.example', title: 'One', isMuted: false },
+      'pane-2': { id: 'pane-2', url: 'https://2.example', title: 'Two', isMuted: false },
+      'pane-3': { id: 'pane-3', url: 'https://3.example', title: 'Three', isMuted: false },
+    },
+    floatingPanes: [],
+    activeTabId: 'tab-legacy',
+    activePaneId: 'pane-1',
+    nextTabSeq: 2,
+    nextPaneSeq: 4,
+  };
+
+  const migrated = deserializeWorkspace(legacyBinary);
+  const root = migrated.tabs[0]!.root;
+  assert.ok(root && root.type === 'split');
+  assert.equal(root.direction, 'horizontal');
+  assert.equal(root.children.length, 3);
+  assert.deepEqual(collectLeafIds(root), ['pane-1', 'pane-2', 'pane-3']);
+  // Exact proportions preserved: 0.4, 0.6 * 0.5 = 0.3, 0.6 * 0.5 = 0.3
+  assert.ok(Math.abs(root.weights[0]! - 0.4) < 1e-12);
+  assert.ok(Math.abs(root.weights[1]! - 0.3) < 1e-12);
+  assert.ok(Math.abs(root.weights[2]! - 0.3) < 1e-12);
+
+  // Re-serializing outputs the n-ary children/weights schema under schemaVersion 1
+  const reserialized = serializeWorkspace(migrated);
+  assert.equal(reserialized.schemaVersion, 1);
+  assert.deepEqual(reserialized.tabs[0]!.root, root);
 });

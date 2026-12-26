@@ -26,6 +26,8 @@ import {
   computeWindowLayout,
   containsPane,
   defaultFloatingPaneRect,
+  normalizeSplitTree,
+  uniformWeights,
 } from './layout.ts';
 import {
   createDefaultTabGroups,
@@ -118,9 +120,8 @@ function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
   return {
     type: 'split',
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneSplitTree(node.first)!,
-    second: cloneSplitTree(node.second)!,
+    children: node.children.map((child) => cloneSplitTree(child)!),
+    weights: [...node.weights],
   };
 }
 
@@ -157,6 +158,42 @@ function sanitizeSplitTree(
 
   if (rawNode.type === 'split') {
     const direction: SplitDirection = rawNode.direction === 'vertical' ? 'vertical' : 'horizontal';
+
+    // New n-ary format: { type: 'split', direction, children, weights }
+    if (Array.isArray(rawNode.children)) {
+      const rawWeights = Array.isArray(rawNode.weights) ? rawNode.weights : null;
+      const hasAlignedWeights = rawWeights !== null && rawWeights.length === rawNode.children.length;
+      const survivingChildren: SplitTreeNode[] = [];
+      const survivingWeights: number[] = [];
+      let allWeightsPositive = hasAlignedWeights;
+      for (let i = 0; i < rawNode.children.length; i += 1) {
+        const child = sanitizeSplitTree(rawNode.children[i], validPanes, usedPaneIds, depth + 1);
+        if (!child) continue;
+        survivingChildren.push(child);
+        if (hasAlignedWeights) {
+          const w = finiteNumber(rawWeights[i]);
+          if (w !== null && w > 0) {
+            survivingWeights.push(w);
+          } else {
+            allWeightsPositive = false;
+          }
+        }
+      }
+      if (survivingChildren.length === 0) return null;
+      if (survivingChildren.length === 1) return survivingChildren[0]!;
+      const weights =
+        allWeightsPositive && survivingWeights.length === survivingChildren.length
+          ? survivingWeights
+          : uniformWeights(survivingChildren.length);
+      return normalizeSplitTree({
+        type: 'split',
+        direction,
+        children: survivingChildren,
+        weights,
+      });
+    }
+
+    // Legacy binary format: { type: 'split', direction, ratio, first, second }
     const rawRatio = finiteNumber(rawNode.ratio);
     const ratio =
       rawRatio !== null
@@ -165,7 +202,12 @@ function sanitizeSplitTree(
     const first = sanitizeSplitTree(rawNode.first, validPanes, usedPaneIds, depth + 1);
     const second = sanitizeSplitTree(rawNode.second, validPanes, usedPaneIds, depth + 1);
     if (first && second) {
-      return { type: 'split', direction, ratio, first, second };
+      return normalizeSplitTree({
+        type: 'split',
+        direction,
+        children: [first, second],
+        weights: [ratio, 1 - ratio],
+      });
     }
     return first ?? second;
   }

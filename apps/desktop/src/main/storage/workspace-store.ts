@@ -14,6 +14,7 @@
 import * as path from 'node:path';
 import {
   deriveTabTitle,
+  normalizeSplitTree,
   type FloatingPaneState,
   type PaneState,
   type Rect,
@@ -180,9 +181,8 @@ function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
   return {
     type: 'split',
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneSplitTree(node.first)!,
-    second: cloneSplitTree(node.second)!,
+    children: node.children.map((child) => cloneSplitTree(child)!),
+    weights: [...node.weights],
   };
 }
 
@@ -203,17 +203,44 @@ function parseSplitTree(
 
   if (raw.type === 'split') {
     if (raw.direction !== 'horizontal' && raw.direction !== 'vertical') return null;
+
+    // New n-ary format: { type: 'split', direction, children, weights }
+    if (Array.isArray(raw.children)) {
+      if (raw.children.length < 2) return null;
+      if (!Array.isArray(raw.weights) || raw.weights.length !== raw.children.length) return null;
+      const weights: number[] = [];
+      let weightSum = 0;
+      for (const rawWeight of raw.weights) {
+        if (!isFiniteNumber(rawWeight) || rawWeight <= 0) return null;
+        weights.push(rawWeight);
+        weightSum += rawWeight;
+      }
+      if (!Number.isFinite(weightSum) || weightSum <= 0) return null;
+      const children: SplitTreeNode[] = [];
+      for (const rawChild of raw.children) {
+        const parsed = parseSplitTree(rawChild, validPaneIds, seenPaneIds, depth + 1);
+        if (!parsed) return null;
+        children.push(parsed);
+      }
+      return normalizeSplitTree({
+        type: 'split',
+        direction: raw.direction,
+        children,
+        weights,
+      });
+    }
+
+    // Legacy binary format: { type: 'split', direction, ratio, first, second }
     if (!isFiniteNumber(raw.ratio) || raw.ratio <= 0 || raw.ratio >= 1) return null;
     const first = parseSplitTree(raw.first, validPaneIds, seenPaneIds, depth + 1);
     const second = parseSplitTree(raw.second, validPaneIds, seenPaneIds, depth + 1);
     if (!first || !second) return null;
-    return {
+    return normalizeSplitTree({
       type: 'split',
       direction: raw.direction,
-      ratio: raw.ratio,
-      first,
-      second,
-    };
+      children: [first, second],
+      weights: [raw.ratio, 1 - raw.ratio],
+    });
   }
 
   return null;
@@ -222,13 +249,17 @@ function parseSplitTree(
 function firstLeafId(node: SplitTreeNode | null): string | null {
   if (!node) return null;
   if (node.type === 'leaf') return node.paneId;
-  return firstLeafId(node.first) ?? firstLeafId(node.second);
+  for (const child of node.children) {
+    const found = firstLeafId(child);
+    if (found) return found;
+  }
+  return null;
 }
 
 function splitTreeContainsPane(node: SplitTreeNode | null, paneId: string): boolean {
   if (!node) return false;
   if (node.type === 'leaf') return node.paneId === paneId;
-  return splitTreeContainsPane(node.first, paneId) || splitTreeContainsPane(node.second, paneId);
+  return node.children.some((child) => splitTreeContainsPane(child, paneId));
 }
 
 function trailingNumericSuffix(id: string, prefix: string): number {

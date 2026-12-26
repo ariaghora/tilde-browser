@@ -283,9 +283,8 @@ type LayoutNode =
       kind: 'split';
       id: string;
       direction: SplitDirection;
-      ratio: number;
-      first: LayoutNode;
-      second: LayoutNode;
+      children: LayoutNode[];
+      weights: number[];
     };
 
 interface TabState {
@@ -344,16 +343,64 @@ function collectLeafIds(node: LayoutNode, out: string[] = []): string[] {
   if (node.kind === 'pane') {
     out.push(node.paneId);
   } else {
-    collectLeafIds(node.first, out);
-    collectLeafIds(node.second, out);
+    for (const child of node.children) {
+      collectLeafIds(child, out);
+    }
   }
   return out;
 }
 
 function firstLeafId(node: LayoutNode): string {
   let current: LayoutNode = node;
-  while (current.kind === 'split') current = current.first;
+  while (current.kind === 'split') current = current.children[0]!;
   return current.paneId;
+}
+
+function uniformLayoutWeights(count: number): number[] {
+  if (count <= 0) return [];
+  const w = 1 / count;
+  return Array.from({ length: count }, () => w);
+}
+
+function normalizeLayoutWeights(weights: readonly number[], count: number): number[] {
+  if (count <= 0) return [];
+  if (weights.length !== count) return uniformLayoutWeights(count);
+  let sum = 0;
+  for (const w of weights) {
+    if (!Number.isFinite(w) || w <= 0) return uniformLayoutWeights(count);
+    sum += w;
+  }
+  if (!Number.isFinite(sum) || sum <= 0) return uniformLayoutWeights(count);
+  return weights.map((w) => w / sum);
+}
+
+function normalizeLayoutNode(node: LayoutNode): LayoutNode | null {
+  if (node.kind === 'pane') return node;
+  const baseWeights = normalizeLayoutWeights(node.weights, node.children.length);
+  const flatChildren: LayoutNode[] = [];
+  const flatWeights: number[] = [];
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = normalizeLayoutNode(node.children[i]!);
+    if (!child) continue;
+    const slotWeight = baseWeights[i]!;
+    if (child.kind === 'split' && child.direction === node.direction) {
+      const childWeights = normalizeLayoutWeights(child.weights, child.children.length);
+      for (let j = 0; j < child.children.length; j += 1) {
+        flatChildren.push(child.children[j]!);
+        flatWeights.push(slotWeight * childWeights[j]!);
+      }
+    } else {
+      flatChildren.push(child);
+      flatWeights.push(slotWeight);
+    }
+  }
+  if (flatChildren.length === 0) return null;
+  if (flatChildren.length === 1) return flatChildren[0]!;
+  return {
+    ...node,
+    children: flatChildren,
+    weights: normalizeLayoutWeights(flatWeights, flatChildren.length),
+  };
 }
 
 function splitLeafWithNewPane(
@@ -373,17 +420,73 @@ function splitLeafWithNewPane(
         kind: 'split',
         id: makeSplitId(),
         direction,
-        ratio: 0.5,
-        first: newFirst ? newLeaf : node,
-        second: newFirst ? node : newLeaf,
+        children: newFirst ? [newLeaf, node] : [node, newLeaf],
+        weights: [0.5, 0.5],
       },
     };
   }
-  const inFirst = splitLeafWithNewPane(node.first, targetPaneId, direction, newPaneId, newFirst, makeSplitId);
-  if (inFirst.found) return { found: true, node: { ...node, first: inFirst.node } };
-  const inSecond = splitLeafWithNewPane(node.second, targetPaneId, direction, newPaneId, newFirst, makeSplitId);
-  if (inSecond.found) return { found: true, node: { ...node, second: inSecond.node } };
+  if (node.direction === direction) {
+    const directIdx = node.children.findIndex(
+      (child) => child.kind === 'pane' && child.paneId === targetPaneId,
+    );
+    if (directIdx !== -1) {
+      const insertAt = newFirst ? directIdx : directIdx + 1;
+      const nextChildren = [
+        ...node.children.slice(0, insertAt),
+        leaf(newPaneId),
+        ...node.children.slice(insertAt),
+      ];
+      return {
+        found: true,
+        node: {
+          ...node,
+          children: nextChildren,
+          weights: uniformLayoutWeights(nextChildren.length),
+        },
+      };
+    }
+  }
+  for (let i = 0; i < node.children.length; i += 1) {
+    const res = splitLeafWithNewPane(
+      node.children[i]!,
+      targetPaneId,
+      direction,
+      newPaneId,
+      newFirst,
+      makeSplitId,
+    );
+    if (res.found) {
+      const nextChildren = [...node.children];
+      nextChildren[i] = res.node;
+      return { found: true, node: { ...node, children: nextChildren } };
+    }
+  }
   return { node, found: false };
+}
+
+function insertLeafAtEdgeLayout(
+  root: LayoutNode,
+  newPaneId: string,
+  direction: SplitDirection,
+  newFirst: boolean,
+  makeSplitId: () => string,
+): LayoutNode {
+  const newLeaf = leaf(newPaneId);
+  if (root.kind === 'split' && root.direction === direction) {
+    const nextChildren = newFirst ? [newLeaf, ...root.children] : [...root.children, newLeaf];
+    return {
+      ...root,
+      children: nextChildren,
+      weights: uniformLayoutWeights(nextChildren.length),
+    };
+  }
+  return {
+    kind: 'split',
+    id: makeSplitId(),
+    direction,
+    children: newFirst ? [newLeaf, root] : [root, newLeaf],
+    weights: [0.5, 0.5],
+  };
 }
 
 function removeLeaf(node: LayoutNode, paneId: string): { node: LayoutNode | null; removed: boolean } {
@@ -391,15 +494,40 @@ function removeLeaf(node: LayoutNode, paneId: string): { node: LayoutNode | null
     if (node.paneId === paneId) return { node: null, removed: true };
     return { node, removed: false };
   }
-  const inFirst = removeLeaf(node.first, paneId);
-  if (inFirst.removed) {
-    if (inFirst.node === null) return { node: node.second, removed: true };
-    return { node: { ...node, first: inFirst.node }, removed: true };
-  }
-  const inSecond = removeLeaf(node.second, paneId);
-  if (inSecond.removed) {
-    if (inSecond.node === null) return { node: node.first, removed: true };
-    return { node: { ...node, second: inSecond.node }, removed: true };
+  for (let i = 0; i < node.children.length; i += 1) {
+    const res = removeLeaf(node.children[i]!, paneId);
+    if (!res.removed) continue;
+    if (res.node === null) {
+      const remaining = node.children.filter((_, idx) => idx !== i);
+      if (remaining.length === 0) return { node: null, removed: true };
+      if (remaining.length === 1) return { node: remaining[0]!, removed: true };
+      return {
+        node: {
+          ...node,
+          children: remaining,
+          weights: uniformLayoutWeights(remaining.length),
+        },
+        removed: true,
+      };
+    }
+    if (res.node.kind === 'split' && res.node.direction === node.direction) {
+      const flatChildren = [
+        ...node.children.slice(0, i),
+        ...res.node.children,
+        ...node.children.slice(i + 1),
+      ];
+      return {
+        node: {
+          ...node,
+          children: flatChildren,
+          weights: uniformLayoutWeights(flatChildren.length),
+        },
+        removed: true,
+      };
+    }
+    const nextChildren = [...node.children];
+    nextChildren[i] = res.node;
+    return { node: { ...node, children: nextChildren }, removed: true };
   }
   return { node, removed: false };
 }
@@ -410,8 +538,7 @@ function remapLeaf(node: LayoutNode, fromPaneId: string, toPaneId: string): Layo
   }
   return {
     ...node,
-    first: remapLeaf(node.first, fromPaneId, toPaneId),
-    second: remapLeaf(node.second, fromPaneId, toPaneId),
+    children: node.children.map((child) => remapLeaf(child, fromPaneId, toPaneId)),
   };
 }
 
@@ -421,40 +548,99 @@ function swapLeaves(node: LayoutNode, a: string, b: string): LayoutNode {
     if (node.paneId === b) return leaf(a);
     return node;
   }
-  return { ...node, first: swapLeaves(node.first, a, b), second: swapLeaves(node.second, a, b) };
+  return { ...node, children: node.children.map((child) => swapLeaves(child, a, b)) };
 }
 
-function updateSplitRatio(node: LayoutNode, splitId: string, ratio: number): { node: LayoutNode; found: boolean } {
-  if (node.kind === 'pane') return { node, found: false };
-  if (node.id === splitId) {
-    return { found: true, node: { ...node, ratio } };
+function parseFallbackGutterPath(splitPath: string): { splitId: string; gutterIndex: number } {
+  const colonIdx = splitPath.lastIndexOf(':');
+  if (colonIdx !== -1) {
+    const idxStr = splitPath.slice(colonIdx + 1);
+    if (/^\d+$/.test(idxStr)) {
+      return { splitId: splitPath.slice(0, colonIdx), gutterIndex: Number(idxStr) };
+    }
   }
-  const inFirst = updateSplitRatio(node.first, splitId, ratio);
-  if (inFirst.found) return { found: true, node: { ...node, first: inFirst.node } };
-  const inSecond = updateSplitRatio(node.second, splitId, ratio);
-  if (inSecond.found) return { found: true, node: { ...node, second: inSecond.node } };
-  return { node, found: false };
+  return { splitId: splitPath, gutterIndex: 0 };
 }
 
-function axisLeafWeight(node: LayoutNode, axis: SplitDirection): number {
-  if (node.kind === 'pane') return 1;
+function minExtentOfLayout(node: LayoutNode, axis: SplitDirection, gutter: number): number {
+  if (node.kind === 'pane') {
+    return axis === 'horizontal' ? MIN_PANE_WIDTH : MIN_PANE_HEIGHT;
+  }
   if (node.direction === axis) {
-    return axisLeafWeight(node.first, axis) + axisLeafWeight(node.second, axis);
+    let total = (node.children.length - 1) * gutter;
+    for (const child of node.children) {
+      total += minExtentOfLayout(child, axis, gutter);
+    }
+    return total;
   }
-  return 1;
+  let max = 0;
+  for (const child of node.children) {
+    max = Math.max(max, minExtentOfLayout(child, axis, gutter));
+  }
+  return max;
+}
+
+function resizeSplitGutter(
+  node: LayoutNode,
+  rect: Rect,
+  splitId: string,
+  gutterIndex: number,
+  deltaPx: number,
+  gutter: number,
+): { node: LayoutNode; found: boolean } {
+  if (node.kind === 'pane') return { node, found: false };
+  const count = node.children.length;
+  const normWeights = normalizeLayoutWeights(node.weights, count);
+  if (node.id === splitId) {
+    if (gutterIndex < 0 || gutterIndex >= count - 1) return { node, found: false };
+    const extent = node.direction === 'horizontal' ? rect.width : rect.height;
+    const available = extent - (count - 1) * gutter;
+    if (available <= 0) return { node, found: false };
+    const leftW = normWeights[gutterIndex]!;
+    const rightW = normWeights[gutterIndex + 1]!;
+    const pairSum = leftW + rightW;
+    const minLeft = minExtentOfLayout(node.children[gutterIndex]!, node.direction, gutter);
+    const minRight = minExtentOfLayout(node.children[gutterIndex + 1]!, node.direction, gutter);
+    const minLeftW = Math.min(pairSum * RATIO_MAX, Math.max(pairSum * RATIO_MIN, minLeft / available));
+    const maxLeftW = Math.max(minLeftW, pairSum - Math.max(pairSum * RATIO_MIN, minRight / available));
+    const nextLeft = clamp(leftW + deltaPx / available, minLeftW, maxLeftW);
+    const nextRight = pairSum - nextLeft;
+    const nextWeights = [...normWeights];
+    nextWeights[gutterIndex] = nextLeft;
+    nextWeights[gutterIndex + 1] = nextRight;
+    return {
+      found: true,
+      node: { ...node, weights: normalizeLayoutWeights(nextWeights, count) },
+    };
+  }
+  const childRects = computeFallbackChildRects(rect, node.direction, normWeights, gutter).children;
+  for (let i = 0; i < count; i += 1) {
+    const res = resizeSplitGutter(
+      node.children[i]!,
+      childRects[i]!,
+      splitId,
+      gutterIndex,
+      deltaPx,
+      gutter,
+    );
+    if (res.found) {
+      const nextChildren = [...node.children];
+      nextChildren[i] = res.node;
+      return { found: true, node: { ...node, children: nextChildren } };
+    }
+  }
+  return { node, found: false };
 }
 
 function equalizeLayout(node: LayoutNode): LayoutNode {
   if (node.kind === 'pane') return node;
-  const first = equalizeLayout(node.first);
-  const second = equalizeLayout(node.second);
-  const firstWeight = axisLeafWeight(first, node.direction);
-  const secondWeight = axisLeafWeight(second, node.direction);
+  const normalized = normalizeLayoutNode(node);
+  if (!normalized || normalized.kind === 'pane') return normalized ?? node;
+  const children = normalized.children.map((child) => equalizeLayout(child));
   return {
-    ...node,
-    ratio: firstWeight / (firstWeight + secondWeight),
-    first,
-    second,
+    ...normalized,
+    children,
+    weights: uniformLayoutWeights(children.length),
   };
 }
 
@@ -464,17 +650,22 @@ function rotateParentSplit(
 ): { node: LayoutNode; found: boolean } {
   if (node.kind === 'pane') return { node, found: false };
   if (
-    (node.first.kind === 'pane' && node.first.paneId === paneId) ||
-    (node.second.kind === 'pane' && node.second.paneId === paneId)
+    node.children.some((child) => child.kind === 'pane' && child.paneId === paneId)
   ) {
     const nextDirection: SplitDirection =
       node.direction === 'horizontal' ? 'vertical' : 'horizontal';
-    return { node: { ...node, direction: nextDirection }, found: true };
+    const flipped: LayoutNode = { ...node, direction: nextDirection };
+    return { node: normalizeLayoutNode(flipped) ?? flipped, found: true };
   }
-  const inFirst = rotateParentSplit(node.first, paneId);
-  if (inFirst.found) return { node: { ...node, first: inFirst.node }, found: true };
-  const inSecond = rotateParentSplit(node.second, paneId);
-  if (inSecond.found) return { node: { ...node, second: inSecond.node }, found: true };
+  for (let i = 0; i < node.children.length; i += 1) {
+    const res = rotateParentSplit(node.children[i]!, paneId);
+    if (res.found) {
+      const nextChildren = [...node.children];
+      nextChildren[i] = res.node;
+      const updated: LayoutNode = { ...node, children: nextChildren };
+      return { node: normalizeLayoutNode(updated) ?? updated, found: true };
+    }
+  }
   return { node, found: false };
 }
 
@@ -490,10 +681,53 @@ function cloneLayoutWithMap(
     kind: 'split',
     id: makeSplitId(),
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneLayoutWithMap(node.first, idMap, makeSplitId),
-    second: cloneLayoutWithMap(node.second, idMap, makeSplitId),
+    children: node.children.map((child) => cloneLayoutWithMap(child, idMap, makeSplitId)),
+    weights: [...node.weights],
   };
+}
+
+function computeFallbackChildRects(
+  rect: Rect,
+  direction: SplitDirection,
+  weights: readonly number[],
+  gutter: number,
+): { children: Rect[]; gutters: Rect[] } {
+  const count = weights.length;
+  const total = Math.max(0, Math.round(direction === 'horizontal' ? rect.width : rect.height));
+  const usable = Math.max(0, total - (count - 1) * gutter);
+  const norm = normalizeLayoutWeights(weights, count);
+  const children: Rect[] = [];
+  const gutters: Rect[] = [];
+  let prevBoundary = 0;
+  let cumulative = 0;
+  let cursor = direction === 'horizontal' ? rect.x : rect.y;
+  for (let i = 0; i < count; i += 1) {
+    let length: number;
+    if (i === count - 1) {
+      length = Math.max(0, usable - prevBoundary);
+    } else {
+      cumulative += norm[i]!;
+      const boundary = Math.min(usable, Math.max(prevBoundary, Math.round(usable * cumulative)));
+      length = boundary - prevBoundary;
+      prevBoundary = boundary;
+    }
+    if (direction === 'horizontal') {
+      children.push({ x: cursor, y: rect.y, width: length, height: rect.height });
+      cursor += length;
+      if (i < count - 1) {
+        gutters.push({ x: cursor, y: rect.y, width: gutter, height: rect.height });
+        cursor += gutter;
+      }
+    } else {
+      children.push({ x: rect.x, y: cursor, width: rect.width, height: length });
+      cursor += length;
+      if (i < count - 1) {
+        gutters.push({ x: rect.x, y: cursor, width: rect.width, height: gutter });
+        cursor += gutter;
+      }
+    }
+  }
+  return { children, gutters };
 }
 
 function computeLayout(root: LayoutNode, area: Rect, gutter: number): ComputedLayout {
@@ -505,39 +739,36 @@ function computeLayout(root: LayoutNode, area: Rect, gutter: number): ComputedLa
       result.rects.set(node.paneId, rect);
       return;
     }
-    const ratio = clamp(node.ratio, RATIO_MIN, RATIO_MAX);
-    if (node.direction === 'horizontal') {
-      const usable = Math.max(0, rect.width - gutter);
-      const firstSize = usable * ratio;
-      const secondSize = Math.max(0, usable - firstSize);
-      const firstRect: Rect = { x: rect.x, y: rect.y, width: firstSize, height: rect.height };
-      const secondRect: Rect = { x: rect.x + firstSize + gutter, y: rect.y, width: secondSize, height: rect.height };
-      const gutterRect: Rect = { x: rect.x + firstSize, y: rect.y, width: gutter, height: rect.height };
-      const hitRect: Rect = {
-        x: gutterRect.x - LAYOUT.gutterHitPadding / 2,
-        y: gutterRect.y,
-        width: gutter + LAYOUT.gutterHitPadding,
-        height: gutterRect.height,
-      };
-      result.gutters.push({ splitPath: node.id, direction: node.direction, rect: gutterRect, hitRect, ratio: node.ratio });
-      walk(node.first, firstRect);
-      walk(node.second, secondRect);
-    } else {
-      const usable = Math.max(0, rect.height - gutter);
-      const firstSize = usable * ratio;
-      const secondSize = Math.max(0, usable - firstSize);
-      const firstRect: Rect = { x: rect.x, y: rect.y, width: rect.width, height: firstSize };
-      const secondRect: Rect = { x: rect.x, y: rect.y + firstSize + gutter, width: rect.width, height: secondSize };
-      const gutterRect: Rect = { x: rect.x, y: rect.y + firstSize, width: rect.width, height: gutter };
-      const hitRect: Rect = {
-        x: gutterRect.x,
-        y: gutterRect.y - LAYOUT.gutterHitPadding / 2,
-        width: gutterRect.width,
-        height: gutter + LAYOUT.gutterHitPadding,
-      };
-      result.gutters.push({ splitPath: node.id, direction: node.direction, rect: gutterRect, hitRect, ratio: node.ratio });
-      walk(node.first, firstRect);
-      walk(node.second, secondRect);
+    const norm = normalizeLayoutWeights(node.weights, node.children.length);
+    const split = computeFallbackChildRects(rect, node.direction, norm, gutter);
+    for (let i = 0; i < split.gutters.length; i += 1) {
+      const gutterRect = split.gutters[i]!;
+      const pairSum = norm[i]! + norm[i + 1]!;
+      const localRatio = pairSum > 0 ? norm[i]! / pairSum : 0.5;
+      const hitRect: Rect =
+        node.direction === 'horizontal'
+          ? {
+              x: gutterRect.x - LAYOUT.gutterHitPadding / 2,
+              y: gutterRect.y,
+              width: gutter + LAYOUT.gutterHitPadding,
+              height: gutterRect.height,
+            }
+          : {
+              x: gutterRect.x,
+              y: gutterRect.y - LAYOUT.gutterHitPadding / 2,
+              width: gutterRect.width,
+              height: gutter + LAYOUT.gutterHitPadding,
+            };
+      result.gutters.push({
+        splitPath: `${node.id}:${i}`,
+        direction: node.direction,
+        rect: gutterRect,
+        hitRect,
+        ratio: localRatio,
+      });
+    }
+    for (let i = 0; i < node.children.length; i += 1) {
+      walk(node.children[i]!, split.children[i]!);
     }
   };
 
@@ -1235,9 +1466,24 @@ class FallbackWorkspaceController implements WorkspaceController {
 
   resizeGutter(splitPath: string, deltaPx: number): void {
     const tab = this.activeTab();
-    if (!tab) return;
-    const clamped = clamp(deltaPx, RATIO_MIN, RATIO_MAX);
-    const result = updateSplitRatio(tab.layout, splitPath, clamped);
+    if (!tab || !Number.isFinite(deltaPx) || deltaPx === 0) return;
+    const workspaceRect: Rect = {
+      x: LAYOUT.windowInset,
+      y: LAYOUT.windowInset,
+      width: Math.max(0, this.windowSize.width - LAYOUT.windowInset * 2),
+      height: Math.max(0, this.windowSize.height - LAYOUT.windowInset * 2),
+    };
+    const sidebarWidth = clamp(this.sidebarWidth, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth);
+    const contentArea = this.contentAreaFor(workspaceRect, sidebarWidth);
+    const { splitId, gutterIndex } = parseFallbackGutterPath(splitPath);
+    const result = resizeSplitGutter(
+      tab.layout,
+      contentArea,
+      splitId,
+      gutterIndex,
+      deltaPx,
+      LAYOUT.gutter,
+    );
     if (!result.found) return;
     tab.layout = result.node;
     this.emit();
@@ -1799,15 +2045,13 @@ class FallbackWorkspaceController implements WorkspaceController {
       if (!removal.removed || !removal.node) return false;
       const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
       const newFirst = side === 'left' || side === 'top';
-      const draggedLeaf = leaf(paneId);
-      workspaceTab.layout = {
-        kind: 'split',
-        id: this.nextSplitId(),
+      workspaceTab.layout = insertLeafAtEdgeLayout(
+        removal.node,
+        paneId,
         direction,
-        ratio: 0.5,
-        first: newFirst ? draggedLeaf : removal.node,
-        second: newFirst ? removal.node : draggedLeaf,
-      };
+        newFirst,
+        () => this.nextSplitId(),
+      );
       workspaceTab.activePaneId = paneId;
       return true;
     }
@@ -1823,15 +2067,13 @@ class FallbackWorkspaceController implements WorkspaceController {
 
     const direction: SplitDirection = side === 'left' || side === 'right' ? 'horizontal' : 'vertical';
     const newFirst = side === 'left' || side === 'top';
-    const draggedLeaf = leaf(paneId);
-    workspaceTab.layout = {
-      kind: 'split',
-      id: this.nextSplitId(),
+    workspaceTab.layout = insertLeafAtEdgeLayout(
+      workspaceTab.layout,
+      paneId,
       direction,
-      ratio: 0.5,
-      first: newFirst ? draggedLeaf : workspaceTab.layout,
-      second: newFirst ? workspaceTab.layout : draggedLeaf,
-    };
+      newFirst,
+      () => this.nextSplitId(),
+    );
     workspaceTab.activePaneId = paneId;
     this.activeTabId = workspaceTab.id;
     return true;

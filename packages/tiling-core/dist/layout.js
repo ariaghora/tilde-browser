@@ -1,6 +1,9 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_WINDOW_SIZE = exports.TRAFFIC_LIGHT_LEADING_INSET = exports.TRAFFIC_LIGHT_GAP = exports.TRAFFIC_LIGHT_DIAMETER = exports.FLOATING_MIN_VISIBLE_WIDTH = exports.FLOATING_CASCADE_OFFSET = exports.FLOATING_DEFAULT_HEIGHT = exports.FLOATING_DEFAULT_WIDTH = exports.FLOATING_MIN_HEIGHT = exports.FLOATING_MIN_WIDTH = exports.FLOATING_HEADER_HEIGHT = exports.GUTTER_HIT_SIZE = exports.MIN_PANE_HEIGHT = exports.MIN_PANE_WIDTH = exports.SIDEBAR_MAX_WIDTH = exports.SIDEBAR_MIN_WIDTH = exports.DEFAULT_SIDEBAR_WIDTH = exports.HEADER_HEIGHT = exports.TAB_BAR_HEIGHT = exports.GUTTER_SIZE = exports.WINDOW_INSET = void 0;
+exports.uniformWeights = uniformWeights;
+exports.normalizeWeights = normalizeWeights;
+exports.normalizeSplitTree = normalizeSplitTree;
 exports.normalizeRect = normalizeRect;
 exports.clampFloatingRect = clampFloatingRect;
 exports.defaultFloatingPaneRect = defaultFloatingPaneRect;
@@ -9,7 +12,10 @@ exports.clampSidebarWidth = clampSidebarWidth;
 exports.computeWindowLayout = computeWindowLayout;
 exports.getTrafficLightPosition = getTrafficLightPosition;
 exports.splitLengths = splitLengths;
+exports.splitLengthsN = splitLengthsN;
 exports.computeSplitRects = computeSplitRects;
+exports.computeSplitChildrenRects = computeSplitChildrenRects;
+exports.formatGutterPath = formatGutterPath;
 exports.layoutSplitTree = layoutSplitTree;
 exports.minimumExtent = minimumExtent;
 exports.collectLeafIds = collectLeafIds;
@@ -17,8 +23,12 @@ exports.countLeaves = countLeaves;
 exports.findLeafNode = findLeafNode;
 exports.containsPane = containsPane;
 exports.replaceLeaf = replaceLeaf;
+exports.insertLeafNearTarget = insertLeafNearTarget;
+exports.insertLeafAtEdge = insertLeafAtEdge;
 exports.removeLeaf = removeLeaf;
+exports.parseGutterPath = parseGutterPath;
 exports.findSplitAtPath = findSplitAtPath;
+exports.updateSplitWeightsAtPath = updateSplitWeightsAtPath;
 exports.updateSplitRatioAtPath = updateSplitRatioAtPath;
 exports.equalizeSplitTree = equalizeSplitTree;
 exports.rotateSplitForPane = rotateSplitForPane;
@@ -46,6 +56,87 @@ exports.TRAFFIC_LIGHT_GAP = 8;
 /** Leading padding from the island edge to the first traffic light. */
 exports.TRAFFIC_LIGHT_LEADING_INSET = 12;
 exports.DEFAULT_WINDOW_SIZE = { width: 1440, height: 900 };
+/** Returns `count` equal positive weights summing to 1. */
+function uniformWeights(count) {
+    if (count <= 0)
+        return [];
+    const weight = 1 / count;
+    return Array.from({ length: count }, () => weight);
+}
+/**
+ * Validates and normalizes `weights` to `count` strictly positive finite numbers
+ * summing to 1. Falls back to uniform weights if invalid or mismatched in length.
+ */
+function normalizeWeights(weights, count) {
+    if (count <= 0)
+        return [];
+    if (!weights || weights.length !== count) {
+        return uniformWeights(count);
+    }
+    let sum = 0;
+    for (let i = 0; i < count; i += 1) {
+        const value = weights[i];
+        if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+            return uniformWeights(count);
+        }
+        sum += value;
+    }
+    if (!Number.isFinite(sum) || sum <= 0) {
+        return uniformWeights(count);
+    }
+    return weights.map((value) => value / sum);
+}
+/**
+ * Enforces canonical n-ary split-tree invariants:
+ * - Every `SplitNode` has `children.length >= 2` and normalized positive `weights` summing to 1.
+ * - Single-child `SplitNode` unwraps to its sole child; zero-child collapses to `null`.
+ * - Nested same-direction `SplitNode` children flatten into their parent container
+ *   (scaling weights by the parent slot's weight, or equalizing when `equalizeFlattened` is true).
+ */
+function normalizeSplitTree(node, options) {
+    if (!node)
+        return null;
+    if (node.type === 'leaf')
+        return node;
+    const rawCount = node.children.length;
+    if (rawCount === 0)
+        return null;
+    const baseWeights = normalizeWeights(node.weights, rawCount);
+    const flatChildren = [];
+    const flatWeights = [];
+    let didFlatten = false;
+    for (let i = 0; i < rawCount; i += 1) {
+        const child = normalizeSplitTree(node.children[i] ?? null, options);
+        if (!child)
+            continue;
+        const slotWeight = baseWeights[i];
+        if (child.type === 'split' && child.direction === node.direction) {
+            didFlatten = true;
+            const childWeights = normalizeWeights(child.weights, child.children.length);
+            for (let j = 0; j < child.children.length; j += 1) {
+                flatChildren.push(child.children[j]);
+                flatWeights.push(slotWeight * childWeights[j]);
+            }
+        }
+        else {
+            flatChildren.push(child);
+            flatWeights.push(slotWeight);
+        }
+    }
+    if (flatChildren.length === 0)
+        return null;
+    if (flatChildren.length === 1)
+        return flatChildren[0];
+    const finalWeights = didFlatten && options?.equalizeFlattened
+        ? uniformWeights(flatChildren.length)
+        : normalizeWeights(flatWeights, flatChildren.length);
+    return {
+        type: 'split',
+        direction: node.direction,
+        children: flatChildren,
+        weights: finalWeights,
+    };
+}
 function zeroRect() {
     return { x: 0, y: 0, width: 0, height: 0 };
 }
@@ -218,6 +309,38 @@ function splitLengths(total, ratio) {
     return { first, second: usable - first };
 }
 /**
+ * Distributes `total` minus `(n - 1) * GUTTER_SIZE` into `n` integer-snapped
+ * lengths using cumulative rounding so adjacent panes have zero gaps/overlaps
+ * and neighbor-only weight drags leave all non-neighbor boundaries pixel-exact.
+ */
+function splitLengthsN(total, weights) {
+    const count = weights.length;
+    if (count === 0)
+        return [];
+    const safeTotal = Math.max(0, Math.round(total));
+    if (count === 1)
+        return [safeTotal];
+    const usable = Math.max(0, safeTotal - (count - 1) * exports.GUTTER_SIZE);
+    if (usable === 0)
+        return Array.from({ length: count }, () => 0);
+    const norm = normalizeWeights(weights, count);
+    const lengths = [];
+    let prevBoundary = 0;
+    let cumulative = 0;
+    for (let i = 0; i < count; i += 1) {
+        if (i === count - 1) {
+            lengths.push(Math.max(0, usable - prevBoundary));
+        }
+        else {
+            cumulative += norm[i];
+            const boundary = Math.min(usable, Math.max(prevBoundary, Math.round(usable * cumulative)));
+            lengths.push(boundary - prevBoundary);
+            prevBoundary = boundary;
+        }
+    }
+    return lengths;
+}
+/**
  * Computes the two child rects and the visual gutter rect of a split.
  * All coordinates are integers and children plus gutter exactly fill `rect`.
  */
@@ -246,8 +369,47 @@ function computeSplitRects(rect, direction, ratio) {
     };
     return { first: firstRect, second: secondRect, gutter: gutterRect, firstLength: first, secondLength: second };
 }
-function childSplitPath(parentPath, branch) {
-    return parentPath === '' ? branch : `${parentPath}.${branch}`;
+/**
+ * Computes the `n` child rects and `n - 1` visual gutter rects of an n-ary split.
+ * All coordinates are integers and children plus gutters exactly fill `rect`.
+ */
+function computeSplitChildrenRects(rect, direction, weights) {
+    const base = normalizeRect(rect);
+    const count = weights.length;
+    if (count === 0) {
+        return { children: [], gutters: [], lengths: [] };
+    }
+    const total = direction === 'horizontal' ? base.width : base.height;
+    const lengths = splitLengthsN(total, weights);
+    const children = [];
+    const gutters = [];
+    let cursor = direction === 'horizontal' ? base.x : base.y;
+    for (let i = 0; i < count; i += 1) {
+        const length = lengths[i];
+        if (direction === 'horizontal') {
+            children.push({ x: cursor, y: base.y, width: length, height: base.height });
+            cursor += length;
+            if (i < count - 1) {
+                gutters.push({ x: cursor, y: base.y, width: exports.GUTTER_SIZE, height: base.height });
+                cursor += exports.GUTTER_SIZE;
+            }
+        }
+        else {
+            children.push({ x: base.x, y: cursor, width: base.width, height: length });
+            cursor += length;
+            if (i < count - 1) {
+                gutters.push({ x: base.x, y: cursor, width: base.width, height: exports.GUTTER_SIZE });
+                cursor += exports.GUTTER_SIZE;
+            }
+        }
+    }
+    return { children, gutters, lengths };
+}
+function childSplitPath(parentPath, childIndex) {
+    return parentPath === '' ? String(childIndex) : `${parentPath}.${childIndex}`;
+}
+function formatGutterPath(nodePath, gutterIndex) {
+    return `${nodePath}:${gutterIndex}`;
 }
 function gutterHitRect(gutter, direction) {
     const pad = (exports.GUTTER_HIT_SIZE - exports.GUTTER_SIZE) / 2;
@@ -330,16 +492,30 @@ function layoutSplitTree(root, workspaceRect, options = {}) {
             });
             return;
         }
-        const split = computeSplitRects(rect, node.direction, node.ratio);
-        gutters.push({
-            splitPath: path,
-            direction: node.direction,
-            rect: split.gutter,
-            hitRect: gutterHitRect(split.gutter, node.direction),
-            ratio: node.ratio,
-        });
-        visit(node.first, split.first, childSplitPath(path, '0'));
-        visit(node.second, split.second, childSplitPath(path, '1'));
+        const count = node.children.length;
+        if (count === 0)
+            return;
+        if (count === 1) {
+            visit(node.children[0], rect, path);
+            return;
+        }
+        const normWeights = normalizeWeights(node.weights, count);
+        const split = computeSplitChildrenRects(rect, node.direction, normWeights);
+        for (let i = 0; i < count - 1; i += 1) {
+            const gutterRect = split.gutters[i];
+            const pairSum = normWeights[i] + normWeights[i + 1];
+            const localRatio = pairSum > 0 ? normWeights[i] / pairSum : 0.5;
+            gutters.push({
+                splitPath: formatGutterPath(path, i),
+                direction: node.direction,
+                rect: gutterRect,
+                hitRect: gutterHitRect(gutterRect, node.direction),
+                ratio: localRatio,
+            });
+        }
+        for (let i = 0; i < count; i += 1) {
+            visit(node.children[i], split.children[i], childSplitPath(path, i));
+        }
     };
     visit(root, base, '');
     return { panes, gutters };
@@ -349,10 +525,22 @@ function minimumExtent(node, axis) {
     if (node.type === 'leaf') {
         return axis === 'horizontal' ? exports.MIN_PANE_WIDTH : exports.MIN_PANE_HEIGHT;
     }
+    if (node.children.length === 0)
+        return 0;
     if (node.direction === axis) {
-        return minimumExtent(node.first, axis) + exports.GUTTER_SIZE + minimumExtent(node.second, axis);
+        let total = (node.children.length - 1) * exports.GUTTER_SIZE;
+        for (const child of node.children) {
+            total += minimumExtent(child, axis);
+        }
+        return total;
     }
-    return Math.max(minimumExtent(node.first, axis), minimumExtent(node.second, axis));
+    let max = 0;
+    for (const child of node.children) {
+        const extent = minimumExtent(child, axis);
+        if (extent > max)
+            max = extent;
+    }
+    return max;
 }
 function collectLeafIds(node) {
     if (!node)
@@ -363,8 +551,9 @@ function collectLeafIds(node) {
             ids.push(current.paneId);
             return;
         }
-        visit(current.first);
-        visit(current.second);
+        for (const child of current.children) {
+            visit(child);
+        }
     };
     visit(node);
     return ids;
@@ -374,14 +563,23 @@ function countLeaves(node) {
         return 0;
     if (node.type === 'leaf')
         return 1;
-    return countLeaves(node.first) + countLeaves(node.second);
+    let total = 0;
+    for (const child of node.children) {
+        total += countLeaves(child);
+    }
+    return total;
 }
 function findLeafNode(node, paneId) {
     if (!node)
         return null;
     if (node.type === 'leaf')
         return node.paneId === paneId ? node : null;
-    return findLeafNode(node.first, paneId) ?? findLeafNode(node.second, paneId);
+    for (const child of node.children) {
+        const found = findLeafNode(child, paneId);
+        if (found)
+            return found;
+    }
+    return null;
 }
 function containsPane(node, paneId) {
     return findLeafNode(node, paneId) !== null;
@@ -391,146 +589,336 @@ function replaceLeaf(node, paneId, replacement) {
     if (node.type === 'leaf') {
         return node.paneId === paneId ? replacement : node;
     }
-    const first = replaceLeaf(node.first, paneId, replacement);
-    const second = replaceLeaf(node.second, paneId, replacement);
-    if (first === node.first && second === node.second)
+    let changed = false;
+    const nextChildren = node.children.map((child) => {
+        const updated = replaceLeaf(child, paneId, replacement);
+        if (updated !== child)
+            changed = true;
+        return updated;
+    });
+    if (!changed)
         return node;
-    return { ...node, first, second };
+    return normalizeSplitTree({ ...node, children: nextChildren }) ?? node;
 }
 /**
- * Immutably removes a leaf, collapsing its parent split so the sibling reflows
- * into the vacated slot. Returns null when the root itself was the leaf.
+ * Inserts `newPaneId` immediately before or after `targetPaneId` along `direction`.
+ * - If `targetPaneId`'s parent `SplitNode` matches `direction`, inserts directly into
+ *   that container and re-equalizes its `weights` to uniform `[1/n, ..., 1/n]`.
+ * - Otherwise wraps `targetPaneId` in a new 2-child orthogonal `SplitNode` with
+ *   `weights: [0.5, 0.5]` (or `[pairFirstWeight, 1 - pairFirstWeight]` when specified).
+ */
+function insertLeafNearTarget(node, targetPaneId, newPaneId, direction, insertBefore, options) {
+    const newLeaf = { type: 'leaf', paneId: newPaneId };
+    if (node.type === 'leaf') {
+        if (node.paneId !== targetPaneId)
+            return node;
+        const firstWeight = options?.pairFirstWeight !== undefined &&
+            Number.isFinite(options.pairFirstWeight) &&
+            options.pairFirstWeight > 0 &&
+            options.pairFirstWeight < 1
+            ? options.pairFirstWeight
+            : 0.5;
+        return {
+            type: 'split',
+            direction,
+            children: insertBefore ? [newLeaf, node] : [node, newLeaf],
+            weights: [firstWeight, 1 - firstWeight],
+        };
+    }
+    if (node.direction === direction) {
+        const directIdx = node.children.findIndex((child) => child.type === 'leaf' && child.paneId === targetPaneId);
+        if (directIdx !== -1) {
+            const insertAt = insertBefore ? directIdx : directIdx + 1;
+            const nextChildren = [
+                ...node.children.slice(0, insertAt),
+                newLeaf,
+                ...node.children.slice(insertAt),
+            ];
+            return {
+                ...node,
+                children: nextChildren,
+                weights: uniformWeights(nextChildren.length),
+            };
+        }
+    }
+    for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        const updated = insertLeafNearTarget(child, targetPaneId, newPaneId, direction, insertBefore, options);
+        if (updated !== child) {
+            const nextChildren = [...node.children];
+            nextChildren[i] = updated;
+            return { ...node, children: nextChildren };
+        }
+    }
+    return node;
+}
+/**
+ * Inserts `newPaneId` at an outer workspace edge. If `root` is already a `SplitNode`
+ * with the matching `direction`, prepends/appends to the root container and
+ * re-equalizes root `weights` to `[1/n, ..., 1/n]`; otherwise wraps `root` in a new
+ * 2-child container with `[0.5, 0.5]`.
+ */
+function insertLeafAtEdge(root, newPaneId, direction, insertFirst) {
+    const newLeaf = { type: 'leaf', paneId: newPaneId };
+    if (!root)
+        return newLeaf;
+    if (root.type === 'split' && root.direction === direction) {
+        const nextChildren = insertFirst ? [newLeaf, ...root.children] : [...root.children, newLeaf];
+        return {
+            ...root,
+            children: nextChildren,
+            weights: uniformWeights(nextChildren.length),
+        };
+    }
+    return {
+        type: 'split',
+        direction,
+        children: insertFirst ? [newLeaf, root] : [root, newLeaf],
+        weights: [0.5, 0.5],
+    };
+}
+/**
+ * Immutably removes a leaf from its container, re-equalizing remaining siblings
+ * in the affected container, unwrapping single-child containers, and flattening
+ * if an unwrapped child matches its grandparent's direction. Returns `null` when
+ * the root itself was the removed leaf.
  */
 function removeLeaf(node, paneId) {
     if (node.type === 'leaf') {
         return node.paneId === paneId ? null : node;
     }
-    const first = removeLeaf(node.first, paneId);
-    const second = removeLeaf(node.second, paneId);
-    if (first === node.first && second === node.second)
-        return node;
-    if (first === null)
-        return second;
-    if (second === null)
-        return first;
-    return { ...node, first, second };
+    for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        const updated = removeLeaf(child, paneId);
+        if (updated === child)
+            continue;
+        if (updated === null) {
+            const remaining = node.children.filter((_, idx) => idx !== i);
+            if (remaining.length === 0)
+                return null;
+            if (remaining.length === 1)
+                return remaining[0];
+            return {
+                ...node,
+                children: remaining,
+                weights: uniformWeights(remaining.length),
+            };
+        }
+        if (updated.type === 'split' && updated.direction === node.direction) {
+            const flatChildren = [
+                ...node.children.slice(0, i),
+                ...updated.children,
+                ...node.children.slice(i + 1),
+            ];
+            return {
+                ...node,
+                children: flatChildren,
+                weights: uniformWeights(flatChildren.length),
+            };
+        }
+        const nextChildren = [...node.children];
+        nextChildren[i] = updated;
+        return { ...node, children: nextChildren };
+    }
+    return node;
 }
-function parseSplitPath(splitPath) {
-    if (splitPath === '')
-        return [];
-    if (!/^(?:0|1)(?:\.(?:0|1))*$/.test(splitPath))
+/**
+ * Parses a gutter path `${nodePath}:${gutterIndex}` (e.g. `':0'`, `':1'`, `'0:0'`,
+ * `'1.2:0'`) or legacy bare `nodePath` (`''`, `'0'`, `'0.1'`) as gutter index `0`.
+ */
+function parseGutterPath(splitPath) {
+    let nodePart = splitPath;
+    let gutterIndex = 0;
+    const colonIdx = splitPath.indexOf(':');
+    if (colonIdx !== -1) {
+        if (splitPath.indexOf(':', colonIdx + 1) !== -1)
+            return null;
+        nodePart = splitPath.slice(0, colonIdx);
+        const indexPart = splitPath.slice(colonIdx + 1);
+        if (!/^\d+$/.test(indexPart))
+            return null;
+        gutterIndex = Number(indexPart);
+        if (!Number.isSafeInteger(gutterIndex) || gutterIndex < 0)
+            return null;
+    }
+    if (nodePart === '') {
+        return { segments: [], gutterIndex };
+    }
+    if (!/^\d+(?:\.\d+)*$/.test(nodePart))
         return null;
-    return splitPath.split('.');
+    const segments = nodePart.split('.').map((part) => Number(part));
+    if (segments.some((seg) => !Number.isSafeInteger(seg) || seg < 0))
+        return null;
+    return { segments, gutterIndex };
 }
-/** Finds the split node at a split path and its rect in the current layout. */
+/** Finds the split node, container rect, and gutter index at a split/gutter path. */
 function findSplitAtPath(root, splitPath, workspaceRect) {
     if (!root)
         return null;
-    const segments = parseSplitPath(splitPath);
-    if (segments === null)
+    const parsed = parseGutterPath(splitPath);
+    if (parsed === null)
         return null;
+    const { segments, gutterIndex } = parsed;
     let node = root;
     let rect = normalizeRect(workspaceRect);
     for (const segment of segments) {
         if (node.type !== 'split')
             return null;
-        const split = computeSplitRects(rect, node.direction, node.ratio);
-        if (segment === '0') {
-            node = node.first;
-            rect = split.first;
-        }
-        else {
-            node = node.second;
-            rect = split.second;
-        }
+        if (segment < 0 || segment >= node.children.length)
+            return null;
+        const split = computeSplitChildrenRects(rect, node.direction, node.weights);
+        node = node.children[segment];
+        rect = split.children[segment];
     }
-    return node.type === 'split' ? { node, rect } : null;
+    if (node.type !== 'split')
+        return null;
+    if (gutterIndex < 0 || gutterIndex >= node.children.length - 1)
+        return null;
+    return { node, rect, gutterIndex };
 }
-/** Immutably updates the ratio of the split at `splitPath`. */
-function updateSplitRatioAtPath(root, splitPath, ratio) {
+/** Immutably updates the normalized `weights` of the split node at `splitPath`. */
+function updateSplitWeightsAtPath(root, splitPath, weights) {
     if (!root)
         return null;
-    const segments = parseSplitPath(splitPath);
-    if (segments === null)
+    const parsed = parseGutterPath(splitPath);
+    if (parsed === null)
         return null;
+    const { segments } = parsed;
     const update = (node, index) => {
         if (index === segments.length) {
             if (node.type !== 'split')
                 return null;
-            return { ...node, ratio };
+            if (weights.length !== node.children.length)
+                return null;
+            return { ...node, weights: normalizeWeights(weights, node.children.length) };
         }
         if (node.type !== 'split')
             return null;
         const segment = segments[index];
-        if (segment === '0') {
-            const first = update(node.first, index + 1);
-            return first === null ? null : { ...node, first };
-        }
-        const second = update(node.second, index + 1);
-        return second === null ? null : { ...node, second };
+        if (segment < 0 || segment >= node.children.length)
+            return null;
+        const updatedChild = update(node.children[segment], index + 1);
+        if (updatedChild === null)
+            return null;
+        const nextChildren = [...node.children];
+        nextChildren[segment] = updatedChild;
+        return { ...node, children: nextChildren };
     };
     return update(root, 0);
 }
-const EQUALIZE_MIN_RATIO = 0.05;
-const EQUALIZE_MAX_RATIO = 0.95;
-function axisLeafWeight(node, axis) {
-    if (node.type === 'leaf')
-        return 1;
-    if (node.direction === axis) {
-        return axisLeafWeight(node.first, axis) + axisLeafWeight(node.second, axis);
-    }
-    return Math.max(axisLeafWeight(node.first, axis), axisLeafWeight(node.second, axis));
+/**
+ * Immutably updates the local pair ratio at gutter `splitPath`, modifying only
+ * `weights[gutterIndex]` and `weights[gutterIndex + 1]` while preserving their sum.
+ */
+function updateSplitRatioAtPath(root, splitPath, ratio) {
+    if (!root || !Number.isFinite(ratio) || ratio <= 0 || ratio >= 1)
+        return null;
+    const parsed = parseGutterPath(splitPath);
+    if (parsed === null)
+        return null;
+    const { segments, gutterIndex } = parsed;
+    const update = (node, index) => {
+        if (index === segments.length) {
+            if (node.type !== 'split')
+                return null;
+            if (gutterIndex < 0 || gutterIndex >= node.children.length - 1)
+                return null;
+            const norm = normalizeWeights(node.weights, node.children.length);
+            const pairSum = norm[gutterIndex] + norm[gutterIndex + 1];
+            const nextWeights = [...norm];
+            nextWeights[gutterIndex] = pairSum * ratio;
+            nextWeights[gutterIndex + 1] = pairSum * (1 - ratio);
+            return { ...node, weights: normalizeWeights(nextWeights, node.children.length) };
+        }
+        if (node.type !== 'split')
+            return null;
+        const segment = segments[index];
+        if (segment < 0 || segment >= node.children.length)
+            return null;
+        const updatedChild = update(node.children[segment], index + 1);
+        if (updatedChild === null)
+            return null;
+        const nextChildren = [...node.children];
+        nextChildren[segment] = updatedChild;
+        return { ...node, children: nextChildren };
+    };
+    return update(root, 0);
 }
 /**
- * Immutably resets every split ratio in the tree proportionally along each
- * split's axis (weighted by leaf count along that axis so N side-by-side or
- * stacked panes become equal width/height). Returns the same node reference
- * when the tree is already equalized.
+ * Immutably resets every `SplitNode` in the tree to uniform `weights` (`1 / children.length`),
+ * flattening any non-canonical same-direction children. Returns the same node reference
+ * when the tree is already canonical and equalized.
  */
 function equalizeSplitTree(node) {
     if (!node || node.type === 'leaf')
         return node;
-    const first = equalizeSplitTree(node.first);
-    const second = equalizeSplitTree(node.second);
-    const firstWeight = axisLeafWeight(first, node.direction);
-    const secondWeight = axisLeafWeight(second, node.direction);
-    const rawRatio = firstWeight / (firstWeight + secondWeight);
-    const ratio = Math.min(EQUALIZE_MAX_RATIO, Math.max(EQUALIZE_MIN_RATIO, rawRatio));
-    if (first === node.first &&
-        second === node.second &&
-        Math.abs(node.ratio - ratio) < 1e-12) {
+    let structureChanged = false;
+    const flatChildren = [];
+    for (const rawChild of node.children) {
+        const equalizedChild = equalizeSplitTree(rawChild);
+        if (!equalizedChild) {
+            structureChanged = true;
+            continue;
+        }
+        if (equalizedChild !== rawChild)
+            structureChanged = true;
+        if (equalizedChild.type === 'split' && equalizedChild.direction === node.direction) {
+            structureChanged = true;
+            flatChildren.push(...equalizedChild.children);
+        }
+        else {
+            flatChildren.push(equalizedChild);
+        }
+    }
+    if (flatChildren.length === 0)
+        return null;
+    if (flatChildren.length === 1)
+        return flatChildren[0];
+    const uniform = uniformWeights(flatChildren.length);
+    const weightsAlreadyUniform = !structureChanged &&
+        node.weights.length === flatChildren.length &&
+        node.weights.every((weight, idx) => Math.abs(weight - uniform[idx]) < 1e-12);
+    if (weightsAlreadyUniform) {
         return node;
     }
-    return { ...node, ratio, first, second };
+    return {
+        ...node,
+        children: flatChildren,
+        weights: uniform,
+    };
 }
 /**
  * Immutably flips the immediate parent split node of `paneId` between
- * `'horizontal'` and `'vertical'`. Returns the same node reference when
- * `paneId` is absent or is the sole root leaf.
+ * `'horizontal'` and `'vertical'`, flattening if it now matches its parent's
+ * or child's direction while keeping normalized weights valid. Returns the
+ * same node reference when `paneId` is absent or is the sole root leaf.
  */
 function rotateSplitForPane(node, paneId) {
     if (!node || node.type === 'leaf')
         return node;
-    if ((node.first.type === 'leaf' && node.first.paneId === paneId) ||
-        (node.second.type === 'leaf' && node.second.paneId === paneId)) {
-        return {
+    const hasDirectLeaf = node.children.some((child) => child.type === 'leaf' && child.paneId === paneId);
+    if (hasDirectLeaf) {
+        const flipped = {
             ...node,
             direction: node.direction === 'horizontal' ? 'vertical' : 'horizontal',
         };
+        return normalizeSplitTree(flipped) ?? flipped;
     }
-    const nextFirst = rotateSplitForPane(node.first, paneId);
-    if (nextFirst !== node.first && nextFirst) {
-        return { ...node, first: nextFirst };
-    }
-    const nextSecond = rotateSplitForPane(node.second, paneId);
-    if (nextSecond !== node.second && nextSecond) {
-        return { ...node, second: nextSecond };
+    for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        const nextChild = rotateSplitForPane(child, paneId);
+        if (nextChild !== child && nextChild) {
+            const nextChildren = [...node.children];
+            nextChildren[i] = nextChild;
+            const updated = { ...node, children: nextChildren };
+            return normalizeSplitTree(updated) ?? updated;
+        }
     }
     return node;
 }
 /**
  * Immutably swaps two leaf pane IDs in a single pass while preserving the
- * split tree's structure, directions, and ratios.
+ * split tree's structure, directions, and weights.
  */
 function swapLeaves(node, paneIdA, paneIdB) {
     if (!node || paneIdA === paneIdB)
@@ -545,11 +933,16 @@ function swapLeaves(node, paneIdA, paneIdB) {
                 return { type: 'leaf', paneId: paneIdA };
             return current;
         }
-        const first = visit(current.first);
-        const second = visit(current.second);
-        if (first === current.first && second === current.second)
+        let changed = false;
+        const nextChildren = current.children.map((child) => {
+            const updated = visit(child);
+            if (updated !== child)
+                changed = true;
+            return updated;
+        });
+        if (!changed)
             return current;
-        return { ...current, first, second };
+        return { ...current, children: nextChildren };
     };
     return visit(node);
 }

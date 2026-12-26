@@ -6,6 +6,8 @@ import {
   applyDrop,
   collectLeafIds,
   deriveTabTitle,
+  normalizeSplitTree,
+  normalizeWeights,
   parseDroppedLinkUrl,
   sanitizeHttpUrl,
   type ActiveDrop as CoreActiveDrop,
@@ -99,13 +101,24 @@ function remapSplitTree(
     const mapped = idMap.get(node.paneId) ?? node.paneId;
     return { type: 'leaf', paneId: mapped };
   }
-  return {
+  const normWeights = normalizeWeights(node.weights, node.children.length);
+  const mappedChildren: SplitTreeNode[] = [];
+  const mappedWeights: number[] = [];
+  for (let i = 0; i < node.children.length; i += 1) {
+    const mapped = remapSplitTree(node.children[i]!, idMap);
+    if (mapped) {
+      mappedChildren.push(mapped);
+      mappedWeights.push(normWeights[i]!);
+    }
+  }
+  if (mappedChildren.length === 0) return null;
+  if (mappedChildren.length === 1) return mappedChildren[0]!;
+  return normalizeSplitTree({
     type: 'split',
     direction: node.direction,
-    ratio: node.ratio,
-    first: remapSplitTree(node.first, idMap)!,
-    second: remapSplitTree(node.second, idMap)!,
-  };
+    children: mappedChildren,
+    weights: mappedWeights,
+  });
 }
 
 function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
@@ -116,9 +129,8 @@ function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
   return {
     type: 'split',
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneSplitTree(node.first)!,
-    second: cloneSplitTree(node.second)!,
+    children: node.children.map((child) => cloneSplitTree(child)!),
+    weights: [...node.weights],
   };
 }
 

@@ -258,28 +258,38 @@ function findLeafContext(node, paneId, rect) {
     if (!node)
         return null;
     if (node.type === 'leaf') {
-        return node.paneId === paneId ? { rect, parentRect: null, sibling: null } : null;
+        return node.paneId === paneId ? { rect, parentRect: null, siblings: [] } : null;
     }
-    const split = (0, layout_ts_1.computeSplitRects)(rect, node.direction, node.ratio);
-    if (node.first.type === 'leaf' && node.first.paneId === paneId) {
-        return { rect: split.first, parentRect: rect, sibling: node.second };
+    const split = (0, layout_ts_1.computeSplitChildrenRects)(rect, node.direction, node.weights);
+    for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        const childRect = split.children[i];
+        if (child.type === 'leaf' && child.paneId === paneId) {
+            const siblings = node.children.filter((_, idx) => idx !== i);
+            return { rect: childRect, parentRect: rect, siblings };
+        }
     }
-    if (node.second.type === 'leaf' && node.second.paneId === paneId) {
-        return { rect: split.second, parentRect: rect, sibling: node.first };
+    for (let i = 0; i < node.children.length; i += 1) {
+        const found = findLeafContext(node.children[i], paneId, split.children[i]);
+        if (found)
+            return found;
     }
-    return findLeafContext(node.first, paneId, split.first) ?? findLeafContext(node.second, paneId, split.second);
+    return null;
 }
 function buildSourceReflowLabel(context, paneTitles) {
-    if (!context || !context.parentRect || !context.sibling)
+    if (!context || !context.parentRect || context.siblings.length === 0)
         return 'No reflow';
     const width = Math.max(0, Math.round(context.parentRect.width));
     const height = Math.max(0, Math.round(context.parentRect.height));
-    if (context.sibling.type === 'leaf') {
-        const rawTitle = paneTitles?.[context.sibling.paneId] ?? '';
+    if (context.siblings.length === 1 && context.siblings[0].type === 'leaf') {
+        const rawTitle = paneTitles?.[context.siblings[0].paneId] ?? '';
         const title = rawTitle.trim() || 'Pane';
         return `${title} reflows to ${width} × ${height}`;
     }
-    const count = (0, layout_ts_1.countLeaves)(context.sibling);
+    let count = 0;
+    for (const sibling of context.siblings) {
+        count += (0, layout_ts_1.countLeaves)(sibling);
+    }
     return `${count} ${count === 1 ? 'pane' : 'panes'} reflow to ${width} × ${height}`;
 }
 function edgeProximity(workspaceRect, point) {
@@ -336,7 +346,44 @@ function computeFloatDetachPreviewRect(workspaceRect, pointer, sourceRect) {
     const y = Math.round(pointer.y - layout_ts_1.FLOATING_HEADER_HEIGHT / 2);
     return (0, layout_ts_1.clampFloatingRect)({ x, y, width, height }, viewport);
 }
-function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, postRemovalTargetRect) {
+function computeEdgeRemainderRect(kind, workspaceRect, previewRect) {
+    switch (kind) {
+        case 'edge-left': {
+            const x = previewRect.x + previewRect.width + layout_ts_1.GUTTER_SIZE;
+            return {
+                x,
+                y: workspaceRect.y,
+                width: Math.max(0, workspaceRect.x + workspaceRect.width - x),
+                height: workspaceRect.height,
+            };
+        }
+        case 'edge-right':
+            return {
+                x: workspaceRect.x,
+                y: workspaceRect.y,
+                width: Math.max(0, previewRect.x - workspaceRect.x - layout_ts_1.GUTTER_SIZE),
+                height: workspaceRect.height,
+            };
+        case 'edge-top': {
+            const y = previewRect.y + previewRect.height + layout_ts_1.GUTTER_SIZE;
+            return {
+                x: workspaceRect.x,
+                y,
+                width: workspaceRect.width,
+                height: Math.max(0, workspaceRect.y + workspaceRect.height - y),
+            };
+        }
+        case 'edge-bottom':
+        default:
+            return {
+                x: workspaceRect.x,
+                y: workspaceRect.y,
+                width: workspaceRect.width,
+                height: Math.max(0, previewRect.y - workspaceRect.y - layout_ts_1.GUTTER_SIZE),
+            };
+    }
+}
+function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, root, previewPaneId, allowExternal) {
     if (kind === 'pane-swap' || kind === 'pane-navigate') {
         if (!targetPaneId || !currentTargetRect)
             return null;
@@ -350,7 +397,41 @@ function buildActiveDrop(kind, targetPaneId, workspaceRect, currentTargetRect, p
     const paneKind = isPaneSplitKind(kind);
     if (paneKind && !targetPaneId)
         return null;
-    const baseRect = paneKind ? (postRemovalTargetRect ?? currentTargetRect) : workspaceRect;
+    if (root) {
+        const syntheticDrop = {
+            kind,
+            ...(paneKind && targetPaneId ? { targetPaneId } : {}),
+            previewRect: workspaceRect,
+            label: '',
+        };
+        const postDropRoot = applyDrop(root, previewPaneId, syntheticDrop, { allowExternal });
+        if (postDropRoot) {
+            const postLayout = (0, layout_ts_1.layoutSplitTree)(postDropRoot, workspaceRect, {
+                reservesTrafficLights: false,
+            });
+            const previewPane = postLayout.panes.find((pane) => pane.paneId === previewPaneId);
+            if (previewPane) {
+                const previewRect = previewPane.rect;
+                let remainderRect;
+                if (paneKind && targetPaneId) {
+                    remainderRect = postLayout.panes.find((pane) => pane.paneId === targetPaneId)?.rect;
+                }
+                else if (isEdgeKind(kind)) {
+                    remainderRect = computeEdgeRemainderRect(kind, workspaceRect, previewRect);
+                }
+                const drop = {
+                    kind,
+                    previewRect,
+                    ...(remainderRect ? { remainderRect } : {}),
+                    label: formatDropLabel(kind, previewRect),
+                };
+                if (paneKind && targetPaneId)
+                    drop.targetPaneId = targetPaneId;
+                return drop;
+            }
+        }
+    }
+    const baseRect = paneKind ? currentTargetRect : workspaceRect;
     if (!baseRect)
         return null;
     const horizontal = kind === 'pane-left' ||
@@ -492,7 +573,7 @@ function resolveLinkDocking(input) {
     let activeDrop = null;
     if (activeKind) {
         const hoveredRect = hovered ? hovered.rect : null;
-        activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hoveredRect, hoveredRect);
+        activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hoveredRect, root, '__tilde_link_preview__', true);
     }
     const activeKey = activeDrop ? targetKey(activeDrop.kind, activeDrop.targetPaneId) : null;
     const targets = [...paneTargets, ...edgeTargets].map((target) => ({
@@ -633,21 +714,7 @@ function resolveDocking(input) {
     }
     let activeDrop = null;
     if (activeKind) {
-        let postRemovalTargetRect = null;
-        if (isFloatingDrag) {
-            postRemovalTargetRect = hovered ? hovered.rect : null;
-        }
-        else if (root) {
-            const afterRemoval = (0, layout_ts_1.removeLeaf)(root, draggedPaneId);
-            if (afterRemoval && activeTargetPaneId && (0, layout_ts_1.containsPane)(afterRemoval, activeTargetPaneId)) {
-                const postLayout = (0, layout_ts_1.layoutSplitTree)(afterRemoval, workspaceRect, {
-                    reservesTrafficLights: false,
-                });
-                postRemovalTargetRect =
-                    postLayout.panes.find((pane) => pane.paneId === activeTargetPaneId)?.rect ?? null;
-            }
-        }
-        activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hovered ? hovered.rect : null, postRemovalTargetRect);
+        activeDrop = buildActiveDrop(activeKind, activeTargetPaneId, workspaceRect, hovered ? hovered.rect : null, root, draggedPaneId, isFloatingDrag);
     }
     const activeKey = activeDrop ? targetKey(activeDrop.kind, activeDrop.targetPaneId) : null;
     const targets = [...paneTargets, ...edgeTargets].map((target) => ({
@@ -655,20 +722,6 @@ function resolveDocking(input) {
         active: activeKey !== null && targetKey(target.kind, target.targetPaneId) === activeKey,
     }));
     return { hoveredPaneId, targets, activeDrop, sourceReflowLabel };
-}
-function swapLeaves(node, firstPaneId, secondPaneId) {
-    if (node.type === 'leaf') {
-        if (node.paneId === firstPaneId)
-            return { type: 'leaf', paneId: secondPaneId };
-        if (node.paneId === secondPaneId)
-            return { type: 'leaf', paneId: firstPaneId };
-        return node;
-    }
-    const first = swapLeaves(node.first, firstPaneId, secondPaneId);
-    const second = swapLeaves(node.second, firstPaneId, secondPaneId);
-    if (first === node.first && second === node.second)
-        return node;
-    return { ...node, first, second };
 }
 function draggedLeaf(paneId) {
     return { type: 'leaf', paneId };
@@ -705,27 +758,11 @@ function applyDrop(root, draggedPaneId, activeDrop, options) {
                 return root;
             const direction = kind === 'pane-left' || kind === 'pane-right' ? 'horizontal' : 'vertical';
             const draggedFirst = kind === 'pane-left' || kind === 'pane-top';
-            const targetLeaf = { type: 'leaf', paneId: targetPaneId };
-            const dragged = draggedLeaf(draggedPaneId);
-            const replacement = {
-                type: 'split',
-                direction,
-                ratio: 0.5,
-                first: draggedFirst ? dragged : targetLeaf,
-                second: draggedFirst ? targetLeaf : dragged,
-            };
-            return (0, layout_ts_1.replaceLeaf)(root, targetPaneId, replacement);
+            return (0, layout_ts_1.insertLeafNearTarget)(root, targetPaneId, draggedPaneId, direction, draggedFirst);
         }
         const direction = kind === 'edge-left' || kind === 'edge-right' ? 'horizontal' : 'vertical';
         const draggedFirst = kind === 'edge-left' || kind === 'edge-top';
-        const dragged = draggedLeaf(draggedPaneId);
-        return {
-            type: 'split',
-            direction,
-            ratio: 0.5,
-            first: draggedFirst ? dragged : root,
-            second: draggedFirst ? root : dragged,
-        };
+        return (0, layout_ts_1.insertLeafAtEdge)(root, draggedPaneId, direction, draggedFirst);
     }
     if ((0, layout_ts_1.countLeaves)(root) <= 1)
         return root;
@@ -735,7 +772,7 @@ function applyDrop(root, draggedPaneId, activeDrop, options) {
             return root;
         if (!(0, layout_ts_1.containsPane)(root, targetPaneId))
             return root;
-        return swapLeaves(root, draggedPaneId, targetPaneId);
+        return (0, layout_ts_1.swapLeaves)(root, draggedPaneId, targetPaneId) ?? root;
     }
     let targetPaneId;
     if (isPaneKind(kind)) {
@@ -772,16 +809,7 @@ function applyDrop(root, draggedPaneId, activeDrop, options) {
                 draggedFirst = false;
                 break;
         }
-        const targetLeaf = { type: 'leaf', paneId: targetPaneId };
-        const dragged = draggedLeaf(draggedPaneId);
-        const replacement = {
-            type: 'split',
-            direction,
-            ratio: 0.5,
-            first: draggedFirst ? dragged : targetLeaf,
-            second: draggedFirst ? targetLeaf : dragged,
-        };
-        return (0, layout_ts_1.replaceLeaf)(afterRemoval, targetPaneId, replacement);
+        return (0, layout_ts_1.insertLeafNearTarget)(afterRemoval, targetPaneId, draggedPaneId, direction, draggedFirst);
     }
     let direction;
     let draggedFirst;
@@ -804,12 +832,5 @@ function applyDrop(root, draggedPaneId, activeDrop, options) {
             draggedFirst = false;
             break;
     }
-    const dragged = draggedLeaf(draggedPaneId);
-    return {
-        type: 'split',
-        direction,
-        ratio: 0.5,
-        first: draggedFirst ? dragged : afterRemoval,
-        second: draggedFirst ? afterRemoval : dragged,
-    };
+    return (0, layout_ts_1.insertLeafAtEdge)(afterRemoval, draggedPaneId, direction, draggedFirst);
 }

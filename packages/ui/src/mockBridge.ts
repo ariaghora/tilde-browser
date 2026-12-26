@@ -86,9 +86,8 @@ type MockNode =
       kind: 'split';
       path: string;
       direction: SplitDirection;
-      ratio: number;
-      first: MockNode;
-      second: MockNode;
+      children: MockNode[];
+      weights: number[];
     };
 
 interface MockFloatingPaneState {
@@ -469,23 +468,23 @@ function createInitialStore(): MockStore {
     kind: 'split',
     path: 'root-work',
     direction: 'horizontal',
-    ratio: 0.562,
-    first: {
-      kind: 'split',
-      path: 'root-work-left',
-      direction: 'vertical',
-      ratio: 0.635,
-      first: { kind: 'pane', pane: docs },
-      second: { kind: 'pane', pane: pr },
-    },
-    second: {
-      kind: 'split',
-      path: 'root-work-right',
-      direction: 'vertical',
-      ratio: 0.498,
-      first: { kind: 'pane', pane: article },
-      second: { kind: 'pane', pane: stream },
-    },
+    weights: [0.562, 0.438],
+    children: [
+      {
+        kind: 'split',
+        path: 'root-work-left',
+        direction: 'vertical',
+        weights: [0.635, 0.365],
+        children: [{ kind: 'pane', pane: docs }, { kind: 'pane', pane: pr }],
+      },
+      {
+        kind: 'split',
+        path: 'root-work-right',
+        direction: 'vertical',
+        weights: [0.498, 0.502],
+        children: [{ kind: 'pane', pane: article }, { kind: 'pane', pane: stream }],
+      },
+    ],
   };
 
   const tabs: MockTabState[] = [
@@ -505,9 +504,8 @@ function createInitialStore(): MockStore {
         kind: 'split',
         path: 'root-pr',
         direction: 'horizontal',
-        ratio: 0.5,
-        first: { kind: 'pane', pane: prReview },
-        second: { kind: 'pane', pane: prChecks },
+        weights: [0.5, 0.5],
+        children: [{ kind: 'pane', pane: prReview }, { kind: 'pane', pane: prChecks }],
       },
     },
     {
@@ -764,8 +762,9 @@ function collectPanes(node: MockNode | null, out: MockPaneState[] = []): MockPan
   if (node.kind === 'pane') {
     out.push(node.pane);
   } else {
-    collectPanes(node.first, out);
-    collectPanes(node.second, out);
+    for (const child of node.children) {
+      collectPanes(child, out);
+    }
   }
   return out;
 }
@@ -777,7 +776,13 @@ function findPaneInTree(node: MockNode | null, paneId: string): MockPaneState | 
   if (node.kind === 'pane') {
     return node.pane.id === paneId ? node.pane : null;
   }
-  return findPaneInTree(node.first, paneId) ?? findPaneInTree(node.second, paneId);
+  for (const child of node.children) {
+    const found = findPaneInTree(child, paneId);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
 }
 
 function findPaneLocation(
@@ -807,55 +812,112 @@ function findSiblingPaneInTree(node: MockNode | null, paneId: string): MockPaneS
   if (node.kind === 'pane') {
     return null;
   }
-  if (node.first.kind === 'pane' && node.first.pane.id === paneId) {
-    return collectPanes(node.second)[0] ?? null;
+  const directIdx = node.children.findIndex(
+    (child) => child.kind === 'pane' && child.pane.id === paneId,
+  );
+  if (directIdx !== -1) {
+    const sibling = node.children[directIdx > 0 ? directIdx - 1 : directIdx + 1];
+    return sibling ? collectPanes(sibling)[0] ?? null : null;
   }
-  if (node.second.kind === 'pane' && node.second.pane.id === paneId) {
-    return collectPanes(node.first)[0] ?? null;
+  for (const child of node.children) {
+    const found = findSiblingPaneInTree(child, paneId);
+    if (found) {
+      return found;
+    }
   }
-  return findSiblingPaneInTree(node.first, paneId) ?? findSiblingPaneInTree(node.second, paneId);
+  return null;
 }
 
 type MockSplitNode = Extract<MockNode, { kind: 'split' }>;
 
+function uniformMockWeights(count: number): number[] {
+  if (count <= 0) return [];
+  const w = 1 / count;
+  return Array.from({ length: count }, () => w);
+}
+
+function normalizeMockWeights(weights: readonly number[], count: number): number[] {
+  if (count <= 0) return [];
+  if (weights.length !== count) return uniformMockWeights(count);
+  let sum = 0;
+  for (const w of weights) {
+    if (!Number.isFinite(w) || w <= 0) return uniformMockWeights(count);
+    sum += w;
+  }
+  if (!Number.isFinite(sum) || sum <= 0) return uniformMockWeights(count);
+  return weights.map((w) => w / sum);
+}
+
+function normalizeMockNode(node: MockNode | null): MockNode | null {
+  if (!node) return null;
+  if (node.kind === 'pane') return node;
+  const baseWeights = normalizeMockWeights(node.weights, node.children.length);
+  const flatChildren: MockNode[] = [];
+  const flatWeights: number[] = [];
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = normalizeMockNode(node.children[i]!);
+    if (!child) continue;
+    const slotWeight = baseWeights[i]!;
+    if (child.kind === 'split' && child.direction === node.direction) {
+      const childWeights = normalizeMockWeights(child.weights, child.children.length);
+      for (let j = 0; j < child.children.length; j += 1) {
+        flatChildren.push(child.children[j]!);
+        flatWeights.push(slotWeight * childWeights[j]!);
+      }
+    } else {
+      flatChildren.push(child);
+      flatWeights.push(slotWeight);
+    }
+  }
+  if (flatChildren.length === 0) return null;
+  if (flatChildren.length === 1) return flatChildren[0]!;
+  return {
+    ...node,
+    children: flatChildren,
+    weights: normalizeMockWeights(flatWeights, flatChildren.length),
+  };
+}
+
 function splitChildRects(
   node: MockSplitNode,
   rect: Rect,
-): { first: Rect; second: Rect; gap: Rect } {
-  if (node.direction === 'horizontal') {
-    const available = Math.max(1, rect.width - GUTTER_SIZE);
-    const firstWidth = Math.round(available * node.ratio);
-    const first: Rect = { x: rect.x, y: rect.y, width: firstWidth, height: rect.height };
-    const gap: Rect = {
-      x: rect.x + firstWidth,
-      y: rect.y,
-      width: GUTTER_SIZE,
-      height: rect.height,
-    };
-    const second: Rect = {
-      x: rect.x + firstWidth + GUTTER_SIZE,
-      y: rect.y,
-      width: Math.max(0, rect.width - firstWidth - GUTTER_SIZE),
-      height: rect.height,
-    };
-    return { first, second, gap };
+): { children: Rect[]; gaps: Rect[] } {
+  const count = node.children.length;
+  const total = Math.max(0, Math.round(node.direction === 'horizontal' ? rect.width : rect.height));
+  const usable = Math.max(0, total - (count - 1) * GUTTER_SIZE);
+  const norm = normalizeMockWeights(node.weights, count);
+  const children: Rect[] = [];
+  const gaps: Rect[] = [];
+  let prevBoundary = 0;
+  let cumulative = 0;
+  let cursor = node.direction === 'horizontal' ? rect.x : rect.y;
+  for (let i = 0; i < count; i += 1) {
+    let length: number;
+    if (i === count - 1) {
+      length = Math.max(0, usable - prevBoundary);
+    } else {
+      cumulative += norm[i]!;
+      const boundary = Math.min(usable, Math.max(prevBoundary, Math.round(usable * cumulative)));
+      length = boundary - prevBoundary;
+      prevBoundary = boundary;
+    }
+    if (node.direction === 'horizontal') {
+      children.push({ x: cursor, y: rect.y, width: length, height: rect.height });
+      cursor += length;
+      if (i < count - 1) {
+        gaps.push({ x: cursor, y: rect.y, width: GUTTER_SIZE, height: rect.height });
+        cursor += GUTTER_SIZE;
+      }
+    } else {
+      children.push({ x: rect.x, y: cursor, width: rect.width, height: length });
+      cursor += length;
+      if (i < count - 1) {
+        gaps.push({ x: rect.x, y: cursor, width: rect.width, height: GUTTER_SIZE });
+        cursor += GUTTER_SIZE;
+      }
+    }
   }
-  const available = Math.max(1, rect.height - GUTTER_SIZE);
-  const firstHeight = Math.round(available * node.ratio);
-  const first: Rect = { x: rect.x, y: rect.y, width: rect.width, height: firstHeight };
-  const gap: Rect = {
-    x: rect.x,
-    y: rect.y + firstHeight,
-    width: rect.width,
-    height: GUTTER_SIZE,
-  };
-  const second: Rect = {
-    x: rect.x,
-    y: rect.y + firstHeight + GUTTER_SIZE,
-    width: rect.width,
-    height: Math.max(0, rect.height - firstHeight - GUTTER_SIZE),
-  };
-  return { first, second, gap };
+  return { children, gaps };
 }
 
 function findPaneParentRect(node: MockNode | null, rect: Rect, paneId: string): Rect | null {
@@ -866,24 +928,17 @@ function findPaneParentRect(node: MockNode | null, rect: Rect, paneId: string): 
     return null;
   }
   const childRects = splitChildRects(node, rect);
-  if (node.first.kind === 'pane') {
-    if (node.first.pane.id === paneId) {
-      return rect;
-    }
-  } else {
-    const deeper = findPaneParentRect(node.first, childRects.first, paneId);
-    if (deeper) {
-      return deeper;
-    }
-  }
-  if (node.second.kind === 'pane') {
-    if (node.second.pane.id === paneId) {
-      return rect;
-    }
-  } else {
-    const deeper = findPaneParentRect(node.second, childRects.second, paneId);
-    if (deeper) {
-      return deeper;
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]!;
+    if (child.kind === 'pane') {
+      if (child.pane.id === paneId) {
+        return rect;
+      }
+    } else {
+      const deeper = findPaneParentRect(child, childRects.children[i]!, paneId);
+      if (deeper) {
+        return deeper;
+      }
     }
   }
   return null;
@@ -1001,10 +1056,18 @@ function layoutTab(
       panes.push(toPaneSnapshot(node.pane, rect, false));
       return;
     }
+    const norm = normalizeMockWeights(node.weights, node.children.length);
     const childRects = splitChildRects(node, rect);
-    gutters.push(makeGutter(node.path, node.direction, childRects.gap, node.ratio));
-    walk(node.first, childRects.first);
-    walk(node.second, childRects.second);
+    for (let i = 0; i < childRects.gaps.length; i += 1) {
+      const pairSum = norm[i]! + norm[i + 1]!;
+      const localRatio = pairSum > 0 ? norm[i]! / pairSum : 0.5;
+      gutters.push(
+        makeGutter(`${node.path}:${i}`, node.direction, childRects.gaps[i]!, localRatio),
+      );
+    }
+    for (let i = 0; i < node.children.length; i += 1) {
+      walk(node.children[i]!, childRects.children[i]!);
+    }
   };
 
   if (tab.root) {
@@ -1283,16 +1346,35 @@ function removePaneFromTree(node: MockNode, paneId: string): MockNode | null {
   if (node.kind === 'pane') {
     return node.pane.id === paneId ? null : node;
   }
-  const first = removePaneFromTree(node.first, paneId);
-  const second = removePaneFromTree(node.second, paneId);
-  if (!first) {
-    return second;
-  }
-  if (!second) {
-    return first;
-  }
-  if (first !== node.first || second !== node.second) {
-    return { ...node, first, second };
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]!;
+    const updated = removePaneFromTree(child, paneId);
+    if (updated === child) continue;
+    if (updated === null) {
+      const remaining = node.children.filter((_, idx) => idx !== i);
+      if (remaining.length === 0) return null;
+      if (remaining.length === 1) return remaining[0]!;
+      return {
+        ...node,
+        children: remaining,
+        weights: uniformMockWeights(remaining.length),
+      };
+    }
+    if (updated.kind === 'split' && updated.direction === node.direction) {
+      const flatChildren = [
+        ...node.children.slice(0, i),
+        ...updated.children,
+        ...node.children.slice(i + 1),
+      ];
+      return {
+        ...node,
+        children: flatChildren,
+        weights: uniformMockWeights(flatChildren.length),
+      };
+    }
+    const nextChildren = [...node.children];
+    nextChildren[i] = updated;
+    return { ...node, children: nextChildren };
   }
   return node;
 }
@@ -1312,20 +1394,64 @@ function splitPaneInTree(
       kind: 'split',
       path: nextSplitPath(),
       direction,
-      ratio: 0.5,
-      first: insertFirst ? { kind: 'pane', pane: newPane } : { kind: 'pane', pane: node.pane },
-      second: insertFirst ? { kind: 'pane', pane: node.pane } : { kind: 'pane', pane: newPane },
+      children: insertFirst
+        ? [{ kind: 'pane', pane: newPane }, { kind: 'pane', pane: node.pane }]
+        : [{ kind: 'pane', pane: node.pane }, { kind: 'pane', pane: newPane }],
+      weights: [0.5, 0.5],
     };
   }
-  const first = splitPaneInTree(node.first, targetPaneId, newPane, direction, insertFirst);
-  if (first !== node.first) {
-    return { ...node, first };
+  if (node.direction === direction) {
+    const directIdx = node.children.findIndex(
+      (child) => child.kind === 'pane' && child.pane.id === targetPaneId,
+    );
+    if (directIdx !== -1) {
+      const insertAt = insertFirst ? directIdx : directIdx + 1;
+      const nextChildren = [
+        ...node.children.slice(0, insertAt),
+        { kind: 'pane', pane: newPane } as MockNode,
+        ...node.children.slice(insertAt),
+      ];
+      return {
+        ...node,
+        children: nextChildren,
+        weights: uniformMockWeights(nextChildren.length),
+      };
+    }
   }
-  const second = splitPaneInTree(node.second, targetPaneId, newPane, direction, insertFirst);
-  if (second !== node.second) {
-    return { ...node, second };
+  for (let i = 0; i < node.children.length; i += 1) {
+    const child = node.children[i]!;
+    const updated = splitPaneInTree(child, targetPaneId, newPane, direction, insertFirst);
+    if (updated !== child) {
+      const nextChildren = [...node.children];
+      nextChildren[i] = updated;
+      return { ...node, children: nextChildren };
+    }
   }
   return node;
+}
+
+function insertPaneAtEdgeInTree(
+  root: MockNode,
+  newPane: MockPaneState,
+  direction: SplitDirection,
+  insertFirst: boolean,
+): MockNode {
+  const newLeaf: MockNode = { kind: 'pane', pane: newPane };
+  if (root.kind === 'split' && root.direction === direction) {
+    const nextChildren = insertFirst ? [newLeaf, ...root.children] : [...root.children, newLeaf];
+    return {
+      ...root,
+      children: nextChildren,
+      weights: uniformMockWeights(nextChildren.length),
+    };
+  }
+  return {
+    kind: 'split',
+    path: nextSplitPath(),
+    direction,
+    children: insertFirst ? [newLeaf, root] : [root, newLeaf],
+    weights: [0.5, 0.5],
+  };
 }
 
 function swapPanesInTree(
@@ -1342,67 +1468,83 @@ function swapPanesInTree(
     }
     return node;
   }
-  const first = swapPanesInTree(node.first, paneA, paneB);
-  const second = swapPanesInTree(node.second, paneA, paneB);
-  if (first === node.first && second === node.second) {
-    return node;
+  let changed = false;
+  const nextChildren = node.children.map((child) => {
+    const updated = swapPanesInTree(child, paneA, paneB);
+    if (updated !== child) changed = true;
+    return updated;
+  });
+  return changed ? { ...node, children: nextChildren } : node;
+}
+
+function parseMockGutterPath(splitPath: string): { nodePath: string; gutterIndex: number } {
+  const colonIdx = splitPath.lastIndexOf(':');
+  if (colonIdx !== -1) {
+    const idxStr = splitPath.slice(colonIdx + 1);
+    if (/^\d+$/.test(idxStr)) {
+      return { nodePath: splitPath.slice(0, colonIdx), gutterIndex: Number(idxStr) };
+    }
   }
-  return { ...node, first, second };
+  return { nodePath: splitPath, gutterIndex: 0 };
 }
 
 function findSplitByPath(
   node: MockNode | null,
   path: string,
   rect: Rect,
-): { node: MockSplitNode; rect: Rect } | null {
+): { node: MockSplitNode; rect: Rect; gutterIndex: number } | null {
   if (!node) {
     return null;
   }
   if (node.kind === 'pane') {
     return null;
   }
-  if (node.path === path) {
-    return { node, rect };
+  const { nodePath, gutterIndex } = parseMockGutterPath(path);
+  if (node.path === nodePath) {
+    if (gutterIndex < 0 || gutterIndex >= node.children.length - 1) return null;
+    return { node, rect, gutterIndex };
   }
   const childRects = splitChildRects(node, rect);
-  return (
-    findSplitByPath(node.first, path, childRects.first) ??
-    findSplitByPath(node.second, path, childRects.second)
-  );
+  for (let i = 0; i < node.children.length; i += 1) {
+    const found = findSplitByPath(node.children[i]!, path, childRects.children[i]!);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
 }
 
-function updateSplitRatio(node: MockNode, path: string, ratio: number): MockNode {
+function updateSplitWeights(
+  node: MockNode,
+  path: string,
+  weights: readonly number[],
+): MockNode {
   if (node.kind === 'pane') {
     return node;
   }
-  if (node.path === path) {
-    return { ...node, ratio };
+  const { nodePath } = parseMockGutterPath(path);
+  if (node.path === nodePath) {
+    return { ...node, weights: normalizeMockWeights(weights, node.children.length) };
   }
-  const first = updateSplitRatio(node.first, path, ratio);
-  const second = updateSplitRatio(node.second, path, ratio);
-  if (first === node.first && second === node.second) {
-    return node;
-  }
-  return { ...node, first, second };
-}
-
-function countAxisSlots(node: MockNode, direction: SplitDirection): number {
-  if (node.kind === 'pane' || node.direction !== direction) {
-    return 1;
-  }
-  return countAxisSlots(node.first, direction) + countAxisSlots(node.second, direction);
+  let changed = false;
+  const nextChildren = node.children.map((child) => {
+    const updated = updateSplitWeights(child, path, weights);
+    if (updated !== child) changed = true;
+    return updated;
+  });
+  return changed ? { ...node, children: nextChildren } : node;
 }
 
 function equalizeSplitTree(node: MockNode): MockNode {
   if (node.kind === 'pane') {
     return node;
   }
-  const first = equalizeSplitTree(node.first);
-  const second = equalizeSplitTree(node.second);
-  const firstSlots = countAxisSlots(first, node.direction);
-  const secondSlots = countAxisSlots(second, node.direction);
-  const ratio = clamp(firstSlots / Math.max(1, firstSlots + secondSlots), 0.12, 0.88);
-  return { ...node, ratio, first, second };
+  const normalized = normalizeMockNode(node);
+  if (!normalized || normalized.kind === 'pane') {
+    return normalized ?? node;
+  }
+  const children = normalized.children.map((child) => equalizeSplitTree(child));
+  return { ...normalized, children, weights: uniformMockWeights(children.length) };
 }
 
 function rotateParentSplitInTree(
@@ -1413,24 +1555,22 @@ function rotateParentSplitInTree(
     return { node, rotated: false };
   }
   const directChildMatches =
-    (node.first.kind === 'pane' && node.first.pane.id === paneId) ||
-    (node.second.kind === 'pane' && node.second.pane.id === paneId);
+    node.children.some((child) => child.kind === 'pane' && child.pane.id === paneId);
   if (directChildMatches) {
-    return {
-      node: {
-        ...node,
-        direction: node.direction === 'horizontal' ? 'vertical' : 'horizontal',
-      },
-      rotated: true,
+    const flipped: MockNode = {
+      ...node,
+      direction: node.direction === 'horizontal' ? 'vertical' : 'horizontal',
     };
+    return { node: normalizeMockNode(flipped) ?? flipped, rotated: true };
   }
-  const firstRes = rotateParentSplitInTree(node.first, paneId);
-  if (firstRes.rotated) {
-    return { node: { ...node, first: firstRes.node }, rotated: true };
-  }
-  const secondRes = rotateParentSplitInTree(node.second, paneId);
-  if (secondRes.rotated) {
-    return { node: { ...node, second: secondRes.node }, rotated: true };
+  for (let i = 0; i < node.children.length; i += 1) {
+    const res = rotateParentSplitInTree(node.children[i]!, paneId);
+    if (res.rotated) {
+      const nextChildren = [...node.children];
+      nextChildren[i] = res.node;
+      const updated: MockNode = { ...node, children: nextChildren };
+      return { node: normalizeMockNode(updated) ?? updated, rotated: true };
+    }
   }
   return { node, rotated: false };
 }
@@ -1523,9 +1663,8 @@ function cloneNodeForDuplicate(node: MockNode): MockNode {
     kind: 'split',
     path: nextSplitPath(),
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneNodeForDuplicate(node.first),
-    second: cloneNodeForDuplicate(node.second),
+    children: node.children.map((child) => cloneNodeForDuplicate(child)),
+    weights: [...node.weights],
   };
 }
 
@@ -1893,14 +2032,12 @@ function applyMockDrop(
     const isHorizontal = drop.kind === 'edge-left' || drop.kind === 'edge-right';
     const insertFirst = drop.kind === 'edge-left' || drop.kind === 'edge-top';
     const direction: SplitDirection = isHorizontal ? 'horizontal' : 'vertical';
-    activeTab.root = {
-      kind: 'split',
-      path: nextSplitPath(),
+    activeTab.root = insertPaneAtEdgeInTree(
+      withoutDragged,
+      draggedPane,
       direction,
-      ratio: 0.33,
-      first: insertFirst ? { kind: 'pane', pane: draggedPane } : withoutDragged,
-      second: insertFirst ? withoutDragged : { kind: 'pane', pane: draggedPane },
-    };
+      insertFirst,
+    );
     store.activePaneId = draggedPaneId;
     return;
   }
@@ -2782,12 +2919,25 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!found || !tab.root) {
         return;
       }
+      const count = found.node.children.length;
+      const norm = normalizeMockWeights(found.node.weights, count);
       const available =
         found.node.direction === 'horizontal'
-          ? Math.max(1, found.rect.width - GUTTER_SIZE)
-          : Math.max(1, found.rect.height - GUTTER_SIZE);
-      const nextRatio = clamp(found.node.ratio + deltaPx / available, 0.12, 0.88);
-      tab.root = updateSplitRatio(tab.root, splitPath, nextRatio);
+          ? Math.max(1, found.rect.width - (count - 1) * GUTTER_SIZE)
+          : Math.max(1, found.rect.height - (count - 1) * GUTTER_SIZE);
+      const { gutterIndex } = found;
+      const leftWeight = norm[gutterIndex]!;
+      const rightWeight = norm[gutterIndex + 1]!;
+      const pairSum = leftWeight + rightWeight;
+      const minExtent = found.node.direction === 'horizontal' ? 220 : 140;
+      const minLeftWeight = Math.min(pairSum * 0.88, Math.max(pairSum * 0.12, minExtent / available));
+      const maxLeftWeight = Math.max(minLeftWeight, pairSum - Math.max(pairSum * 0.12, minExtent / available));
+      const nextLeft = clamp(leftWeight + deltaPx / available, minLeftWeight, maxLeftWeight);
+      const nextRight = pairSum - nextLeft;
+      const nextWeights = [...norm];
+      nextWeights[gutterIndex] = nextLeft;
+      nextWeights[gutterIndex + 1] = nextRight;
+      tab.root = updateSplitWeights(tab.root, splitPath, nextWeights);
       emit();
     },
 

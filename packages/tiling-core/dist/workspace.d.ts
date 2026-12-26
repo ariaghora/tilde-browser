@@ -225,7 +225,8 @@ export declare function focusPaneInDirection(state: WorkspaceState, direction: D
 export declare function updatePaneMeta(state: WorkspaceState, paneId: string, patch: PaneMetaPatch): WorkspaceState;
 /**
  * Resizes the split gutter at `splitPath` by `deltaPx` (positive moves it
- * right/down), clamping the ratio so every pane keeps its minimum size.
+ * right/down), modifying only the two immediate neighboring children while
+ * preserving their combined weight and clamping to each subtree's minimum size.
  */
 export declare function resizeGutter(state: WorkspaceState, splitPath: string, deltaPx: number, windowSize?: Size): WorkspaceState;
 export declare function requestUrlFocus(state: WorkspaceState): WorkspaceState;

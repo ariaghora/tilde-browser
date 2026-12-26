@@ -136,7 +136,9 @@ test('dragging a floating pane resolves pane split, swap, and edge dock targets 
   assert.equal(root.type, 'split');
   if (root.type === 'split') {
     assert.equal(root.direction, 'vertical');
-    assert.deepEqual(root.second, { type: 'leaf', paneId: 'pane-video' });
+    assert.equal(root.children.length, 3);
+    assert.deepEqual(root.children[2], { type: 'leaf', paneId: 'pane-video' });
+    assert.ok(root.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
   }
 });
 
@@ -179,4 +181,27 @@ test('resolveDocking and applyDrop support external/floating pane docking direct
 
   const nextRoot = applyDrop(singleRoot, 'float-1', res.activeDrop, { allowExternal: true });
   assert.deepEqual(collectLeafIds(nextRoot), ['float-1', 'a']);
+});
+
+test('floating a pane from a 3-pane horizontal row re-equalizes remaining 2 siblings to 1/2 each', () => {
+  let state = setTabBarMode(createInitialWorkspace(), 'hidden');
+  state = createTab(state, { url: 'https://a.example', title: 'A' });
+  const p1 = state.activePaneId;
+  state = WorkspaceEngine.splitPane(state, p1, 'horizontal', 'https://b.example');
+  const p2 = state.activePaneId;
+  state = WorkspaceEngine.splitPane(state, p2, 'horizontal', 'https://c.example');
+  state = WorkspaceEngine.resizeGutter(state, ':0', 120, WINDOW);
+
+  const floated = floatPane(state, p2, undefined, WINDOW);
+  const tab = floated.tabs.find((t) => t.id === floated.activeTabId)!;
+  assert.ok(tab.root && tab.root.type === 'split');
+  assert.equal(tab.root.children.length, 2);
+  assert.deepEqual(tab.root.weights, [0.5, 0.5]);
+
+  // Re-docking back onto p1's right re-joins the horizontal container and re-equalizes to 1/3 each
+  const redocked = WorkspaceEngine.dockFloatingPane(floated, p2, p1, 'right');
+  const tabAfter = redocked.tabs.find((t) => t.id === redocked.activeTabId)!;
+  assert.ok(tabAfter.root && tabAfter.root.type === 'split');
+  assert.equal(tabAfter.root.children.length, 3);
+  assert.ok(tabAfter.root.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
 });

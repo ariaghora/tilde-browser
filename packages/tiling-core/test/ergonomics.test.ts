@@ -98,9 +98,9 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
   const equalizedInitial = equalizeSplits(initial);
   const root = equalizedInitial.tabs[0]!.root;
   assert.ok(root && root.type === 'split');
-  assert.equal(root.ratio, 0.5);
-  assert.ok(root.first.type === 'split');
-  assert.equal(root.first.ratio, 0.5);
+  assert.deepEqual(root.weights, [0.5, 0.5]);
+  assert.ok(root.children[0]!.type === 'split');
+  assert.deepEqual(root.children[0]!.weights, [0.5, 0.5]);
   // Idempotent on second call
   assert.equal(equalizeSplits(equalizedInitial), equalizedInitial);
 
@@ -110,18 +110,17 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
   threeCols = splitPane(threeCols, aId, 'horizontal', 'https://b.example');
   const bId = threeCols.activePaneId;
   threeCols = splitPane(threeCols, bId, 'horizontal', 'https://c.example');
-  threeCols = resizeGutter(threeCols, '', 200, WINDOW);
+  threeCols = resizeGutter(threeCols, ':0', 200, WINDOW);
 
   const eqThree = equalizeSplits(threeCols);
   const eqThreeRoot = eqThree.tabs.at(-1)!.root;
   assert.ok(eqThreeRoot && eqThreeRoot.type === 'split');
-  assert.ok(Math.abs(eqThreeRoot.ratio - 1 / 3) < 1e-12);
-  assert.ok(eqThreeRoot.second.type === 'split');
-  assert.equal(eqThreeRoot.second.ratio, 0.5);
+  assert.equal(eqThreeRoot.children.length, 3);
+  assert.ok(eqThreeRoot.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
   const eqThreeSnap = computeWorkspaceSnapshot(eqThree, WINDOW, true);
   assert.equal(eqThreeSnap.panes.length, 3);
   const widths = eqThreeSnap.panes.map((p) => p.rect.width);
-  assert.ok(Math.max(...widths) - Math.min(...widths) <= 8, `expected balanced widths, got ${widths}`);
+  assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, `expected balanced widths, got ${widths}`);
 
   // 3. Four vertically stacked panes become equal height (1/4 each)
   let fourRows = createTab(initial, { url: 'https://r1.example', title: 'R1' });
@@ -131,12 +130,13 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
   const eqFour = equalizeSplits(fourRows);
   const eqFourRoot = eqFour.tabs.at(-1)!.root;
   assert.ok(eqFourRoot && eqFourRoot.type === 'split');
-  assert.ok(Math.abs(eqFourRoot.ratio - 0.25) < 1e-12);
+  assert.equal(eqFourRoot.children.length, 4);
+  assert.ok(eqFourRoot.weights.every((w) => Math.abs(w - 0.25) < 1e-12));
   const eqFourSnap = computeWorkspaceSnapshot(eqFour, WINDOW, true);
   assert.equal(eqFourSnap.panes.length, 4);
   const heights = eqFourSnap.panes.map((p) => p.rect.height);
   assert.ok(
-    Math.max(...heights) - Math.min(...heights) <= 8,
+    Math.max(...heights) - Math.min(...heights) <= 1,
     `expected balanced heights, got ${heights}`,
   );
 
@@ -149,33 +149,38 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
 test('rotateSplit flips only the immediate parent split node between horizontal and vertical', () => {
   const initial = createInitialWorkspace();
 
-  // Active pane is pane-docs whose immediate parent is vertical (pane-docs / pane-article)
+  // Active pane is pane-docs whose immediate parent is vertical (pane-docs / pane-article).
+  // Flipping it to horizontal matches the horizontal root and flattens into 3 horizontal children.
   const rotatedDocs = rotateSplit(initial);
   const rootAfterDocs = rotatedDocs.tabs[0]!.root;
   assert.ok(rootAfterDocs && rootAfterDocs.type === 'split');
   assert.equal(rootAfterDocs.direction, 'horizontal');
-  assert.ok(rootAfterDocs.first.type === 'split');
-  assert.equal(rootAfterDocs.first.direction, 'horizontal');
+  assert.equal(rootAfterDocs.children.length, 3);
+  assert.deepEqual(collectLeafIds(rootAfterDocs), ['pane-docs', 'pane-article', 'pane-video']);
+  const weightSum = rootAfterDocs.weights.reduce((acc, w) => acc + w, 0);
+  assert.ok(Math.abs(weightSum - 1) < 1e-12);
   // Original state untouched
   assert.equal(
     initial.tabs[0]!.root?.type === 'split' &&
-      initial.tabs[0]!.root.first.type === 'split' &&
-      initial.tabs[0]!.root.first.direction,
+      initial.tabs[0]!.root.children[0]!.type === 'split' &&
+      initial.tabs[0]!.root.children[0]!.direction,
     'vertical',
   );
 
-  // Rotating again flips back to vertical
-  const rotatedBack = rotateSplit(rotatedDocs);
+  // Rotating again flips the now-parent horizontal root to vertical
+  const rotatedVertical = rotateSplit(rotatedDocs);
   assert.ok(
-    rotatedBack.tabs[0]!.root?.type === 'split' &&
-      rotatedBack.tabs[0]!.root.first.type === 'split' &&
-      rotatedBack.tabs[0]!.root.first.direction === 'vertical',
+    rotatedVertical.tabs[0]!.root?.type === 'split' &&
+      rotatedVertical.tabs[0]!.root.direction === 'vertical' &&
+      rotatedVertical.tabs[0]!.root.children.length === 3,
   );
 
   // Rotating pane-video flips the root split (its immediate parent) from horizontal to vertical
+  // and flattens the vertical child (pane-docs / pane-article) into the root.
   const rotatedVideo = rotateSplit(initial, 'pane-video');
   assert.ok(rotatedVideo.tabs[0]!.root?.type === 'split');
   assert.equal(rotatedVideo.tabs[0]!.root.direction, 'vertical');
+  assert.equal(rotatedVideo.tabs[0]!.root.children.length, 3);
 
   // Single-pane tab or missing pane is a no-op
   const single = selectTab(initial, 'tab-work-pr-review');
@@ -359,7 +364,7 @@ test('duplicateTab clones split layout and URLs into an adjacent new tab and res
   assert.equal(dup.panes[clonedLeaves[0]!]!.isMuted, true);
   // Preserves split ratios
   assert.ok(originalRoot?.type === 'split' && clonedTab.root?.type === 'split');
-  assert.equal(clonedTab.root.ratio, originalRoot.ratio);
+  assert.deepEqual(clonedTab.root.weights, originalRoot.weights);
   // Active pane mapped to corresponding cloned pane
   assert.equal(dup.activePaneId, clonedLeaves[0]);
 

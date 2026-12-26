@@ -31,21 +31,21 @@ const leaf = (paneId: string): SplitTreeNode => ({ type: 'leaf', paneId });
 const designRoot: SplitTreeNode = {
   type: 'split',
   direction: 'horizontal',
-  ratio: 0.565,
-  first: {
-    type: 'split',
-    direction: 'vertical',
-    ratio: 0.635,
-    first: leaf('docs'),
-    second: leaf('article'),
-  },
-  second: {
-    type: 'split',
-    direction: 'vertical',
-    ratio: 0.498,
-    first: leaf('pr'),
-    second: leaf('media'),
-  },
+  weights: [0.565, 0.435],
+  children: [
+    {
+      type: 'split',
+      direction: 'vertical',
+      weights: [0.635, 0.365],
+      children: [leaf('docs'), leaf('article')],
+    },
+    {
+      type: 'split',
+      direction: 'vertical',
+      weights: [0.498, 0.502],
+      children: [leaf('pr'), leaf('media')],
+    },
+  ],
 };
 const designTitles = { docs: 'Docs', article: 'Article', pr: 'PR', media: 'Media' };
 
@@ -78,12 +78,11 @@ function activeTargets(result: DockingResolution): string[] {
     .map((target) => `${target.kind}:${target.targetPaneId ?? ''}`);
 }
 
-function splitsOf(node: SplitTreeNode): [string, number][] {
+function splitsOf(node: SplitTreeNode): [string, number[]][] {
   if (node.type === 'leaf') return [];
   return [
-    [node.direction, node.ratio],
-    ...splitsOf(node.first),
-    ...splitsOf(node.second),
+    [node.direction, [...node.weights]],
+    ...node.children.flatMap((child) => splitsOf(child)),
   ];
 }
 
@@ -161,22 +160,24 @@ test('all five pane targets resolve with accurate preview and remainder rects', 
     label: 'Split left · 396 × 556',
   });
 
+  // docs lives inside a vertical container (docs / article), so pane-top and pane-bottom
+  // insert into that same vertical container and preview equal 1/3 height splits (868 usable -> 289/290/289).
   const top = solve(designRoot, 'media', { x: 408, y: 246 }, { titles: designTitles });
   assert.deepEqual(top.activeDrop, {
     kind: 'pane-top',
     targetPaneId: 'docs',
-    previewRect: { x: 8, y: 8, width: 800, height: 274 },
-    remainderRect: { x: 8, y: 290, width: 800, height: 274 },
-    label: 'Split top · 800 × 274',
+    previewRect: { x: 8, y: 8, width: 800, height: 289 },
+    remainderRect: { x: 8, y: 305, width: 800, height: 290 },
+    label: 'Split top · 800 × 289',
   });
 
   const bottom = solve(designRoot, 'media', { x: 408, y: 326 }, { titles: designTitles });
   assert.deepEqual(bottom.activeDrop, {
     kind: 'pane-bottom',
     targetPaneId: 'docs',
-    previewRect: { x: 8, y: 290, width: 800, height: 274 },
-    remainderRect: { x: 8, y: 8, width: 800, height: 274 },
-    label: 'Split bottom · 800 × 274',
+    previewRect: { x: 8, y: 305, width: 800, height: 290 },
+    remainderRect: { x: 8, y: 8, width: 800, height: 289 },
+    label: 'Split bottom · 800 × 290',
   });
 
   const swap = solve(designRoot, 'media', { x: 408, y: 286 }, { titles: designTitles });
@@ -240,12 +241,14 @@ test('shiftPressed forces pane-swap over another pane and overrides icons', () =
 });
 
 test('window edge target direct hits resolve half-workspace edge previews', () => {
+  // Root is horizontal [V(docs, article), pr], so edge-left/edge-right insert into the
+  // horizontal root and preview equal 1/3 column width (469 px).
   const left = solve(designRoot, 'media', { x: 32, y: 450 }, { titles: designTitles });
   assert.deepEqual(left.activeDrop, {
     kind: 'edge-left',
-    previewRect: { x: 8, y: 8, width: 708, height: 884 },
-    remainderRect: { x: 724, y: 8, width: 708, height: 884 },
-    label: 'Dock to left edge · 708 × 884',
+    previewRect: { x: 8, y: 8, width: 469, height: 884 },
+    remainderRect: { x: 485, y: 8, width: 947, height: 884 },
+    label: 'Dock to left edge · 469 × 884',
   });
   assert.deepEqual(activeTargets(left), ['edge-left:']);
 
@@ -254,9 +257,9 @@ test('window edge target direct hits resolve half-workspace edge previews', () =
   assert.equal(right.targets.length, 4);
   assert.deepEqual(right.activeDrop, {
     kind: 'edge-right',
-    previewRect: { x: 724, y: 8, width: 708, height: 884 },
-    remainderRect: { x: 8, y: 8, width: 708, height: 884 },
-    label: 'Dock to right edge · 708 × 884',
+    previewRect: { x: 963, y: 8, width: 469, height: 884 },
+    remainderRect: { x: 8, y: 8, width: 947, height: 884 },
+    label: 'Dock to right edge · 469 × 884',
   });
   assert.deepEqual(activeTargets(right), ['edge-right:']);
 
@@ -283,7 +286,7 @@ test('edge proximity activates edge docks away from the centered icon', () => {
   const left = solve(designRoot, 'media', { x: 20, y: 300 }, { titles: designTitles });
   assert.equal(left.hoveredPaneId, 'docs');
   assert.equal(left.activeDrop?.kind, 'edge-left');
-  assert.equal(left.activeDrop?.label, 'Dock to left edge · 708 × 884');
+  assert.equal(left.activeDrop?.label, 'Dock to left edge · 469 × 884');
 
   const top = solve(designRoot, 'media', { x: 400, y: 20 }, { titles: designTitles });
   assert.equal(top.activeDrop?.kind, 'edge-top');
@@ -314,15 +317,16 @@ test('source reflow label describes a sibling subtree reflowing', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.5,
-      first: leaf('b'),
-      second: leaf('c'),
-    },
+    weights: [0.5, 0.5],
+    children: [
+      leaf('a'),
+      {
+        type: 'split',
+        direction: 'vertical',
+        weights: [0.5, 0.5],
+        children: [leaf('b'), leaf('c')],
+      },
+    ],
   };
   const result = solve(root, 'a', { x: 900, y: 150 }, {
     titles: { a: 'A', b: 'B', c: 'C' },
@@ -342,9 +346,8 @@ test('source reflow label falls back to Pane when a title is missing', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   };
   const result = solve(root, 'a', { x: 900, y: 100 });
   assert.equal(result.hoveredPaneId, 'b');
@@ -363,9 +366,8 @@ test('pane previews use the target rect after the dragged leaf is removed', () =
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   };
   const result = solve(root, 'a', { x: 1118, y: 450 }, { titles: { a: 'A', b: 'B' } });
   assert.equal(result.hoveredPaneId, 'b');
@@ -383,9 +385,8 @@ test('applyDrop pane-swap swaps leaves in place while preserving all ratios', ()
   const simple: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.3,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.3, 0.7],
+    children: [leaf('a'), leaf('b')],
   };
   const swapDrop: ActiveDrop = {
     kind: 'pane-swap',
@@ -399,9 +400,8 @@ test('applyDrop pane-swap swaps leaves in place while preserving all ratios', ()
   assert.deepEqual(swapped, {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.3,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.3, 0.7],
+    children: [leaf('b'), leaf('a')],
   });
   assert.equal(JSON.stringify(simple), before);
 
@@ -419,9 +419,8 @@ test('applyDrop pane splits remove the dragged leaf, reflow siblings and split t
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   };
   const drop = (kind: DropZoneKind, targetPaneId = 'b'): ActiveDrop => ({
     kind,
@@ -432,71 +431,75 @@ test('applyDrop pane splits remove the dragged leaf, reflow siblings and split t
   assert.deepEqual(applyDrop(root, 'a', drop('pane-left')), {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('pane-right')), {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.5, 0.5],
+    children: [leaf('b'), leaf('a')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('pane-top')), {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('pane-bottom')), {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.5, 0.5],
+    children: [leaf('b'), leaf('a')],
   });
 
   const nested: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.6,
-    first: leaf('a'),
-    second: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.4,
-      first: leaf('b'),
-      second: leaf('c'),
-    },
+    weights: [0.6, 0.4],
+    children: [
+      leaf('a'),
+      {
+        type: 'split',
+        direction: 'vertical',
+        weights: [0.4, 0.6],
+        children: [leaf('b'), leaf('c')],
+      },
+    ],
   };
   const moved = applyDrop(nested, 'a', drop('pane-right', 'c'));
   assert.deepEqual(moved, {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.4,
-    first: leaf('b'),
-    second: {
-      type: 'split',
-      direction: 'horizontal',
-      ratio: 0.5,
-      first: leaf('c'),
-      second: leaf('a'),
-    },
+    weights: [0.4, 0.6],
+    children: [
+      leaf('b'),
+      {
+        type: 'split',
+        direction: 'horizontal',
+        weights: [0.5, 0.5],
+        children: [leaf('c'), leaf('a')],
+      },
+    ],
   });
   assert.deepEqual(collectLeafIds(moved), ['b', 'c', 'a']);
   assert.equal(splitsOf(moved)[0][0], 'vertical');
-  assert.equal(splitsOf(moved)[0][1], 0.4);
+  assert.deepEqual(splitsOf(moved)[0][1], [0.4, 0.6]);
+
+  // Same-axis drop into vertical container inserts flat and re-equalizes to [1/3, 1/3, 1/3]
+  const movedSameAxis = applyDrop(nested, 'a', drop('pane-bottom', 'b'));
+  assert.ok(movedSameAxis.type === 'split');
+  assert.equal(movedSameAxis.direction, 'vertical');
+  assert.deepEqual(movedSameAxis.children, [leaf('b'), leaf('a'), leaf('c')]);
+  assert.ok(movedSameAxis.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
 });
 
 test('applyDrop edge docks remove the dragged leaf and wrap the root at 0.5', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.6,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.6, 0.4],
+    children: [leaf('a'), leaf('b')],
   };
   const drop = (kind: DropZoneKind): ActiveDrop => ({
     kind,
@@ -506,47 +509,49 @@ test('applyDrop edge docks remove the dragged leaf and wrap the root at 0.5', ()
   assert.deepEqual(applyDrop(root, 'a', drop('edge-left')), {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('edge-right')), {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.5, 0.5],
+    children: [leaf('b'), leaf('a')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('edge-top')), {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   });
   assert.deepEqual(applyDrop(root, 'a', drop('edge-bottom')), {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.5, 0.5],
+    children: [leaf('b'), leaf('a')],
   });
   assert.deepEqual(applyDrop(root, 'b', drop('edge-left')), {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('b'),
-    second: leaf('a'),
+    weights: [0.5, 0.5],
+    children: [leaf('b'), leaf('a')],
   });
+
+  // Same-axis edge dock on a 2-column horizontal root appends flat and re-equalizes to [1/3, 1/3, 1/3]
+  const edgeSameAxis = applyDrop(designRoot, 'media', drop('edge-left'));
+  assert.ok(edgeSameAxis.type === 'split');
+  assert.equal(edgeSameAxis.direction, 'horizontal');
+  assert.equal(edgeSameAxis.children.length, 3);
+  assert.deepEqual(edgeSameAxis.children[0], leaf('media'));
+  assert.ok(edgeSameAxis.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
 });
 
 test('applyDrop safely no-ops on self drops, missing targets, null drops and single panes', () => {
   const root: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.5,
-    first: leaf('a'),
-    second: leaf('b'),
+    weights: [0.5, 0.5],
+    children: [leaf('a'), leaf('b')],
   };
   const single = leaf('a');
   const edgeDrop: ActiveDrop = {

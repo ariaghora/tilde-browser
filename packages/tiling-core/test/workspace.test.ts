@@ -112,14 +112,14 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
 
   assert.deepEqual(snapshot.gutters, [
     {
-      splitPath: '',
+      splitPath: ':0',
       direction: 'horizontal',
       rect: { x: 808, y: 52, width: 8, height: 840 },
       hitRect: { x: 805, y: 52, width: 14, height: 840 },
       ratio: 0.565,
     },
     {
-      splitPath: '0',
+      splitPath: '0:0',
       direction: 'vertical',
       rect: { x: 8, y: 580, width: 800, height: 8 },
       hitRect: { x: 8, y: 577, width: 800, height: 14 },
@@ -177,14 +177,14 @@ test('hidden-mode snapshot puts traffic lights on the top-left pane header', () 
   assert.deepEqual(paneById(snapshot, 'pane-video').rect, { x: 816, y: 8, width: 616, height: 884 });
   assert.deepEqual(snapshot.panes.map((pane) => pane.reservesTrafficLights), [true, false, false]);
   assert.deepEqual(snapshot.gutters[0], {
-    splitPath: '',
+    splitPath: ':0',
     direction: 'horizontal',
     rect: { x: 808, y: 8, width: 8, height: 884 },
     hitRect: { x: 805, y: 8, width: 14, height: 884 },
     ratio: 0.565,
   });
   assert.deepEqual(snapshot.gutters[1], {
-    splitPath: '0',
+    splitPath: '0:0',
     direction: 'vertical',
     rect: { x: 8, y: 564, width: 800, height: 8 },
     hitRect: { x: 8, y: 561, width: 800, height: 14 },
@@ -385,9 +385,9 @@ test('splitPane creates a new pane, splits at 0.5 and focuses the new pane', () 
   assert.equal(paneById(snapshot, 'pane-docs').isActive, false);
   assert.deepEqual(paneById(snapshot, 'pane-article').rect, { x: 8, y: 588, width: 800, height: 304 });
   assert.deepEqual(paneById(snapshot, 'pane-video').rect, { x: 816, y: 52, width: 616, height: 840 });
-  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), ['', '0', '0.0']);
+  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), [':0', '0:0', '0.0:0']);
   assert.deepEqual(snapshot.gutters[2], {
-    splitPath: '0.0',
+    splitPath: '0.0:0',
     direction: 'horizontal',
     rect: { x: 404, y: 52, width: 8, height: 528 },
     hitRect: { x: 401, y: 52, width: 14, height: 528 },
@@ -402,9 +402,8 @@ test('splitPane creates a new pane, splits at 0.5 and focuses the new pane', () 
   assert.deepEqual(vertical.tabs.at(-1)?.root, {
     type: 'split',
     direction: 'vertical',
-    ratio: 0.5,
-    first: { type: 'leaf', paneId: 'pane-1' },
-    second: { type: 'leaf', paneId: 'pane-2' },
+    weights: [0.5, 0.5],
+    children: [{ type: 'leaf', paneId: 'pane-1' }, { type: 'leaf', paneId: 'pane-2' }],
   });
 });
 
@@ -415,7 +414,7 @@ test('closePane collapses the parent split so the sibling reflows', () => {
   assert.deepEqual(snapshot.panes[1].rect, { x: 816, y: 52, width: 616, height: 840 });
   assert.equal(snapshot.activePaneId, 'pane-article');
   assert.equal(snapshot.panes[0].isActive, true);
-  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), ['']);
+  assert.deepEqual(snapshot.gutters.map((gutter) => gutter.splitPath), [':0']);
 
   const focused = focusPane(createInitialWorkspace(), 'pane-video');
   const closedDocs = closePane(focused, 'pane-docs');
@@ -538,8 +537,9 @@ test('updatePaneMeta patches url, title, favicon, loading, history and audio imm
 test('resizeGutter moves the root split by pixel delta and clamps to minimum pane widths', () => {
   const hidden = setTabBarMode(createInitialWorkspace(), 'hidden');
   const moved = resizeGutter(hidden, '', 100, WINDOW);
-  assert.ok(Math.abs(moved.tabs[0].root.ratio - (0.565 + 100 / 1416)) < 1e-9);
-  assert.equal(hidden.tabs[0].root.ratio, 0.565);
+  assert.ok(moved.tabs[0]!.root?.type === 'split');
+  assert.ok(Math.abs(moved.tabs[0]!.root.weights[0]! - (0.565 + 100 / 1416)) < 1e-9);
+  assert.equal(hidden.tabs[0]!.root?.type === 'split' ? hidden.tabs[0]!.root.weights[0] : 0, 0.565);
   const movedSnap = snapshotOf(moved, true);
   assert.deepEqual(paneById(movedSnap, 'pane-docs').rect, { x: 8, y: 8, width: 900, height: 556 });
   assert.deepEqual(paneById(movedSnap, 'pane-video').rect, { x: 916, y: 8, width: 516, height: 884 });
@@ -576,15 +576,70 @@ test('resizeGutter clamps a vertical gutter to minimum pane heights', () => {
   assert.equal(paneById(maxSnap, 'pane-article').rect.height, 140);
 });
 
-test('resizeGutter respects nested split minimum extents', () => {
+test('chained same-axis splits create equal n-ary containers and neighbor-only gutter resize leaves other siblings untouched', () => {
+  let state = setTabBarMode(createInitialWorkspace(), 'hidden');
+  state = createTab(state, { url: 'https://a.example', title: 'A' });
+  const p1 = state.activePaneId;
+  state = splitPane(state, p1, 'horizontal', 'https://b.example');
+  const p2 = state.activePaneId;
+  state = splitPane(state, p2, 'horizontal', 'https://c.example');
+  const p3 = state.activePaneId;
+
+  // 3-way equal split: single flat horizontal container with weights [1/3, 1/3, 1/3]
+  const tab3 = state.tabs.at(-1)!;
+  assert.ok(tab3.root && tab3.root.type === 'split');
+  assert.equal(tab3.root.direction, 'horizontal');
+  assert.equal(tab3.root.children.length, 3);
+  assert.ok(tab3.root.weights.every((w) => Math.abs(w - 1 / 3) < 1e-12));
+  const snap3 = snapshotOf(state, true);
+  assert.deepEqual(snap3.panes.map((p) => p.id), [p1, p2, p3]);
+  assert.deepEqual(snap3.panes.map((p) => p.rect.width), [469, 470, 469]);
+  assert.deepEqual(snap3.gutters.map((g) => g.splitPath), [':0', ':1']);
+
+  // Dragging gutter ':0' between p1 and p2 modifies ONLY p1 & p2, leaving p3 pixel-identical
+  const resized = resizeGutter(state, ':0', 100, WINDOW);
+  const resizedRoot = resized.tabs.at(-1)!.root;
+  assert.ok(resizedRoot && resizedRoot.type === 'split');
+  assert.ok(Math.abs(resizedRoot.weights[2]! - 1 / 3) < 1e-12);
+  assert.ok(Math.abs(resizedRoot.weights[0]! + resizedRoot.weights[1]! - 2 / 3) < 1e-12);
+  const resizedSnap = snapshotOf(resized, true);
+  assert.deepEqual(resizedSnap.panes[2]!.rect, snap3.panes[2]!.rect);
+  assert.equal(resizedSnap.panes[0]!.rect.width, snap3.panes[0]!.rect.width + 100);
+  assert.equal(resizedSnap.panes[1]!.rect.width, snap3.panes[1]!.rect.width - 100);
+
+  // Clamping gutter ':0' left clamps p1 to MIN_PANE_WIDTH (220) while leaving p3 untouched
+  const clampedLeft = snapshotOf(resizeGutter(state, ':0', -5000, WINDOW), true);
+  assert.equal(clampedLeft.panes[0]!.rect.width, 220);
+  assert.deepEqual(clampedLeft.panes[2]!.rect, snap3.panes[2]!.rect);
+
+  // 4-way equal split: weights [0.25, 0.25, 0.25, 0.25] -> [350, 350, 350, 350]
+  const state4 = splitPane(resized, p3, 'horizontal', 'https://d.example');
+  const snap4 = snapshotOf(state4, true);
+  assert.deepEqual(snap4.panes.map((p) => p.rect.width), [350, 350, 350, 350]);
+
+  // Closing a pane from the 4-pane row re-equalizes remaining 3 siblings to 1/3 each
+  const afterClose = closePane(state4, p2);
+  const snapAfterClose = snapshotOf(afterClose, true);
+  assert.deepEqual(snapAfterClose.panes.map((p) => p.rect.width), [469, 470, 469]);
+
+  // Closing another re-equalizes remaining 2 siblings to 1/2 each
+  const afterClose2 = closePane(afterClose, p3);
+  const snapAfterClose2 = snapshotOf(afterClose2, true);
+  assert.deepEqual(snapAfterClose2.panes.map((p) => p.rect.width), [708, 708]);
+});
+
+test('resizeGutter respects nested orthogonal split minimum extents', () => {
   let nested = setTabBarMode(createInitialWorkspace(), 'hidden');
   nested = createTab(nested, { url: 'https://nested.example', title: 'Nested' });
   nested = splitPane(nested, 'pane-1', 'horizontal');
+  nested = splitPane(nested, 'pane-1', 'vertical');
   nested = splitPane(nested, 'pane-1', 'horizontal');
-  const snapshot = snapshotOf(resizeGutter(nested, '', -5000, WINDOW), true);
-  assert.deepEqual(snapshot.panes.map((pane) => pane.id), ['pane-1', 'pane-3', 'pane-2']);
-  assert.deepEqual(snapshot.panes.map((pane) => pane.rect.width), [220, 220, 968]);
-  assert.ok(Math.abs(snapshot.gutters[0].ratio - 448 / 1416) < 1e-9);
+  // Left column contains V([H([pane-1, pane-4]), pane-3]) -> min width of left column is 220 + 8 + 220 = 448
+  const snapshot = snapshotOf(resizeGutter(nested, ':0', -5000, WINDOW), true);
+  assert.equal(paneById(snapshot, 'pane-1').rect.width, 220);
+  assert.equal(paneById(snapshot, 'pane-4').rect.width, 220);
+  assert.equal(paneById(snapshot, 'pane-2').rect.width, 968);
+  assert.ok(Math.abs(snapshot.gutters[0]!.ratio - 448 / 1416) < 1e-9);
 });
 
 test('resizeGutter rejects invalid paths, zero delta, single panes and impossible windows', () => {
@@ -680,12 +735,14 @@ test('computeDragOverlaySnapshot reflects sibling reflow and single-pane safety'
     'The Quiet Return of the Tiling Window reflows to 800 × 884',
   );
   assert.equal(docsOverlay.hoveredPaneId, 'pane-article');
+  // Removing pane-docs leaves H([pane-article, pane-video]); dropping pane-docs to pane-right
+  // of pane-article joins the root horizontal container as 3 equal columns (469 / 470 / 469).
   assert.deepEqual(docsOverlay.activeDrop, {
     kind: 'pane-right',
     targetPaneId: 'pane-article',
-    previewRect: { x: 412, y: 8, width: 396, height: 884 },
-    remainderRect: { x: 8, y: 8, width: 396, height: 884 },
-    label: 'Split right · 396 × 884',
+    previewRect: { x: 485, y: 8, width: 470, height: 884 },
+    remainderRect: { x: 8, y: 8, width: 469, height: 884 },
+    label: 'Split right · 470 × 884',
   });
 
   const prActive = selectTab(hidden, 'tab-work-pr-review');

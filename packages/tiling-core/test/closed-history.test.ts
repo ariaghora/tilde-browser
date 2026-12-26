@@ -58,12 +58,13 @@ test('closing and reopening a tiled pane restores URL, title, split direction, r
   const root = reopened.tabs[0]!.root;
   assert.equal(root?.type, 'split');
   if (root?.type === 'split') {
-    assert.equal(root.first.type, 'split');
-    if (root.first.type === 'split') {
-      assert.equal(root.first.direction, 'vertical');
-      assert.equal(root.first.ratio, 0.635);
-      assert.deepEqual(root.first.first, { type: 'leaf', paneId: restoredId });
-      assert.deepEqual(root.first.second, { type: 'leaf', paneId: 'pane-article' });
+    const firstChild = root.children[0]!;
+    assert.equal(firstChild.type, 'split');
+    if (firstChild.type === 'split') {
+      assert.equal(firstChild.direction, 'vertical');
+      assert.ok(Math.abs(firstChild.weights[0]! - 0.635) < 1e-12);
+      assert.deepEqual(firstChild.children[0], { type: 'leaf', paneId: restoredId });
+      assert.deepEqual(firstChild.children[1], { type: 'leaf', paneId: 'pane-article' });
     }
   }
 });
@@ -116,7 +117,7 @@ test('closing and reopening a multi-pane tab preserves split tree, ratios, float
   let state = createInitialWorkspace();
   state = resizeGutter(state, '', 90, WINDOW);
   const originalRatio =
-    state.tabs[0]!.root?.type === 'split' ? state.tabs[0]!.root.ratio : 0;
+    state.tabs[0]!.root?.type === 'split' ? state.tabs[0]!.root.weights[0]! : 0;
   // Float one pane (non-pinned so it belongs to the tab and closes with it)
   state = floatPane(state, 'pane-video', { x: 400, y: 200, width: 440, height: 300 }, WINDOW);
   state = focusPane(state, 'pane-article');
@@ -140,7 +141,7 @@ test('closing and reopening a multi-pane tab preserves split tree, ratios, float
   assert.equal(restoredRoot?.type, 'split');
   if (restoredRoot?.type === 'split') {
     assert.equal(restoredRoot.direction, 'vertical');
-    assert.equal(restoredRoot.ratio, 0.635);
+    assert.ok(Math.abs(restoredRoot.weights[0]! - 0.635) < 1e-12);
     const leaves = collectLeafIds(restoredRoot);
     assert.equal(leaves.length, 2);
     assert.equal(

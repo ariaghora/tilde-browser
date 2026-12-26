@@ -45,13 +45,17 @@ import {
   defaultFloatingPaneRect,
   equalizeSplitTree,
   findSplitAtPath,
+  insertLeafAtEdge,
+  insertLeafNearTarget,
   layoutSplitTree,
   minimumExtent,
+  normalizeSplitTree,
+  normalizeWeights,
   removeLeaf,
   replaceLeaf,
   rotateSplitForPane,
   swapLeaves,
-  updateSplitRatioAtPath,
+  updateSplitWeightsAtPath,
 } from './layout.ts';
 import {
   applyDrop,
@@ -441,28 +445,26 @@ function findParentSplitContext(
   paneId: string,
 ): ParentSplitContext | null {
   if (!node || node.type === 'leaf') return null;
-  if (node.first.type === 'leaf' && node.first.paneId === paneId) {
-    const siblingLeaves = collectLeafIds(node.second);
-    return {
-      ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
-      splitDirection: node.direction,
-      splitSide: 'first',
-      splitRatio: node.ratio,
-    };
-  }
-  if (node.second.type === 'leaf' && node.second.paneId === paneId) {
-    const siblingLeaves = collectLeafIds(node.first);
-    return {
-      ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
-      splitDirection: node.direction,
-      splitSide: 'second',
-      splitRatio: node.ratio,
-    };
-  }
-  return (
-    findParentSplitContext(node.first, paneId) ??
-    findParentSplitContext(node.second, paneId)
+  const directIdx = node.children.findIndex(
+    (child) => child.type === 'leaf' && child.paneId === paneId,
   );
+  if (directIdx !== -1) {
+    const siblingNode = node.children[directIdx > 0 ? directIdx - 1 : directIdx + 1];
+    const siblingLeaves = siblingNode ? collectLeafIds(siblingNode) : [];
+    const normWeights = normalizeWeights(node.weights, node.children.length);
+    const splitRatio = node.children.length === 2 ? normWeights[0]! : 0.5;
+    return {
+      ...(siblingLeaves[0] !== undefined ? { siblingPaneId: siblingLeaves[0] } : {}),
+      splitDirection: node.direction,
+      splitSide: directIdx === 0 ? 'first' : 'second',
+      splitRatio,
+    };
+  }
+  for (const child of node.children) {
+    const found = findParentSplitContext(child, paneId);
+    if (found) return found;
+  }
+  return null;
 }
 
 function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
@@ -471,9 +473,8 @@ function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
   return {
     type: 'split',
     direction: node.direction,
-    ratio: node.ratio,
-    first: cloneSplitTree(node.first)!,
-    second: cloneSplitTree(node.second)!,
+    children: node.children.map((child) => cloneSplitTree(child)!),
+    weights: [...node.weights],
   };
 }
 
@@ -486,18 +487,24 @@ function remapSplitTree(
     const mapped = idMap.get(node.paneId);
     return mapped ? { type: 'leaf', paneId: mapped } : null;
   }
-  const first = remapSplitTree(node.first, idMap);
-  const second = remapSplitTree(node.second, idMap);
-  if (first && second) {
-    return {
-      type: 'split',
-      direction: node.direction,
-      ratio: node.ratio,
-      first,
-      second,
-    };
+  const normWeights = normalizeWeights(node.weights, node.children.length);
+  const mappedChildren: SplitTreeNode[] = [];
+  const mappedWeights: number[] = [];
+  for (let i = 0; i < node.children.length; i += 1) {
+    const mapped = remapSplitTree(node.children[i]!, idMap);
+    if (mapped) {
+      mappedChildren.push(mapped);
+      mappedWeights.push(normWeights[i]!);
+    }
   }
-  return first ?? second;
+  if (mappedChildren.length === 0) return null;
+  if (mappedChildren.length === 1) return mappedChildren[0]!;
+  return normalizeSplitTree({
+    type: 'split',
+    direction: node.direction,
+    children: mappedChildren,
+    weights: mappedWeights,
+  });
 }
 
 function resolveExistingGroup(state: WorkspaceState, preferred: TabGroup): TabGroup {
@@ -549,15 +556,16 @@ export function createInitialWorkspace(): WorkspaceState {
   const tileTree: SplitTreeNode = {
     type: 'split',
     direction: 'horizontal',
-    ratio: 0.565,
-    first: {
-      type: 'split',
-      direction: 'vertical',
-      ratio: 0.635,
-      first: makeSplitLeaf('pane-docs'),
-      second: makeSplitLeaf('pane-article'),
-    },
-    second: makeSplitLeaf('pane-video'),
+    weights: [0.565, 0.435],
+    children: [
+      {
+        type: 'split',
+        direction: 'vertical',
+        weights: [0.635, 0.365],
+        children: [makeSplitLeaf('pane-docs'), makeSplitLeaf('pane-article')],
+      },
+      makeSplitLeaf('pane-video'),
+    ],
   };
 
   const tabs: TabState[] = [
@@ -1161,13 +1169,7 @@ export function splitPane(
     const targetId = tiledLeaves[tiledLeaves.length - 1];
     const nextRoot: SplitTreeNode =
       activeTab.root && targetId
-        ? replaceLeaf(activeTab.root, targetId, {
-            type: 'split',
-            direction,
-            ratio: 0.5,
-            first: makeSplitLeaf(targetId),
-            second: makeSplitLeaf(newPaneId),
-          })
+        ? insertLeafNearTarget(activeTab.root, targetId, newPaneId, direction, false)
         : makeSplitLeaf(newPaneId);
     const isActiveTab = activeTab.id === state.activeTabId;
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
@@ -1187,14 +1189,9 @@ export function splitPane(
   }
   const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
   const newPane = makePane(newPaneId, initialUrl ?? 'about:blank', 'New Tab');
-  const replacement: SplitTreeNode = {
-    type: 'split',
-    direction,
-    ratio: 0.5,
-    first: makeSplitLeaf(paneId),
-    second: makeSplitLeaf(newPaneId),
-  };
-  const root = tab.root ? replaceLeaf(tab.root, paneId, replacement) : makeSplitLeaf(newPaneId);
+  const root = tab.root
+    ? insertLeafNearTarget(tab.root, paneId, newPaneId, direction, false)
+    : makeSplitLeaf(newPaneId);
   const isActiveTab = tab.id === state.activeTabId;
   const nextPanes = { ...state.panes, [newPaneId]: newPane };
   const tabs = state.tabs.map((current) =>
@@ -1651,12 +1648,8 @@ export function reopenLastClosed(
             ? Math.min(0.95, Math.max(0.05, entry.splitRatio))
             : 0.5;
         const placeFirst = entry.splitSide === 'first';
-        nextRoot = replaceLeaf(targetTab.root, anchor, {
-          type: 'split',
-          direction,
-          ratio,
-          first: placeFirst ? makeSplitLeaf(newPaneId) : makeSplitLeaf(anchor),
-          second: placeFirst ? makeSplitLeaf(anchor) : makeSplitLeaf(newPaneId),
+        nextRoot = insertLeafNearTarget(targetTab.root, anchor, newPaneId, direction, placeFirst, {
+          pairFirstWeight: ratio,
         });
       }
     }
@@ -1903,14 +1896,13 @@ export function dockFloatingPane(
       const splitDirection: SplitDirection =
         direction === 'left' || direction === 'right' ? 'horizontal' : 'vertical';
       const insertFirst = direction === 'left' || direction === 'top';
-      const replacement: SplitTreeNode = {
-        type: 'split',
-        direction: splitDirection,
-        ratio: 0.5,
-        first: insertFirst ? makeSplitLeaf(paneId) : makeSplitLeaf(resolvedTarget),
-        second: insertFirst ? makeSplitLeaf(resolvedTarget) : makeSplitLeaf(paneId),
-      };
-      nextRoot = replaceLeaf(targetTab.root, resolvedTarget, replacement);
+      nextRoot = insertLeafNearTarget(
+        targetTab.root,
+        resolvedTarget,
+        paneId,
+        splitDirection,
+        insertFirst,
+      );
     }
   }
 
@@ -2175,16 +2167,13 @@ export function applyWorkspaceLinkDrop(
         ? 'horizontal'
         : 'vertical';
     const newFirst = activeDrop.kind === 'pane-left' || activeDrop.kind === 'pane-top';
-    const targetLeaf = makeSplitLeaf(targetPaneId);
-    const newLeaf = makeSplitLeaf(newPaneId);
-    const replacement: SplitTreeNode = {
-      type: 'split',
+    const nextRoot = insertLeafNearTarget(
+      activeTab.root,
+      targetPaneId,
+      newPaneId,
       direction,
-      ratio: 0.5,
-      first: newFirst ? newLeaf : targetLeaf,
-      second: newFirst ? targetLeaf : newLeaf,
-    };
-    const nextRoot = replaceLeaf(activeTab.root, targetPaneId, replacement);
+      newFirst,
+    );
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
     const tabs = state.tabs.map((current) =>
       current.id === activeTab.id
@@ -2209,24 +2198,12 @@ export function applyWorkspaceLinkDrop(
   ) {
     const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
     const newPane = makePane(newPaneId, sanitizedUrl, title);
-    const newLeaf = makeSplitLeaf(newPaneId);
-    let nextRoot: SplitTreeNode;
-    if (!activeTab.root) {
-      nextRoot = newLeaf;
-    } else {
-      const direction: SplitDirection =
-        activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-right'
-          ? 'horizontal'
-          : 'vertical';
-      const newFirst = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-top';
-      nextRoot = {
-        type: 'split',
-        direction,
-        ratio: 0.5,
-        first: newFirst ? newLeaf : activeTab.root,
-        second: newFirst ? activeTab.root : newLeaf,
-      };
-    }
+    const direction: SplitDirection =
+      activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-right'
+        ? 'horizontal'
+        : 'vertical';
+    const newFirst = activeDrop.kind === 'edge-left' || activeDrop.kind === 'edge-top';
+    const nextRoot = insertLeafAtEdge(activeTab.root, newPaneId, direction, newFirst);
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
     const tabs = state.tabs.map((current) =>
       current.id === activeTab.id
@@ -2817,7 +2794,8 @@ export function updatePaneMeta(
 
 /**
  * Resizes the split gutter at `splitPath` by `deltaPx` (positive moves it
- * right/down), clamping the ratio so every pane keeps its minimum size.
+ * right/down), modifying only the two immediate neighboring children while
+ * preserving their combined weight and clamping to each subtree's minimum size.
  */
 export function resizeGutter(
   state: WorkspaceState,
@@ -2825,27 +2803,37 @@ export function resizeGutter(
   deltaPx: number,
   windowSize: Size = DEFAULT_WINDOW_SIZE,
 ): WorkspaceState {
-  if (!Number.isFinite(deltaPx)) return state;
+  if (!Number.isFinite(deltaPx) || deltaPx === 0) return state;
   const tab = findTab(state, state.activeTabId);
   if (!tab) return state;
   const windowLayout = computeWindowLayout(windowSize, state.tabBarMode, state.sidebarWidth);
   const target = findSplitAtPath(tab.root, splitPath, windowLayout.workspaceRect);
   if (!target) return state;
-  const { node, rect } = target;
+  const { node, rect, gutterIndex } = target;
+  const count = node.children.length;
+  if (gutterIndex < 0 || gutterIndex >= count - 1) return state;
   const axis = node.direction;
   const containerExtent = axis === 'horizontal' ? rect.width : rect.height;
-  const available = containerExtent - GUTTER_SIZE;
+  const available = containerExtent - (count - 1) * GUTTER_SIZE;
   if (available <= 0) return state;
-  const minFirst = minimumExtent(node.first, axis);
-  const minSecond = minimumExtent(node.second, axis);
-  if (minFirst + minSecond > available) return state;
-  const minRatio = minFirst / available;
-  const maxRatio = 1 - minSecond / available;
-  const rawRatio = node.ratio + deltaPx / available;
-  const clamped = Math.min(maxRatio, Math.max(minRatio, rawRatio));
-  if (!Number.isFinite(clamped)) return state;
-  if (Math.abs(clamped - node.ratio) < 1e-12) return state;
-  const root = updateSplitRatioAtPath(tab.root, splitPath, clamped);
+  const normWeights = normalizeWeights(node.weights, count);
+  const leftWeight = normWeights[gutterIndex]!;
+  const rightWeight = normWeights[gutterIndex + 1]!;
+  const pairSum = leftWeight + rightWeight;
+  const minLeft = minimumExtent(node.children[gutterIndex]!, axis);
+  const minRight = minimumExtent(node.children[gutterIndex + 1]!, axis);
+  if (minLeft + minRight > pairSum * available + 1e-9) return state;
+  const minLeftWeight = minLeft / available;
+  const maxLeftWeight = pairSum - minRight / available;
+  if (minLeftWeight > maxLeftWeight + 1e-9) return state;
+  const clampedLeft = Math.min(maxLeftWeight, Math.max(minLeftWeight, leftWeight + deltaPx / available));
+  const clampedRight = pairSum - clampedLeft;
+  if (!Number.isFinite(clampedLeft) || !Number.isFinite(clampedRight)) return state;
+  if (Math.abs(clampedLeft - leftWeight) < 1e-12) return state;
+  const nextWeights = [...normWeights];
+  nextWeights[gutterIndex] = clampedLeft;
+  nextWeights[gutterIndex + 1] = clampedRight;
+  const root = updateSplitWeightsAtPath(tab.root, splitPath, nextWeights);
   if (!root) return state;
   const tabs = state.tabs.map((current) =>
     current.id === tab.id ? { ...current, root } : current,
