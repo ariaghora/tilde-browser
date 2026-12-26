@@ -3197,6 +3197,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
         if (ddPaneA && ddPaneB) {
           // 1. Settings persistence & live search template updates
+          log('daily-driver: 1/7 settings & live search template');
           const customTemplate = `${ddOriginA}/search?q=%s`;
           const updatedSettings = await evaluate<TildeSettings>(
             chromeWc,
@@ -3252,6 +3253,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
 
           // 2. Per-site clearSiteData and ranged clearBrowsingData (preserves bookmarks, workspace, extensions)
+          log('daily-driver: 2/7 per-site & ranged clear browsing data');
           const ddSampleExtDir = path.resolve(__dirname, '../../test/fixtures/sample-mv3-ext');
           let ddExtId: string | null = null;
           if (existsSync(path.join(ddSampleExtDir, 'manifest.json'))) {
@@ -3394,6 +3396,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const ddRestoredWcB = await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
 
           // 3. Persistent PermissionManager allow / deny / prompt / auto-allow (mediaKeySystem, fullscreen)
+          log('daily-driver: 3/7 permission manager allow/deny/prompt/auto-allow');
           const autoAllowOk =
             isAutoAllowedElectronPermission('mediaKeySystem') &&
             isAutoAllowedElectronPermission('fullscreen') &&
@@ -3421,9 +3424,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           let liveDenyOk = false;
           let livePromptRememberOk = false;
           if (ddRestoredWcA) {
-            const permWhenAllowed = await evaluate<string>(
-              ddRestoredWcA,
-              'Notification.requestPermission()',
+            const permWhenAllowed = await withTimeout(
+              evaluate<string>(ddRestoredWcA, 'Notification.requestPermission()'),
+              4000,
+              'timeout',
             );
             liveAllowOk = permWhenAllowed === 'granted';
 
@@ -3431,9 +3435,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               chromeWc,
               `window.tilde.setSitePermission(${JSON.stringify(ddOriginA)}, 'notifications', 'deny')`,
             );
-            const permWhenDenied = await evaluate<string>(
-              ddRestoredWcA,
-              'Notification.requestPermission()',
+            const permWhenDenied = await withTimeout(
+              evaluate<string>(ddRestoredWcA, 'Notification.requestPermission()'),
+              4000,
+              'timeout',
             );
             liveDenyOk = permWhenDenied === 'denied';
 
@@ -3489,6 +3494,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
 
           // 4. Pane resilience load error / recovery state and update-target-url hover propagation
+          log('daily-driver: 4/7 pane resilience load error/recovery & hover URL');
           let loadErrorDetected = false;
           let loadErrorRecovered = false;
           let hoverPropagated = false;
@@ -3565,6 +3571,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
           // setTabPinned, duplicatePane, duplicateTab
+          log('daily-driver: 5/7 tiling ergonomics');
           await evaluate<void>(
             chromeWc,
             `window.tilde.toggleZoomPane(${JSON.stringify(ddPaneA.id)})`,
@@ -3728,6 +3735,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             duplicateTabOk;
 
           // 6. Memory Saver: sleepPane discards WebContentsView, wakePane restores cleanly
+          log('daily-driver: 6/7 memory saver sleepPane & wakePane');
           await evaluate<void>(
             chromeWc,
             `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
@@ -3776,6 +3784,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
           // 7. #settings and #top-popover top-layer WebContentsViews mount strictly above
           // all tiled and floating web panes and detach cleanly on close.
+          log('daily-driver: 7/7 #settings & #top-popover top-layer overlays');
           await dismissAllToasts();
           const beforeOverlayIds = new Set((await getShellState()).panes.map((p) => p.id));
           await evaluate<void>(

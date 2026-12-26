@@ -7,6 +7,8 @@
  */
 
 import { app, nativeImage, nativeTheme, screen, session, type WebContents } from 'electron';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { installAppMenu } from './app-menu';
@@ -61,6 +63,25 @@ import { computeCascadedWindowBounds } from './window-registry';
 
 const SMOKE_CHECK = process.argv.includes('--smoke-check');
 const VERIFY_DRM = process.argv.includes('--verify-drm');
+
+let isolatedSmokeUserDataDir: string | null = null;
+if (SMOKE_CHECK) {
+  const defaultUserDataDir = app.getPath('userData');
+  isolatedSmokeUserDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-userdata-'));
+  // Seed cached Widevine CDM if present so isolated smoke runs stay fast and never
+  // contend with a live Tilde profile's LevelDB/Storage locks or clear user data.
+  const cachedWidevine = path.join(defaultUserDataDir, 'WidevineCdm');
+  if (existsSync(cachedWidevine)) {
+    try {
+      cpSync(cachedWidevine, path.join(isolatedSmokeUserDataDir, 'WidevineCdm'), {
+        recursive: true,
+      });
+    } catch {
+      // castLabs ECS will download Widevine CDM into the isolated profile if needed.
+    }
+  }
+  app.setPath('userData', isolatedSmokeUserDataDir);
+}
 
 app.setName('Tilde');
 // Apply reduced Chrome User-Agent fallback and Chromium flags before app.whenReady()
@@ -589,13 +610,24 @@ async function bootstrap(): Promise<void> {
   const drmStatus = await initDrm({ log: (message) => console.log(`[tilde:drm] ${message}`) });
 
   if (SMOKE_CHECK) {
-    const ok = await runSmokeCheck({
-      drmStatus,
-      preloadPath: shellPreloadPath(),
-      overlayPreloadPath: overlayPreloadPath(),
-      commandPreloadPath: commandPreloadPath(),
-      panePreloadPath: panePreloadPath(),
-    });
+    let ok = false;
+    try {
+      ok = await runSmokeCheck({
+        drmStatus,
+        preloadPath: shellPreloadPath(),
+        overlayPreloadPath: overlayPreloadPath(),
+        commandPreloadPath: commandPreloadPath(),
+        panePreloadPath: panePreloadPath(),
+      });
+    } finally {
+      if (isolatedSmokeUserDataDir) {
+        try {
+          rmSync(isolatedSmokeUserDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
     app.exit(ok ? 0 : 1);
     return;
   }
