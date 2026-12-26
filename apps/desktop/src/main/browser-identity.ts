@@ -952,3 +952,26 @@ export function configureBrowserIdentitySession(
 
   return profile;
 }
+
+/**
+ * Detaches browser identity `webRequest` listeners and clears per-session tracking
+ * state so a disposed or deleted profile session releases its hooks and can be
+ * reconfigured cleanly if recreated later in the same process.
+ */
+export function detachBrowserIdentitySession(
+  targetSession: Session | BrowserIdentitySessionLike | null | undefined,
+): void {
+  if (!targetSession) return;
+  const sessionObj = targetSession as BrowserIdentitySessionLike & object;
+  sessionTrackers.delete(sessionObj);
+  try {
+    sessionObj.webRequest?.onBeforeSendHeaders(null);
+  } catch {
+    // ignore destroyed or unsupported session
+  }
+  try {
+    sessionObj.webRequest?.onHeadersReceived(null);
+  } catch {
+    // ignore destroyed or unsupported session
+  }
+}
