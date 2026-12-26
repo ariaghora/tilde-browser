@@ -8,16 +8,17 @@
  *
  * Islands are 12 pt rounded (design token `radius.island`). Each pane view
  * covers the pane's `contentRect`, kept 1 px inside the island so the chrome
- * view's 1 px rim is never covered. `setBorderRadius(11)` is the radius
- * concentric with the island's 12 pt corners at that inset.
+ * view's 1 px rim is never covered.
  *
- * With auto-hide titlebars `contentRect` is the whole pane, so all four
- * rounded corners line up with the island. With pinned titlebars the view
- * starts below the header. Electron rounds all four corners of a view with one
- * radius, and on macOS a parent view does not clip a child WebContentsView, so
- * the top corners cannot be made square natively. Instead the page background
- * colour is sampled and the chrome view paints it behind the view, which makes
- * those corners read as square.
+ * Electron's `WebContentsView.setBorderRadius(r)` rounds all four corners
+ * equally. Corner radius is therefore governed by a single canonical policy
+ * (`resolvePaneViewBorderRadius`):
+ * - Auto-hide tiled/zoomed panes whose `contentRect` fills the full island
+ *   receive `PANE_VIEW_RADIUS` (11 pt), concentric with the 12 pt island rim.
+ * - Floating panes (which always have a visible titlebar), pinned-header tiled
+ *   panes (`paneHeaderAutoHide === false`), and full-bleed HTML5 fullscreen
+ *   panes receive `0` so rounded upper corners or mismatched corner wedges can
+ *   never appear directly below a pane titlebar.
  */
 
 import { clipboard, Menu, WebContentsView } from 'electron';
@@ -550,6 +551,73 @@ export const PANE_VIEW_RIM_INSET = 1;
 
 /** Corner radius of a pane view, concentric with the island corners. */
 export const PANE_VIEW_RADIUS = Math.max(0, LAYOUT.islandRadius - PANE_VIEW_RIM_INSET);
+
+/** Default opaque dark island background used behind web pane views (`--color-island`). */
+export const PANE_VIEW_BACKGROUND_COLOR = '#16171a';
+
+export interface PaneBorderRadiusContext {
+  /** True when the pane is floating (floating panes always render a visible titlebar). */
+  isFloating: boolean;
+  /** True when tiled pane titlebars auto-hide; false when pinned. */
+  paneHeaderAutoHide: boolean;
+  /** True when this pane is occupying full-bleed HTML5 fullscreen. */
+  isHtmlFullScreen?: boolean;
+  /**
+   * Optional pane geometry. When `Math.round(contentRect.y) > Math.round(rect.y)`,
+   * the web view sits below a visible titlebar and must use square (`0`) corners.
+   */
+  pane?: Pick<PaneSnapshot, 'rect' | 'contentRect'>;
+  /** Concentric island radius applied when the web view fills all four outer corners. */
+  islandRadius?: number;
+}
+
+/**
+ * Single canonical border-radius rule for every pane `WebContentsView`.
+ *
+ * Electron's `WebContentsView.setBorderRadius(r)` applies the same radius to
+ * all four corners. Any view sitting flush below a visible titlebar (all
+ * floating panes, and tiled/zoomed panes with pinned titlebars) or in HTML5
+ * fullscreen MUST use `0` so upper corners are never rounded below the titlebar.
+ */
+export function resolvePaneViewBorderRadius(context: PaneBorderRadiusContext): number {
+  if (context.isHtmlFullScreen) {
+    return 0;
+  }
+  if (context.isFloating) {
+    return 0;
+  }
+  if (!context.paneHeaderAutoHide) {
+    return 0;
+  }
+  if (
+    context.pane &&
+    Math.round(context.pane.contentRect.y) > Math.round(context.pane.rect.y)
+  ) {
+    return 0;
+  }
+  return Math.max(0, Math.round(context.islandRadius ?? PANE_VIEW_RADIUS));
+}
+
+/**
+ * Single unified helper for invoking Electron's `WebContentsView.setBorderRadius`.
+ * No other production module should call `.setBorderRadius(` directly.
+ */
+export function applyWebContentsViewBorderRadius(
+  view: WebContentsView,
+  radius: number,
+): { supported: boolean; applied: boolean; error?: unknown } {
+  const guarded = view as unknown as GuardedView;
+  if (typeof guarded.setBorderRadius !== 'function') {
+    return { supported: false, applied: false };
+  }
+  const normalized = Math.max(0, Math.round(radius));
+  try {
+    guarded.setBorderRadius(normalized);
+    return { supported: true, applied: true };
+  } catch (error) {
+    return { supported: true, applied: false, error };
+  }
+}
 
 /**
  * Integral bounds of a pane's page view: the pane's content rect, kept
@@ -1788,6 +1856,7 @@ export class PaneViewManager {
       orderedPanes.some((pane) => pane.id === snapshot.zoomedPaneId)
         ? snapshot.zoomedPaneId
         : null;
+    const paneHeaderAutoHide = snapshot.paneHeaderAutoHide === true;
     const windowContentSize = options.windowContentSize ?? snapshot.windowSize;
 
     for (const pane of orderedPanes) {
@@ -1853,7 +1922,25 @@ export class PaneViewManager {
         this.wakePaneViewInternal(pane.id, pane.url || undefined, false);
       }
 
-      const record = this.ensureRecord(pane.id, pane.url, pane.isMuted);
+      const normalBorderRadius = resolvePaneViewBorderRadius({
+        isFloating,
+        paneHeaderAutoHide,
+        isHtmlFullScreen: false,
+        pane,
+        islandRadius: this.borderRadiusRadius,
+      });
+      const targetBorderRadius =
+        activeHtmlFsPaneId === pane.id
+          ? resolvePaneViewBorderRadius({
+              isFloating,
+              paneHeaderAutoHide,
+              isHtmlFullScreen: true,
+              pane,
+              islandRadius: this.borderRadiusRadius,
+            })
+          : normalBorderRadius;
+
+      const record = this.ensureRecord(pane.id, pane.url, pane.isMuted, targetBorderRadius);
       if (pane.title) record.lastTitle = pane.title;
       if (pane.faviconUrl) record.lastFaviconUrl = pane.faviconUrl;
       if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
@@ -1875,7 +1962,7 @@ export class PaneViewManager {
           normalBounds: paneViewBoundsFor(pane),
           htmlFullScreenPaneId: activeHtmlFsPaneId,
           windowContentSize,
-          defaultBorderRadius: this.borderRadiusRadius,
+          defaultBorderRadius: normalBorderRadius,
         });
         this.applyBorderRadius(record, presentation.borderRadius);
         if (presentation.mounted) {
@@ -1886,15 +1973,15 @@ export class PaneViewManager {
         }
       } else if (isZoomedTarget) {
         // Zoomed pane fills the full workspace content area while siblings stay alive & unmounted.
-        this.applyBorderRadius(record, this.borderRadiusRadius);
+        this.applyBorderRadius(record, normalBorderRadius);
         this.applyRawBounds(record, zoomedPaneBoundsFor(pane, snapshot));
         if (this.mount(record)) attached = true;
       } else if (isHiddenByZoom) {
-        this.applyBorderRadius(record, this.borderRadiusRadius);
+        this.applyBorderRadius(record, normalBorderRadius);
         this.unmount(record);
         this.resilience.clearHoverUrl(pane.id);
       } else {
-        this.applyBorderRadius(record, this.borderRadiusRadius);
+        this.applyBorderRadius(record, normalBorderRadius);
         this.applyRawBounds(record, paneViewBoundsFor(pane));
         if (this.mount(record)) attached = true;
       }
@@ -1902,7 +1989,13 @@ export class PaneViewManager {
 
     for (const record of this.records.values()) {
       if (!activeIds.has(record.paneId)) {
-        this.applyBorderRadius(record, this.borderRadiusRadius);
+        const bgBorderRadius = resolvePaneViewBorderRadius({
+          isFloating: this.paneActivity.get(record.paneId)?.isFloating === true,
+          paneHeaderAutoHide,
+          isHtmlFullScreen: false,
+          islandRadius: this.borderRadiusRadius,
+        });
+        this.applyBorderRadius(record, bgBorderRadius);
         this.unmount(record);
         this.resilience.clearHoverUrl(record.paneId);
         this.syncBackgroundPaneActivity(record, options.paneTabMap?.get(record.paneId));
@@ -2016,7 +2109,12 @@ export class PaneViewManager {
     }
   }
 
-  private ensureRecord(paneId: string, initialUrl: string, initialMuted = false): PaneViewRecord {
+  private ensureRecord(
+    paneId: string,
+    initialUrl: string,
+    initialMuted = false,
+    initialBorderRadius?: number,
+  ): PaneViewRecord {
     const existing = this.records.get(paneId);
     if (existing) return existing;
 
@@ -2036,7 +2134,7 @@ export class PaneViewManager {
 
     const guarded = view as unknown as GuardedView;
     try {
-      guarded.setBackgroundColor?.(isDevToolsHost ? '#1e1f22' : '#101114');
+      guarded.setBackgroundColor?.(isDevToolsHost ? '#1e1f22' : PANE_VIEW_BACKGROUND_COLOR);
     } catch {
       // optional on this Electron version
     }
@@ -2044,22 +2142,6 @@ export class PaneViewManager {
     if (typeof guarded.setVisible === 'function') {
       this.setVisibleSupported = true;
     }
-
-    if (typeof guarded.setBorderRadius === 'function') {
-      this.borderRadiusSupported = true;
-      try {
-        guarded.setBorderRadius(this.borderRadiusRadius);
-        this.borderRadiusApplied = true;
-        if (!this.borderRadiusChecked) {
-          this.log(`WebContentsView.setBorderRadius(${this.borderRadiusRadius}) applied`);
-        }
-      } catch (error) {
-        this.log(`setBorderRadius(${this.borderRadiusRadius}) failed: ${String(error)}`);
-      }
-    } else if (!this.borderRadiusChecked) {
-      this.log('WebContentsView.setBorderRadius is not available on this Electron build');
-    }
-    this.borderRadiusChecked = true;
 
     const wc = view.webContents;
     if (!isDevToolsHost && initialMuted) {
@@ -2075,7 +2157,7 @@ export class PaneViewManager {
       view,
       requestedUrl: null,
       appliedBounds: null,
-      appliedBorderRadius: this.borderRadiusApplied ? this.borderRadiusRadius : null,
+      appliedBorderRadius: null,
       mounted: false,
       pageBackground: null,
       zoomFactor: 1.0,
@@ -2087,6 +2169,9 @@ export class PaneViewManager {
       lastTitle: hostnameOf(initialUrl) || 'New Tab',
     };
     this.records.set(paneId, record);
+    const resolvedInitialRadius =
+      initialBorderRadius ?? this.resolveInitialBorderRadiusForPane(paneId);
+    this.applyBorderRadius(record, resolvedInitialRadius);
     if (isDevToolsHost) {
       this.attachPointerInputListener(record);
       wc.on('focus', () => {
@@ -2936,16 +3021,46 @@ export class PaneViewManager {
     }
   }
 
+  private resolveInitialBorderRadiusForPane(paneId: string): number {
+    const snapshot = this.lastSyncedSnapshot;
+    if (!snapshot) return 0;
+    const floatingPane = (snapshot.floatingPanes ?? []).find((fp) => fp.id === paneId);
+    const tiledPane = floatingPane ? undefined : snapshot.panes.find((p) => p.id === paneId);
+    const isFloating =
+      Boolean(floatingPane) || this.paneActivity.get(paneId)?.isFloating === true;
+    const isHtmlFullScreen =
+      (this.lastSyncedOptions?.htmlFullScreenPaneId ?? null) === paneId;
+    return resolvePaneViewBorderRadius({
+      isFloating,
+      paneHeaderAutoHide: snapshot.paneHeaderAutoHide === true,
+      isHtmlFullScreen,
+      pane: floatingPane ?? tiledPane,
+      islandRadius: this.borderRadiusRadius,
+    });
+  }
+
   private applyBorderRadius(record: PaneViewRecord, radius: number): void {
-    if (!this.borderRadiusSupported || record.appliedBorderRadius === radius) return;
-    const guarded = record.view as unknown as GuardedView;
-    if (typeof guarded.setBorderRadius !== 'function') return;
-    try {
-      guarded.setBorderRadius(radius);
-      record.appliedBorderRadius = radius;
-    } catch (error) {
-      this.log(`setBorderRadius(${radius}) failed for pane ${record.paneId}: ${String(error)}`);
+    const normalized = Math.max(0, Math.round(radius));
+    if (this.borderRadiusChecked && !this.borderRadiusSupported) return;
+    if (record.appliedBorderRadius === normalized) return;
+    const result = applyWebContentsViewBorderRadius(record.view, normalized);
+    if (result.supported) {
+      this.borderRadiusSupported = true;
+      if (result.applied) {
+        this.borderRadiusApplied = true;
+        record.appliedBorderRadius = normalized;
+        if (!this.borderRadiusChecked) {
+          this.log(`WebContentsView.setBorderRadius(${normalized}) applied`);
+        }
+      } else {
+        this.log(
+          `setBorderRadius(${normalized}) failed for pane ${record.paneId}: ${String(result.error)}`,
+        );
+      }
+    } else if (!this.borderRadiusChecked) {
+      this.log('WebContentsView.setBorderRadius is not available on this Electron build');
     }
+    this.borderRadiusChecked = true;
   }
 
   private watchPageBackground(record: PaneViewRecord): void {
@@ -3226,22 +3341,42 @@ export class PaneViewManager {
     const snapshot = this.lastSyncedSnapshot;
     const record = this.records.get(paneId);
     if (!snapshot || !record) return;
-    const orderedPanes = [
-      ...snapshot.panes,
-      ...(snapshot.floatingPanes ?? []),
-    ];
-    const pane = orderedPanes.find((p) => p.id === paneId);
+    const floatingPane = (snapshot.floatingPanes ?? []).find((fp) => fp.id === paneId);
+    const tiledPane = floatingPane ? undefined : snapshot.panes.find((p) => p.id === paneId);
+    const pane = floatingPane ?? tiledPane;
     if (!pane) return;
 
+    const isFloating = Boolean(floatingPane);
     const activeHtmlFsPaneId = this.lastSyncedOptions?.htmlFullScreenPaneId ?? null;
     if (activeHtmlFsPaneId && activeHtmlFsPaneId !== paneId) return;
     if (snapshot.zoomedPaneId && snapshot.zoomedPaneId !== paneId && !activeHtmlFsPaneId) return;
 
+    const isHtmlFullScreen = activeHtmlFsPaneId === paneId;
+    const normalBorderRadius = resolvePaneViewBorderRadius({
+      isFloating,
+      paneHeaderAutoHide: snapshot.paneHeaderAutoHide === true,
+      isHtmlFullScreen: false,
+      pane,
+      islandRadius: this.borderRadiusRadius,
+    });
+    if (isHtmlFullScreen) {
+      const presentation = resolvePanePresentation({
+        paneId,
+        normalBounds: paneViewBoundsFor(pane),
+        htmlFullScreenPaneId: activeHtmlFsPaneId,
+        windowContentSize: this.lastSyncedOptions?.windowContentSize ?? snapshot.windowSize,
+        defaultBorderRadius: normalBorderRadius,
+      });
+      this.applyBorderRadius(record, presentation.borderRadius);
+      this.applyRawBounds(record, presentation.bounds);
+      this.mount(record);
+      return;
+    }
     const bounds =
-      snapshot.zoomedPaneId === paneId && !activeHtmlFsPaneId
+      snapshot.zoomedPaneId === paneId
         ? zoomedPaneBoundsFor(pane, snapshot)
         : paneViewBoundsFor(pane);
-    this.applyBorderRadius(record, this.borderRadiusRadius);
+    this.applyBorderRadius(record, normalBorderRadius);
     this.applyRawBounds(record, bounds);
     this.mount(record);
   }

@@ -23,7 +23,11 @@ import {
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { SHELL_SESSION_PARTITION } from './extensions';
-import { PANE_VIEW_RADIUS, PANE_VIEW_RIM_INSET } from './pane-view-manager';
+import {
+  applyWebContentsViewBorderRadius,
+  PANE_VIEW_RADIUS,
+  PANE_VIEW_RIM_INSET,
+} from './pane-view-manager';
 import { resolveUiEntryPath } from './paths';
 
 /** Height of the strip along a pane's top edge that reveals the titlebar. */
@@ -50,7 +54,6 @@ export interface FloatingHeaderOptions {
 }
 
 interface GuardedView {
-  setBorderRadius?: (radius: number) => void;
   setBackgroundColor?: (color: string) => void;
 }
 
@@ -133,7 +136,7 @@ export class FloatingHeaderController {
     const guarded = view as unknown as GuardedView;
     try {
       guarded.setBackgroundColor?.('#00000000');
-      guarded.setBorderRadius?.(PANE_VIEW_RADIUS);
+      applyWebContentsViewBorderRadius(view, PANE_VIEW_RADIUS);
     } catch {
       // optional on this Electron version
     }

@@ -178,11 +178,6 @@ export function PaneIsland({
       {titlebar}
       <div
         className="pane-content"
-        style={
-          !mockMode && pane.pageBackground && !hasError && !isSleeping
-            ? { background: pane.pageBackground }
-            : undefined
-        }
         onClick={isSleeping ? handleSleepingStageClick : undefined}
       >
         {errorCardSnapshot ? (

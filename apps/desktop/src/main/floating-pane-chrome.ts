@@ -58,7 +58,7 @@ const FALLBACK_FLOATING_CHROME_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  .frame { position: fixed; inset: 6px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.22); background: rgba(18,19,24,0.94); box-sizing: border-box; }
+  .frame { position: fixed; inset: 6px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.22); background: #16171a; box-sizing: border-box; }
 </style>
 </head>
 <body><div class="frame"></div></body>

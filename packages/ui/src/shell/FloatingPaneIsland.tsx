@@ -908,11 +908,6 @@ export function FloatingPaneIsland({
 
       <div
         className="floating-pane__content"
-        style={
-          !mockMode && pane.pageBackground && !hasError && !isSleeping
-            ? { background: pane.pageBackground }
-            : undefined
-        }
         onClick={isSleeping ? handleSleepingStageClick : undefined}
       >
         {errorCardSnapshot ? (

@@ -4551,10 +4551,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         ...(sleptAt !== undefined ? { sleptAt } : {}),
         ...(isZoomed ? { isZoomed: true } : {}),
       };
-      if (!autoHide) {
-        const pageBackground = this.paneViews.getPageBackground(pane.id);
-        if (pageBackground) next.pageBackground = pageBackground;
-      }
       return next;
     });
 
@@ -4593,8 +4589,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           ...(isSleeping ? { isSleeping: true } : { isSleeping: false }),
           ...(sleptAt !== undefined ? { sleptAt } : {}),
         };
-        const pageBackground = this.paneViews.getPageBackground(pane.id);
-        if (pageBackground) next.pageBackground = pageBackground;
         return next;
       });
 
