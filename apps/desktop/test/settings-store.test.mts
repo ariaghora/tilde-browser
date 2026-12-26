@@ -1,0 +1,467 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+import type * as AtomicFsModule from '../src/main/storage/atomic-fs';
+import type * as SettingsStoreModule from '../src/main/storage/settings-store';
+import type * as UrlModule from '../src/main/url';
+
+const require = createRequire(import.meta.url);
+const atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
+const settingsMod = require('../dist/main/storage/settings-store.js') as typeof SettingsStoreModule;
+const urlMod = require('../dist/main/url.js') as typeof UrlModule;
+const storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
+
+const { TILDE_DATA_DIR_ENV } = atomicFs;
+const {
+  DEFAULT_TILDE_SETTINGS,
+  SETTINGS_FILE_NAME,
+  SettingsStore,
+  createSettingsStore,
+  normalizeSettings,
+} = settingsMod;
+const {
+  SEARCH_ENGINE_TEMPLATES,
+  isValidCustomSearchUrl,
+  normalizeAddressInput,
+  searchUrl,
+} = urlMod;
+
+function makeTempDir(prefix = 'tilde-settings-test-'): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-exports', () => {
+  assert.equal(SETTINGS_FILE_NAME, 'settings.json');
+  assert.deepEqual(DEFAULT_TILDE_SETTINGS, {
+    general: {
+      searchEngine: 'google',
+      customSearchUrl: '',
+      startupBehavior: 'restore',
+      homepageUrl: 'about:blank',
+      newLinkBehavior: 'split',
+      downloadDirectory: '',
+      askWhereToSave: false,
+    },
+    appearance: {
+      defaultTabBarMode: 'top',
+      paneHeaderAutoHide: true,
+      defaultZoomFactor: 1.0,
+      reducedMotion: false,
+    },
+    privacy: {
+      clearCacheOnExit: false,
+      clearCookiesOnExit: false,
+      clearHistoryOnExit: false,
+      sendDoNotTrack: false,
+      blockThirdPartyCookies: false,
+    },
+    memorySaver: {
+      enabled: true,
+      idleTimeoutMinutes: 30,
+      excludedDomains: [],
+      neverSleepPinned: true,
+      neverSleepAudible: true,
+    },
+  });
+
+  assert.equal(storageBarrel.SettingsStore, SettingsStore);
+  assert.equal(storageBarrel.createSettingsStore, createSettingsStore);
+  assert.equal(storageBarrel.DEFAULT_TILDE_SETTINGS, DEFAULT_TILDE_SETTINGS);
+});
+
+test('SettingsStore honors TILDE_DATA_DIR, starts with defaults, and returns defensive clones', () => {
+  const dir = makeTempDir();
+  try {
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.equal(store.dataDir, path.resolve(dir));
+    assert.equal(store.filePath, path.join(path.resolve(dir), 'settings.json'));
+    assert.equal(fs.existsSync(store.filePath), false);
+
+    const snapshot = store.get();
+    assert.deepEqual(snapshot, DEFAULT_TILDE_SETTINGS);
+
+    // Mutating returned snapshot must not affect store state.
+    snapshot.general.searchEngine = 'kagi';
+    snapshot.memorySaver.excludedDomains.push('example.com');
+    assert.equal(store.get().general.searchEngine, 'google');
+    assert.deepEqual(store.get().memorySaver.excludedDomains, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore performs atomic deep-merge update and reloads persisted settings', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new SettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+
+    const afterGeneral = store.update({
+      general: {
+        searchEngine: 'kagi',
+        startupBehavior: 'homepage',
+        homepageUrl: 'https://news.ycombinator.com',
+        newLinkBehavior: 'tab',
+        downloadDirectory: '/tmp/tilde-downloads',
+        askWhereToSave: true,
+      },
+      appearance: {
+        defaultTabBarMode: 'side',
+        paneHeaderAutoHide: false,
+        defaultZoomFactor: 1.25,
+        reducedMotion: true,
+      },
+      privacy: {
+        clearCacheOnExit: true,
+        sendDoNotTrack: true,
+        blockThirdPartyCookies: true,
+      },
+      memorySaver: {
+        enabled: true,
+        idleTimeoutMinutes: 45,
+        excludedDomains: ['GitHub.com', 'docs.rs'],
+        neverSleepPinned: false,
+      },
+    });
+
+    assert.equal(fs.existsSync(store.filePath), true);
+    // Atomic write leaves no sibling temp files behind.
+    const files = fs.readdirSync(dir);
+    assert.deepEqual(files, ['settings.json']);
+
+    // Partial deep-merge preserves untouched fields in the same section and other sections.
+    const afterPartial = store.update({
+      general: { customSearchUrl: 'https://search.example.com/?q=%s' },
+      privacy: { clearHistoryOnExit: true },
+    });
+    assert.equal(afterPartial.general.searchEngine, 'kagi');
+    assert.equal(afterPartial.general.homepageUrl, 'https://news.ycombinator.com');
+    assert.equal(afterPartial.general.customSearchUrl, 'https://search.example.com/?q=%s');
+    assert.equal(afterPartial.privacy.clearCacheOnExit, true);
+    assert.equal(afterPartial.privacy.clearHistoryOnExit, true);
+    assert.equal(afterPartial.privacy.clearCookiesOnExit, false);
+    assert.equal(afterPartial.appearance.defaultTabBarMode, 'side');
+    assert.deepEqual(afterPartial.memorySaver.excludedDomains, ['github.com', 'docs.rs']);
+    assert.equal(afterGeneral.memorySaver.neverSleepAudible, true);
+
+    // Reload in a brand-new SettingsStore instance pointing at the same TILDE_DATA_DIR.
+    const reloaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(reloaded.get(), afterPartial);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore quarantines corrupt JSON and malformed root payloads, recovering to defaults', () => {
+  const dir = makeTempDir();
+  try {
+    const settingsPath = path.join(dir, 'settings.json');
+    const logs: string[] = [];
+
+    // 1. Truncated / invalid JSON syntax.
+    fs.writeFileSync(settingsPath, '{"general": {"searchEngine": "kagi"', 'utf8');
+    const store1 = createSettingsStore({
+      env: { [TILDE_DATA_DIR_ENV]: dir },
+      log: (msg) => logs.push(msg),
+    });
+    assert.deepEqual(store1.get(), DEFAULT_TILDE_SETTINGS);
+
+    const filesAfterSyntax = fs.readdirSync(dir);
+    assert.equal(
+      filesAfterSyntax.some((f) => f.startsWith('settings.json.corrupt.')),
+      true,
+      `expected quarantined corrupt file, got: ${filesAfterSyntax.join(', ')}`,
+    );
+    assert.equal(fs.existsSync(settingsPath), false);
+
+    // Subsequent save recovers cleanly with a valid JSON file.
+    store1.update({ general: { searchEngine: 'brave' } });
+    assert.equal(fs.existsSync(settingsPath), true);
+    assert.equal(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().general.searchEngine,
+      'brave',
+    );
+
+    // 2. Valid JSON with non-object root (array) is also quarantined and recovered.
+    fs.writeFileSync(settingsPath, '["not", "an", "object"]', 'utf8');
+    const store2 = createSettingsStore({
+      env: { [TILDE_DATA_DIR_ENV]: dir },
+      log: (msg) => logs.push(msg),
+    });
+    assert.deepEqual(store2.get(), DEFAULT_TILDE_SETTINGS);
+    const corruptFiles = fs.readdirSync(dir).filter((f) => f.startsWith('settings.json.corrupt.'));
+    assert.equal(corruptFiles.length, 2);
+    assert.equal(logs.length > 0, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore clamps numeric bounds, falls back invalid enums, and normalizes excludedDomains', () => {
+  const dir = makeTempDir();
+  try {
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+
+    // Lower bounds + invalid enums + messy domains.
+    const low = store.update({
+      general: {
+        searchEngine: 'unknown-engine' as never,
+        startupBehavior: 'invalid-startup' as never,
+        newLinkBehavior: 'popup' as never,
+        homepageUrl: '   ',
+        askWhereToSave: 'yes' as never,
+      },
+      appearance: {
+        defaultTabBarMode: 'bottom' as never,
+        defaultZoomFactor: 0.1,
+        paneHeaderAutoHide: 'no' as never,
+      },
+      memorySaver: {
+        idleTimeoutMinutes: 1,
+        excludedDomains: [
+          '  GitHub.COM ',
+          'EXAMPLE.ORG',
+          'github.com',
+          '',
+          '   ',
+          'Docs.Example.org',
+          'example.org',
+          42 as never,
+        ],
+        neverSleepPinned: null as never,
+      },
+    });
+
+    assert.equal(low.general.searchEngine, 'google');
+    assert.equal(low.general.startupBehavior, 'restore');
+    assert.equal(low.general.newLinkBehavior, 'split');
+    assert.equal(low.general.homepageUrl, 'about:blank');
+    assert.equal(low.general.askWhereToSave, false);
+    assert.equal(low.appearance.defaultTabBarMode, 'top');
+    assert.equal(low.appearance.defaultZoomFactor, 0.5);
+    assert.equal(low.appearance.paneHeaderAutoHide, true);
+    assert.equal(low.memorySaver.idleTimeoutMinutes, 5);
+    assert.deepEqual(low.memorySaver.excludedDomains, [
+      'github.com',
+      'example.org',
+      'docs.example.org',
+    ]);
+    assert.equal(low.memorySaver.neverSleepPinned, true);
+
+    // Upper bounds and non-finite fallbacks.
+    const high = store.update({
+      appearance: { defaultZoomFactor: 9.5 },
+      memorySaver: { idleTimeoutMinutes: 999 },
+    });
+    assert.equal(high.appearance.defaultZoomFactor, 3.0);
+    assert.equal(high.memorySaver.idleTimeoutMinutes, 240);
+
+    const nonFinite = store.update({
+      appearance: { defaultZoomFactor: Number.NaN },
+      memorySaver: { idleTimeoutMinutes: Number.POSITIVE_INFINITY },
+    });
+    assert.equal(nonFinite.appearance.defaultZoomFactor, 1.0);
+    assert.equal(nonFinite.memorySaver.idleTimeoutMinutes, 30);
+
+    // Rounding behavior for fractional idleTimeoutMinutes and direct normalizeSettings.
+    const rounded = normalizeSettings({
+      appearance: { defaultZoomFactor: 1.3333 },
+      memorySaver: { idleTimeoutMinutes: 14.6, excludedDomains: 'not-an-array' },
+    });
+    assert.equal(rounded.appearance.defaultZoomFactor, 1.33);
+    assert.equal(rounded.memorySaver.idleTimeoutMinutes, 15);
+    assert.deepEqual(rounded.memorySaver.excludedDomains, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore reset() restores defaults on disk and onChange notifies subscribers safely', () => {
+  const dir = makeTempDir();
+  try {
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    const events: Array<{ nextEngine: string; prevEngine: string; zoom: number }> = [];
+
+    const unsub = store.onChange((next, prev) => {
+      events.push({
+        nextEngine: next.general.searchEngine,
+        prevEngine: prev.general.searchEngine,
+        zoom: next.appearance.defaultZoomFactor,
+      });
+    });
+
+    // Throwing subscriber must not disrupt other listeners.
+    const errors: string[] = [];
+    const storeWithLogs = createSettingsStore({
+      filePath: store.filePath,
+      log: (msg) => errors.push(msg),
+    });
+    let secondListenerCalled = false;
+    storeWithLogs.onChange(() => {
+      throw new Error('boom');
+    });
+    storeWithLogs.onChange(() => {
+      secondListenerCalled = true;
+    });
+    storeWithLogs.update({ general: { searchEngine: 'perplexity' } });
+    assert.equal(secondListenerCalled, true);
+    assert.equal(errors.some((m) => m.includes('boom')), true);
+
+    store.update({
+      general: { searchEngine: 'duckduckgo' },
+      appearance: { defaultZoomFactor: 1.5 },
+    });
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      nextEngine: 'duckduckgo',
+      prevEngine: 'google',
+      zoom: 1.5,
+    });
+
+    // No-op update with identical normalized values should not emit duplicate notification.
+    store.update({
+      general: { searchEngine: 'duckduckgo' },
+      appearance: { defaultZoomFactor: 1.5 },
+    });
+    assert.equal(events.length, 1);
+
+    // reset() restores defaults, persists to disk, and emits onChange.
+    const afterReset = store.reset();
+    assert.deepEqual(afterReset, DEFAULT_TILDE_SETTINGS);
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1], {
+      nextEngine: 'google',
+      prevEngine: 'duckduckgo',
+      zoom: 1.0,
+    });
+    assert.deepEqual(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get(),
+      DEFAULT_TILDE_SETTINGS,
+    );
+
+    // Unsubscribe is idempotent and stops future notifications.
+    unsub();
+    unsub();
+    store.update({ general: { searchEngine: 'kagi' } });
+    assert.equal(events.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SEARCH_ENGINE_TEMPLATES and normalizeAddressInput support all engines, custom %s URLs, and fallbacks', () => {
+  assert.deepEqual(Object.keys(SEARCH_ENGINE_TEMPLATES).sort(), [
+    'brave',
+    'duckduckgo',
+    'google',
+    'kagi',
+    'perplexity',
+  ]);
+  for (const template of Object.values(SEARCH_ENGINE_TEMPLATES)) {
+    assert.equal(template.includes('%s'), true);
+    assert.equal(isValidCustomSearchUrl(template), true);
+  }
+
+  // Backward compatibility with 1-argument calls.
+  assert.equal(
+    normalizeAddressInput('hello world & more'),
+    'https://www.google.com/search?q=hello%20world%20%26%20more',
+  );
+  assert.equal(normalizeAddressInput(''), 'about:blank');
+  assert.equal(normalizeAddressInput('example.com/docs'), 'https://example.com/docs');
+  assert.equal(normalizeAddressInput('localhost:5173/test'), 'http://localhost:5173/test');
+  assert.equal(normalizeAddressInput('https://tilde.dev/path'), 'https://tilde.dev/path');
+
+  // Direct URLs/hosts remain untouched even when a custom/alternate search engine is configured.
+  assert.equal(
+    normalizeAddressInput('github.com/tilde', { searchEngine: 'kagi' }),
+    'https://github.com/tilde',
+  );
+  assert.equal(
+    normalizeAddressInput('http://127.0.0.1:8080', {
+      searchEngine: 'custom',
+      customSearchUrl: 'https://search.example.com/?q=%s',
+    }),
+    'http://127.0.0.1:8080',
+  );
+
+  // Built-in search engines.
+  const query = 'electron webcontentsview $&?';
+  const encoded = encodeURIComponent(query);
+  assert.equal(
+    normalizeAddressInput(query, { searchEngine: 'google' }),
+    `https://www.google.com/search?q=${encoded}`,
+  );
+  assert.equal(
+    normalizeAddressInput(query, { searchEngine: 'duckduckgo' }),
+    `https://duckduckgo.com/?q=${encoded}`,
+  );
+  assert.equal(
+    normalizeAddressInput(query, { searchEngine: 'kagi' }),
+    `https://kagi.com/search?q=${encoded}`,
+  );
+  assert.equal(
+    normalizeAddressInput(query, { searchEngine: 'brave' }),
+    `https://search.brave.com/search?q=${encoded}`,
+  );
+  assert.equal(
+    normalizeAddressInput(query, { searchEngine: 'perplexity' }),
+    `https://www.perplexity.ai/search?q=${encoded}`,
+  );
+
+  // Built-in engine ignores any leftover customSearchUrl.
+  assert.equal(
+    normalizeAddressInput('cats', {
+      searchEngine: 'duckduckgo',
+      customSearchUrl: 'https://custom.example.com/?q=%s',
+    }),
+    'https://duckduckgo.com/?q=cats',
+  );
+
+  // Valid custom %s templates (https and http, including multiple placeholders).
+  assert.equal(
+    normalizeAddressInput('rust borrow checker', {
+      searchEngine: 'custom',
+      customSearchUrl: 'https://search.example.org/find?q=%s&source=tilde',
+    }),
+    'https://search.example.org/find?q=rust%20borrow%20checker&source=tilde',
+  );
+  assert.equal(
+    normalizeAddressInput('local docs', {
+      searchEngine: 'custom',
+      customSearchUrl: 'http://localhost:8080/search?q=%s&echo=%s',
+    }),
+    'http://localhost:8080/search?q=local%20docs&echo=local%20docs',
+  );
+  assert.equal(
+    searchUrl('cats', { customSearchUrl: 'https://searx.example.com/?q=%s' }),
+    'https://searx.example.com/?q=cats',
+  );
+
+  // Invalid/empty custom templates fall back gracefully to Google.
+  const invalidTemplates = [
+    '',
+    '   ',
+    'https://example.com/search?q=missing-placeholder',
+    'javascript:alert(%s)',
+    'file:///etc/passwd?q=%s',
+    'ftp://example.com/search?q=%s',
+    'data:text/html,%s',
+    'https://%s',
+    'https://exa mple.com/?q=%s',
+    'not-a-url-%s',
+  ];
+  for (const invalid of invalidTemplates) {
+    assert.equal(isValidCustomSearchUrl(invalid), false, `expected invalid template: ${invalid}`);
+    assert.equal(
+      normalizeAddressInput('fallback query', {
+        searchEngine: 'custom',
+        customSearchUrl: invalid,
+      }),
+      'https://www.google.com/search?q=fallback%20query',
+      `expected Google fallback for template: ${invalid}`,
+    );
+  }
+});
