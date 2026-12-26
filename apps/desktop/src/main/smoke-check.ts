@@ -6786,7 +6786,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         })()`,
       );
       if (!point) return false;
+      targetWc.focus();
       targetWc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+      await delay(16);
       targetWc.sendInputEvent({
         type: 'mouseDown',
         x: point.x,
@@ -6794,6 +6796,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         button: 'left',
         clickCount: 1,
       });
+      await delay(16);
       targetWc.sendInputEvent({
         type: 'mouseUp',
         x: point.x,
@@ -6820,7 +6823,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         })()`,
       );
       if (!point) return false;
+      targetWc.focus();
       targetWc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+      await delay(16);
       targetWc.sendInputEvent({
         type: 'mouseDown',
         x: point.x,
@@ -6828,6 +6833,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         button: 'left',
         clickCount: 1,
       });
+      await delay(16);
       targetWc.sendInputEvent({
         type: 'mouseUp',
         x: point.x,
@@ -6857,57 +6863,57 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     try {
       // 1. Legacy workspace.json migration (groups, nextGroupSeq, tab.group)
       const legacyFile = path.join(legacyMigrationDir, 'workspace.json');
-      const legacyPayload = {
-        version: 2,
-        savedAt: Date.now(),
-        windows: [
+      const legacyWindowPayload = {
+        tabBarMode: 'side',
+        lastVisibleTabBarMode: 'side',
+        sidebarWidth: 240,
+        activeTabId: 'tab-2',
+        activePaneId: 'pane-2',
+        nextTabSeq: 4,
+        nextPaneSeq: 4,
+        nextGroupSeq: 3,
+        groups: [
+          { id: 'grp-1', name: 'Work', collapsed: false },
+          { id: 'grp-2', name: 'Research', collapsed: true },
+        ],
+        tabs: [
           {
-            tabBarMode: 'side',
-            lastVisibleTabBarMode: 'side',
-            sidebarWidth: 240,
-            activeTabId: 'tab-2',
+            id: 'tab-1',
+            title: 'Alpha Research Hub',
+            group: 'grp-1',
+            isPinned: true,
+            activePaneId: 'pane-1',
+            root: { type: 'leaf', paneId: 'pane-1' },
+          },
+          {
+            id: 'tab-2',
+            title: 'Beta Design Spec',
+            group: 'grp-1',
+            isPinned: false,
             activePaneId: 'pane-2',
-            nextTabSeq: 4,
-            nextPaneSeq: 4,
-            nextGroupSeq: 3,
-            groups: [
-              { id: 'grp-1', name: 'Work', collapsed: false },
-              { id: 'grp-2', name: 'Research', collapsed: true },
-            ],
-            tabs: [
-              {
-                id: 'tab-1',
-                title: 'Alpha Research Hub',
-                group: 'grp-1',
-                isPinned: true,
-                activePaneId: 'pane-1',
-                root: { type: 'leaf', paneId: 'pane-1' },
-              },
-              {
-                id: 'tab-2',
-                title: 'Beta Design Spec',
-                group: 'grp-1',
-                isPinned: false,
-                activePaneId: 'pane-2',
-                root: { type: 'leaf', paneId: 'pane-2' },
-              },
-              {
-                id: 'tab-3',
-                title: 'Alpha Plain Note',
-                group: 'grp-2',
-                isPinned: false,
-                activePaneId: 'pane-3',
-                root: { type: 'leaf', paneId: 'pane-3' },
-              },
-            ],
-            panes: {
-              'pane-1': { id: 'pane-1', url: profileE2eAlphaUrl, title: 'Alpha Research Hub' },
-              'pane-2': { id: 'pane-2', url: profileE2eBetaUrl, title: 'Beta Design Spec' },
-              'pane-3': { id: 'pane-3', url: profileE2eNoteUrl, title: 'Alpha Plain Note' },
-            },
-            floatingPanes: [],
+            root: { type: 'leaf', paneId: 'pane-2' },
+          },
+          {
+            id: 'tab-3',
+            title: 'Alpha Plain Note',
+            group: 'grp-2',
+            isPinned: false,
+            activePaneId: 'pane-3',
+            root: { type: 'leaf', paneId: 'pane-3' },
           },
         ],
+        panes: {
+          'pane-1': { id: 'pane-1', url: profileE2eAlphaUrl, title: 'Alpha Research Hub' },
+          'pane-2': { id: 'pane-2', url: profileE2eBetaUrl, title: 'Beta Design Spec' },
+          'pane-3': { id: 'pane-3', url: profileE2eNoteUrl, title: 'Alpha Plain Note' },
+        },
+        floatingPanes: [],
+      };
+      const legacyPayload = {
+        version: 1,
+        savedAt: Date.now(),
+        workspace: legacyWindowPayload,
+        windows: [legacyWindowPayload],
       };
       writeFileSync(legacyFile, JSON.stringify(legacyPayload, null, 2), 'utf8');
       const legacyStore = createWorkspaceStore({
@@ -6929,9 +6935,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         if (migrated) {
           legacyStore.saveNow(migrated.state);
           const rewrittenRaw = JSON.parse(readFileSync(legacyFile, 'utf8')) as {
+            workspace?: Record<string, unknown>;
             windows?: Array<Record<string, unknown>>;
           };
-          const win0 = rewrittenRaw.windows?.[0] ?? {};
+          const win0 = rewrittenRaw.windows?.[0] ?? rewrittenRaw.workspace ?? {};
           const win0Tabs = Array.isArray(win0.tabs)
             ? (win0.tabs as Array<Record<string, unknown>>)
             : [];
@@ -7199,7 +7206,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         personalChromeWc,
         `(() => {
           const sideBar = document.querySelector('.side-tab-bar');
-          const tabItems = document.querySelectorAll('.side-tabs .tab-item');
+          const tabItems = document.querySelectorAll('.side-tabs [role="tab"].tab-pill');
           const groupEls = document.querySelectorAll(
             '.tab-group, .side-group, .tab-group-header, .group-header, [class*="tab-group"], [data-group-id], [data-group]'
           );
@@ -7226,7 +7233,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const afterRejectedGroupMenu = await getPersonalState();
       const tabGroupMenuRejected =
         !personalWindow.topPopoverOverlay.isMounted() &&
-        afterRejectedGroupMenu.topPopover === null;
+        (!afterRejectedGroupMenu.topPopover || afterRejectedGroupMenu.topPopover.kind === 'none');
 
       flatSidebarZeroGroupsOk = Boolean(
         flatSideSnap.tabBarMode === 'side' &&
@@ -7401,12 +7408,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
       // Close via real sendInputEvent Escape on #top-popover and verify clean detach
       if (topPopWc) {
+        topPopWc.focus();
         sendKeyShortcut(topPopWc, 'Escape');
       }
       const switcherDetachedOnClose = await waitForAsync(async () => {
         const snap = await getPersonalState();
         return (
-          snap.topPopover === null &&
+          (!snap.topPopover || snap.topPopover.kind === 'none') &&
           !personalWindow.topPopoverOverlay.isMounted() &&
           (!topPopView || !personalWindow.window.contentView.children.includes(topPopView))
         );
@@ -7436,29 +7444,36 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
       const readyForCreateClick = reopenedForCreate
         ? await waitForAsync(
-            async () =>
-              Boolean(
-                topPopWc &&
+            async () => {
+              const wc = personalWindow.topPopoverOverlay.getWebContents();
+              return Boolean(
+                wc &&
                   personalWindow.topPopoverOverlay.isMounted() &&
                   (await evaluate<boolean>(
-                    topPopWc,
+                    wc,
                     "Boolean(document.querySelector('.tilde-profile-menu'))",
                   )),
-              ),
+              );
+            },
             3000,
             40,
           )
         : false;
+      const createPopWc = personalWindow.topPopoverOverlay.getWebContents();
       const clickedNewProfile =
-        readyForCreateClick && topPopWc
-          ? await clickByTextReal(topPopWc, '.tilde-profile-menu [role="menuitem"]', 'New Profile')
+        readyForCreateClick && createPopWc
+          ? await clickByTextReal(
+              createPopWc,
+              '.tilde-profile-menu [role="menuitem"]',
+              'New Profile',
+            )
           : false;
       const createFormVisible =
-        clickedNewProfile && topPopWc
+        clickedNewProfile && createPopWc
           ? await waitForAsync(
               async () =>
                 evaluate<boolean>(
-                  topPopWc,
+                  createPopWc,
                   'Boolean(document.querySelector(\'input[aria-label="New profile name"]\'))',
                 ),
               3000,
@@ -7466,12 +7481,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             )
           : false;
       let workCreatedViaUi = false;
-      if (createFormVisible && topPopWc) {
-        await clickSelectorReal(topPopWc, 'input[aria-label="New profile name"]');
+      if (createFormVisible && createPopWc) {
+        await clickSelectorReal(createPopWc, 'input[aria-label="New profile name"]');
         await delay(40);
-        await typeTextReal(topPopWc, 'Work');
+        await typeTextReal(createPopWc, 'Work');
         await delay(40);
-        await clickSelectorReal(topPopWc, '.tilde-profile-menu__create button[type="submit"]');
+        await clickSelectorReal(createPopWc, '.tilde-profile-menu__create button[type="submit"]');
         workCreatedViaUi = await waitForAsync(async () => {
           const rec = profileStore?.list().find((p) => p.name === 'Work');
           if (!rec) return false;
@@ -7902,6 +7917,22 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         multiProfileReport = {
           multiProfileDefaultPersonalOk,
           multiProfileSwitcherPopoverZOrderOk,
+          switcherDetails: {
+            profileBtnClicked,
+            switcherOpened,
+            switcherAboveAllPanes,
+            topPopIdx,
+            maxPaneIdx,
+            switcherMenuRendered,
+            switcherDetachedOnClose,
+          },
+          createDetails: {
+            reopenedForCreate,
+            readyForCreateClick,
+            clickedNewProfile,
+            createFormVisible,
+            workCreatedViaUi,
+          },
           workCreatedViaUi,
           workRecordFound: Boolean(workRecord),
           workRuntimeFound: Boolean(workRuntime),
