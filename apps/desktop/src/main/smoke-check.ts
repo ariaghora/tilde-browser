@@ -416,6 +416,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverMemorySaver = false;
   let dailyDriverTopLayerOverlays = false;
   let dailyDriverTabNamingAndRename = false;
+  let pointerFocusAndHoverZeroOcclusion = false;
   let dailyDriverReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
@@ -3459,6 +3460,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             }, 3000, 40);
             const promptSnap = await getShellState();
             const promptId = promptSnap.pendingPermission?.id ?? '';
+            const permOverlayBounds = mainWindow.topPopoverOverlay.getAppliedBounds();
+            const permOverlayCompactOk = Boolean(
+              promptAppeared &&
+                mainWindow.topPopoverOverlay.isMounted() &&
+                permOverlayBounds &&
+                permOverlayBounds.height > 0 &&
+                permOverlayBounds.height <= 140 &&
+                permOverlayBounds.width > 0 &&
+                permOverlayBounds.width < mainContentWidth,
+            );
             if (promptAppeared && promptId) {
               await evaluate<void>(
                 chromeWc,
@@ -3468,6 +3479,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const permAfterPrompt = await withTimeout(pendingReqPromise, 3000, 'timeout');
             livePromptRememberOk = Boolean(
               promptAppeared &&
+                permOverlayCompactOk &&
                 permAfterPrompt === 'granted' &&
                 permissionsStore.getDecision(ddOriginA, 'notifications') === 'allow',
             );
@@ -3499,7 +3511,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           let loadErrorDetected = false;
           let loadErrorRecovered = false;
           let hoverPropagated = false;
+          let hoverNoTopPopoverMount = false;
+          let hoverPassiveHudClickThrough = false;
           let hoverCleared = false;
+          let hoverPassiveHudCleared = false;
 
           if (ddRestoredWcB) {
             const recoveryPort = await reserveUnusedLoopbackPort();
@@ -3582,6 +3597,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 40,
               );
             }
+            hoverNoTopPopoverMount = Boolean(
+              hoverPropagated && !mainWindow.topPopoverOverlay.isMounted(),
+            );
+            hoverPassiveHudClickThrough = Boolean(
+              hoverPropagated &&
+                mainWindow.passiveHud.isClickThrough() &&
+                mainWindow.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
+            );
             (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
               'update-target-url',
               {},
@@ -3592,10 +3615,81 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               2000,
               40,
             );
+            hoverPassiveHudCleared = Boolean(
+              hoverCleared && mainWindow.passiveHud.getState().hoveredLinkUrl === null,
+            );
             await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
           }
           dailyDriverResilienceAndHover =
-            loadErrorDetected && loadErrorRecovered && hoverPropagated && hoverCleared;
+            loadErrorDetected &&
+            loadErrorRecovered &&
+            hoverPropagated &&
+            hoverNoTopPopoverMount &&
+            hoverPassiveHudClickThrough &&
+            hoverCleared &&
+            hoverPassiveHudCleared;
+
+          // 4b. Verify newly opened split pane focus + click-to-focus without wc.on('focus')
+          // and that passive toasts never mount full-window #top-popover.
+          let newSplitPaneFocusedOk = false;
+          let clickToFocusWithoutNativeEventOk = false;
+          let toastNoTopPopoverMountOk = false;
+          {
+            const toastId = mainWindow.pushToast('Click-through toast check', 'neutral', 4000);
+            await delay(40);
+            toastNoTopPopoverMountOk = Boolean(
+              !mainWindow.topPopoverOverlay.isMounted() &&
+                mainWindow.passiveHud.isClickThrough() &&
+                mainWindow.passiveHud.getState().toasts.some((t) => t.id === toastId),
+            );
+            mainWindow.dismissToast(toastId);
+            await delay(30);
+
+            const beforeSplitSnap = await getShellState();
+            const beforeIds = new Set(beforeSplitSnap.panes.map((p) => p.id));
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.splitPane(${JSON.stringify(ddPaneA.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+            );
+            await delay(120);
+            const afterSplitSnap = await getShellState();
+            const openedSplitPane = afterSplitSnap.panes.find((p) => !beforeIds.has(p.id));
+            newSplitPaneFocusedOk = Boolean(
+              openedSplitPane &&
+                afterSplitSnap.activePaneId === openedSplitPane.id &&
+                mainWindow.paneViews.isMounted(openedSplitPane.id),
+            );
+            if (openedSplitPane) {
+              // Move focus away to ddPaneA, then trigger pointerdown IPC path directly
+              // (verifies click-to-focus even when Chromium's wc.on('focus') does not re-fire).
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+              );
+              await delay(40);
+              const focusedBackSnap = await getShellState();
+              mainWindow.handlePanePointerDown(openedSplitPane.id);
+              await delay(40);
+              const afterPointerDownSnap = await getShellState();
+              clickToFocusWithoutNativeEventOk = Boolean(
+                focusedBackSnap.activePaneId === ddPaneA.id &&
+                  afterPointerDownSnap.activePaneId === openedSplitPane.id,
+              );
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.closePane(${JSON.stringify(openedSplitPane.id)})`,
+              );
+              await delay(60);
+            }
+          }
+          pointerFocusAndHoverZeroOcclusion = Boolean(
+            hoverNoTopPopoverMount &&
+              hoverPassiveHudClickThrough &&
+              hoverPassiveHudCleared &&
+              toastNoTopPopoverMountOk &&
+              newSplitPaneFocusedOk &&
+              clickToFocusWithoutNativeEventOk,
+          );
 
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
           // setTabPinned, duplicatePane, duplicateTab
@@ -4720,6 +4814,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriverMemorySaver,
     dailyDriverTopLayerOverlays,
     dailyDriverTabNamingAndRename,
+    pointerFocusAndHoverZeroOcclusion,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
