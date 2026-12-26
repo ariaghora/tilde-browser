@@ -2,6 +2,7 @@
 
 ## Electron `WebContentsView` Layering & Zero-Occlusion Rule
 
+<!-- dowel:claim key=native-view-z-order kind=derived_fact supports=entity-725e44a195b2b2d0 -->
 Tilde renders live web pages in native Electron `WebContentsView` children inside a single `BaseWindow`. CSS `z-index` and `ReactDOM.createPortal(..., document.body)` **cannot** escape the `WebContentsView` that owns the DOM document.
 
 ### Native View Z-Order (`MainWindow.reconcileViewStack`)
@@ -24,10 +25,12 @@ From bottom to top inside `window.contentView`:
 
 ### Hard Invariant
 
+<!-- dowel:claim key=zero-occlusion-invariant kind=rationale supports=entity-725e44a195b2b2d0,entity-4467ecc5b6b2d9a5,entity-fbe0802f7f22ebc0 -->
 - **NEVER** render interactive menus, context menus, popovers, dropdowns, autocompletes, or modals inside `chromeView`, `#pane-header`, or `#floating-pane=<id>` (no `createPortal(..., document.body)` and no overflowing `position: fixed` / `position: absolute` menus in base shell components). Any such DOM will be occluded behind live pane `WebContentsView`s or clipped by the header strip height.
 
 ### Required Pattern for Any Shell Menu or Popover
 
+<!-- dowel:claim key=top-popover-pattern kind=derived_fact supports=entity-e4a8a8eb84b7dbc8,entity-3d08a8670673df22,entity-a902171fc5191057,entity-660942dc30caa1a3 relies=signature -->
 1. Add a `TopPopoverKind` member (and any target IDs) identically in `apps/desktop/src/shared/contract.ts` and `packages/ui/src/bridge-types.ts`, and allowlist it in `sanitizeTopPopoverKind` + `openTopPopover` IPC handling in `apps/desktop/src/main/window-manager.ts`.
 2. From the base shell trigger, call `bridge.openTopPopover({ kind, anchorRect, placement, ... })` with window-space coordinates (translate view-local rects when invoked from `#pane-header` or `#floating-pane`).
 3. Render the Liquid Glass menu/popover inside `packages/ui/src/shell/TopPopoverHost.tsx` (which mounts in `#top-popover` above all tiled and floating panes in Electron, and mounts inline in `App.tsx` for browser mock preview). For cross-view actions back into `chromeView` (such as inline rename), emit an explicit main-process IPC request (`requestTabRename`, `requestGroupRename`, etc.).
@@ -35,11 +38,13 @@ From bottom to top inside `window.contentView`:
 
 ### Automated Guardrails & Verification
 
+<!-- dowel:claim key=automated-guardrails-and-smoke-check kind=derived_fact supports=entity-a39d4c4f344e9df0,entity-7f08480aa4f98f5e,entity-c96738c227bf55c1 -->
 - **Static guardrail test:** `apps/desktop/test/overlay-layering-guardrail.test.mts` runs automatically with `pnpm --dir apps/desktop test`. It scans all `.ts`/`.tsx` files under `packages/ui/src/shell/` on a default-deny basis and fails if any non-allowlisted base shell file uses `createPortal`, `role="menu"`, `role="listbox"`, `role="dialog"`, or `aria-modal`.
 - **Live z-order smoke check:** Whenever adding a new `TopPopoverKind` or overlay view, add a live assertion in `apps/desktop/src/main/smoke-check.ts` proving the overlay's `WebContentsView` mounts strictly above all tiled and floating pane views in `window.contentView.children` and detaches cleanly on close.
 
 ## Core Repository Rules
 
+<!-- dowel:claim key=macos-castlabs-runtime kind=derived_fact supports=entity-c96738c227bf55c1 -->
 - **Platform & Runtime:** macOS-only Electron app built on castLabs Electron (`github:castlabs/electron-releases`) for Widevine DRM support.
 - **Visual System:** Use Tilde's Liquid Glass design tokens (`packages/ui/src/tokens.css`, `LiquidGlass.tsx`) consistently across shell chrome and `#top-popover` menus.
 - **Process Hygiene:** Always verify no stray Electron test/smoke-check processes remain running after local verification.
