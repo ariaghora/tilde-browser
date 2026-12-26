@@ -6775,6 +6775,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       targetWc: WebContents,
       selector: string,
     ): Promise<boolean> => {
+      await evaluate<void>(
+        targetWc,
+        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
+      );
       const point = await evaluate<{ x: number; y: number } | null>(
         targetWc,
         `(() => {
@@ -6811,6 +6815,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       selector: string,
       textIncludes: string,
     ): Promise<boolean> => {
+      await evaluate<void>(
+        targetWc,
+        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
+      );
       const point = await evaluate<{ x: number; y: number } | null>(
         targetWc,
         `(() => {
@@ -7460,6 +7468,26 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           )
         : false;
       const createPopWc = personalWindow.topPopoverOverlay.getWebContents();
+      let createMenuDebug: Record<string, unknown> = {};
+      if (readyForCreateClick && createPopWc) {
+        await delay(80);
+        createMenuDebug = await evaluate<Record<string, unknown>>(
+          createPopWc,
+          `(() => {
+            const els = Array.from(document.querySelectorAll('.tilde-profile-menu [role="menuitem"]'));
+            const target = els.find((n) => (n.textContent || '').includes('New Profile'));
+            const r = target ? target.getBoundingClientRect() : null;
+            const hit = r ? document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)) : null;
+            return {
+              viewport: { w: window.innerWidth, h: window.innerHeight },
+              itemCount: els.length,
+              targetRect: r ? { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null,
+              hitClass: hit ? hit.className : null,
+              hitTag: hit ? hit.tagName : null,
+            };
+          })()`,
+        );
+      }
       const clickedNewProfile =
         readyForCreateClick && createPopWc
           ? await clickByTextReal(
@@ -7480,6 +7508,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               40,
             )
           : false;
+      if (!createFormVisible && createPopWc) {
+        createMenuDebug.afterClickPopover = (await getPersonalState()).topPopover ?? null;
+        createMenuDebug.afterClickMounted = personalWindow.topPopoverOverlay.isMounted();
+        createMenuDebug.afterClickMenuHtml = await evaluate<string>(
+          createPopWc,
+          "(document.querySelector('.tilde-profile-menu')?.outerHTML || '').slice(0, 400)",
+        );
+      }
       let workCreatedViaUi = false;
       if (createFormVisible && createPopWc) {
         await clickSelectorReal(createPopWc, 'input[aria-label="New profile name"]');
@@ -7932,6 +7968,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             clickedNewProfile,
             createFormVisible,
             workCreatedViaUi,
+            createMenuDebug,
           },
           workCreatedViaUi,
           workRecordFound: Boolean(workRecord),
