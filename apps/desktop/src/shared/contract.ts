@@ -268,6 +268,8 @@ export interface WorkspaceSnapshot {
   windowId?: number;
   /** True while the native macOS window is in full-screen mode (traffic lights live in the auto-hiding menu bar). */
   isFullScreen?: boolean;
+  /** Pane currently occupying full-bleed HTML5 fullscreen (`Element.requestFullscreen()`), if any. */
+  htmlFullScreenPaneId?: string | null;
   windowSize: { width: number; height: number };
   workspaceRect: Rect;
   topBarRect: Rect;

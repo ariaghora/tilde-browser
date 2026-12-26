@@ -48,6 +48,7 @@ import {
   type WindowOpenDecision,
 } from './browsing-helpers';
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
+import { resolvePanePresentation } from './html-fullscreen';
 import { hostnameOf } from './url';
 
 export {
@@ -127,6 +128,8 @@ export interface PaneViewCallbacks {
   onDevToolsStateChange?(paneId: string, open: boolean, mode: DevToolsMode | null): void;
   /** Requests closing a companion DevTools pane when its target pane or DevTools closes. */
   onRequestClosePane?(paneId: string): void;
+  /** Per-pane HTML5 fullscreen (`Element.requestFullscreen()`) entered or exited. */
+  onHtmlFullScreenChange?(paneId: string, entering: boolean): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -140,6 +143,10 @@ export interface PaneViewManagerOptions {
 export interface PaneViewSyncOptions {
   /** Every pane id still open across all tabs (used to dispose closed panes). */
   openPaneIds: Set<string>;
+  /** Pane currently occupying full-bleed HTML5 fullscreen, if any. */
+  htmlFullScreenPaneId?: string | null;
+  /** Current window content dimensions `{ width, height }` for full-bleed fullscreen sizing. */
+  windowContentSize?: { width: number; height: number };
 }
 
 export interface PaneViewCapabilities {
@@ -167,10 +174,12 @@ interface PaneViewRecord {
   view: WebContentsView;
   requestedUrl: string | null;
   appliedBounds: Rect | null;
+  appliedBorderRadius: number | null;
   mounted: boolean;
   pageBackground: string | null;
   zoomFactor: number;
   isDevToolsHost: boolean;
+  isHtmlFullScreen: boolean;
 }
 
 /** Reads the colour a page paints behind its content. Runs in the page. */
@@ -264,6 +273,32 @@ export class PaneViewManager {
   getAppliedBounds(paneId: string): Rect | null {
     const applied = this.records.get(paneId)?.appliedBounds;
     return applied ? { ...applied } : null;
+  }
+
+  /** Border radius last applied to a pane's view, or null if unsupported/unset. */
+  getAppliedBorderRadius(paneId: string): number | null {
+    return this.records.get(paneId)?.appliedBorderRadius ?? null;
+  }
+
+  /** Asks Chromium to exit HTML5 document fullscreen in `paneId` if still active. */
+  exitHtmlFullScreen(paneId: string): void {
+    const record = this.records.get(paneId);
+    if (record) {
+      record.isHtmlFullScreen = false;
+    }
+    const wc = this.getWebContents(paneId);
+    if (!wc) return;
+    try {
+      const promise = wc.executeJavaScript(
+        'if (document.fullscreenElement && typeof document.exitFullscreen === "function") { document.exitFullscreen().catch(() => {}); }',
+        true,
+      );
+      if (promise && typeof promise.catch === 'function') {
+        promise.catch(() => undefined);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   /** True when the pane's WebContentsView is currently attached to contentView. */
@@ -662,6 +697,10 @@ export class PaneViewManager {
   sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): boolean {
     for (const [paneId, record] of [...this.records.entries()]) {
       if (!options.openPaneIds.has(paneId)) {
+        if (record.isHtmlFullScreen) {
+          record.isHtmlFullScreen = false;
+          this.callbacks.onHtmlFullScreenChange?.(paneId, false);
+        }
         if (this.targetByCompanion.has(paneId)) {
           this.handleCompanionPaneClosed(paneId);
         } else if (this.devToolsByTarget.has(paneId)) {
@@ -680,6 +719,12 @@ export class PaneViewManager {
       ...snapshot.panes,
       ...[...(snapshot.floatingPanes ?? [])].sort((a, b) => a.zIndex - b.zIndex),
     ];
+    const activeHtmlFsPaneId =
+      options.htmlFullScreenPaneId &&
+      orderedPanes.some((pane) => pane.id === options.htmlFullScreenPaneId)
+        ? options.htmlFullScreenPaneId
+        : null;
+    const windowContentSize = options.windowContentSize ?? snapshot.windowSize;
 
     for (const pane of orderedPanes) {
       activeIds.add(pane.id);
@@ -687,12 +732,25 @@ export class PaneViewManager {
       if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
         this.loadUrl(record, pane.url);
       }
-      this.applyBounds(record, pane);
-      if (this.mount(record)) attached = true;
+      const presentation = resolvePanePresentation({
+        paneId: pane.id,
+        normalBounds: paneViewBoundsFor(pane),
+        htmlFullScreenPaneId: activeHtmlFsPaneId,
+        windowContentSize,
+        defaultBorderRadius: this.borderRadiusRadius,
+      });
+      this.applyBorderRadius(record, presentation.borderRadius);
+      if (presentation.mounted) {
+        this.applyRawBounds(record, presentation.bounds);
+        if (this.mount(record)) attached = true;
+      } else {
+        this.unmount(record);
+      }
     }
 
     for (const record of this.records.values()) {
       if (!activeIds.has(record.paneId)) {
+        this.applyBorderRadius(record, this.borderRadiusRadius);
         this.unmount(record);
       }
     }
@@ -836,10 +894,12 @@ export class PaneViewManager {
       view,
       requestedUrl: null,
       appliedBounds: null,
+      appliedBorderRadius: this.borderRadiusApplied ? this.borderRadiusRadius : null,
       mounted: false,
       pageBackground: null,
       zoomFactor: 1.0,
       isDevToolsHost,
+      isHtmlFullScreen: false,
     };
     this.records.set(paneId, record);
     if (isDevToolsHost) {
@@ -1065,8 +1125,29 @@ export class PaneViewManager {
       this.callbacks.onDevToolsStateChange?.(paneId, false, null);
     });
 
+    wc.on('enter-html-full-screen', () => {
+      record.isHtmlFullScreen = true;
+      this.callbacks.onHtmlFullScreenChange?.(paneId, true);
+    });
+
+    wc.on('leave-html-full-screen', () => {
+      record.isHtmlFullScreen = false;
+      this.callbacks.onHtmlFullScreenChange?.(paneId, false);
+    });
+
+    wc.on('destroyed', () => {
+      if (record.isHtmlFullScreen) {
+        record.isHtmlFullScreen = false;
+        this.callbacks.onHtmlFullScreenChange?.(paneId, false);
+      }
+    });
+
     wc.on('render-process-gone', (_event, details) => {
       this.log(`pane ${paneId} renderer gone: ${details.reason} (exitCode ${details.exitCode})`);
+      if (record.isHtmlFullScreen) {
+        record.isHtmlFullScreen = false;
+        this.callbacks.onHtmlFullScreenChange?.(paneId, false);
+      }
     });
   }
 
@@ -1220,7 +1301,11 @@ export class PaneViewManager {
   }
 
   private applyBounds(record: PaneViewRecord, pane: { rect: Rect; contentRect: Rect }): void {
-    const { x, y, width, height } = paneViewBoundsFor(pane);
+    this.applyRawBounds(record, paneViewBoundsFor(pane));
+  }
+
+  private applyRawBounds(record: PaneViewRecord, bounds: Rect): void {
+    const { x, y, width, height } = bounds;
     const previous = record.appliedBounds;
     if (previous && previous.x === x && previous.y === y && previous.width === width && previous.height === height) {
       return;
@@ -1230,6 +1315,18 @@ export class PaneViewManager {
       record.view.setBounds({ x, y, width, height });
     } catch (error) {
       this.log(`setBounds failed for pane ${record.paneId}: ${String(error)}`);
+    }
+  }
+
+  private applyBorderRadius(record: PaneViewRecord, radius: number): void {
+    if (!this.borderRadiusSupported || record.appliedBorderRadius === radius) return;
+    const guarded = record.view as unknown as GuardedView;
+    if (typeof guarded.setBorderRadius !== 'function') return;
+    try {
+      guarded.setBorderRadius(radius);
+      record.appliedBorderRadius = radius;
+    } catch (error) {
+      this.log(`setBorderRadius(${radius}) failed for pane ${record.paneId}: ${String(error)}`);
     }
   }
 

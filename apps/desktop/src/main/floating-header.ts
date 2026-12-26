@@ -253,7 +253,7 @@ export class FloatingHeaderController {
    * renderer had time to take the hold.
    */
   reveal(paneId: string, graceMs: number): boolean {
-    if (!this.enabled || !this.view || this.dragActive) return false;
+    if (!this.enabled || !this.view || this.dragActive || this.suppressed) return false;
     this.clearDetachTimer();
     this.current = { paneId, visible: true };
     this.candidate = null;

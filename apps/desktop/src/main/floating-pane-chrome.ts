@@ -86,8 +86,12 @@ export class FloatingPaneChromeManager {
    * Reconciles chrome views for the visible `floatingPanes` in `snapshot`.
    * Returns true when any chrome view was newly attached.
    */
-  sync(floatingPanes: readonly FloatingPaneSnapshot[]): boolean {
+  sync(
+    floatingPanes: readonly FloatingPaneSnapshot[],
+    options: { suppressed?: boolean } = {},
+  ): boolean {
     if (this.disposed) return false;
+    const suppressed = options.suppressed === true;
     const activeIds = new Set<string>();
     let attached = false;
 
@@ -95,7 +99,11 @@ export class FloatingPaneChromeManager {
       activeIds.add(pane.id);
       const record = this.ensureRecord(pane.id);
       this.applyBounds(record, pane.rect);
-      if (this.mount(record)) attached = true;
+      if (suppressed) {
+        this.unmount(record);
+      } else if (this.mount(record)) {
+        attached = true;
+      }
     }
 
     for (const [paneId, record] of [...this.records.entries()]) {
@@ -278,6 +286,18 @@ export class FloatingPaneChromeManager {
       this.log(`floating chrome mount failed for ${record.paneId}: ${String(error)}`);
       return false;
     }
+  }
+
+  private unmount(record: FloatingChromeRecord): void {
+    if (!record.mounted) return;
+    if (!this.window.isDestroyed()) {
+      try {
+        this.window.contentView.removeChildView(record.view);
+      } catch {
+        // ignore
+      }
+    }
+    record.mounted = false;
   }
 
   private disposeRecord(record: FloatingChromeRecord): void {

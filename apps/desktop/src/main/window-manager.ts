@@ -84,6 +84,16 @@ import {
   makeDevToolsPaneUrl,
   PaneViewManager,
 } from './pane-view-manager';
+import {
+  applyNativeFullScreenChange,
+  applyPaneHtmlFullScreenChange,
+  applyWindowHtmlFullScreenLeave,
+  createHtmlFullScreenState,
+  reconcileHtmlFullScreenWithWorkspace,
+  shouldConsumeEscapeInMainWindow,
+  shouldSuppressChromeForHtmlFullScreen,
+  type HtmlFullScreenState,
+} from './html-fullscreen';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
 import type { BrowsingStore, OpenSuggestionTarget } from './storage';
@@ -259,7 +269,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeDownloads: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
   private dragActive = false;
-  private isFullScreen = false;
+  private fullScreenState: HtmlFullScreenState = createHtmlFullScreenState(false);
   private disposed = false;
   private shown = false;
   private showFallbackTimer: NodeJS.Timeout | null = null;
@@ -334,9 +344,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     });
     this.windowId = this.window.id;
     try {
-      this.isFullScreen = this.window.isFullScreen();
+      this.fullScreenState = createHtmlFullScreenState(this.window.isFullScreen());
     } catch {
-      this.isFullScreen = false;
+      this.fullScreenState = createHtmlFullScreenState(false);
     }
     this.glassBackend = applyWindowGlass(this.window, glass, this.log);
 
@@ -441,6 +451,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           if (inspectedId && this.controller.getAllPaneIds().includes(inspectedId)) {
             this.paneViews.focusPaneView(inspectedId);
           }
+        },
+        onHtmlFullScreenChange: (paneId, entering) => {
+          this.handlePaneHtmlFullScreenChange(paneId, entering);
         },
       },
       log: options.log ? options.log : undefined,
@@ -640,8 +653,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const winEmitter = this.window as unknown as {
       on(event: string, listener: (...args: unknown[]) => void): void;
     };
-    winEmitter.on('enter-html-full-screen', () => this.handleFullScreenChange(true));
-    winEmitter.on('leave-html-full-screen', () => this.handleFullScreenChange(false));
+    winEmitter.on('enter-html-full-screen', () => this.handleWindowHtmlFullScreenChange(true));
+    winEmitter.on('leave-html-full-screen', () => this.handleWindowHtmlFullScreenChange(false));
     winEmitter.on('scroll-touch-begin', () => {
       this.paneViews.broadcastScrollTouchPhase('begin');
     });
@@ -709,10 +722,34 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   isFullScreenActive(): boolean {
-    return this.isFullScreen;
+    return this.isFullScreen || this.htmlFullScreenPaneId !== null;
+  }
+
+  getHtmlFullScreenPaneId(): string | null {
+    return this.fullScreenState.htmlFullScreenPaneId;
+  }
+
+  private get isFullScreen(): boolean {
+    return this.fullScreenState.nativeFullScreen;
+  }
+
+  private get htmlFullScreenPaneId(): string | null {
+    return this.fullScreenState.htmlFullScreenPaneId;
+  }
+
+  private readWindowNativeFullScreen(): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    try {
+      return this.window.isFullScreen();
+    } catch {
+      return false;
+    }
   }
 
   selectTab(tabId: string): void {
+    if (this.htmlFullScreenPaneId && tabId !== this.controller.getSnapshot().activeTabId) {
+      this.clearHtmlFullScreenAndExit(this.htmlFullScreenPaneId);
+    }
     this.controller.selectTab(tabId);
     const nextActive = this.controller.getSnapshot().activePaneId;
     if (nextActive && this.window.isFocused()) {
@@ -818,7 +855,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   // --------------------------------------------------- find, zoom, mute, etc.
 
   openFindInPage(paneId?: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.htmlFullScreenPaneId) return;
     const snapshot = this.controller.getSnapshot();
     const targetPaneId = paneId || snapshot.activePaneId;
     if (!targetPaneId) return;
@@ -1453,7 +1490,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     paneId: string,
     payload: { phase?: unknown; direction?: unknown; progress?: unknown; ready?: unknown },
   ): void {
-    if (this.disposed) return;
+    if (this.disposed || this.htmlFullScreenPaneId) return;
     const direction: SwipeGestureDirection | null =
       payload.direction === 'back' || payload.direction === 'forward' ? payload.direction : null;
     if (!direction) return;
@@ -1500,7 +1537,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   private triggerDiscreteHistorySwipe(direction: SwipeGestureDirection): void {
-    if (this.disposed) return;
+    if (this.disposed || this.htmlFullScreenPaneId) return;
     const snap = this.getPresentedSnapshot();
     let targetPaneId: string | null = null;
     try {
@@ -1919,7 +1956,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   // -------------------------------------------------------------- command bar
 
   openCommandBar(initialQuery?: string, commandsOnly = false): void {
-    if (this.disposed) return;
+    if (this.disposed || this.htmlFullScreenPaneId) return;
     if (this.controller.getDragState()?.active) {
       this.controller.cancelPaneDrag();
     }
@@ -2256,6 +2293,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     // The controller emits the new layout, which is presented once, unanimated.
     this.runInstantLayout(() => this.controller.setWindowSize({ width, height }));
+    if (this.htmlFullScreenPaneId) {
+      // Keep full-bleed HTML5 fullscreen bounds locked 1:1 with window content
+      // bounds during and after macOS fullscreen transitions even if controller
+      // size was unchanged.
+      this.runInstantLayout(() => this.refresh(false));
+    }
     this.commandBar.syncBounds();
     this.extensionsManagerOverlay.syncBounds();
     this.overlay.syncBounds();
@@ -2264,21 +2307,174 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   private handleFullScreenChange(fullScreen: boolean): void {
     if (this.disposed) return;
-    this.isFullScreen = fullScreen;
+    this.fullScreenState = applyNativeFullScreenChange(this.fullScreenState, fullScreen);
     // In macOS full screen, native traffic lights move into the auto-hiding menu bar.
     // Reset cached mode so exiting full screen immediately restores Tilde's traffic-light origin.
     this.trafficLightMode = null;
-    this.overlay.syncSpaceBehavior(fullScreen);
-    this.extensionPopup.syncSpaceBehavior(fullScreen);
-    if (!fullScreen) {
+    const effectiveFullScreen = this.isFullScreen || this.htmlFullScreenPaneId !== null;
+    this.overlay.syncSpaceBehavior(effectiveFullScreen);
+    this.extensionPopup.syncSpaceBehavior(effectiveFullScreen);
+    if (!effectiveFullScreen) {
       this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
     }
     this.handleWindowMetrics();
     this.refresh(false);
   }
 
+  private handlePaneHtmlFullScreenChange(paneId: string, entering: boolean): void {
+    if (this.disposed) return;
+    const snapshot = this.controller.getSnapshot();
+    if (entering) {
+      const paneVisible =
+        snapshot.panes.some((pane) => pane.id === paneId) ||
+        (snapshot.floatingPanes ?? []).some((pane) => pane.id === paneId);
+      if (!paneVisible) return;
+      this.fullScreenState = applyPaneHtmlFullScreenChange(
+        this.fullScreenState,
+        paneId,
+        true,
+        { activeTabId: snapshot.activeTabId },
+      );
+      this.suppressOverlaysForHtmlFullScreen();
+      this.stopLayoutAnimation();
+      this.trafficLightMode = null;
+      this.overlay.syncSpaceBehavior(true);
+      this.extensionPopup.syncSpaceBehavior(true);
+      this.runInstantLayout(() => {
+        this.handleWindowMetrics();
+        this.refresh(false);
+      });
+      this.paneViews.focusPaneView(paneId);
+      return;
+    }
+
+    if (this.htmlFullScreenPaneId !== null && this.htmlFullScreenPaneId !== paneId) {
+      return;
+    }
+    const wasActive = this.htmlFullScreenPaneId !== null;
+    this.fullScreenState = applyPaneHtmlFullScreenChange(
+      this.fullScreenState,
+      paneId,
+      false,
+      { windowNativeFullScreen: this.readWindowNativeFullScreen() },
+    );
+    if (wasActive) {
+      this.restoreAfterHtmlFullScreen();
+    }
+  }
+
+  private handleWindowHtmlFullScreenChange(entering: boolean): void {
+    if (this.disposed) return;
+    if (entering) {
+      this.trafficLightMode = null;
+      this.overlay.syncSpaceBehavior(true);
+      this.extensionPopup.syncSpaceBehavior(true);
+      this.stopLayoutAnimation();
+      this.runInstantLayout(() => {
+        this.handleWindowMetrics();
+        this.refresh(false);
+      });
+      return;
+    }
+
+    this.fullScreenState = applyWindowHtmlFullScreenLeave(
+      this.fullScreenState,
+      this.readWindowNativeFullScreen(),
+    );
+    this.restoreAfterHtmlFullScreen();
+  }
+
+  private suppressOverlaysForHtmlFullScreen(): void {
+    this.clearArmedLinkDrag();
+    if (this.controller.getDragState()?.active) {
+      this.controller.cancelPaneDrag();
+    }
+    if (this.commandBar.isOpen()) {
+      this.commandBar.close({ immediate: true, restoreFocus: false });
+    }
+    if (this.extensionPopup.isOpen()) {
+      this.extensionPopup.close({ restoreFocus: false });
+    }
+    if (this.extensionsManagerState?.open) {
+      this.extensionsManagerState = null;
+    }
+    if (this.findState?.open) {
+      this.paneViews.stopFindInPage(this.findState.paneId, true);
+      this.findState = null;
+    }
+    this.swipeIndicator.hideImmediate();
+  }
+
+  private clearHtmlFullScreenAndExit(paneId: string): void {
+    this.fullScreenState = applyPaneHtmlFullScreenChange(
+      this.fullScreenState,
+      paneId,
+      false,
+      { windowNativeFullScreen: this.readWindowNativeFullScreen() },
+    );
+    this.paneViews.exitHtmlFullScreen(paneId);
+    this.stopLayoutAnimation();
+    this.trafficLightMode = null;
+    this.overlay.syncSpaceBehavior(this.isFullScreen);
+    this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
+    if (!this.isFullScreen) {
+      this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
+    }
+  }
+
+  private restoreAfterHtmlFullScreen(): void {
+    this.stopLayoutAnimation();
+    this.trafficLightMode = null;
+    this.overlay.syncSpaceBehavior(this.isFullScreen);
+    this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
+    if (!this.isFullScreen) {
+      this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
+    }
+    this.runInstantLayout(() => {
+      this.handleWindowMetrics();
+      this.refresh(false);
+    });
+  }
+
   private handleStateChange(snapshot: WorkspaceSnapshot): void {
     if (this.disposed) return;
+    if (this.htmlFullScreenPaneId) {
+      const visibleIds = new Set<string>([
+        ...snapshot.panes.map((pane) => pane.id),
+        ...(snapshot.floatingPanes ?? []).map((pane) => pane.id),
+      ]);
+      const reconciled = reconcileHtmlFullScreenWithWorkspace(
+        this.fullScreenState,
+        visibleIds,
+        snapshot.activeTabId,
+        this.readWindowNativeFullScreen(),
+      );
+      if (reconciled.clearedPaneId) {
+        this.fullScreenState = reconciled.state;
+        if (reconciled.needsExitHtmlFullScreen) {
+          this.paneViews.exitHtmlFullScreen(reconciled.clearedPaneId);
+        }
+        this.stopLayoutAnimation();
+        this.trafficLightMode = null;
+        this.overlay.syncSpaceBehavior(this.isFullScreen);
+        this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
+        if (!this.isFullScreen) {
+          this.syncTrafficLightPosition(snapshot.tabBarMode);
+        }
+        const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+        const title = activeTab?.title ? `${activeTab.title} — Tilde` : 'Tilde';
+        if (title !== this.appliedTitle) {
+          try {
+            this.window.setTitle(title);
+            this.appliedTitle = title;
+          } catch {
+            // ignore
+          }
+        }
+        this.runInstantLayout(() => this.refresh(false));
+        return;
+      }
+    }
     this.syncTrafficLightPosition(snapshot.tabBarMode);
     const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
     const title = activeTab?.title ? `${activeTab.title} — Tilde` : 'Tilde';
@@ -2430,6 +2626,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   openExtensionPopup(extensionId: string, anchorRect?: Rect): Promise<boolean> {
+    if (this.disposed || this.htmlFullScreenPaneId) return Promise.resolve(false);
     if (this.extensionsManagerState?.open) {
       this.closeExtensionsManager();
     }
@@ -2445,7 +2642,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   toggleExtensionsManager(anchorRect?: Rect, placement: 'top' | 'side' = 'top'): void {
-    if (this.disposed) return;
+    if (this.disposed || this.htmlFullScreenPaneId) return;
     if (this.extensionsManagerState?.open) {
       this.closeExtensionsManager();
       return;
@@ -2794,6 +2991,27 @@ export class MainWindow implements RegistrableWindow<WebContents> {
    * it to the native views and the renderers in the same lockstep pass.
    */
   private present(target: WorkspaceSnapshot): void {
+    if (this.htmlFullScreenPaneId) {
+      const visibleIds = new Set<string>([
+        ...target.panes.map((pane) => pane.id),
+        ...(target.floatingPanes ?? []).map((pane) => pane.id),
+      ]);
+      const reconciled = reconcileHtmlFullScreenWithWorkspace(
+        this.fullScreenState,
+        visibleIds,
+        target.activeTabId,
+        this.readWindowNativeFullScreen(),
+      );
+      if (reconciled.clearedPaneId) {
+        this.fullScreenState = reconciled.state;
+        if (reconciled.needsExitHtmlFullScreen) {
+          this.paneViews.exitHtmlFullScreen(reconciled.clearedPaneId);
+        }
+        this.stopLayoutAnimation();
+      }
+    }
+    const htmlFsActive = shouldSuppressChromeForHtmlFullScreen(this.htmlFullScreenPaneId);
+    if (htmlFsActive) this.stopLayoutAnimation();
     const animation = this.layoutAnimation;
     let progress = 1;
     if (animation) {
@@ -2875,7 +3093,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       panes,
       this.dragActive,
       floatingOccluders,
-      this.commandBar.isOpen(),
+      this.commandBar.isOpen() || htmlFsActive,
     );
 
     // Clear an active Find session if its target pane was closed or hidden by a tab switch.
@@ -2892,24 +3110,28 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ...target,
       windowId: this.windowId,
       isFullScreen: this.isFullScreen,
+      ...(this.htmlFullScreenPaneId ? { htmlFullScreenPaneId: this.htmlFullScreenPaneId } : {}),
       panes,
       floatingPanes,
       paneHeaderAutoHide: autoHide,
       floatingHeader,
       dragActive: this.dragActive,
       commandBarOpen: this.commandBar.isOpen(),
-      findInPage: this.findState,
+      findInPage: htmlFsActive ? null : this.findState,
       downloads: this.downloadSnapshots,
       bookmarks: this.getBookmarks(),
       history: this.getRecentHistory(),
       extensions: this.extensionSnapshots,
-      extensionsManager: this.extensionsManagerState,
+      extensionsManager: htmlFsActive ? null : this.extensionsManagerState,
     };
 
-    this.floatingChrome.sync(floatingPanes);
+    this.floatingChrome.sync(floatingPanes, { suppressed: htmlFsActive });
     this.syncPanes(snapshot);
     this.findBar.sync(snapshot);
     this.extensionsManagerOverlay.sync(snapshot);
+    if (htmlFsActive && this.swipeIndicator.isMounted()) {
+      this.swipeIndicator.hideImmediate();
+    }
     this.reconcileViewStack(snapshot);
     const activeBrowsingId = this.resolveActiveBrowsingPaneId(snapshot);
     if (activeBrowsingId) {
@@ -2922,8 +3144,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   /** Applies a presented snapshot to the page views; true when one was newly attached. */
   private syncPanes(snapshot: WorkspaceSnapshot): boolean {
+    const contentBounds = this.getContentBounds();
     return this.paneViews.sync(snapshot, {
       openPaneIds: new Set(this.controller.getAllPaneIds()),
+      htmlFullScreenPaneId: this.htmlFullScreenPaneId,
+      windowContentSize: {
+        width: Math.max(0, contentBounds.width),
+        height: Math.max(0, contentBounds.height),
+      },
     });
   }
 
@@ -2943,6 +3171,38 @@ export class MainWindow implements RegistrableWindow<WebContents> {
    */
   private reconcileViewStack(snapshot: WorkspaceSnapshot): void {
     if (this.disposed || this.window.isDestroyed()) return;
+
+    if (this.htmlFullScreenPaneId) {
+      const fsView = this.paneViews.getView(this.htmlFullScreenPaneId);
+      if (fsView) {
+        const desiredFs: WebContentsView[] = [this.chromeView, fsView];
+        const contentView = this.window.contentView;
+        const current = contentView.children;
+        let mismatch = -1;
+        const limit = Math.min(current.length, desiredFs.length);
+        for (let i = 0; i < limit; i += 1) {
+          if (current[i] !== desiredFs[i]) {
+            mismatch = i;
+            break;
+          }
+        }
+        if (mismatch === -1 && current.length !== desiredFs.length) {
+          mismatch = limit;
+        }
+        if (mismatch !== -1) {
+          for (let i = mismatch; i < desiredFs.length; i += 1) {
+            const view = desiredFs[i];
+            if (!view) continue;
+            try {
+              contentView.addChildView(view);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+      }
+    }
 
     const desired: WebContentsView[] = [this.chromeView];
     for (const pane of snapshot.panes) {
@@ -3034,7 +3294,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   private syncTrafficLightPosition(mode: TabBarMode): void {
     // In native macOS full-screen, traffic lights are managed by macOS's menu bar.
-    if (this.isFullScreen) {
+    if (this.isFullScreen || this.htmlFullScreenPaneId !== null) {
       this.trafficLightMode = null;
       return;
     }
@@ -3079,6 +3339,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private attachGlobalKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
       const mod = input.meta || input.control;
+      const isEscape =
+        input.type === 'keyDown' && (input.key === 'Escape' || input.key === 'Esc');
+
+      // Never swallow Escape while HTML5 fullscreen is active so Chromium exits
+      // fullscreen video reliably.
+      if (isEscape && !shouldConsumeEscapeInMainWindow(this.htmlFullScreenPaneId)) {
+        return;
+      }
 
       // ⌘N: open a new Tilde window from anywhere (including focused web panes).
       if (
