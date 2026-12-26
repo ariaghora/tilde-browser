@@ -364,6 +364,7 @@ test('resizeSidebar rounds and clamps to 180..280 immutably', () => {
 
 test('splitPane creates a new pane, splits at 0.5 and focuses the new pane', () => {
   const initial = createInitialWorkspace();
+  const initialBefore = JSON.stringify(initial);
   const split = splitPane(initial, 'pane-docs', 'horizontal', 'https://example.com/split');
   assert.equal(split.tabs.length, 5);
   assert.equal(split.nextPaneSeq, 2);
@@ -371,7 +372,7 @@ test('splitPane creates a new pane, splits at 0.5 and focuses the new pane', () 
   assert.equal(split.tabs[0].activePaneId, 'pane-1');
   assert.equal(split.panes['pane-1'].url, 'https://example.com/split');
   assert.equal(split.panes['pane-1'].title, 'New Tab');
-  assert.equal(JSON.stringify(initial), JSON.stringify(createInitialWorkspace()));
+  assert.equal(JSON.stringify(initial), initialBefore);
 
   const snapshot = snapshotOf(split, true);
   assert.deepEqual(snapshot.panes.map((pane) => pane.id), [
