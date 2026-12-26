@@ -409,6 +409,7 @@ if [[ -z "${APP_OVERRIDE}" ]]; then
     RELEASE_ARGS=(
       --arch "${ARCH}"
       --out-dir "${OUT_DIR}"
+      --no-dmg
     )
     if [[ "${SKIP_BUILD}" -eq 1 ]]; then
       RELEASE_ARGS+=(--skip-build)

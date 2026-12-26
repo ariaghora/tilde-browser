@@ -30,6 +30,7 @@
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
 #   --skip-notarize                Sign locally with Developer ID but skip Apple notarization
+#   --no-dmg                       Skip DMG creation (notarizes zipped Tilde.app directly)
 #   --skip-verify                  Skip post-build verify-drm.sh check
 #   --no-sandbox                   Pass --no-sandbox to verify-drm.sh (for CI/sandboxed runners)
 #   --arm64-app <path>             Pre-fetched arm64 castLabs Electron.app
@@ -77,6 +78,7 @@ DRY_RUN=0
 SKIP_BUILD=0
 SKIP_EVS=0
 SKIP_NOTARIZE=0
+NO_DMG=0
 SKIP_VERIFY=0
 NO_SANDBOX=0
 CREDENTIALS_FILE="${TILDE_APPLE_CREDENTIALS:-}"
@@ -158,6 +160,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-notarize)
       SKIP_NOTARIZE=1
+      shift
+      ;;
+    --no-dmg)
+      NO_DMG=1
       shift
       ;;
     --skip-verify)
@@ -434,7 +440,9 @@ echo "  Version:      ${VERSION} (build ${BUILD_NUMBER})"
 echo "  Arch:         ${ARCH}"
 echo "  Bundle ID:    ${BUNDLE_ID}"
 echo "  App Output:   ${APP_PATH}"
-echo "  DMG Output:   ${DMG_PATH}"
+if [[ "${NO_DMG}" -eq 0 ]]; then
+  echo "  DMG Output:   ${DMG_PATH}"
+fi
 echo "==================================================================="
 
 # Pre-flight credential & tool validation (strict in full release mode, advisory in --dry-run).
@@ -664,21 +672,25 @@ fi
 # Stage 4: Create & codesign compressed DMG
 # ---------------------------------------------------------------------------
 echo ""
-echo ">>> Stage 4/6: Package DMG (${DMG_PATH})"
-run_cmd bash "${SCRIPT_DIR}/package-mac.sh" \
-  --dmg-only \
-  --arch "${ARCH}" \
-  --out-dir "${OUT_DIR}" \
-  --version "${VERSION}" \
-  --app "${APP_PATH}"
+if [[ "${NO_DMG}" -eq 1 ]]; then
+  echo ">>> Stage 4/6: Package DMG (skipped via --no-dmg)"
+else
+  echo ">>> Stage 4/6: Package DMG (${DMG_PATH})"
+  run_cmd bash "${SCRIPT_DIR}/package-mac.sh" \
+    --dmg-only \
+    --arch "${ARCH}" \
+    --out-dir "${OUT_DIR}" \
+    --version "${VERSION}" \
+    --app "${APP_PATH}"
 
-if [[ "${UNSIGNED}" -eq 0 ]]; then
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '[dry-run] codesign --force --timestamp --sign %q %q\n' "${SIGNING_IDENTITY_DISPLAY}" "${DMG_PATH}"
-    printf '[dry-run] codesign --verify --verbose=2 %q\n' "${DMG_PATH}"
-  else
-    codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
-    codesign --verify --verbose=2 "${DMG_PATH}"
+  if [[ "${UNSIGNED}" -eq 0 ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '[dry-run] codesign --force --timestamp --sign %q %q\n' "${SIGNING_IDENTITY_DISPLAY}" "${DMG_PATH}"
+      printf '[dry-run] codesign --verify --verbose=2 %q\n' "${DMG_PATH}"
+    else
+      codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
+      codesign --verify --verbose=2 "${DMG_PATH}"
+    fi
   fi
 fi
 
@@ -727,36 +739,57 @@ if [[ "${UNSIGNED}" -eq 1 ]]; then
 elif [[ "${SKIP_NOTARIZE}" -eq 1 ]]; then
   echo "    skipped (--skip-notarize)"
 elif [[ "${DRY_RUN}" -eq 1 ]]; then
-  printf '[dry-run] xcrun notarytool submit %q' "${DMG_PATH}"
-  printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
-  printf ' --wait --output-format json\n'
-  printf '[dry-run] xcrun stapler staple %q\n' "${DMG_PATH}"
-  printf '[dry-run] xcrun stapler validate %q\n' "${DMG_PATH}"
+  if [[ "${NO_DMG}" -eq 1 ]]; then
+    printf '[dry-run] ditto -c -k --keepParent %q %q\n' "${APP_PATH}" "<temp-notarize.zip>"
+    printf '[dry-run] xcrun notarytool submit %q' "<temp-notarize.zip>"
+    printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
+    printf ' --wait --output-format json\n'
+  else
+    printf '[dry-run] xcrun notarytool submit %q' "${DMG_PATH}"
+    printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
+    printf ' --wait --output-format json\n'
+    printf '[dry-run] xcrun stapler staple %q\n' "${DMG_PATH}"
+    printf '[dry-run] xcrun stapler validate %q\n' "${DMG_PATH}"
+  fi
   printf '[dry-run] xcrun stapler staple %q\n' "${APP_PATH}"
   printf '[dry-run] xcrun stapler validate %q\n' "${APP_PATH}"
   printf '[dry-run] spctl --assess --type execute --verbose=4 %q\n' "${APP_PATH}"
-  printf '[dry-run] spctl --assess --type open --context context:primary-signature --verbose=4 %q\n' "${DMG_PATH}"
+  if [[ "${NO_DMG}" -eq 0 ]]; then
+    printf '[dry-run] spctl --assess --type open --context context:primary-signature --verbose=4 %q\n' "${DMG_PATH}"
+  fi
 else
-  notarize_artifact "${DMG_PATH}"
-
-  echo "==> Stapling notarization ticket to DMG and .app bundle"
-  xcrun stapler staple "${DMG_PATH}"
-  xcrun stapler validate "${DMG_PATH}"
-
-  if ! xcrun stapler staple "${APP_PATH}"; then
-    echo "==> App bundle ticket not yet published from DMG submission; notarizing zipped ${PRODUCT_NAME}.app directly"
+  if [[ "${NO_DMG}" -eq 1 ]]; then
     NOTARY_APP_ZIP="$(mktemp "${TMPDIR:-/tmp}/tilde-notarize-app.XXXXXX.zip")"
     rm -f "${NOTARY_APP_ZIP}"
     ditto -c -k --keepParent "${APP_PATH}" "${NOTARY_APP_ZIP}"
     notarize_artifact "${NOTARY_APP_ZIP}"
     rm -f "${NOTARY_APP_ZIP}"
     xcrun stapler staple "${APP_PATH}"
-  fi
-  xcrun stapler validate "${APP_PATH}"
+    xcrun stapler validate "${APP_PATH}"
+    echo "==> Assessing Gatekeeper acceptance (spctl)"
+    spctl --assess --type execute --verbose=4 "${APP_PATH}"
+  else
+    notarize_artifact "${DMG_PATH}"
 
-  echo "==> Assessing Gatekeeper acceptance (spctl)"
-  spctl --assess --type execute --verbose=4 "${APP_PATH}"
-  spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
+    echo "==> Stapling notarization ticket to DMG and .app bundle"
+    xcrun stapler staple "${DMG_PATH}"
+    xcrun stapler validate "${DMG_PATH}"
+
+    if ! xcrun stapler staple "${APP_PATH}"; then
+      echo "==> App bundle ticket not yet published from DMG submission; notarizing zipped ${PRODUCT_NAME}.app directly"
+      NOTARY_APP_ZIP="$(mktemp "${TMPDIR:-/tmp}/tilde-notarize-app.XXXXXX.zip")"
+      rm -f "${NOTARY_APP_ZIP}"
+      ditto -c -k --keepParent "${APP_PATH}" "${NOTARY_APP_ZIP}"
+      notarize_artifact "${NOTARY_APP_ZIP}"
+      rm -f "${NOTARY_APP_ZIP}"
+      xcrun stapler staple "${APP_PATH}"
+    fi
+    xcrun stapler validate "${APP_PATH}"
+
+    echo "==> Assessing Gatekeeper acceptance (spctl)"
+    spctl --assess --type execute --verbose=4 "${APP_PATH}"
+    spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -790,6 +823,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 else
   echo "Release pipeline complete!"
   echo "  App: ${APP_PATH}"
-  echo "  DMG: ${DMG_PATH}"
+  if [[ "${NO_DMG}" -eq 0 ]]; then
+    echo "  DMG: ${DMG_PATH}"
+  fi
 fi
 echo "==================================================================="

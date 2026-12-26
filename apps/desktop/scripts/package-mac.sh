@@ -185,6 +185,7 @@ create_dmg() {
   hdiutil create \
     -volname "${PRODUCT_NAME} ${VERSION}" \
     -srcfolder "${staging_dir}" \
+    -fs HFS+ \
     -ov \
     -format UDZO \
     -imagekey zlib-level=9 \
