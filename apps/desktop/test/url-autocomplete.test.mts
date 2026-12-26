@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import type * as ContractModule from '../src/shared/contract';
 import type * as BrowsingStoreModule from '../src/main/storage/browsing-store';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
+import type * as PathsModule from '../src/main/paths';
 
 const DESKTOP_DIR = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
@@ -83,6 +84,7 @@ const topPopoverMod = require('../dist/main/top-popover-window.js') as typeof To
 const browsingStoreMod = require(
   '../dist/main/storage/browsing-store.js',
 ) as typeof BrowsingStoreModule;
+const pathsMod = require('../dist/main/paths.js') as typeof PathsModule;
 
 function makeBaseSnapshot(
   overrides: Partial<ContractModule.WorkspaceSnapshot> = {},
@@ -492,4 +494,135 @@ test('hover selection updates use selection-only IPC without ping-pong echoes, s
     /if\s*\(out\.length\s*>=\s*8\)\s*break;[\s\S]*?seenIds\.has\(id\)/,
     'sanitizeOptionalUrlSuggestions must cap to 8 items and deduplicate IDs',
   );
+});
+
+test('coordinator guards remote selection sync by query, uses fresh ref on resize, and deduplicates same-title same-host history', () => {
+  const coordinatorSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'UrlAutocompletePopover.tsx'),
+    'utf8',
+  );
+  const windowManagerSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'main', 'window-manager.ts'),
+    'utf8',
+  );
+  const topPopoverHostSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'TopPopoverHost.tsx'),
+    'utf8',
+  );
+
+  assert.match(
+    coordinatorSrc,
+    /\(activeTopPopoverQuery \?\? ''\) === query/,
+    'UrlAutocompletePopover must ignore remote hover selection updates from an earlier query',
+  );
+  assert.match(
+    coordinatorSrc,
+    /suggestions:\s*currentSuggestions/,
+    'UrlAutocompletePopover syncTopPopover must pass currentSuggestions from ref so resize never re-sends stale rows',
+  );
+  assert.match(
+    windowManagerSrc,
+    /item\.kind === 'history' && thKey && seenTitleHosts\.has\(thKey\)/,
+    'MainWindow.queryUrlSuggestions must collapse duplicate-title same-host history redirect pairs (e.g. netflix.com/ vs netflix.com/browse)',
+  );
+  assert.match(
+    topPopoverHostSrc,
+    /formatAutocompleteDisplayUrl\(item\.url\)/,
+    'TopUrlAutocompletePopover should display concise path suffixes so distinct URLs on one host remain distinguishable',
+  );
+});
+
+test('apps/desktop start and smoke scripts build @tilde/tiling-core and @tilde/ui before launching Electron', () => {
+  const desktopPkg = JSON.parse(
+    fs.readFileSync(path.join(DESKTOP_DIR, 'package.json'), 'utf8'),
+  ) as { scripts: Record<string, string> };
+
+  for (const scriptName of ['start', 'smoke'] as const) {
+    const script = desktopPkg.scripts[scriptName] ?? '';
+    assert.match(
+      script,
+      /packages\/tiling-core\s+build/,
+      `apps/desktop package.json "${scriptName}" must build @tilde/tiling-core before launching Electron`,
+    );
+    assert.match(
+      script,
+      /packages\/ui\s+build/,
+      `apps/desktop package.json "${scriptName}" must build @tilde/ui before launching Electron`,
+    );
+    assert.match(
+      script,
+      /tsc -p tsconfig\.json/,
+      `apps/desktop package.json "${scriptName}" must compile apps/desktop before launching Electron`,
+    );
+  }
+});
+
+test('checkDevWorkspaceBundleFreshness detects stale or missing UI/core dist artifacts and respects HTTP TILDE_UI_URL', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-bundle-freshness-'));
+  try {
+    const uiSrcFile = path.join(tempRoot, 'packages/ui/src/App.tsx');
+    const uiDistFile = path.join(tempRoot, 'packages/ui/dist/index.html');
+    const coreSrcFile = path.join(tempRoot, 'packages/tiling-core/src/index.ts');
+    const coreDistFile = path.join(tempRoot, 'packages/tiling-core/dist/index.js');
+
+    fs.mkdirSync(path.dirname(uiSrcFile), { recursive: true });
+    fs.mkdirSync(path.dirname(uiDistFile), { recursive: true });
+    fs.mkdirSync(path.dirname(coreSrcFile), { recursive: true });
+    fs.mkdirSync(path.dirname(coreDistFile), { recursive: true });
+
+    fs.writeFileSync(uiSrcFile, 'export const a = 1;');
+    fs.writeFileSync(uiDistFile, '<html></html>');
+    fs.writeFileSync(coreSrcFile, 'export const b = 1;');
+    fs.writeFileSync(coreDistFile, 'module.exports = {};');
+
+    const tOld = new Date(1_700_000_000_000);
+    const tNew = new Date(1_700_000_010_000);
+
+    // 1. Fresh dist (dist newer than src) -> empty list.
+    fs.utimesSync(uiSrcFile, tOld, tOld);
+    fs.utimesSync(uiDistFile, tNew, tNew);
+    fs.utimesSync(coreSrcFile, tOld, tOld);
+    fs.utimesSync(coreDistFile, tNew, tNew);
+    assert.deepEqual(
+      pathsMod.checkDevWorkspaceBundleFreshness({ repoRoot: tempRoot, uiDevUrl: '' }),
+      [],
+    );
+
+    // 2. Stale @tilde/ui src newer than dist -> reports @tilde/ui only.
+    fs.utimesSync(uiSrcFile, tNew, tNew);
+    fs.utimesSync(uiDistFile, tOld, tOld);
+    const uiStale = pathsMod.checkDevWorkspaceBundleFreshness({
+      repoRoot: tempRoot,
+      uiDevUrl: '',
+    });
+    assert.equal(uiStale.length, 1);
+    assert.equal(uiStale[0]!.packageName, '@tilde/ui');
+    assert.match(pathsMod.formatStaleBundleWarning(uiStale), /@tilde\/ui/);
+
+    // 3. HTTP Vite dev server skips static @tilde/ui dist staleness check.
+    assert.deepEqual(
+      pathsMod.checkDevWorkspaceBundleFreshness({
+        repoRoot: tempRoot,
+        uiDevUrl: 'http://localhost:5173',
+      }),
+      [],
+    );
+
+    // 4. Missing @tilde/tiling-core dist -> reports both missing core and stale ui.
+    fs.unlinkSync(coreDistFile);
+    const bothStale = pathsMod.checkDevWorkspaceBundleFreshness({
+      repoRoot: tempRoot,
+      uiDevUrl: '',
+    });
+    assert.deepEqual(
+      bothStale.map((entry) => entry.packageName).sort(),
+      ['@tilde/tiling-core', '@tilde/ui'],
+    );
+    assert.equal(
+      bothStale.find((entry) => entry.packageName === '@tilde/tiling-core')?.distMtimeMs,
+      null,
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

@@ -4702,6 +4702,226 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               );
             }
 
+            // 5. Multi-keystroke "n" -> "ne" + real mouseMove sweeps across "Switch to Tab"
+            //    rows on the real built packages/ui bundle: verify row count never grows,
+            //    at most 1 row is selected on every move, no stale "n"-only rows survive,
+            //    duplicate-title Netflix history entries collapse, and 0 re-queries fire.
+            let acHoverSweepOk = false;
+            let acHoverSweepDetails: Record<string, unknown> = {};
+            const originalActiveTabId = (await getShellState()).activeTabId;
+            let multiPaneInactiveTabId: string | null = null;
+            try {
+              browsingStore?.recordVisit({
+                url: 'https://www.netflix.com/',
+                title: 'Netflix',
+              });
+              browsingStore?.recordVisit({
+                url: 'https://www.netflix.com/browse',
+                title: 'Netflix',
+              });
+              browsingStore?.recordVisit({
+                url: 'https://www.netflix.com/jp-en/',
+                title: 'Netflix Japan - Watch TV Shows Online, Watch Movies Online',
+              });
+
+              mainWindow.controller.createTab({ url: 'about:blank' });
+              const tempSnap = mainWindow.controller.getSnapshot();
+              multiPaneInactiveTabId = tempSnap.activeTabId;
+              const ghPane1 = tempSnap.activePaneId;
+              mainWindow.controller.renameTab(multiPaneInactiveTabId, 'Bebacaan');
+              mainWindow.controller.setTabPinned(multiPaneInactiveTabId, true);
+              mainWindow.controller.updatePaneMetadata(ghPane1, {
+                title: 'Sign in to GitHub · GitHub',
+                url: 'https://github.com/login',
+              });
+              const hnPane = mainWindow.controller.splitPane(ghPane1, 'right', 'about:blank');
+              if (hnPane) {
+                mainWindow.controller.updatePaneMetadata(hnPane, {
+                  title: 'Hacker News',
+                  url: 'https://news.ycombinator.com/',
+                });
+              }
+              const ghPane2 = mainWindow.controller.splitPane(
+                hnPane ?? ghPane1,
+                'bottom',
+                'about:blank',
+              );
+              if (ghPane2) {
+                mainWindow.controller.updatePaneMetadata(ghPane2, {
+                  title: 'Sign in to GitHub · GitHub',
+                  url: 'https://github.com/session',
+                });
+              }
+
+              mainWindow.controller.selectTab(originalActiveTabId);
+              mainWindow.controller.focusPane(ddPaneA.id);
+              await delay(80);
+
+              const setDraftValue = async (val: string): Promise<void> => {
+                await evaluate<void>(
+                  resolveUrlEditorWc(),
+                  `(() => {
+                    const input = document.querySelector('.pane-url-input');
+                    if (!input) return;
+                    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                    setter?.call(input, ${JSON.stringify(val)});
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                  })()`,
+                );
+              };
+
+              type AcRowMetrics = {
+                i: number;
+                kind: string | null;
+                selected: boolean;
+                title: string;
+                url: string;
+                cx: number;
+                cy: number;
+              };
+              const readAcRows = async (): Promise<AcRowMetrics[]> => {
+                if (!acWc) return [];
+                return evaluate<AcRowMetrics[]>(
+                  acWc,
+                  `Array.from(document.querySelectorAll('.url-ac__item')).map((el, i) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                      i,
+                      kind: el.getAttribute('data-suggestion-kind'),
+                      selected: el.classList.contains('is-selected'),
+                      title: el.querySelector('.url-ac__title')?.textContent || '',
+                      url: el.querySelector('.url-ac__url')?.textContent || '',
+                      cx: Math.round(r.left + r.width / 2),
+                      cy: Math.round(r.top + r.height / 2),
+                    };
+                  })`,
+                );
+              };
+
+              mainWindow.focusActiveUrlBar();
+              const hoverInputReady = await waitForAsync(
+                async () =>
+                  evaluate<boolean>(
+                    resolveUrlEditorWc(),
+                    "Boolean(document.querySelector('.pane-url-input'))",
+                  ),
+                3000,
+                40,
+              );
+              if (hoverInputReady && acWc) {
+                await setDraftValue('n');
+                await waitForAsync(async () => (await readAcRows()).length >= 3, 3000, 40);
+                const rowsN = await readAcRows();
+                for (let pass = 0; pass < 2; pass += 1) {
+                  for (const row of rowsN) {
+                    acWc.sendInputEvent({ type: 'mouseMove', x: row.cx, y: row.cy });
+                    await delay(15);
+                  }
+                }
+
+                await setDraftValue('ne');
+                const neRowsReady = await waitForAsync(async () => {
+                  const rows = await readAcRows();
+                  return (
+                    rows.some((r) => r.kind === 'tab' && r.title === 'Hacker News') &&
+                    rows.some((r) => r.title === 'Netflix') &&
+                    !rows.some((r) => r.title.includes('Sign in to GitHub'))
+                  );
+                }, 3000, 40);
+
+                const rowsNeBefore = await readAcRows();
+                const origQueryFn = mainWindow.queryUrlSuggestions.bind(mainWindow);
+                let sweepQueryCalls = 0;
+                mainWindow.queryUrlSuggestions = (q: string, ex?: string) => {
+                  sweepQueryCalls += 1;
+                  return origQueryFn(q, ex);
+                };
+                const errCountBefore = mainWindow.topPopoverOverlay.diagnostics.consoleErrors.length;
+                let maxRowCount = rowsNeBefore.length;
+                let minRowCount = rowsNeBefore.length;
+                let maxSelectedCount = 0;
+                let totalMoves = 0;
+                const seenSelectedIndices = new Set<number>();
+
+                try {
+                  for (let pass = 0; pass < 6; pass += 1) {
+                    const order =
+                      pass % 2 === 0
+                        ? rowsNeBefore.map((_, idx) => idx)
+                        : rowsNeBefore.map((_, idx) => rowsNeBefore.length - 1 - idx);
+                    for (const idx of order) {
+                      const target = rowsNeBefore[idx]!;
+                      acWc.sendInputEvent({ type: 'mouseMove', x: target.cx, y: target.cy });
+                      totalMoves += 1;
+                      await delay(18);
+                      const snap = await readAcRows();
+                      if (snap.length > maxRowCount) maxRowCount = snap.length;
+                      if (snap.length < minRowCount) minRowCount = snap.length;
+                      const selected = snap.filter((r) => r.selected);
+                      if (selected.length > maxSelectedCount) maxSelectedCount = selected.length;
+                      for (const row of selected) seenSelectedIndices.add(row.i);
+                    }
+                  }
+                } finally {
+                  mainWindow.queryUrlSuggestions = origQueryFn;
+                }
+
+                const rowsNeAfter = await readAcRows();
+                const netflixExactCount = rowsNeAfter.filter((r) => r.title === 'Netflix').length;
+                const hasStaleGithub = rowsNeAfter.some((r) =>
+                  r.title.includes('Sign in to GitHub'),
+                );
+                const hasSwitchToTab = rowsNeAfter.some(
+                  (r) => r.kind === 'tab' && r.title === 'Hacker News',
+                );
+                const errCountDelta =
+                  mainWindow.topPopoverOverlay.diagnostics.consoleErrors.length - errCountBefore;
+
+                acHoverSweepOk = Boolean(
+                  neRowsReady &&
+                    totalMoves >= 20 &&
+                    rowsNeBefore.length >= 3 &&
+                    rowsNeBefore.length <= 8 &&
+                    maxRowCount === rowsNeBefore.length &&
+                    minRowCount === rowsNeBefore.length &&
+                    rowsNeAfter.length === rowsNeBefore.length &&
+                    maxSelectedCount <= 1 &&
+                    seenSelectedIndices.size >= 2 &&
+                    netflixExactCount === 1 &&
+                    !hasStaleGithub &&
+                    hasSwitchToTab &&
+                    sweepQueryCalls === 0 &&
+                    errCountDelta === 0,
+                );
+                acHoverSweepDetails = {
+                  neRowsReady,
+                  totalMoves,
+                  initialCount: rowsNeBefore.length,
+                  finalCount: rowsNeAfter.length,
+                  maxRowCount,
+                  minRowCount,
+                  maxSelectedCount,
+                  seenSelectedCount: seenSelectedIndices.size,
+                  netflixExactCount,
+                  hasStaleGithub,
+                  hasSwitchToTab,
+                  sweepQueryCalls,
+                  errCountDelta,
+                };
+              }
+            } finally {
+              const edWc = resolveUrlEditorWc();
+              edWc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+              edWc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+              await delay(60);
+              if (multiPaneInactiveTabId) {
+                mainWindow.controller.closeTab(multiPaneInactiveTabId);
+              }
+              mainWindow.controller.selectTab(originalActiveTabId);
+              mainWindow.controller.focusPane(ddPaneA.id);
+              await delay(40);
+            }
+
             topUrlAutocompleteOk = Boolean(
               urlInputReady &&
                 acAboveAllPanes &&
@@ -4711,7 +4931,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 acArrowDown1 &&
                 acArrowUp0 &&
                 acEscClosed &&
-                acClickNavigated,
+                acClickNavigated &&
+                acHoverSweepOk,
             );
             if (!topUrlAutocompleteOk) {
               notes.push(
@@ -4726,6 +4947,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   acEscClosed,
                   acNoteOptionReady,
                   acClickNavigated,
+                  acHoverSweepOk,
+                  acHoverSweepDetails,
                 })}`,
               );
             }
