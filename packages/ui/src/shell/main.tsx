@@ -1,14 +1,333 @@
-import { StrictMode } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../tokens.css';
 import '../shared/shared.css';
 import './shell.css';
+import type {
+  ClearBrowsingDataRequest,
+  ClearBrowsingDataResult,
+  PermissionDecision,
+  SitePermissionEntry,
+  SitePermissionKind,
+  TildeSettings,
+  TildeSettingsPatch,
+  WorkspaceSnapshot,
+} from '../bridge-types';
+import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import { App } from './App';
 import { FloatingPaneHeaderApp } from './FloatingPaneHeader';
 import { FloatingPaneChromeApp } from './FloatingPaneChrome';
 import { FindInPageHostApp } from './FindInPageBar';
 import { ExtensionsManagerHostApp } from './ExtensionsControl';
 import { SwipeIndicatorHostApp } from './SwipeGestureOverlay';
+import { SettingsModal, type SettingsSectionId } from './SettingsModal';
+import { ClearBrowsingDataPanel } from './ClearBrowsingDataPanel';
+import { TopPopoverHost } from './TopPopoverHost';
+
+const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectionId>([
+  'general',
+  'appearance',
+  'privacy',
+  'permissions',
+  'performance',
+  'shortcuts',
+]);
+
+function normalizeSettingsSection(section?: string | null): SettingsSectionId {
+  if (section && SETTINGS_SECTIONS.has(section as SettingsSectionId)) {
+    return section as SettingsSectionId;
+  }
+  return 'general';
+}
+
+function resolveActiveSite(
+  state: WorkspaceSnapshot | null,
+): { paneId: string | null; origin: string | null; host: string | null } {
+  if (!state?.activePaneId) {
+    return { paneId: null, origin: null, host: null };
+  }
+  const pane =
+    state.panes.find((entry) => entry.id === state.activePaneId) ??
+    (state.floatingPanes ?? []).find((entry) => entry.id === state.activePaneId) ??
+    null;
+  if (!pane?.url) {
+    return { paneId: pane?.id ?? null, origin: null, host: null };
+  }
+  try {
+    const parsed = new URL(pane.url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { paneId: pane.id, origin: parsed.origin, host: parsed.host };
+    }
+  } catch {
+    // Internal or non-standard URL
+  }
+  return { paneId: pane.id, origin: null, host: null };
+}
+
+function countSleepingPanes(state: WorkspaceSnapshot | null): number {
+  if (!state) {
+    return 0;
+  }
+  const fromTabs = state.tabs.reduce((total, tab) => total + (tab.sleepingPaneCount ?? 0), 0);
+  const fromPanes = state.panes.filter((pane) => Boolean(pane.isSleeping)).length;
+  return Math.max(fromTabs, fromPanes);
+}
+
+function SettingsHostApp() {
+  const bridge = useMemo(() => (window as Partial<Window>).tilde ?? getShellBridge(), []);
+  const mockMode = !hasInjectedShellBridge();
+  const [state, setState] = useState<WorkspaceSnapshot | null>(null);
+  const [directSettings, setDirectSettings] = useState<TildeSettings | null>(null);
+  const [permissions, setPermissions] = useState<SitePermissionEntry[]>([]);
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
+  const [clearBusy, setClearBusy] = useState(false);
+  const [clearResult, setClearResult] = useState<ClearBrowsingDataResult | null>(null);
+  const [mockOpen, setMockOpen] = useState(true);
+
+  useLayoutEffect(() => {
+    tagDocumentRuntime();
+    document.documentElement.dataset.surface = 'settings';
+  }, []);
+
+  const refreshPermissions = useCallback(async (): Promise<void> => {
+    if (!bridge.listSitePermissions) {
+      return;
+    }
+    try {
+      const entries = await bridge.listSitePermissions();
+      setPermissions(Array.isArray(entries) ? entries : []);
+    } catch (error) {
+      console.error('[tilde] failed to list site permissions', error);
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    let alive = true;
+    bridge
+      .getState()
+      .then((next) => {
+        if (!alive) return;
+        setState(next);
+        if (next.settingsSection) {
+          setActiveSection(normalizeSettingsSection(next.settingsSection));
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read settings workspace state', error);
+      });
+
+    bridge
+      .getSettings?.()
+      .then((nextSettings) => {
+        if (alive && nextSettings) {
+          setDirectSettings(nextSettings);
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read settings', error);
+      });
+
+    const unsubscribe = bridge.onStateChange((next) => {
+      if (!alive) return;
+      setState(next);
+      if (next.settingsSection) {
+        setActiveSection(normalizeSettingsSection(next.settingsSection));
+      }
+    });
+
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [bridge]);
+
+  const isOpen = mockMode ? mockOpen : (state?.settingsOpen ?? true);
+  const settings = state?.settings ?? directSettings;
+  const reducedMotion = Boolean(settings?.reducedMotion);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      document.documentElement.dataset.reducedMotion = 'true';
+    } else {
+      delete document.documentElement.dataset.reducedMotion;
+    }
+    return () => {
+      delete document.documentElement.dataset.reducedMotion;
+    };
+  }, [reducedMotion]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+    void refreshPermissions();
+  }, [isOpen, refreshPermissions]);
+
+  const activeSite = useMemo(() => resolveActiveSite(state), [state]);
+
+  const handleClose = useCallback((): void => {
+    if (mockMode) {
+      setMockOpen(false);
+    }
+    invoke(bridge.closeSettings?.());
+  }, [bridge, mockMode]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: TildeSettingsPatch): Promise<void> => {
+      const updated = await bridge.updateSettings?.(patch);
+      if (updated) {
+        setDirectSettings(updated);
+      }
+    },
+    [bridge],
+  );
+
+  const handleResetSettings = useCallback(async (): Promise<void> => {
+    const reset = await bridge.resetSettings?.();
+    if (reset) {
+      setDirectSettings(reset);
+    }
+  }, [bridge]);
+
+  const handlePickDownloadDir = useCallback(async (): Promise<string | null> => {
+    return (await bridge.pickDownloadDirectory?.()) ?? null;
+  }, [bridge]);
+
+  const handleSetSitePermission = useCallback(
+    async (
+      origin: string,
+      permission: SitePermissionKind,
+      decision: PermissionDecision,
+    ): Promise<void> => {
+      await bridge.setSitePermission?.(origin, permission, decision);
+      await refreshPermissions();
+    },
+    [bridge, refreshPermissions],
+  );
+
+  const handleRevokeSitePermission = useCallback(
+    async (origin: string, permission: SitePermissionKind): Promise<void> => {
+      await bridge.setSitePermission?.(origin, permission, 'ask');
+      await refreshPermissions();
+    },
+    [bridge, refreshPermissions],
+  );
+
+  const handleClearAllPermissions = useCallback(async (): Promise<void> => {
+    await bridge.clearSitePermissions?.();
+    await refreshPermissions();
+  }, [bridge, refreshPermissions]);
+
+  const handleClearCurrentSiteData = useCallback(
+    async (origin: string): Promise<void> => {
+      const result = await bridge.clearSiteData?.(origin, activeSite.paneId ?? undefined);
+      if (result && !result.ok) {
+        throw new Error(result.error || 'Could not clear site data');
+      }
+      await refreshPermissions();
+    },
+    [bridge, activeSite.paneId, refreshPermissions],
+  );
+
+  const handleClearBrowsingData = useCallback(
+    async (request: ClearBrowsingDataRequest): Promise<void> => {
+      setClearBusy(true);
+      try {
+        const result = await bridge.clearBrowsingData?.(request);
+        setClearResult(
+          result ?? {
+            ok: true,
+            clearedHistoryCount: 0,
+            clearedDownloadsCount: 0,
+            clearedOrigins: [],
+          },
+        );
+        if (request.categories.permissions) {
+          await refreshPermissions();
+        }
+      } catch (error) {
+        setClearResult({
+          ok: false,
+          clearedHistoryCount: 0,
+          clearedDownloadsCount: 0,
+          clearedOrigins: [],
+          error: error instanceof Error ? error.message : 'Failed to clear browsing data',
+        });
+      } finally {
+        setClearBusy(false);
+      }
+    },
+    [bridge, refreshPermissions],
+  );
+
+  const handleSleepInactivePanesNow = useCallback(async (): Promise<void> => {
+    await bridge.sleepInactivePanesNow?.();
+  }, [bridge]);
+
+  if (!settings) {
+    return null;
+  }
+
+  return (
+    <SettingsModal
+      open={isOpen}
+      settings={settings}
+      activeSection={activeSection}
+      onSectionChange={setActiveSection}
+      onClose={handleClose}
+      onUpdateSettings={handleUpdateSettings}
+      onResetSettings={handleResetSettings}
+      onPickDownloadDir={handlePickDownloadDir}
+      clearDataSlot={
+        <ClearBrowsingDataPanel
+          initialHost={activeSite.host ?? undefined}
+          busy={clearBusy}
+          lastResult={clearResult}
+          onClear={handleClearBrowsingData}
+        />
+      }
+      currentSiteOrigin={activeSite.origin}
+      currentSiteLabel={activeSite.host}
+      onClearCurrentSiteData={handleClearCurrentSiteData}
+      permissions={permissions}
+      onSetSitePermission={handleSetSitePermission}
+      onRevokeSitePermission={handleRevokeSitePermission}
+      onClearAllPermissions={handleClearAllPermissions}
+      onSleepInactivePanesNow={handleSleepInactivePanesNow}
+      sleepingPaneCount={countSleepingPanes(state)}
+    />
+  );
+}
+
+function TopPopoverEntrypoint() {
+  const bridge = useMemo(() => getShellBridge(), []);
+
+  useLayoutEffect(() => {
+    tagDocumentRuntime();
+    document.documentElement.dataset.surface = 'top-popover';
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const syncReducedMotion = (next: WorkspaceSnapshot | null): void => {
+      if (!alive) return;
+      if (next?.settings?.reducedMotion) {
+        document.documentElement.dataset.reducedMotion = 'true';
+      } else {
+        delete document.documentElement.dataset.reducedMotion;
+      }
+    };
+    bridge.getState().then(syncReducedMotion).catch(() => undefined);
+    const unsubscribe = bridge.onStateChange(syncReducedMotion);
+    return () => {
+      alive = false;
+      unsubscribe();
+      delete document.documentElement.dataset.reducedMotion;
+    };
+  }, [bridge]);
+
+  return <TopPopoverHost bridge={bridge} />;
+}
 
 const container = document.getElementById('root');
 if (!container) {
@@ -18,9 +337,17 @@ if (!container) {
 // The same bundle serves the auto-hide titlebar view (`index.html#pane-header`),
 // each floating pane's chrome/rim view (`index.html#floating-pane=<id>`),
 // the standalone Find in Page host (`index.html#find-bar`),
-// and the top-layer Extensions Manager host (`index.html#extensions-manager`).
-// and the top-layer trackpad swipe edge-chevron host (`index.html#swipe-indicator`).
+// the top-layer Extensions Manager host (`index.html#extensions-manager`),
+// the top-layer trackpad swipe edge-chevron host (`index.html#swipe-indicator`),
+// the top-layer Settings modal host (`index.html#settings`),
+// and the unified top-layer Popover & HUD host (`index.html#top-popover`).
 const hash = window.location.hash;
+if (hash === '#settings') {
+  document.documentElement.dataset.surface = 'settings';
+} else if (hash === '#top-popover') {
+  document.documentElement.dataset.surface = 'top-popover';
+}
+
 const Root =
   hash === '#pane-header'
     ? FloatingPaneHeaderApp
@@ -30,9 +357,13 @@ const Root =
         ? ExtensionsManagerHostApp
         : hash === '#swipe-indicator'
           ? SwipeIndicatorHostApp
-          : hash.startsWith('#floating-pane=')
-            ? FloatingPaneChromeApp
-            : App;
+          : hash === '#settings'
+            ? SettingsHostApp
+            : hash === '#top-popover'
+              ? TopPopoverEntrypoint
+              : hash.startsWith('#floating-pane=')
+                ? FloatingPaneChromeApp
+                : App;
 
 createRoot(container).render(
   <StrictMode>

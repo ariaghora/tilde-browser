@@ -1,5 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { WorkspaceSnapshot } from '../bridge-types';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ClearBrowsingDataRequest,
+  ClearBrowsingDataResult,
+  PermissionDecision,
+  SitePermissionEntry,
+  SitePermissionKind,
+  TildeSettingsPatch,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import '../command/command.css';
 import { CommandBar } from '../command/CommandBar';
@@ -9,14 +17,71 @@ import { PaneIsland } from './PaneIsland';
 import { FloatingPaneIsland } from './FloatingPaneIsland';
 import { Gutter } from './Gutter';
 import { FindInPageBar, findBarStyleForPane } from './FindInPageBar';
+import { SettingsModal, type SettingsSectionId } from './SettingsModal';
+import { ClearBrowsingDataPanel } from './ClearBrowsingDataPanel';
+import { TopPopoverHost } from './TopPopoverHost';
+
+const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectionId>([
+  'general',
+  'appearance',
+  'privacy',
+  'permissions',
+  'performance',
+  'shortcuts',
+]);
+
+function normalizeSettingsSection(section?: string | null): SettingsSectionId {
+  if (section && SETTINGS_SECTIONS.has(section as SettingsSectionId)) {
+    return section as SettingsSectionId;
+  }
+  return 'general';
+}
+
+function resolveActiveSite(
+  state: WorkspaceSnapshot | null,
+): { paneId: string | null; origin: string | null; host: string | null } {
+  if (!state?.activePaneId) {
+    return { paneId: null, origin: null, host: null };
+  }
+  const pane =
+    state.panes.find((entry) => entry.id === state.activePaneId) ??
+    (state.floatingPanes ?? []).find((entry) => entry.id === state.activePaneId) ??
+    null;
+  if (!pane?.url) {
+    return { paneId: pane?.id ?? null, origin: null, host: null };
+  }
+  try {
+    const parsed = new URL(pane.url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { paneId: pane.id, origin: parsed.origin, host: parsed.host };
+    }
+  } catch {
+    // Internal or non-standard URL
+  }
+  return { paneId: pane.id, origin: null, host: null };
+}
+
+function countSleepingPanes(state: WorkspaceSnapshot | null): number {
+  if (!state) {
+    return 0;
+  }
+  const fromTabs = state.tabs.reduce((total, tab) => total + (tab.sleepingPaneCount ?? 0), 0);
+  const fromPanes = state.panes.filter((pane) => Boolean(pane.isSleeping)).length;
+  return Math.max(fromTabs, fromPanes);
+}
 
 export function App() {
   const bridge = getShellBridge();
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [editingPaneId, setEditingPaneId] = useState<string | null>(null);
+  const [mockPermissions, setMockPermissions] = useState<SitePermissionEntry[]>([]);
+  const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
+  const [mockClearBusy, setMockClearBusy] = useState(false);
+  const [mockClearResult, setMockClearResult] = useState<ClearBrowsingDataResult | null>(null);
   const lastFocusRequest = useRef<string | number | undefined>(undefined);
   const focusRequestSeen = useRef(false);
   const mockMode = !hasInjectedShellBridge();
+  const reducedMotion = Boolean(state?.settings?.reducedMotion);
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
@@ -45,6 +110,39 @@ export function App() {
       unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      document.documentElement.dataset.reducedMotion = 'true';
+    } else {
+      delete document.documentElement.dataset.reducedMotion;
+    }
+    return () => {
+      delete document.documentElement.dataset.reducedMotion;
+    };
+  }, [reducedMotion]);
+
+  const refreshMockPermissions = useCallback(async (): Promise<void> => {
+    if (!mockMode || !bridge.listSitePermissions) {
+      return;
+    }
+    try {
+      const entries = await bridge.listSitePermissions();
+      setMockPermissions(Array.isArray(entries) ? entries : []);
+    } catch (error) {
+      console.error('[tilde] failed to list site permissions', error);
+    }
+  }, [bridge, mockMode]);
+
+  useEffect(() => {
+    if (!mockMode || !state?.settingsOpen) {
+      return;
+    }
+    if (state.settingsSection) {
+      setMockSettingsSection(normalizeSettingsSection(state.settingsSection));
+    }
+    void refreshMockPermissions();
+  }, [mockMode, state?.settingsOpen, state?.settingsSection, refreshMockPermissions]);
 
   const urlFocusRequestId = state?.urlFocusRequestId;
   const activePaneId = state?.activePaneId;
@@ -160,6 +258,98 @@ export function App() {
     setEditingPaneId(null);
   };
 
+  const activeSite = useMemo(() => resolveActiveSite(state), [state]);
+
+  const handleCloseSettings = useCallback((): void => {
+    invoke(bridge.closeSettings?.());
+  }, [bridge]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: TildeSettingsPatch): Promise<void> => {
+      await bridge.updateSettings?.(patch);
+    },
+    [bridge],
+  );
+
+  const handleResetSettings = useCallback(async (): Promise<void> => {
+    await bridge.resetSettings?.();
+  }, [bridge]);
+
+  const handlePickDownloadDir = useCallback(async (): Promise<string | null> => {
+    return (await bridge.pickDownloadDirectory?.()) ?? null;
+  }, [bridge]);
+
+  const handleSetSitePermission = useCallback(
+    async (
+      origin: string,
+      permission: SitePermissionKind,
+      decision: PermissionDecision,
+    ): Promise<void> => {
+      await bridge.setSitePermission?.(origin, permission, decision);
+      await refreshMockPermissions();
+    },
+    [bridge, refreshMockPermissions],
+  );
+
+  const handleRevokeSitePermission = useCallback(
+    async (origin: string, permission: SitePermissionKind): Promise<void> => {
+      await bridge.setSitePermission?.(origin, permission, 'ask');
+      await refreshMockPermissions();
+    },
+    [bridge, refreshMockPermissions],
+  );
+
+  const handleClearAllPermissions = useCallback(async (): Promise<void> => {
+    await bridge.clearSitePermissions?.();
+    await refreshMockPermissions();
+  }, [bridge, refreshMockPermissions]);
+
+  const handleClearCurrentSiteData = useCallback(
+    async (origin: string): Promise<void> => {
+      const result = await bridge.clearSiteData?.(origin, activeSite.paneId ?? undefined);
+      if (result && !result.ok) {
+        throw new Error(result.error || 'Could not clear site data');
+      }
+      await refreshMockPermissions();
+    },
+    [bridge, activeSite.paneId, refreshMockPermissions],
+  );
+
+  const handleClearBrowsingData = useCallback(
+    async (request: ClearBrowsingDataRequest): Promise<void> => {
+      setMockClearBusy(true);
+      try {
+        const result = await bridge.clearBrowsingData?.(request);
+        setMockClearResult(
+          result ?? {
+            ok: true,
+            clearedHistoryCount: 0,
+            clearedDownloadsCount: 0,
+            clearedOrigins: [],
+          },
+        );
+        if (request.categories.permissions) {
+          await refreshMockPermissions();
+        }
+      } catch (error) {
+        setMockClearResult({
+          ok: false,
+          clearedHistoryCount: 0,
+          clearedDownloadsCount: 0,
+          clearedOrigins: [],
+          error: error instanceof Error ? error.message : 'Failed to clear browsing data',
+        });
+      } finally {
+        setMockClearBusy(false);
+      }
+    },
+    [bridge, refreshMockPermissions],
+  );
+
+  const handleSleepInactivePanesNow = useCallback(async (): Promise<void> => {
+    await bridge.sleepInactivePanesNow?.();
+  }, [bridge]);
+
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
@@ -176,6 +366,7 @@ export function App() {
   // In Electron (`!mockMode`), the main process hosts `index.html#find-bar` in a
   // dedicated top-layer WebContentsView above all pane views so it is never occluded.
   const showShellFindBar = Boolean(findState && findTargetPane && mockMode);
+  const showMockSettingsModal = Boolean(mockMode && state.settingsOpen && state.settings);
 
   return (
     <div
@@ -183,6 +374,7 @@ export function App() {
       data-focused={state.windowFocused ? 'true' : 'false'}
       data-fullscreen={state.isFullScreen ? 'true' : 'false'}
       data-tab-bar={state.tabBarMode}
+      data-reduced-motion={reducedMotion ? 'true' : undefined}
     >
       {state.tabBarMode === 'top' ? <TopTabBar state={state} bridge={bridge} /> : null}
       {state.tabBarMode === 'side' ? <SideTabBar state={state} bridge={bridge} /> : null}
@@ -231,6 +423,36 @@ export function App() {
             state.windowSize.width,
             Boolean(findTargetFloating),
           )}
+        />
+      ) : null}
+      {mockMode ? <TopPopoverHost bridge={bridge} /> : null}
+      {showMockSettingsModal && state.settings ? (
+        <SettingsModal
+          open
+          settings={state.settings}
+          activeSection={mockSettingsSection}
+          onSectionChange={setMockSettingsSection}
+          onClose={handleCloseSettings}
+          onUpdateSettings={handleUpdateSettings}
+          onResetSettings={handleResetSettings}
+          onPickDownloadDir={handlePickDownloadDir}
+          clearDataSlot={
+            <ClearBrowsingDataPanel
+              initialHost={activeSite.host ?? undefined}
+              busy={mockClearBusy}
+              lastResult={mockClearResult}
+              onClear={handleClearBrowsingData}
+            />
+          }
+          currentSiteOrigin={activeSite.origin}
+          currentSiteLabel={activeSite.host}
+          onClearCurrentSiteData={handleClearCurrentSiteData}
+          permissions={mockPermissions}
+          onSetSitePermission={handleSetSitePermission}
+          onRevokeSitePermission={handleRevokeSitePermission}
+          onClearAllPermissions={handleClearAllPermissions}
+          onSleepInactivePanesNow={handleSleepInactivePanesNow}
+          sleepingPaneCount={countSleepingPanes(state)}
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}
