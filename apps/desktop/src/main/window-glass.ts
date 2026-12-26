@@ -16,6 +16,8 @@
  */
 
 import type { BaseWindow } from 'electron';
+import { getTrafficLightPosition, TRAFFIC_LIGHT_DIAMETER } from '@tilde/tiling-core';
+import type { TabBarMode } from '../shared/contract';
 
 export type GlassBackend = 'liquid-glass' | 'vibrancy' | 'opaque';
 
@@ -29,6 +31,24 @@ export interface WindowGlassPlan {
   backend: GlassBackend;
   windowOptions: BaseWindowOptions;
   liquidGlass: LiquidGlassModule | null;
+}
+
+export interface TrafficLightState {
+  mode: TabBarMode | null;
+  visible: boolean | null;
+  position: { x: number; y: number } | null;
+}
+
+export interface TrafficLightWindowLike {
+  isDestroyed?: () => boolean;
+  setWindowButtonVisibility?: (visible: boolean) => void;
+  setWindowButtonPosition?: (position: { x: number; y: number } | null) => void;
+}
+
+export interface SyncWindowTrafficLightsOptions {
+  isFullScreen: boolean;
+  platform?: NodeJS.Platform;
+  onWarn?: (message: string) => void;
 }
 
 const OPAQUE_BACKGROUND = '#08090b';
@@ -108,11 +128,133 @@ export function planWindowGlass(log: (message: string) => void): WindowGlassPlan
   };
 }
 
+export function createTrafficLightState(): TrafficLightState {
+  return { mode: null, visible: null, position: null };
+}
+
+export function resetTrafficLightState(): TrafficLightState {
+  return { mode: null, visible: null, position: null };
+}
+
+/**
+ * Synchronizes native macOS window traffic-light visibility and origin for the
+ * active `TabBarMode`:
+ * - In native macOS full-screen or HTML5 full-screen, traffic lights are
+ *   managed by macOS's menu bar; cached state is cleared so exiting full-screen
+ *   always reapplies the exact visibility and position.
+ * - In `hidden` tab-bar mode, traffic lights are hidden so they never sit on
+ *   top of top-left web page content, and `position` is cleared to `null`.
+ * - In `top` and `side` modes, traffic lights are shown and positioned inside
+ *   the tab-bar clearance strip.
+ * - Redundant native calls are skipped when neither `mode` nor visibility
+ *   changed (e.g., during window resize).
+ */
+export function syncWindowTrafficLights(
+  window: TrafficLightWindowLike,
+  mode: TabBarMode,
+  state: TrafficLightState,
+  options: SyncWindowTrafficLightsOptions,
+): TrafficLightState {
+  if (options.isFullScreen) {
+    return resetTrafficLightState();
+  }
+  if (window.isDestroyed?.()) {
+    return state;
+  }
+
+  const desiredVisible = mode !== 'hidden';
+  if (state.mode === mode && state.visible === desiredVisible) {
+    return state;
+  }
+
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') {
+    return {
+      mode,
+      visible: null,
+      position: null,
+    };
+  }
+
+  if (!desiredVisible) {
+    if (typeof window.setWindowButtonVisibility !== 'function') {
+      options.onWarn?.(
+        'BaseWindow.setWindowButtonVisibility is unavailable; cannot hide traffic lights in hidden tab-bar mode',
+      );
+      return {
+        mode,
+        visible: null,
+        position: null,
+      };
+    }
+    try {
+      window.setWindowButtonVisibility(false);
+      return {
+        mode,
+        visible: false,
+        position: null,
+      };
+    } catch (error) {
+      options.onWarn?.(`setWindowButtonVisibility(false) failed: ${String(error)}`);
+      return {
+        mode: state.mode,
+        visible: state.visible,
+        position: null,
+      };
+    }
+  }
+
+  let appliedVisible: boolean | null = state.visible;
+  if (typeof window.setWindowButtonVisibility === 'function') {
+    try {
+      window.setWindowButtonVisibility(true);
+      appliedVisible = true;
+    } catch (error) {
+      options.onWarn?.(`setWindowButtonVisibility(true) failed: ${String(error)}`);
+    }
+  }
+
+  if (typeof window.setWindowButtonPosition !== 'function') {
+    options.onWarn?.(
+      'BaseWindow.setWindowButtonPosition is unavailable; keeping default traffic light position',
+    );
+    return {
+      mode,
+      visible: appliedVisible,
+      position: null,
+    };
+  }
+
+  // getTrafficLightPosition returns the close-button centre; Electron expects
+  // the top-left origin of the traffic light controls.
+  const center = getTrafficLightPosition(mode);
+  const position = {
+    x: Math.round(center.x - TRAFFIC_LIGHT_DIAMETER / 2),
+    y: Math.round(center.y - TRAFFIC_LIGHT_DIAMETER / 2),
+  };
+  try {
+    window.setWindowButtonPosition(position);
+    return {
+      mode,
+      visible: appliedVisible,
+      position,
+    };
+  } catch (error) {
+    options.onWarn?.(`setWindowButtonPosition failed: ${String(error)}`);
+    return {
+      mode: state.mode,
+      visible: appliedVisible,
+      position: state.position,
+    };
+  }
+}
+
 /** Finishes the backdrop on the created window and returns the backend in effect. */
 export function applyWindowGlass(
   window: BaseWindow,
   plan: WindowGlassPlan,
   log: (message: string) => void,
+  options?: { showTrafficLights?: boolean },
 ): GlassBackend {
   if (process.platform !== 'darwin') {
     return plan.backend;
@@ -125,7 +267,7 @@ export function applyWindowGlass(
   };
 
   try {
-    guarded.setWindowButtonVisibility?.(true);
+    guarded.setWindowButtonVisibility?.(options?.showTrafficLights !== false);
   } catch (error) {
     log(`setWindowButtonVisibility failed: ${String(error)}`);
   }

@@ -16,18 +16,16 @@
  * the renderers and to the native views, so the two never drift apart.
  *
  * The main window keeps its own native traffic lights (`titleBarStyle: hidden`)
- * and repositions them with `setWindowButtonPosition` as the tab bar moves
- * between hidden / top / side.
+ * and hides them when `tabBarMode === 'hidden'` or repositions them with
+ * `setWindowButtonPosition` when the tab bar is in `top` / `side` mode.
  */
 
 import { app, BaseWindow, clipboard, dialog, ipcMain, screen, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import {
-  getTrafficLightPosition,
   linkTitleFallback,
   sanitizeHttpUrl,
   shouldActivateLinkDragOverlay,
-  TRAFFIC_LIGHT_DIAMETER,
 } from '@tilde/tiling-core';
 import {
   IPC_CHANNELS,
@@ -117,7 +115,16 @@ import {
   type HtmlFullScreenState,
 } from './html-fullscreen';
 import { resolveUiEntryPath } from './paths';
-import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
+import {
+  applyWindowGlass,
+  createTrafficLightState,
+  planWindowGlass,
+  resetTrafficLightState,
+  syncWindowTrafficLights,
+  type GlassBackend,
+  type TrafficLightState,
+  type TrafficLightWindowLike,
+} from './window-glass';
 import {
   DEFAULT_TILDE_SETTINGS,
   normalizeOrigin,
@@ -537,7 +544,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   readonly chromeReady: Promise<void>;
   /** Diagnostics collected from the chrome renderer (console errors, crashes, load failures). */
   readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
-  /** Last traffic-light top-left position applied through setWindowButtonPosition. */
+  /** Last traffic-light visibility applied through setWindowButtonVisibility. */
+  trafficLightVisible: boolean | null = null;
+  /** Last traffic-light top-left position applied through setWindowButtonPosition (null when hidden). */
   trafficLightPosition: { x: number; y: number } | null = null;
   /** Window backdrop in effect: native Liquid Glass, vibrancy, or an opaque window. */
   readonly glassBackend: GlassBackend;
@@ -667,7 +676,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     } catch {
       this.fullScreenState = createHtmlFullScreenState(false);
     }
-    this.glassBackend = applyWindowGlass(this.window, glass, this.log);
+    const initialTabBarMode = this.controller.getSnapshot().tabBarMode;
+    this.glassBackend = applyWindowGlass(this.window, glass, this.log, {
+      showTrafficLights: initialTabBarMode !== 'hidden',
+    });
 
     const initialBounds = this.window.getContentBounds();
 
@@ -3763,8 +3775,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.disposed) return;
     this.fullScreenState = applyNativeFullScreenChange(this.fullScreenState, fullScreen);
     // In macOS full screen, native traffic lights move into the auto-hiding menu bar.
-    // Reset cached mode so exiting full screen immediately restores Tilde's traffic-light origin.
-    this.trafficLightMode = null;
+    // Reset cached state so exiting full screen immediately restores Tilde's traffic-light visibility & origin.
+    this.resetTrafficLightState();
     const effectiveFullScreen = this.isFullScreen || this.htmlFullScreenPaneId !== null;
     this.overlay.syncSpaceBehavior(effectiveFullScreen);
     this.passiveHud.syncSpaceBehavior(effectiveFullScreen);
@@ -3792,7 +3804,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       );
       this.suppressOverlaysForHtmlFullScreen();
       this.stopLayoutAnimation();
-      this.trafficLightMode = null;
+      this.resetTrafficLightState();
       this.overlay.syncSpaceBehavior(true);
       this.passiveHud.syncSpaceBehavior(true);
       this.extensionPopup.syncSpaceBehavior(true);
@@ -3822,7 +3834,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private handleWindowHtmlFullScreenChange(entering: boolean): void {
     if (this.disposed) return;
     if (entering) {
-      this.trafficLightMode = null;
+      this.resetTrafficLightState();
       this.overlay.syncSpaceBehavior(true);
       this.passiveHud.syncSpaceBehavior(true);
       this.extensionPopup.syncSpaceBehavior(true);
@@ -3879,7 +3891,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     );
     this.paneViews.exitHtmlFullScreen(paneId);
     this.stopLayoutAnimation();
-    this.trafficLightMode = null;
+    this.resetTrafficLightState();
     this.overlay.syncSpaceBehavior(this.isFullScreen);
     this.passiveHud.syncSpaceBehavior(this.isFullScreen);
     this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
@@ -3890,7 +3902,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   private restoreAfterHtmlFullScreen(): void {
     this.stopLayoutAnimation();
-    this.trafficLightMode = null;
+    this.resetTrafficLightState();
     this.overlay.syncSpaceBehavior(this.isFullScreen);
     this.passiveHud.syncSpaceBehavior(this.isFullScreen);
     this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
@@ -3922,7 +3934,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           this.paneViews.exitHtmlFullScreen(reconciled.clearedPaneId);
         }
         this.stopLayoutAnimation();
-        this.trafficLightMode = null;
+        this.resetTrafficLightState();
         this.overlay.syncSpaceBehavior(this.isFullScreen);
         this.passiveHud.syncSpaceBehavior(this.isFullScreen);
         this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
@@ -3989,6 +4001,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private chromeSize: { width: number; height: number } | null = null;
   private appliedTitle: string | null = null;
   private trafficLightMode: TabBarMode | null = null;
+  private trafficLightState: TrafficLightState = createTrafficLightState();
   /** The snapshot last sent to the renderers and applied to the native views. */
   private presented: WorkspaceSnapshot | null = null;
   private presentedRects = new Map<string, Rect>();
@@ -4910,42 +4923,32 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
+  private resetTrafficLightState(): void {
+    this.trafficLightState = resetTrafficLightState();
+    this.trafficLightMode = null;
+    this.trafficLightVisible = null;
+    this.trafficLightPosition = null;
+  }
+
   private syncTrafficLightPosition(mode: TabBarMode): void {
-    // In native macOS full-screen, traffic lights are managed by macOS's menu bar.
-    if (this.isFullScreen || this.htmlFullScreenPaneId !== null) {
-      this.trafficLightMode = null;
-      return;
-    }
-    // Only the tab bar mode moves the traffic lights; do not touch the native
-    // window buttons on every state change of a resize.
-    if (mode === this.trafficLightMode) return;
-    const win = this.window as unknown as {
-      setWindowButtonPosition?: (position: { x: number; y: number } | null) => void;
-    };
-    if (typeof win.setWindowButtonPosition !== 'function') {
-      if (!this.trafficLightWarned) {
-        this.trafficLightWarned = true;
-        this.log('BaseWindow.setWindowButtonPosition is unavailable; keeping default traffic light position');
-      }
-      return;
-    }
-    // getTrafficLightPosition returns the close-button centre; Electron expects
-    // the top-left origin of the traffic light controls.
-    const center = getTrafficLightPosition(mode);
-    const position = {
-      x: Math.round(center.x - TRAFFIC_LIGHT_DIAMETER / 2),
-      y: Math.round(center.y - TRAFFIC_LIGHT_DIAMETER / 2),
-    };
-    try {
-      win.setWindowButtonPosition(position);
-      this.trafficLightPosition = position;
-      this.trafficLightMode = mode;
-    } catch (error) {
-      if (!this.trafficLightWarned) {
-        this.trafficLightWarned = true;
-        this.log(`setWindowButtonPosition failed: ${String(error)}`);
-      }
-    }
+    const next = syncWindowTrafficLights(
+      this.window as unknown as TrafficLightWindowLike,
+      mode,
+      this.trafficLightState,
+      {
+        isFullScreen: this.isFullScreen || this.htmlFullScreenPaneId !== null,
+        onWarn: (message) => {
+          if (!this.trafficLightWarned) {
+            this.trafficLightWarned = true;
+            this.log(message);
+          }
+        },
+      },
+    );
+    this.trafficLightState = next;
+    this.trafficLightMode = next.mode;
+    this.trafficLightVisible = next.visible;
+    this.trafficLightPosition = next.position;
   }
 
   /**

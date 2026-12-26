@@ -418,7 +418,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverTabNamingAndRename = false;
   let pointerFocusAndHoverZeroOcclusion = false;
   let dailyDriverReport: Record<string, unknown> = {};
-  let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
+  let trafficLightPositions: Array<{
+    mode: string;
+    visible: boolean | null;
+    position: { x: number; y: number } | null;
+  }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
   let dockIconSize: { width: number; height: number } | null = null;
@@ -609,6 +613,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     mainContentWidth = contentBounds.width;
     mainContentHeight = contentBounds.height;
     webContentsViewCreated = mainWindow.chromeView instanceof WebContentsView;
+    const windowButtonVisibilityAvailable =
+      typeof (win as unknown as { setWindowButtonVisibility?: unknown }).setWindowButtonVisibility === 'function';
     windowButtonPositionAvailable =
       typeof (win as unknown as { setWindowButtonPosition?: unknown }).setWindowButtonPosition === 'function';
 
@@ -702,6 +708,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     const captureTrafficLight = (mode: string): void => {
       trafficLightPositions.push({
         mode,
+        visible: mainWindow?.trafficLightVisible ?? null,
         position: mainWindow?.trafficLightPosition ?? null,
       });
     };
@@ -763,6 +770,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     captureTrafficLight('top');
     ipcToggleTabBar =
       hiddenState.tabBarMode === 'hidden' &&
+      (!windowButtonVisibilityAvailable ||
+        trafficLightPositions.some(
+          (entry) =>
+            entry.mode === 'hidden' && entry.visible === false && entry.position === null,
+        )) &&
+      (!windowButtonVisibilityAvailable ||
+        trafficLightPositions.some(
+          (entry) =>
+            entry.mode === 'side' && entry.visible === true && entry.position !== null,
+        )) &&
+      (!windowButtonVisibilityAvailable ||
+        trafficLightPositions.some(
+          (entry) =>
+            entry.mode === 'top' && entry.visible === true && entry.position !== null,
+        )) &&
       sideState.tabBarMode === 'side' &&
       topState.tabBarMode === 'top';
     ipcToggleTabBarOrientation =

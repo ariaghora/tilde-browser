@@ -683,11 +683,13 @@ export function PaneHeader({
   const showSleepBadge = !editingUrl && Boolean(pane.isSleeping);
   const showZoomPill =
     !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
+  const reservesTrafficLights =
+    pane.reservesTrafficLights && workspace?.tabBarMode !== 'hidden';
 
   return (
     <div
       ref={headerRef}
-      className={`pane-header${pane.reservesTrafficLights ? ' reserves-traffic-lights' : ''}${isDragging ? ' is-dragging' : ''}${pane.isSleeping ? ' is-sleeping' : ''}`}
+      className={`pane-header${reservesTrafficLights ? ' reserves-traffic-lights' : ''}${isDragging ? ' is-dragging' : ''}${pane.isSleeping ? ' is-sleeping' : ''}`}
       style={{ height: headerHeight }}
       onPointerDown={handleHeaderPointerDown}
     >

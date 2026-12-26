@@ -1000,7 +1000,8 @@ img {
   padding-left: 76px;
 }
 
-.app-root[data-fullscreen='true'] .pane-header.reserves-traffic-lights {
+.app-root[data-fullscreen='true'] .pane-header.reserves-traffic-lights,
+.app-root[data-tab-bar='hidden'] .pane-header.reserves-traffic-lights {
   padding-left: 8px;
 }
 

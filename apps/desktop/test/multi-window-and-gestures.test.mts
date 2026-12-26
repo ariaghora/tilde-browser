@@ -8,12 +8,14 @@ import type * as WindowRegistryMod from '../src/main/window-registry';
 import type * as SwipeGestureMod from '../src/main/swipe-gesture';
 import type * as WorkspaceStoreMod from '../src/main/storage/workspace-store';
 import type * as TilingControllerMod from '../src/main/tiling-core-controller';
+import type * as WindowGlassMod from '../src/main/window-glass';
 
 const require = createRequire(import.meta.url);
 const registryMod = require('../dist/main/window-registry.js') as typeof WindowRegistryMod;
 const swipeMod = require('../dist/main/swipe-gesture.js') as typeof SwipeGestureMod;
 const storeMod = require('../dist/main/storage/workspace-store.js') as typeof WorkspaceStoreMod;
 const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingControllerMod;
+const windowGlassMod = require('../dist/main/window-glass.js') as typeof WindowGlassMod;
 
 const {
   WindowRegistry,
@@ -39,6 +41,13 @@ const {
   createWorkspaceStateFromTabTransfer,
   createWorkspaceStateFromPaneTransfer,
 } = controllerMod;
+
+const {
+  createTrafficLightState,
+  resetTrafficLightState,
+  syncWindowTrafficLights,
+  applyWindowGlass,
+} = windowGlassMod;
 
 interface FakeSender {
   id: string;
@@ -457,4 +466,135 @@ test('SwipeGestureRecognizer tracks horizontal overscroll, respects scroll conta
   const fwdBounds = swipeIndicatorBoundsFor(paneRect, 'forward');
   assert.equal(fwdBounds.x + fwdBounds.width, 700);
   assert.equal(fwdBounds.y, backBounds.y);
+});
+
+test('Native traffic lights hide in hidden tab-bar mode, show+position in top/side, skip resize churn, and restore after fullscreen', () => {
+  const calls: string[] = [];
+  const mockWin = {
+    isDestroyed: () => false,
+    setWindowButtonVisibility(visible: boolean) {
+      calls.push(`vis:${visible}`);
+    },
+    setWindowButtonPosition(pos: { x: number; y: number } | null) {
+      calls.push(`pos:${pos ? `${pos.x},${pos.y}` : 'null'}`);
+    },
+  };
+
+  // 1. Hidden mode hides native traffic lights and leaves position null without calling setWindowButtonPosition.
+  let state = createTrafficLightState();
+  state = syncWindowTrafficLights(mockWin, 'hidden', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, ['vis:false']);
+  assert.deepEqual(state, { mode: 'hidden', visible: false, position: null });
+
+  // 2. Redundant syncs in hidden mode (e.g. window resize) make zero native calls.
+  calls.length = 0;
+  state = syncWindowTrafficLights(mockWin, 'hidden', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, []);
+
+  // 3. Switching to top mode shows traffic lights first, then applies top-bar position.
+  state = syncWindowTrafficLights(mockWin, 'top', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], 'vis:true');
+  assert.ok(calls[1]!.startsWith('pos:'));
+  assert.equal(state.mode, 'top');
+  assert.equal(state.visible, true);
+  assert.ok(state.position !== null);
+
+  // 4. Redundant syncs in top mode (resize) make zero native calls.
+  calls.length = 0;
+  state = syncWindowTrafficLights(mockWin, 'top', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, []);
+
+  // 5. Switching to side mode shows traffic lights and applies side-bar position.
+  state = syncWindowTrafficLights(mockWin, 'side', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], 'vis:true');
+  assert.ok(calls[1]!.startsWith('pos:'));
+  assert.equal(state.mode, 'side');
+  assert.equal(state.visible, true);
+  assert.ok(state.position !== null);
+
+  // 6. Switching back to hidden mode hides traffic lights and clears position to null.
+  calls.length = 0;
+  state = syncWindowTrafficLights(mockWin, 'hidden', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, ['vis:false']);
+  assert.deepEqual(state, { mode: 'hidden', visible: false, position: null });
+
+  // 7. Entering native or HTML5 fullscreen resets cached state without touching native buttons;
+  //    exiting fullscreen restores exact visibility for hidden or top mode.
+  calls.length = 0;
+  state = syncWindowTrafficLights(mockWin, 'hidden', state, {
+    isFullScreen: true,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(state, resetTrafficLightState());
+
+  state = syncWindowTrafficLights(mockWin, 'hidden', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.deepEqual(calls, ['vis:false']);
+  assert.deepEqual(state, { mode: 'hidden', visible: false, position: null });
+
+  // Fullscreen exit back into top mode restores visible traffic lights + origin.
+  calls.length = 0;
+  state = resetTrafficLightState();
+  state = syncWindowTrafficLights(mockWin, 'top', state, {
+    isFullScreen: false,
+    platform: 'darwin',
+  });
+  assert.equal(calls[0], 'vis:true');
+  assert.ok(calls[1]!.startsWith('pos:'));
+  assert.equal(state.visible, true);
+  assert.ok(state.position !== null);
+
+  // 8. Non-macOS platform and missing APIs are guarded cleanly without throwing.
+  calls.length = 0;
+  const linuxState = syncWindowTrafficLights(mockWin, 'hidden', createTrafficLightState(), {
+    isFullScreen: false,
+    platform: 'linux',
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(linuxState, { mode: 'hidden', visible: null, position: null });
+
+  const warnings: string[] = [];
+  const stubWin = { isDestroyed: () => false };
+  const stubHidden = syncWindowTrafficLights(stubWin, 'hidden', createTrafficLightState(), {
+    isFullScreen: false,
+    platform: 'darwin',
+    onWarn: (msg) => warnings.push(msg),
+  });
+  assert.deepEqual(stubHidden, { mode: 'hidden', visible: null, position: null });
+  assert.equal(warnings.length, 1);
+
+  // 9. Initial window glass setup respects showTrafficLights=false for hidden-mode launches.
+  if (process.platform === 'darwin') {
+    calls.length = 0;
+    applyWindowGlass(
+      mockWin as unknown as Electron.BaseWindow,
+      { backend: 'vibrancy', windowOptions: {}, liquidGlass: null },
+      () => undefined,
+      { showTrafficLights: false },
+    );
+    assert.deepEqual(calls, ['vis:false']);
+  }
 });
