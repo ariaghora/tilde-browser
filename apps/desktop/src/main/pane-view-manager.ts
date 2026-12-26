@@ -375,6 +375,8 @@ export interface PaneViewCallbacks {
   onRequestNewTab(url: string): void;
   onRequestSplit?(paneId: string, direction: DockDirection, url: string): void;
   onFocus(paneId: string): void;
+  /** Native main-process pointer/mouse down inside a mounted pane WebContentsView. */
+  onPointerDown?(paneId: string): void;
   onWebContentsCreated?(paneId: string, webContents: WebContents): void;
   /** The sampled background colour of a pane's page changed. */
   onPageBackground?(paneId: string): void;
@@ -664,6 +666,9 @@ export class PaneViewManager {
   private borderRadiusChecked = false;
   private setVisibleSupported = false;
   private pendingFocusPaneId: string | null = null;
+  private readonly lastUserInteractionAt = new Map<string, number>();
+  private lastExplicitFocus: { paneId: string; at: number } | null = null;
+  private reassertingFocus = false;
 
   constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
@@ -886,9 +891,15 @@ export class PaneViewManager {
     }
   }
 
+  /** Marks an explicit user pointer/key interaction on `paneId`. */
+  recordUserInteraction(paneId: string): void {
+    this.lastUserInteractionAt.set(paneId, this.now());
+  }
+
   /** Clears any deferred focus target (e.g. when a modal overlay or URL bar takes focus). */
   clearPendingFocus(): void {
     this.pendingFocusPaneId = null;
+    this.lastExplicitFocus = null;
   }
 
   getPendingFocusPaneId(): string | null {
@@ -901,6 +912,7 @@ export class PaneViewManager {
     }
     const record = this.records.get(paneId);
     this.recordFocusActivity(paneId, true);
+    this.lastExplicitFocus = { paneId, at: this.now() };
     if (!record || !record.mounted) {
       this.pendingFocusPaneId = paneId;
       return;
@@ -2076,8 +2088,10 @@ export class PaneViewManager {
     };
     this.records.set(paneId, record);
     if (isDevToolsHost) {
+      this.attachPointerInputListener(record);
       wc.on('focus', () => {
         if (!record.mounted || record.disposing) return;
+        if (this.shouldSuppressBackgroundFocus(paneId)) return;
         if (this.pendingFocusPaneId && this.pendingFocusPaneId !== paneId) {
           this.pendingFocusPaneId = null;
         }
@@ -2093,14 +2107,11 @@ export class PaneViewManager {
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
     // Load immediately if the controller URL is already known.
-    // Skip loading `about:blank` on a brand-new WebContentsView (already blank)
-    // so its async commit cannot race with an immediate user/IPC navigation.
+    // Also load `about:blank` explicitly so Chromium initializes a document and
+    // RenderWidgetHostView that immediately accepts mouse clicks & `input-event`.
+    // Stale `about:blank` commits are ignored when `requestedUrl` moves on.
     if (!isDevToolsHost && initialUrl) {
-      if (initialUrl.toLowerCase() === 'about:blank') {
-        record.requestedUrl = 'about:blank';
-      } else {
-        this.loadUrl(record, initialUrl);
-      }
+      this.loadUrl(record, initialUrl);
     }
     if (!isDevToolsHost) {
       const activity = this.ensureActivityState(paneId);
@@ -2134,9 +2145,74 @@ export class PaneViewManager {
     }
   }
 
+  /**
+   * Attaches a main-process Chromium `input-event` listener directly to `record`'s
+   * `WebContents` so clicking anywhere inside the pane (top-level page, same- or
+   * cross-origin iframes, still-loading pages, `about:blank`, PDFs, error pages,
+   * or DevTools companion panes) reliably focuses the pane even when neither
+   * `wc.on('focus')` nor `pane-preload.js` fires.
+   */
+  private attachPointerInputListener(record: PaneViewRecord): void {
+    const wc = record.view.webContents;
+    const paneId = record.paneId;
+    (
+      wc as unknown as {
+        on(event: 'input-event', listener: (_event: unknown, inputEvent: { type?: string }) => void): void;
+      }
+    ).on('input-event', (_event, inputEvent) => {
+      if (!record.mounted || record.disposing) return;
+      const type = inputEvent?.type;
+      if (
+        type !== 'mouseDown' &&
+        type !== 'touchStart' &&
+        type !== 'gestureTapDown' &&
+        type !== 'contextMenu'
+      ) {
+        return;
+      }
+      this.recordUserInteraction(paneId);
+      if (this.pendingFocusPaneId && this.pendingFocusPaneId !== paneId) {
+        this.pendingFocusPaneId = null;
+      }
+      this.callbacks.onPointerDown?.(paneId);
+    });
+  }
+
+  /**
+   * Blocks unsolicited background `wc.on('focus')` steals (e.g. a sibling page
+   * like YouTube or Wikipedia calling `.focus()` / `autofocus` on load) when
+   * another pane was just explicitly focused by the user or main process.
+   */
+  private shouldSuppressBackgroundFocus(paneId: string): boolean {
+    if (this.reassertingFocus) return false;
+    const expected = this.lastExplicitFocus;
+    if (!expected || expected.paneId === paneId) return false;
+    if (this.now() - expected.at > 600) return false;
+    const paneInteractionAt = this.lastUserInteractionAt.get(paneId) ?? -1;
+    if (paneInteractionAt >= expected.at) return false;
+
+    const expectedRecord = this.records.get(expected.paneId);
+    if (!expectedRecord || !expectedRecord.mounted || expectedRecord.disposing) {
+      return false;
+    }
+    const expectedWc = expectedRecord.view.webContents;
+    if (!expectedWc.isDestroyed() && !this.isPaneFocused(expected.paneId)) {
+      this.reassertingFocus = true;
+      try {
+        expectedWc.focus();
+      } catch {
+        // ignore
+      } finally {
+        this.reassertingFocus = false;
+      }
+    }
+    return true;
+  }
+
   private attachWebContentsEvents(record: PaneViewRecord): void {
     const wc = record.view.webContents;
     const paneId = record.paneId;
+    this.attachPointerInputListener(record);
 
     wc.setWindowOpenHandler((details) => {
       const decision = classifyWindowOpenAction({
@@ -2178,6 +2254,13 @@ export class PaneViewManager {
 
     wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace) return;
+      if (
+        url.toLowerCase() === 'about:blank' &&
+        record.requestedUrl &&
+        record.requestedUrl.toLowerCase() !== 'about:blank'
+      ) {
+        return;
+      }
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
         record.lastCertificateError = null;
         record.lastCertificateErrorUrl = null;
@@ -2297,6 +2380,22 @@ export class PaneViewManager {
           // ignore
         }
       }
+      // Preserve native focus across initial cross-process RenderWidgetHost swaps
+      // on newly opened / explicitly focused panes.
+      if (
+        this.lastExplicitFocus?.paneId === paneId &&
+        this.now() - this.lastExplicitFocus.at <= 3000 &&
+        record.mounted &&
+        !record.disposing &&
+        !this.isPaneFocused(paneId) &&
+        (!this.hostWindow || this.hostWindow.isFocused())
+      ) {
+        try {
+          wc.focus();
+        } catch {
+          // ignore
+        }
+      }
     });
 
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
@@ -2386,6 +2485,14 @@ export class PaneViewManager {
     });
 
     wc.on('did-stop-loading', () => {
+      const stoppedUrl = safeWebContentsUrl(wc);
+      if (
+        stoppedUrl.toLowerCase() === 'about:blank' &&
+        record.requestedUrl &&
+        record.requestedUrl.toLowerCase() !== 'about:blank'
+      ) {
+        return;
+      }
       this.resilience.handleNavigationFinish(paneId);
       const activity = this.ensureActivityState(paneId);
       activity.isLoading = false;
@@ -2396,6 +2503,20 @@ export class PaneViewManager {
     wc.on('dom-ready', () => {
       this.resilience.setLoadProgress(paneId, 0.8);
       this.pushNavState(record);
+      if (
+        this.lastExplicitFocus?.paneId === paneId &&
+        this.now() - this.lastExplicitFocus.at <= 3000 &&
+        record.mounted &&
+        !record.disposing &&
+        !this.isPaneFocused(paneId) &&
+        (!this.hostWindow || this.hostWindow.isFocused())
+      ) {
+        try {
+          wc.focus();
+        } catch {
+          // ignore
+        }
+      }
     });
 
     wc.on('did-finish-load', () => {
@@ -2494,6 +2615,7 @@ export class PaneViewManager {
 
     wc.on('focus', () => {
       if (!record.mounted || record.disposing) return;
+      if (this.shouldSuppressBackgroundFocus(paneId)) return;
       if (this.pendingFocusPaneId && this.pendingFocusPaneId !== paneId) {
         this.pendingFocusPaneId = null;
       }
@@ -2894,6 +3016,9 @@ export class PaneViewManager {
     } catch (error) {
       this.log(`unmount failed for pane ${record.paneId}: ${String(error)}`);
     }
+    if (this.lastExplicitFocus?.paneId === record.paneId) {
+      this.lastExplicitFocus = null;
+    }
     record.mounted = false;
   }
 
@@ -2910,6 +3035,7 @@ export class PaneViewManager {
 
   private disposeRecord(record: PaneViewRecord): void {
     this.unmount(record);
+    this.lastUserInteractionAt.delete(record.paneId);
     const wc = record.view.webContents;
     if (!wc.isDestroyed()) {
       try {

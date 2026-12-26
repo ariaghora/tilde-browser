@@ -185,13 +185,8 @@ function canAncestorsScrollHorizontally(target: EventTarget | null, dir: 'left' 
 
 // Keep Tilde's link-drag and option-click listeners strictly scoped to the
 // top-level frame so iframe coordinates never collide.
-if (window === window.top) {
-  let activeLocalLinkDrag = false;
-  let overlayActive = false;
-  let canceledByEscape = false;
-  let lastMoveSentAt = 0;
-  let lastExternalSentAt = 0;
-  let lastPointerDownSentAt = 0;
+let overlayActive = false;
+let lastPointerDownSentAt = 0;
 
 // Main notifies mounted panes when Tilde's docking overlay is awake so that if
 // macOS AppKit keeps routing a mid-drag NSDraggingSession to a pane view instead
@@ -202,9 +197,8 @@ ipcRenderer.on(CH_LINK_DRAG_OVERLAY_ACTIVE, (_event, active: unknown) => {
 });
 
 // 0. Capture-phase pointer/mouse down notification so clicking anywhere inside
-// a web pane reliably gives that pane focus in main even when Electron's
-// `wc.on('focus')` does not re-fire (e.g. newly opened pages, about:blank,
-// non-focusable page regions, or stale Chromium focus state).
+// a web pane (including subframes when preload is injected) reliably notifies
+// main even when Electron's `wc.on('focus')` does not re-fire.
 const notifyPanePointerDown = (event: Event): void => {
   if (overlayActive) return;
   const now = performance.now();
@@ -218,6 +212,12 @@ const notifyPanePointerDown = (event: Event): void => {
 };
 window.addEventListener('pointerdown', notifyPanePointerDown, true);
 window.addEventListener('mousedown', notifyPanePointerDown, true);
+
+if (window === window.top) {
+  let activeLocalLinkDrag = false;
+  let canceledByEscape = false;
+  let lastMoveSentAt = 0;
+  let lastExternalSentAt = 0;
 
 // 1. ⌥-click (new vertical split) and ⌥⇧-click (new floating peek pane) on links.
 // Preserves normal click, ⌘-click, middle-click, right-click, and target="_blank".

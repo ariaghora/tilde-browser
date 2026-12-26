@@ -744,6 +744,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         onFocus: (paneId: string) => {
           this.controller.focusPane(paneId);
         },
+        onPointerDown: (paneId: string) => {
+          this.handlePanePointerDown(paneId);
+        },
         onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
           this.attachGlobalKeyboardHandler(webContents);
         },
@@ -3328,10 +3331,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.dragActive ||
       this.commandBar.isOpen() ||
       this.settingsOverlay.isOpen() ||
-      this.extensionsManagerState?.open ||
-      this.topPopoverState.kind !== 'none'
+      this.extensionsManagerState?.open
     ) {
       return;
+    }
+    this.paneViews.recordUserInteraction(paneId);
+    if (this.topPopoverState.kind !== 'none') {
+      this.closeTopPopover();
     }
     const snapshot = this.controller.getSnapshot();
     const isVisiblePane =
@@ -4842,6 +4848,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     if (mismatch === -1) return;
 
+    const activePaneId = snapshot.activePaneId;
+    const wasActivePaneFocused = Boolean(
+      activePaneId && this.paneViews.isPaneFocused(activePaneId),
+    );
     for (let i = mismatch; i < desired.length; i += 1) {
       const view = desired[i];
       if (!view) continue;
@@ -4850,6 +4860,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       } catch {
         // ignore
       }
+    }
+    // Re-adding an attached WebContentsView on macOS can drop AppKit firstResponder.
+    // Restore native focus if the active pane held focus immediately before reordering.
+    if (
+      wasActivePaneFocused &&
+      activePaneId &&
+      !this.paneViews.isPaneFocused(activePaneId) &&
+      !this.commandBar.isOpen() &&
+      !this.settingsOverlay.isOpen() &&
+      !this.extensionsManagerState?.open &&
+      !this.isPaneHeaderFocused() &&
+      !this.isFloatingChromeFocused()
+    ) {
+      this.paneViews.focusPaneView(activePaneId);
     }
   }
 
@@ -4941,8 +4965,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.topPopoverState.kind === 'none'
       ) {
         const inputPaneId = this.paneViews.getPaneIdForWebContents(wc);
-        if (inputPaneId && this.controller.getSnapshot().activePaneId !== inputPaneId) {
-          this.controller.focusPane(inputPaneId);
+        if (inputPaneId) {
+          this.paneViews.recordUserInteraction(inputPaneId);
+          if (this.controller.getSnapshot().activePaneId !== inputPaneId) {
+            this.controller.focusPane(inputPaneId);
+          }
         }
       }
       const mod = input.meta || input.control;
