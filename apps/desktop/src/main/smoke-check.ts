@@ -4095,10 +4095,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             await delay(40);
             mainWindow.focusActiveUrlBar();
 
+            const resolveUrlEditorWc = () =>
+              mainWindow?.isPaneHeaderAutoHide()
+                ? (mainWindow.header.getView()?.webContents ?? chromeWc)
+                : chromeWc;
+
             const urlInputReady = await waitForAsync(
               async () =>
                 evaluate<boolean>(
-                  chromeWc,
+                  resolveUrlEditorWc(),
                   "Boolean(document.querySelector('.pane-url-input') && document.activeElement?.classList.contains('pane-url-input'))",
                 ),
               4000,
@@ -4134,22 +4139,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 "Array.from(document.querySelectorAll('.url-ac__item')).findIndex((el) => el.getAttribute('aria-selected') === 'true')",
               );
             };
-            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
-            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+            const editorWc1 = resolveUrlEditorWc();
+            editorWc1.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+            editorWc1.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
             const acArrowDown0 = await waitForAsync(
               async () => (await readSelectedIdx()) === 0,
               3000,
               40,
             );
-            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
-            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+            editorWc1.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+            editorWc1.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
             const acArrowDown1 = await waitForAsync(
               async () => (await readSelectedIdx()) === 1,
               3000,
               40,
             );
-            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
-            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
+            editorWc1.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
+            editorWc1.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
             const acArrowUp0 = await waitForAsync(
               async () => (await readSelectedIdx()) === 0,
               3000,
@@ -4157,13 +4163,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
 
             // Escape closes #top-popover AND exits URL editing in chromeWc.
-            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+            editorWc1.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+            editorWc1.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
             const acEscClosed = await waitForAsync(
               async () => {
                 if (mainWindow?.topPopoverOverlay.isMounted()) return false;
                 const stillEditing = await evaluate<boolean>(
-                  chromeWc,
+                  resolveUrlEditorWc(),
                   "Boolean(document.querySelector('.pane-url-input'))",
                 );
                 return !stillEditing;
@@ -4178,7 +4184,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const acReopened = await waitForAsync(
               async () =>
                 evaluate<boolean>(
-                  chromeWc,
+                  resolveUrlEditorWc(),
                   "Boolean(document.querySelector('.pane-url-input'))",
                 ),
               3000,
@@ -4186,7 +4192,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             if (acReopened) {
               await evaluate<void>(
-                chromeWc,
+                resolveUrlEditorWc(),
                 `(() => {
                   const input = document.querySelector('.pane-url-input');
                   if (!input) return;
@@ -4213,7 +4219,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               // Blur the URL input first (mirroring macOS AppKit focus shift on mousedown),
               // then immediately dispatch pointerdown on the history row in #top-popover.
               await evaluate<void>(
-                chromeWc,
+                resolveUrlEditorWc(),
                 "document.querySelector('.pane-url-input')?.blur()",
               );
               await evaluate<void>(
@@ -4230,7 +4236,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   const snap = await getShellState();
                   const pane = snap.panes.find((p) => p.id === ddPaneA.id);
                   const editing = await evaluate<boolean>(
-                    chromeWc,
+                    resolveUrlEditorWc(),
                     "Boolean(document.querySelector('.pane-url-input'))",
                   );
                   return Boolean(
