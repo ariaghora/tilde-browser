@@ -4911,7 +4911,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               const tab1State = await getShellState();
               tabSwitchFocusOk = Boolean(
                 tab1State.activePaneId &&
-                  mainWindow.paneViews.getPaneActivity(tab1State.activePaneId)?.isFocused === true,
+                  mainWindow.paneViews.getPaneActivity(tab1State.activePaneId)?.isFocused === true &&
+                  mainWindow.paneViews.isPaneFocused(tab1State.activePaneId) === true,
               );
 
               // Jump to last tab via Cmd+9 from live web pane
@@ -5083,6 +5084,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     const focusAfterRight = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
                         mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === false &&
+                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
+                        mainWindow.paneViews.isPaneFocused(paneLeft.id) === false &&
                         mainWindow.paneViews.getWebContents(paneTopRight.id) === topRWc,
                     );
                     focusDiagnostics.afterRight = {
@@ -5100,7 +5103,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     );
                     const focusAfterDown = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === true &&
-                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false,
+                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false &&
+                        mainWindow.paneViews.isPaneFocused(paneBotRight.id) === true &&
+                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false,
                     );
 
                     // Opt+Cmd+Up from Bottom-Right -> moves back to Top-Right
@@ -5112,7 +5117,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     );
                     const focusAfterUp = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
-                        mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === false,
+                        mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === false &&
+                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
+                        mainWindow.paneViews.isPaneFocused(paneBotRight.id) === false,
                     );
 
                     // Opt+Cmd+Left from Top-Right -> moves back to Left
@@ -5124,7 +5131,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     );
                     const focusAfterLeft = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === true &&
-                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false,
+                        mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false &&
+                        mainWindow.paneViews.isPaneFocused(paneLeft.id) === true &&
+                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false,
                     );
 
                     nativeFocusTransferOk =
