@@ -199,8 +199,13 @@ async function waitForPaneWebContents(
   return null;
 }
 
-function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string }> {
+function startSmokeHttpServer(): Promise<{
+  server: http.Server;
+  baseUrl: string;
+  redirectHits: { a: number; b: number; final: number };
+}> {
   return new Promise((resolve, reject) => {
+    const redirectHits = { a: 0, b: 0, final: 0 };
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
       if (urlPath === '/identity-fetch') {
@@ -232,6 +237,26 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
             `<script>window.__IDENTITY_DOC_HEADERS = ${JSON.stringify(req.headers)};` +
             `window.__IDENTITY_INLINE_BRANDS = navigator.userAgentData ? Array.from(navigator.userAgentData.brands).map(function(b){return {brand:b.brand,version:b.version};}) : null;</script>` +
             `</head><body><h1>Identity Check</h1><iframe id="identity-subframe" src="/identity-iframe"></iframe></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/redirect-a') {
+        redirectHits.a += 1;
+        res.writeHead(302, { Location: '/redirect-b', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/redirect-b') {
+        redirectHits.b += 1;
+        res.writeHead(302, { Location: '/redirect-final', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/redirect-final') {
+        redirectHits.final += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          '<!doctype html><html><head><meta charset="utf-8"><title>Redirect Final Target</title></head><body><h1>Redirect Final Target</h1></body></html>',
         );
         return;
       }
@@ -288,7 +313,7 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
         reject(new Error('Failed to bind local smoke HTTP server'));
         return;
       }
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, redirectHits });
     });
   });
 }
@@ -412,6 +437,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let browserIdentityHttpHeaders = false;
   let browserIdentityJsConsistent = false;
   let browserIdentityPopupConsistent = false;
+  let multiHopRedirectNoLoop = false;
+  let multiHopRedirectReport: Record<string, unknown> = {};
   let browserIdentityReport: Record<string, unknown> = {};
   let track3ExtensionLoadAndMetadata = false;
   let track3ContentScriptAndIsolation = false;
@@ -2075,7 +2102,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     // -------------------------------------------------------------------------
     const startedServer = await startSmokeHttpServer();
     localServer = startedServer.server;
-    const { baseUrl } = startedServer;
+    const { baseUrl, redirectHits } = startedServer;
     const alphaUrl = `${baseUrl}/alpha`;
     const betaUrl = `${baseUrl}/beta`;
     const alphaNoteUrl = `${baseUrl}/alpha-note`;
@@ -2652,6 +2679,53 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             googleAuthScopedSafari,
             popupConsistent: browserIdentityPopupConsistent,
           };
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Multi-hop HTTP 302 redirect stability verification (/redirect-a -> /redirect-b -> /redirect-final)
+      // Ensures synchronous resilience refresh/sync ticks NEVER abort or ping-pong redirects.
+      // -----------------------------------------------------------------------
+      {
+        const redirectStartUrl = `${baseUrl}/redirect-a`;
+        const redirectFinalUrl = `${baseUrl}/redirect-final`;
+        const redirectSnapBefore = await getShellState();
+        const redirectPane = redirectSnapBefore.panes[0];
+        if (redirectPane) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(redirectPane.id)}, ${JSON.stringify(redirectStartUrl)})`,
+          );
+          const redirectWc = await waitForPaneWebContents(mainWindow!, redirectPane.id, 4000);
+          if (redirectWc) {
+            const settled = await waitFor(
+              () =>
+                !redirectWc.isLoading() &&
+                redirectWc.getURL() === redirectFinalUrl &&
+                redirectWc.getTitle() === 'Redirect Final Target',
+              8000,
+              50,
+            );
+            // Brief settle window to confirm zero delayed ping-pong reloads after commit/finish.
+            await delay(300);
+            const afterRedirectSnap = await getShellState();
+            const updatedPane = afterRedirectSnap.panes.find((p) => p.id === redirectPane.id);
+            const finalUrl = redirectWc.getURL();
+            multiHopRedirectNoLoop = Boolean(
+              settled &&
+                finalUrl === redirectFinalUrl &&
+                updatedPane?.url === redirectFinalUrl &&
+                redirectHits.a === 1 &&
+                redirectHits.b === 1 &&
+                redirectHits.final === 1,
+            );
+            multiHopRedirectReport = {
+              ok: multiHopRedirectNoLoop,
+              finalUrl,
+              snapshotUrl: updatedPane?.url ?? null,
+              hits: { ...redirectHits },
+            };
+          }
         }
       }
 
@@ -5358,6 +5432,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     browserIdentityHttpHeaders,
     browserIdentityJsConsistent,
     browserIdentityPopupConsistent,
+    multiHopRedirectNoLoop,
     track3ExtensionLoadAndMetadata,
     track3ContentScriptAndIsolation,
     track3ExtensionPopupLifecycle,
@@ -5474,6 +5549,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track2: track2Report,
     track3: track3Report,
     browserIdentity: browserIdentityReport,
+    multiHopRedirect: multiHopRedirectReport,
     htmlFullScreen: htmlFullScreenReport,
     dailyDriver: dailyDriverReport,
     paneCornerRadius: (paneCornerRadiusReport = {

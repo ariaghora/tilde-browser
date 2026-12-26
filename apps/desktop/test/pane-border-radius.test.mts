@@ -891,9 +891,10 @@ test('static guardrail: PaneIsland and FloatingPaneIsland never override dark is
   }
 });
 
-test('PaneViewManager does not re-trigger loadURL after server redirects / did-finish-load and suppresses (-3) aborts', async () => {
+test('PaneViewManager does not loop loadURL on multi-hop redirects or SPA navigations under synchronous refresh/sync and suppresses (-3) aborts', async () => {
   const logs: string[] = [];
   const metaPatches: Array<{ paneId: string; patch: Record<string, unknown> }> = [];
+  let reentrantSyncCount = 0;
   const contentView = {
     children: [] as unknown[],
     addChildView(v: unknown) {
@@ -904,10 +905,26 @@ test('PaneViewManager does not re-trigger loadURL after server redirects / did-f
     },
   };
 
-  const initialUrl = 'https://www.netflix.com/jp-en/login?nextpage=https%3A%2F%2Fwww.netflix.com%2Fbrowse';
-  const redirectedUrl = `${initialUrl}&serverState=BgiTestToken123`;
+  const urlA = 'https://www.netflix.com/';
+  const urlB = 'https://www.netflix.com/jp-en/';
+  const urlC =
+    'https://www.netflix.com/jp-en/login?nextpage=https%3A%2F%2Fwww.netflix.com%2Fbrowse&serverState=BgiTestToken123';
+  const urlWatch = 'https://www.netflix.com/watch/81234567';
 
-  let activeUrl = initialUrl;
+  let activeUrl = urlA;
+  let managerRef: PaneViewManager | null = null;
+  const syncFromMainWindow = (): void => {
+    if (!managerRef) return;
+    reentrantSyncCount += 1;
+    managerRef.sync(
+      makeSnapshot({
+        panes: [makePane('pane-nf', { url: activeUrl, autoHide: true })],
+        activePaneId: 'pane-nf',
+      }),
+      { openPaneIds: new Set(['pane-nf']) },
+    );
+  };
+
   const manager = new PaneViewManager({
     contentView: contentView as never,
     userAgent: 'TestChrome/156',
@@ -917,66 +934,104 @@ test('PaneViewManager does not re-trigger loadURL after server redirects / did-f
         metaPatches.push({ paneId, patch: patch as Record<string, unknown> });
         if (patch.url) {
           activeUrl = patch.url;
-          // Simulate MainWindow synchronously re-running sync() when metadata updates pane.url.
-          manager.sync(
-            makeSnapshot({
-              panes: [makePane('pane-nf', { url: activeUrl, autoHide: true })],
-              activePaneId: 'pane-nf',
-            }),
-            { openPaneIds: new Set(['pane-nf']) },
-          );
         }
+        // Simulate MainWindow synchronously running refresh() -> paneViews.sync().
+        syncFromMainWindow();
+      },
+      onLoadProgress: () => {
+        // Real MainWindow calls this.refresh(false) -> paneViews.sync() synchronously!
+        syncFromMainWindow();
+      },
+      onSecurityStateChange: () => {
+        // Real MainWindow calls this.refresh(false) -> paneViews.sync() synchronously!
+        syncFromMainWindow();
       },
       onRequestNewTab: () => {},
       onFocus: () => {},
     },
   });
+  managerRef = manager;
 
   try {
     manager.sync(
       makeSnapshot({
-        panes: [makePane('pane-nf', { url: initialUrl, autoHide: true })],
+        panes: [makePane('pane-nf', { url: urlA, autoHide: true })],
         activePaneId: 'pane-nf',
       }),
       { openPaneIds: new Set(['pane-nf']) },
     );
     const view = manager.getView('pane-nf') as unknown as FakeWebContentsView;
-    assert.deepEqual(view.webContents.loadCalls, [initialUrl]);
+    assert.deepEqual(view.webContents.loadCalls, [urlA]);
 
-    // Simulate Netflix server redirect + did-finish-load without did-navigate updating requestedUrl first.
-    view.webContents.lastUrl = redirectedUrl;
-    view.webContents.emit('did-redirect-navigation', {}, redirectedUrl, false, true);
+    // Multi-hop HTTP 302 redirect (A -> B -> C) with synchronous refresh/sync on every hop.
+    reentrantSyncCount = 0;
+    view.webContents.loading = true;
+    view.webContents.emit('did-start-navigation', {}, urlA, false, true);
+    view.webContents.emit('did-redirect-navigation', {}, urlB, false, true);
+    // Explicit extra sync with controller still holding urlA (before commit).
+    syncFromMainWindow();
+    view.webContents.emit('did-redirect-navigation', {}, urlC, false, true);
+    syncFromMainWindow();
+
+    assert.ok(
+      reentrantSyncCount >= 4,
+      `Expected synchronous re-entrant sync() calls during redirect hops (got ${reentrantSyncCount})`,
+    );
+    assert.deepEqual(
+      view.webContents.loadCalls,
+      [urlA],
+      'In-flight redirects must NEVER abort and re-trigger loadURL with the pre-redirect snapshot URL',
+    );
+
+    // Commit final redirect target C (did-navigate fires resilience callbacks BEFORE onMetadata).
+    view.webContents.lastUrl = urlC;
+    view.webContents.lastTitle = 'Netflix';
+    view.webContents.emit('did-navigate', {}, urlC);
+    view.webContents.loading = false;
     view.webContents.emit('did-finish-load');
+    // Subsequent sync with unchanged title and committed urlC must be a no-op.
+    syncFromMainWindow();
 
-    // Must NOT call loadURL a second time with redirectedUrl!
-    assert.deepEqual(view.webContents.loadCalls, [initialUrl]);
+    assert.equal(activeUrl, urlC);
+    assert.deepEqual(
+      view.webContents.loadCalls,
+      [urlA],
+      'Commit and finish of multi-hop redirect must call loadURL strictly once',
+    );
+
+    // SPA in-page navigation (e.g. clicking an episode /browse -> /watch/...) must also never loop
+    // even when onSecurityStateChange synchronously triggers sync() before onMetadata({ url }).
+    view.webContents.lastUrl = urlWatch;
+    view.webContents.emit('did-navigate-in-page', {}, urlWatch, true);
+    syncFromMainWindow();
+    assert.equal(activeUrl, urlWatch);
+    assert.deepEqual(
+      view.webContents.loadCalls,
+      [urlA],
+      'In-page SPA navigation must NEVER re-trigger loadURL with the previous snapshot URL',
+    );
+
+    // Legitimate controller-initiated navigation back to urlA MUST still call loadURL(urlA).
+    activeUrl = urlA;
+    syncFromMainWindow();
+    assert.deepEqual(view.webContents.loadCalls, [urlA, urlA]);
 
     // Simulate Electron 45 `(-3)` ERR_ABORTED rejection (no "ERR_ABORTED" substring in message).
-    view.webContents.nextLoadError = Object.assign(new Error(` (-3) loading '${redirectedUrl}'`), { errno: -3 });
-    manager.sync(
-      makeSnapshot({
-        panes: [makePane('pane-nf', { url: 'https://www.netflix.com/watch/81234567', autoHide: true })],
-        activePaneId: 'pane-nf',
-      }),
-      { openPaneIds: new Set(['pane-nf']) },
-    );
+    view.webContents.nextLoadError = Object.assign(new Error(` (-3) loading '${urlC}'`), { errno: -3 });
+    activeUrl = urlWatch;
+    syncFromMainWindow();
     await new Promise((r) => setImmediate(r));
     assert.equal(logs.some((m) => m.includes('failed to load')), false);
 
     // A stale did-finish-load from the previous page while a newer navigation is in-flight
-    // must NOT clobber requestedUrl backwards or re-trigger loadURL on the next sync().
-    const watchUrl = 'https://www.netflix.com/watch/81234567';
+    // must NOT clobber lastSnapshotUrl backwards or re-trigger loadURL on the next sync().
     const callsBeforeStaleFinish = view.webContents.loadCalls.length;
-    view.webContents.lastUrl = redirectedUrl;
+    view.webContents.lastUrl = urlC;
+    view.webContents.lastTitle = 'Stale Login Title';
     view.webContents.loading = true;
     view.webContents.emit('did-finish-load');
-    manager.sync(
-      makeSnapshot({
-        panes: [makePane('pane-nf', { url: watchUrl, autoHide: true })],
-        activePaneId: 'pane-nf',
-      }),
-      { openPaneIds: new Set(['pane-nf']) },
-    );
+    syncFromMainWindow();
+    assert.equal(activeUrl, urlWatch);
     assert.equal(view.webContents.loadCalls.length, callsBeforeStaleFinish);
   } finally {
     manager.disposeAll();

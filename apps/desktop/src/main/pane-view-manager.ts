@@ -508,6 +508,19 @@ interface DevToolsSessionRecord {
 interface PaneViewRecord {
   paneId: string;
   view: WebContentsView;
+  /**
+   * Last `pane.url` value consumed from a controller snapshot (`ensureRecord` /
+   * `sync`) or pushed back to the controller via `emitPaneMetadataWithUrl`.
+   * `sync()` compares `pane.url` ONLY against `lastSnapshotUrl` so in-flight
+   * redirects or resilience refresh ticks can never re-trigger `loadUrl()`.
+   */
+  lastSnapshotUrl: string | null;
+  /**
+   * Latest URL requested or observed in Chromium for this view (`loadUrl`,
+   * redirects, commits, settled finish). Used for fallback reporting (`retryPane`,
+   * `did-fail-load`, `viewPaneSource`, `getPaneSecuritySummary`, `about:blank`
+   * filtering) — NEVER compared against `pane.url` in `sync()`.
+   */
   requestedUrl: string | null;
   appliedBounds: Rect | null;
   appliedBorderRadius: number | null;
@@ -1040,7 +1053,15 @@ export class PaneViewManager {
       const fallbackUrl = resilienceState.loadError?.failedUrl || resilienceState.url;
       if (!fallbackUrl) return false;
       this.resilience.clearLoadError(paneId);
-      this.ensureRecord(paneId, fallbackUrl);
+      const recreated = this.ensureRecord(paneId, fallbackUrl);
+      const snapshotPane = this.lastSyncedSnapshot
+        ? [...this.lastSyncedSnapshot.panes, ...(this.lastSyncedSnapshot.floatingPanes ?? [])].find(
+            (p) => p.id === paneId,
+          )
+        : undefined;
+      if (snapshotPane?.url) {
+        recreated.lastSnapshotUrl = snapshotPane.url;
+      }
       this.mountWokenOrRecreatedRecord(paneId);
       return true;
     }
@@ -1058,10 +1079,14 @@ export class PaneViewManager {
     if (wc.isDestroyed()) {
       const savedZoom = record.zoomFactor;
       const savedMuted = this.paneActivity.get(paneId)?.isMuted ?? false;
+      const previousSnapshotUrl = record.lastSnapshotUrl;
       this.disposeRecord(record);
       this.records.delete(paneId);
       if (!targetUrl) return false;
       const recreated = this.ensureRecord(paneId, targetUrl, savedMuted);
+      if (previousSnapshotUrl !== null) {
+        recreated.lastSnapshotUrl = previousSnapshotUrl;
+      }
       if (Math.abs(savedZoom - 1.0) > 0.005) {
         this.setZoomFactor(paneId, savedZoom);
       }
@@ -1943,7 +1968,8 @@ export class PaneViewManager {
       const record = this.ensureRecord(pane.id, pane.url, pane.isMuted, targetBorderRadius);
       if (pane.title) record.lastTitle = pane.title;
       if (pane.faviconUrl) record.lastFaviconUrl = pane.faviconUrl;
-      if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
+      if (!record.isDevToolsHost && pane.url && pane.url !== record.lastSnapshotUrl) {
+        record.lastSnapshotUrl = pane.url;
         if (safeWebContentsUrl(record.view.webContents) === pane.url) {
           record.requestedUrl = pane.url;
         } else {
@@ -2159,6 +2185,7 @@ export class PaneViewManager {
     const record: PaneViewRecord = {
       paneId,
       view,
+      lastSnapshotUrl: !isDevToolsHost && initialUrl ? initialUrl : null,
       requestedUrl: null,
       appliedBounds: null,
       appliedBorderRadius: null,
@@ -2209,6 +2236,24 @@ export class PaneViewManager {
       activity.isSleeping = false;
     }
     return record;
+  }
+
+  /**
+   * Pushes a committed URL update back to the workspace controller while keeping
+   * `record.lastSnapshotUrl` strictly locked to `pane.url`.
+   *
+   * INVARIANT: `record.lastSnapshotUrl` MUST ONLY be mutated when `sync()` /
+   * `ensureRecord()` consumes a controller `pane.url`, or here immediately
+   * before `onMetadata` updates the controller's `pane.url`. Never mutate
+   * `lastSnapshotUrl` during in-flight redirects or before `resilience.*`
+   * notifications that synchronously trigger `MainWindow.refresh()` -> `sync()`.
+   */
+  private emitPaneMetadataWithUrl(
+    record: PaneViewRecord,
+    patch: PaneMetadataPatch & { url: string },
+  ): void {
+    record.lastSnapshotUrl = patch.url;
+    this.callbacks.onMetadata(record.paneId, patch);
   }
 
   private loadUrl(record: PaneViewRecord, url: string): void {
@@ -2464,11 +2509,11 @@ export class PaneViewManager {
       activity.url = url;
       activity.lastActiveAt = this.now();
       const liveTitle = resolveLivePageTitle(wc, url, true);
-      const navMeta: PaneMetadataPatch = { ...this.navigationPatch(record), url };
+      const navMeta: PaneMetadataPatch & { url: string } = { ...this.navigationPatch(record), url };
       if (liveTitle) {
         navMeta.title = liveTitle;
       }
-      this.callbacks.onMetadata(paneId, navMeta);
+      this.emitPaneMetadataWithUrl(record, navMeta);
       const currentTitle = liveTitle || hostnameOf(url) || url;
       record.lastTitle = currentTitle;
       activity.title = currentTitle;
@@ -2514,11 +2559,11 @@ export class PaneViewManager {
       activity.url = url;
       activity.lastActiveAt = this.now();
       const liveTitle = resolveLivePageTitle(wc, url, false);
-      const navMeta: PaneMetadataPatch = { ...this.navigationPatch(record), url };
+      const navMeta: PaneMetadataPatch & { url: string } = { ...this.navigationPatch(record), url };
       if (liveTitle) {
         navMeta.title = liveTitle;
       }
-      this.callbacks.onMetadata(paneId, navMeta);
+      this.emitPaneMetadataWithUrl(record, navMeta);
       const currentTitle = liveTitle || record.lastTitle || hostnameOf(url) || url;
       record.lastTitle = currentTitle;
       activity.title = currentTitle;
@@ -2634,7 +2679,8 @@ export class PaneViewManager {
       ) {
         return;
       }
-      if (finishedUrl && !wc.isDestroyed() && !wc.isLoading()) {
+      const isSettled = !wc.isDestroyed() && !wc.isLoading();
+      if (finishedUrl && isSettled) {
         record.requestedUrl = finishedUrl;
       }
       const liveTitle = resolveLivePageTitle(wc, finishedUrl, false);
@@ -2643,10 +2689,14 @@ export class PaneViewManager {
           record.lastTitle = liveTitle;
           const activity = this.ensureActivityState(paneId);
           activity.title = liveTitle;
-          this.callbacks.onMetadata(paneId, {
-            title: liveTitle,
-            ...(finishedUrl ? { url: finishedUrl } : {}),
-          });
+          if (finishedUrl && isSettled) {
+            this.emitPaneMetadataWithUrl(record, {
+              title: liveTitle,
+              url: finishedUrl,
+            });
+          } else {
+            this.callbacks.onMetadata(paneId, { title: liveTitle });
+          }
         }
       } else if (
         finishedUrl &&
@@ -2658,7 +2708,11 @@ export class PaneViewManager {
           record.lastTitle = fallback;
           const activity = this.ensureActivityState(paneId);
           activity.title = fallback;
-          this.callbacks.onMetadata(paneId, { title: fallback, url: finishedUrl });
+          if (isSettled) {
+            this.emitPaneMetadataWithUrl(record, { title: fallback, url: finishedUrl });
+          } else {
+            this.callbacks.onMetadata(paneId, { title: fallback });
+          }
         }
       }
     });
