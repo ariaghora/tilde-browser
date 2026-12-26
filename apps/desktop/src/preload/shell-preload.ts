@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   ClearBrowsingDataRequest,
   ClearBrowsingDataResult,
+  CreateProfileInput,
   DevToolsMode,
   DockDirection,
   ExtensionLoadResult,
@@ -18,6 +19,7 @@ import type {
   LinkDragStartPayload,
   LinkDropPayload,
   PermissionDecision,
+  ProfileSummary,
   Rect,
   SiteInfoSnapshot,
   SitePermissionEntry,
@@ -29,6 +31,7 @@ import type {
   TildeSettingsPatch,
   TildeShellBridge,
   TopPopoverState,
+  UpdateProfileInput,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -151,6 +154,12 @@ const CH: typeof IPC_CHANNELS.shell = {
   sleepInactivePanesNow: 'tilde:sleep-inactive-panes-now',
   openTopPopover: 'tilde:open-top-popover',
   closeTopPopover: 'tilde:close-top-popover',
+  listProfiles: 'tilde:list-profiles',
+  createProfile: 'tilde:create-profile',
+  updateProfile: 'tilde:update-profile',
+  deleteProfile: 'tilde:delete-profile',
+  switchProfile: 'tilde:switch-profile',
+  openProfileWindow: 'tilde:open-profile-window',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -706,6 +715,30 @@ const bridge: Required<TildeShellBridge> = {
 
   closeTopPopover(): Promise<void> {
     return invokeVoid(CH.closeTopPopover);
+  },
+
+  listProfiles(): Promise<ProfileSummary[]> {
+    return ipcRenderer.invoke(CH.listProfiles) as Promise<ProfileSummary[]>;
+  },
+
+  createProfile(input: CreateProfileInput): Promise<ProfileSummary> {
+    return ipcRenderer.invoke(CH.createProfile, input) as Promise<ProfileSummary>;
+  },
+
+  updateProfile(profileId: string, patch: UpdateProfileInput): Promise<ProfileSummary> {
+    return ipcRenderer.invoke(CH.updateProfile, profileId, patch) as Promise<ProfileSummary>;
+  },
+
+  deleteProfile(profileId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.deleteProfile, profileId) as Promise<boolean>;
+  },
+
+  switchProfile(profileId: string): Promise<void> {
+    return invokeVoid(CH.switchProfile, profileId);
+  },
+
+  openProfileWindow(profileId: string): Promise<void> {
+    return invokeVoid(CH.openProfileWindow, profileId);
   },
 };
 

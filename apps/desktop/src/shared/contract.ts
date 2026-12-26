@@ -401,6 +401,29 @@ export interface ToastSnapshot {
 
 export type SwapDirection = 'left' | 'right' | 'up' | 'down';
 
+export type ProfileAvatarIcon = 'user' | 'briefcase' | 'code' | 'book' | 'globe' | 'sparkles';
+
+export interface ProfileSummary {
+  id: string;
+  name: string;
+  icon: ProfileAvatarIcon;
+  isDefault: boolean;
+  openWindowCount: number;
+  tabCount: number;
+  lastUsedAt: number;
+}
+
+export interface CreateProfileInput {
+  name: string;
+  icon?: ProfileAvatarIcon;
+  openWindow?: boolean;
+}
+
+export interface UpdateProfileInput {
+  name?: string;
+  icon?: ProfileAvatarIcon;
+}
+
 export type TopPopoverKind =
   | 'none'
   | 'downloads'
@@ -410,7 +433,8 @@ export type TopPopoverKind =
   | 'tab-group-menu'
   | 'pane-devtools-menu'
   | 'pane-overflow-menu'
-  | 'tabbar-overflow-menu';
+  | 'tabbar-overflow-menu'
+  | 'profile-switcher';
 
 export interface TopPopoverState {
   kind: TopPopoverKind;
@@ -504,6 +528,10 @@ export interface WorkspaceSnapshot {
   pendingHttpAuth?: HttpAuthPromptSnapshot | null;
   /** Active transient toast notifications. */
   toasts?: ToastSnapshot[];
+  /** Active browser profile owning this window (defaults to the `'default'` Personal profile). */
+  activeProfile?: ProfileSummary;
+  /** All registered browser profiles available in the Profile Switcher. */
+  profiles?: ProfileSummary[];
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -775,6 +803,13 @@ export interface TildeShellBridge {
   /** Top-layer popovers rendered above native pane views. */
   openTopPopover?(state: TopPopoverState): Promise<void>;
   closeTopPopover?(): Promise<void>;
+  /** Browser profile management and cross-profile window switching. */
+  listProfiles?(): Promise<ProfileSummary[]>;
+  createProfile?(input: CreateProfileInput): Promise<ProfileSummary>;
+  updateProfile?(profileId: string, patch: UpdateProfileInput): Promise<ProfileSummary>;
+  deleteProfile?(profileId: string): Promise<boolean>;
+  switchProfile?(profileId: string): Promise<void>;
+  openProfileWindow?(profileId: string): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -921,6 +956,12 @@ export const IPC_CHANNELS = {
     sleepInactivePanesNow: 'tilde:sleep-inactive-panes-now',
     openTopPopover: 'tilde:open-top-popover',
     closeTopPopover: 'tilde:close-top-popover',
+    listProfiles: 'tilde:list-profiles',
+    createProfile: 'tilde:create-profile',
+    updateProfile: 'tilde:update-profile',
+    deleteProfile: 'tilde:delete-profile',
+    switchProfile: 'tilde:switch-profile',
+    openProfileWindow: 'tilde:open-profile-window',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
