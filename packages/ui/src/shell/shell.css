@@ -1301,13 +1301,10 @@ body.is-dragging-pane * {
   right: 1px;
   z-index: 4;
   border-radius: 11px;
-  background: rgba(22, 23, 27, 0.82);
+  background-color: var(--color-island, #16171a);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 10px 22px -10px rgba(0, 0, 0, 0.7);
-  -webkit-backdrop-filter: blur(18px) saturate(1.6);
-  backdrop-filter: blur(18px) saturate(1.6);
+    inset 0 0 0 1px var(--hairline-pane, rgba(255, 255, 255, 0.14)),
+    0 8px 20px -10px rgba(0, 0, 0, 0.65);
   opacity: 0;
   transform: translateY(-4px);
   pointer-events: none;
@@ -1328,8 +1325,10 @@ body.is-dragging-pane * {
     transform var(--dur-enter) var(--ease-fast-out) 0ms;
 }
 
-/* Document of the floating titlebar view. The view is exactly the titlebar,
-   so the document is one smoked-glass bar that fades in and out. */
+/* Overlay view documents stay transparent outside their rounded surface so
+   corners clip cleanly over live panes. The floating pane titlebar itself
+   (`.floating-header`) MUST stay a solid opaque surface (never semi-transparent)
+   so underlying web page content cannot bleed through and impair legibility. */
 :root[data-surface='pane-header'],
 :root[data-surface='pane-header'] body,
 :root[data-surface='pane-header'] #root,
@@ -1382,6 +1381,9 @@ body.is-dragging-pane * {
   pointer-events: none;
 }
 
+/* Auto-hidden floating pane titlebar (live Electron `#pane-header` view).
+   Must stay a 100% solid opaque surface (never semi-transparent) so page
+   content directly underneath cannot bleed through. */
 .floating-header {
   position: relative;
   flex: 0 0 auto;
@@ -1389,10 +1391,10 @@ body.is-dragging-pane * {
   overflow: hidden;
   pointer-events: auto;
   border-radius: 11px;
-  background: rgba(22, 23, 27, 0.9);
+  background-color: var(--color-island, #16171a);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    inset 0 0 0 1px var(--hairline-pane, rgba(255, 255, 255, 0.14)),
+    0 8px 20px -10px rgba(0, 0, 0, 0.65);
   opacity: 0;
   transform: translateY(-4px);
   transition:
