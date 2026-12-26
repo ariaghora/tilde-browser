@@ -915,7 +915,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       log: this.log,
       onChange: () => this.refresh(false),
       onHidden: (hadFocus: boolean) => {
-        if (!hadFocus || this.disposed || this.commandBar.isOpen()) return;
+        if (!hadFocus || this.disposed || this.commandBar.isOpen() || !this.isWindowFocused()) return;
         const activePaneId = this.controller.getSnapshot().activePaneId;
         if (activePaneId) this.paneViews.focusPaneView(activePaneId);
       },
@@ -938,7 +938,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.refresh(false);
       },
       onClosed: (restoreFocus) => {
-        if (!restoreFocus || this.disposed) return;
+        if (!restoreFocus || this.disposed || !this.isWindowFocused()) return;
         const activePaneId = this.controller.getSnapshot().activePaneId;
         if (activePaneId) this.paneViews.focusPaneView(activePaneId);
       },
@@ -1098,6 +1098,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.notifyWindowBounds();
     });
     this.window.on('focus', () => {
+      this.passiveHud.setHostFocused(true);
       this.controller.setWindowFocused(true);
       this.header.setWindowActive(true);
       mainWindowRegistry.setFocused(this);
@@ -1108,6 +1109,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.header.setWindowActive(false);
       this.paneViews.handleWindowBlur();
       this.setHoveredLinkUrl(null);
+      this.passiveHud.setHostFocused(false);
       if (this.commandBar.isOpen()) {
         this.commandBar.close({ immediate: true, restoreFocus: false });
       }
@@ -2479,7 +2481,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   setHoveredLinkUrl(url: string | null): void {
-    const normalized = typeof url === 'string' && url.trim().length > 0 ? url.trim() : null;
+    const rawNormalized =
+      typeof url === 'string' && url.trim().length > 0 ? url.trim() : null;
+    // Never accept link hover URLs or wake the passive HUD child window while
+    // this window is unfocused: on macOS AppKit, ordering a child NSWindow
+    // pulls the unfocused parent window forward over the active window/app.
+    const normalized = rawNormalized && this.isWindowFocused() ? rawNormalized : null;
     if (normalized === this.hoveredLinkUrl) return;
     this.hoveredLinkUrl = normalized;
     const htmlFsActive = shouldSuppressChromeForHtmlFullScreen(this.htmlFullScreenPaneId);
@@ -3542,7 +3549,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.controller.focusPane(paneId);
     }
     if (!this.armedLinkDrag && (needsActiveSwitch || !this.paneViews.isPaneFocused(paneId))) {
-      this.paneViews.focusPaneView(paneId);
+      this.paneViews.focusPaneView(paneId, { allowUnfocusedWindow: true });
     }
   }
 
@@ -3923,7 +3930,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     try {
       this.window.show();
       this.window.focus();
-      this.header.setWindowActive(this.window.isFocused());
+      const focused = this.isWindowFocused();
+      this.header.setWindowActive(focused);
+      this.passiveHud.setHostFocused(focused);
       const activePaneId = this.controller.getSnapshot().activePaneId;
       if (
         activePaneId &&
@@ -4934,6 +4943,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (
       isNewlyCreatedActivePane &&
       activePaneId &&
+      this.isWindowFocused() &&
       !this.dragActive &&
       !this.commandBar.isOpen() &&
       !this.settingsOverlay.isOpen() &&
@@ -4953,9 +4963,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.sendState(snapshot);
   }
 
+  private isWindowFocused(): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    try {
+      return this.window.isFocused();
+    } catch {
+      return false;
+    }
+  }
+
   private isPassiveHudSuppressed(): boolean {
     return Boolean(
-      this.dragActive ||
+      !this.isWindowFocused() ||
+        this.dragActive ||
         this.htmlFullScreenPaneId ||
         this.commandBar.isOpen() ||
         this.settingsOverlay.isOpen() ||
@@ -5125,6 +5145,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (
       wasActivePaneFocused &&
       activePaneId &&
+      this.isWindowFocused() &&
       !this.paneViews.isPaneFocused(activePaneId) &&
       !this.commandBar.isOpen() &&
       !this.settingsOverlay.isOpen() &&

@@ -804,6 +804,7 @@ export class PaneViewManager {
   }
 
   handleWindowBlur(): void {
+    this.clearPendingFocus();
     this.resilience.handleWindowBlur();
   }
 
@@ -992,9 +993,26 @@ export class PaneViewManager {
     return this.pendingFocusPaneId;
   }
 
-  focusPaneView(paneId: string): void {
+  private isHostWindowFocused(): boolean {
+    if (!this.hostWindow) return true;
+    try {
+      if (this.hostWindow.isDestroyed()) return false;
+      return this.hostWindow.isFocused();
+    } catch {
+      return false;
+    }
+  }
+
+  focusPaneView(paneId: string, options?: { allowUnfocusedWindow?: boolean }): void {
     if (this.sleepingPanes.has(paneId)) {
       this.wakePaneView(paneId);
+    }
+    // Never call native `wc.focus()` inside an unfocused host window unless
+    // explicitly triggered by a user pointer click: on macOS Electron, calling
+    // `webContents.focus()` on an unfocused BaseWindow steals focus from the
+    // currently active window.
+    if (!options?.allowUnfocusedWindow && !this.isHostWindowFocused()) {
+      return;
     }
     const record = this.records.get(paneId);
     this.recordFocusActivity(paneId, true);
@@ -2342,7 +2360,11 @@ export class PaneViewManager {
       return false;
     }
     const expectedWc = expectedRecord.view.webContents;
-    if (!expectedWc.isDestroyed() && !this.isPaneFocused(expected.paneId)) {
+    if (
+      this.isHostWindowFocused() &&
+      !expectedWc.isDestroyed() &&
+      !this.isPaneFocused(expected.paneId)
+    ) {
       this.reassertingFocus = true;
       try {
         expectedWc.focus();
@@ -2438,6 +2460,14 @@ export class PaneViewManager {
     });
 
     wc.on('update-target-url', (_event, url) => {
+      // Chromium emits `update-target-url` even when the pointer crosses a link
+      // inside an unfocused background window. Ignore non-empty hover URLs
+      // while the host window is unfocused so hovering never triggers passive
+      // HUD updates or pulls the unfocused window forward on macOS.
+      const hasUrl = typeof url === 'string' && url.trim().length > 0;
+      if (hasUrl && !this.isHostWindowFocused()) {
+        return;
+      }
       this.resilience.setHoverUrl(paneId, url);
     });
 
@@ -2543,7 +2573,7 @@ export class PaneViewManager {
         record.mounted &&
         !record.disposing &&
         !this.isPaneFocused(paneId) &&
-        (!this.hostWindow || this.hostWindow.isFocused())
+        this.isHostWindowFocused()
       ) {
         try {
           wc.focus();
@@ -2664,7 +2694,7 @@ export class PaneViewManager {
         record.mounted &&
         !record.disposing &&
         !this.isPaneFocused(paneId) &&
-        (!this.hostWindow || this.hostWindow.isFocused())
+        this.isHostWindowFocused()
       ) {
         try {
           wc.focus();
@@ -3092,12 +3122,14 @@ export class PaneViewManager {
       height > 0
     ) {
       this.pendingFocusPaneId = null;
-      const wc = record.view.webContents;
-      if (!wc.isDestroyed()) {
-        try {
-          wc.focus();
-        } catch (error) {
-          this.log(`deferred focus failed for pane ${record.paneId}: ${String(error)}`);
+      if (this.isHostWindowFocused()) {
+        const wc = record.view.webContents;
+        if (!wc.isDestroyed()) {
+          try {
+            wc.focus();
+          } catch (error) {
+            this.log(`deferred focus failed for pane ${record.paneId}: ${String(error)}`);
+          }
         }
       }
     }
@@ -3188,12 +3220,14 @@ export class PaneViewManager {
         bounds.height > 0
       ) {
         this.pendingFocusPaneId = null;
-        const wc = record.view.webContents;
-        if (!wc.isDestroyed()) {
-          try {
-            wc.focus();
-          } catch {
-            // ignore
+        if (this.isHostWindowFocused()) {
+          const wc = record.view.webContents;
+          if (!wc.isDestroyed()) {
+            try {
+              wc.focus();
+            } catch {
+              // ignore
+            }
           }
         }
       }

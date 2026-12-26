@@ -61,6 +61,7 @@ export interface PassiveHudHostWindowLike {
   isDestroyed(): boolean;
   getContentBounds(): Rect;
   isFullScreen(): boolean;
+  isFocused?: () => boolean;
 }
 
 export interface PassiveHudControllerOptions {
@@ -418,6 +419,7 @@ export class PassiveHudController {
   private loaded = false;
   private destroyed = false;
   private hostFullScreen = false;
+  private hostFocused = true;
   private appliedSpaceFullScreen = false;
   private hideTimer: NodeJS.Timeout | null = null;
   private lastPushedSignature = '';
@@ -435,6 +437,7 @@ export class PassiveHudController {
     this.createWindowFn =
       options.createWindow ??
       ((winOptions) => new BrowserWindow(winOptions) as unknown as PassiveHudWindowLike);
+    this.hostFocused = this.readHostWindowFocused();
   }
 
   getWindow(): PassiveHudWindowLike | null {
@@ -460,6 +463,29 @@ export class PassiveHudController {
   isSender(sender: WebContents): boolean {
     const win = this.getWindow();
     return Boolean(win && (win.webContents as unknown) === sender);
+  }
+
+  /**
+   * Tracks whether the parent window is focused. On macOS AppKit, calling
+   * `showInactive()` / ordering a child `BrowserWindow` attached via `parent`
+   * pulls an unfocused parent window forward over the active window/app, so
+   * the passive HUD MUST stay hidden whenever the host window is unfocused.
+   */
+  setHostFocused(focused: boolean): void {
+    if (this.destroyed) return;
+    const next = Boolean(focused);
+    if (next === this.hostFocused) {
+      if (!next) {
+        this.hideImmediate();
+      }
+      return;
+    }
+    this.hostFocused = next;
+    if (!next) {
+      this.hideImmediate();
+      return;
+    }
+    this.syncPresentation(false);
   }
 
   /**
@@ -581,20 +607,39 @@ export class PassiveHudController {
 
   // ---------------------------------------------------------------- internals
 
+  private readHostWindowFocused(): boolean {
+    try {
+      if (this.hostWindow.isDestroyed()) return false;
+      if (typeof this.hostWindow.isFocused === 'function') {
+        return Boolean(this.hostWindow.isFocused());
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isHostFocused(): boolean {
+    if (!this.hostFocused) return false;
+    return this.readHostWindowFocused();
+  }
+
   private hasVisibleContent(): boolean {
     if (this.state.suppressed) return false;
+    if (!this.isHostFocused()) return false;
     return Boolean(this.state.hoveredLinkUrl) || this.state.toasts.length > 0;
   }
 
   private syncPresentation(immediateHide: boolean): void {
     if (this.destroyed || this.hostWindow.isDestroyed()) return;
 
+    const hostFocused = this.isHostFocused();
     const shouldShow = this.hasVisibleContent();
-    if (!shouldShow) {
+    if (!shouldShow || !hostFocused) {
       const existing = this.getWindow();
       if (!existing) return;
       this.pushStateToWindow(existing);
-      if (immediateHide || this.fadeOutHideDelayMs <= 0) {
+      if (!hostFocused || immediateHide || this.fadeOutHideDelayMs <= 0) {
         this.hideImmediate();
       } else {
         this.scheduleHide();
@@ -608,10 +653,12 @@ export class PassiveHudController {
     this.enforceClickThrough(win);
     this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
     this.syncBoundsTo(win);
-    if (!win.isVisible()) {
+    if (!win.isVisible() && this.isHostFocused()) {
       try {
+        // Never call `moveTop()` here: `parent: hostWindow` already orders
+        // this child window directly above the focused parent on macOS, while
+        // `moveTop()` risks aggressive z-order promotion during focus shifts.
         win.showInactive();
-        win.moveTop?.();
       } catch (error) {
         this.log(`passive HUD showInactive failed: ${String(error)}`);
       }

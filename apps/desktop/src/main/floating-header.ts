@@ -183,6 +183,11 @@ export class FloatingHeaderController {
     const wc = this.getWebContents();
     if (!wc || !this.mounted) return;
     try {
+      if (this.window.isDestroyed() || !this.window.isFocused()) return;
+    } catch {
+      return;
+    }
+    try {
       wc.focus();
     } catch {
       // ignore
@@ -397,6 +402,19 @@ export class FloatingHeaderController {
 
   private tick(): void {
     if (!this.enabled || !this.view || this.disposed) return;
+    let windowFocused = false;
+    try {
+      windowFocused = !this.window.isDestroyed() && this.window.isFocused();
+    } catch {
+      windowFocused = false;
+    }
+    if (!this.windowActive || !windowFocused) {
+      this.candidate = null;
+      if (this.current?.visible && !this.hold && !this.dragActive) {
+        this.beginHide();
+      }
+      return;
+    }
     if (this.dragActive || this.suppressed) {
       this.candidate = null;
       return;
@@ -472,7 +490,13 @@ export class FloatingHeaderController {
     this.detachTimer = setTimeout(() => {
       this.detachTimer = null;
       if (this.disposed || !this.current || this.current.visible) return;
-      const hadFocus = this.isFocused();
+      let windowStillFocused = false;
+      try {
+        windowStillFocused = !this.window.isDestroyed() && this.window.isFocused();
+      } catch {
+        windowStillFocused = false;
+      }
+      const hadFocus = windowStillFocused && this.isFocused();
       this.current = null;
       this.unmount();
       this.onChange();
