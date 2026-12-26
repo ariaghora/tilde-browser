@@ -2,13 +2,72 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { createRequire } from 'node:module';
+import Module, { createRequire } from 'node:module';
+import { EventEmitter } from 'node:events';
 import type * as ContractModule from '../src/shared/contract';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
 
 const DESKTOP_DIR = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
 const SHELL_UI_DIR = path.join(REPO_ROOT, 'packages', 'ui', 'src', 'shell');
+
+class FakeWebContents extends EventEmitter {
+  destroyed = false;
+  focusCalls = 0;
+  sentMessages: Array<{ channel: string; args: unknown[] }> = [];
+
+  isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  focus(): void {
+    this.focusCalls += 1;
+  }
+
+  setUserAgent(_ua: string): void {}
+
+  loadURL(_url: string): Promise<void> {
+    return Promise.resolve();
+  }
+
+  loadFile(_file: string, _opts?: unknown): Promise<void> {
+    return Promise.resolve();
+  }
+
+  send(channel: string, ...args: unknown[]): void {
+    this.sentMessages.push({ channel, args });
+  }
+
+  close(): void {
+    this.destroyed = true;
+  }
+}
+
+class FakeWebContentsView {
+  readonly webContents = new FakeWebContents();
+  bounds: ContractModule.Rect = { x: 0, y: 0, width: 0, height: 0 };
+
+  setBounds(rect: ContractModule.Rect): void {
+    this.bounds = { ...rect };
+  }
+
+  setBackgroundColor(_color: string): void {}
+}
+
+const moduleInternals = Module as unknown as {
+  _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+};
+const originalModuleLoad = moduleInternals._load;
+moduleInternals._load = function patchedLoad(
+  request: string,
+  parent: unknown,
+  isMain: boolean,
+): unknown {
+  if (request === 'electron') {
+    return { WebContentsView: FakeWebContentsView };
+  }
+  return originalModuleLoad.call(this, request, parent, isMain);
+};
 
 const require = createRequire(import.meta.url);
 const topPopoverMod = require('../dist/main/top-popover-window.js') as typeof TopPopoverModule;
@@ -222,6 +281,9 @@ test('TopPopoverController mounts url-autocomplete with synced suggestions & sel
   const mountedView = ctrl.getView();
   assert.ok(mountedView);
 
+  const wc = ctrl.getWebContents() as unknown as FakeWebContents;
+  wc.emit('did-finish-load');
+
   // Updating selectedIndex (ArrowDown) must keep the exact same view mounted without churn.
   const arrowDownSnap = makeBaseSnapshot({
     topPopover: {
@@ -232,6 +294,10 @@ test('TopPopoverController mounts url-autocomplete with synced suggestions & sel
   assert.equal(ctrl.syncActiveState(arrowDownSnap), true);
   assert.equal(ctrl.getView(), mountedView);
   assert.equal(hostWin.children.length, 1);
+  assert.equal(wc.focusCalls, 0, 'url-autocomplete must never steal native focus from URL input');
+  const lastPushed = wc.sentMessages.at(-1)?.args[0] as ContractModule.WorkspaceSnapshot | undefined;
+  assert.equal(lastPushed?.topPopover?.selectedIndex, 0);
+  assert.equal(lastPushed?.topPopover?.suggestions?.length, 2);
 
   // Closing url-autocomplete detaches the view cleanly.
   const closedSnap = makeBaseSnapshot({ topPopover: { kind: 'none' } });
