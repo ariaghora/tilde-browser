@@ -3,16 +3,55 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createRequire } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type * as AtomicFsModule from '../src/main/storage/atomic-fs';
 import type * as SettingsStoreModule from '../src/main/storage/settings-store';
 import type * as UrlModule from '../src/main/url';
 
 const require = createRequire(import.meta.url);
-const atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
-const settingsMod = require('../dist/main/storage/settings-store.js') as typeof SettingsStoreModule;
-const urlMod = require('../dist/main/url.js') as typeof UrlModule;
-const storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const distSettingsPath = path.resolve(testDir, '../dist/main/storage/settings-store.js');
+
+let atomicFs: typeof AtomicFsModule;
+let settingsMod: typeof SettingsStoreModule;
+let urlMod: typeof UrlModule;
+let storageBarrel: Record<string, unknown>;
+
+if (fs.existsSync(distSettingsPath)) {
+  atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
+  settingsMod = require('../dist/main/storage/settings-store.js') as typeof SettingsStoreModule;
+  urlMod = require('../dist/main/url.js') as typeof UrlModule;
+  storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
+} else {
+  // Support running `node --test apps/desktop/test/settings-store.test.mts` directly
+  // without a prior `tsc` build by resolving extensionless relative `.ts` imports.
+  if (typeof registerHooks === 'function') {
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (
+          (specifier.startsWith('./') || specifier.startsWith('../')) &&
+          !path.extname(specifier) &&
+          context.parentURL?.startsWith('file:')
+        ) {
+          const parentDir = path.dirname(fileURLToPath(context.parentURL));
+          const tsCandidate = path.resolve(parentDir, `${specifier}.ts`);
+          if (fs.existsSync(tsCandidate)) {
+            return {
+              url: pathToFileURL(tsCandidate).href,
+              shortCircuit: true,
+            };
+          }
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+  }
+  atomicFs = (await import('../src/main/storage/atomic-fs.ts')) as typeof AtomicFsModule;
+  settingsMod = (await import('../src/main/storage/settings-store.ts')) as typeof SettingsStoreModule;
+  urlMod = (await import('../src/main/url.ts')) as typeof UrlModule;
+  storageBarrel = (await import('../src/main/storage/index.ts')) as Record<string, unknown>;
+}
 
 const { TILDE_DATA_DIR_ENV } = atomicFs;
 const {
