@@ -23,11 +23,13 @@ import {
   PanelTopIcon,
   PencilIcon,
   PlusIcon,
+  SettingsIcon,
   Trash2Icon,
 } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
 import { ExtensionsControl } from './ExtensionsControl';
 import { TabItem } from './TabItem';
+import './tabbar-milestone.css';
 
 export interface SideTabBarProps {
   state: WorkspaceSnapshot;
@@ -633,6 +635,8 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
                         onSelect={(tabId) => invoke(bridge.selectTab(tabId))}
                         onClose={(tabId) => invoke(bridge.closeTab(tabId))}
                         onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
+                        onTogglePin={(tabId, pinned) => invoke(bridge.setTabPinned?.(tabId, pinned))}
+                        onDuplicate={(tabId) => invoke(bridge.duplicateTab?.(tabId))}
                         onDragStart={handleTabDragStart}
                         onDragOver={(tabId, event) =>
                           handleTabDragOver(section.key, tabId, event)
@@ -684,7 +688,12 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
           <span className="side-footer__sync" title="Synced" aria-label="Synced" />
         </div>
         <div className="side-footer__spacer" />
-        <DownloadsControl downloads={state.downloads} bridge={bridge} placement="side" />
+        <DownloadsControl
+          downloads={state.downloads}
+          bridge={bridge}
+          placement="side"
+          topPopover={state.topPopover}
+        />
         <button
           type="button"
           className="icon-button"
@@ -693,6 +702,16 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
           onClick={() => invoke(bridge.openCommandBar())}
         >
           <CommandIcon />
+        </button>
+        <button
+          type="button"
+          className={`icon-button settings-trigger-btn${state.settingsOpen ? ' is-active' : ''}`}
+          title="Settings (⌘,)"
+          aria-label="Settings"
+          aria-pressed={Boolean(state.settingsOpen)}
+          onClick={() => invoke(bridge.openSettings?.())}
+        >
+          <SettingsIcon size={14} />
         </button>
         <button
           type="button"

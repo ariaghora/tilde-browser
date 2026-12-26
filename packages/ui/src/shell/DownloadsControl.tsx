@@ -1,8 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import type { DownloadItemSnapshot, TildeShellBridge } from '../bridge-types';
-import { invoke } from '../bridge';
+import type {
+  DownloadItemSnapshot,
+  TildeShellBridge,
+  TopPopoverState,
+} from '../bridge-types';
+import { hasInjectedShellBridge, invoke } from '../bridge';
 import { formatBytes } from '../shared/format';
 import {
   ArrowUpRightIcon,
@@ -19,6 +23,8 @@ export interface DownloadsControlProps {
   downloads?: DownloadItemSnapshot[];
   bridge: TildeShellBridge;
   placement: 'top' | 'side';
+  topPopover?: TopPopoverState;
+  mockMode?: boolean;
 }
 
 function computeAggregateProgress(items: DownloadItemSnapshot[]): {
@@ -90,22 +96,34 @@ export function DownloadsControl({
   downloads,
   bridge,
   placement,
+  topPopover,
+  mockMode,
 }: DownloadsControlProps) {
   const items = downloads ?? [];
-  const [open, setOpen] = useState(false);
+  const isMockMode = mockMode ?? !hasInjectedShellBridge();
+  const useNativeTopLayer = !isMockMode && typeof bridge.openTopPopover === 'function';
+  const [localOpen, setLocalOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverNodeRef = useRef<HTMLDivElement | null>(null);
   const [lensRef, lens] = useLiquidGlassLens();
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
 
+  const topLayerOpen = useNativeTopLayer && topPopover?.kind === 'downloads';
+  const open = useNativeTopLayer ? topLayerOpen : localOpen;
+
   useEffect(() => {
-    if (items.length === 0 && open) {
-      setOpen(false);
+    if (items.length > 0) {
+      return;
     }
-  }, [items.length, open]);
+    if (useNativeTopLayer && topLayerOpen) {
+      invoke(bridge.closeTopPopover?.());
+    } else if (!useNativeTopLayer && localOpen) {
+      setLocalOpen(false);
+    }
+  }, [items.length, useNativeTopLayer, topLayerOpen, localOpen, bridge]);
 
   useLayoutEffect(() => {
-    if (!open) {
+    if (useNativeTopLayer || !localOpen) {
       setPopoverStyle(null);
       return;
     }
@@ -147,10 +165,10 @@ export function DownloadsControl({
     return () => {
       window.removeEventListener('resize', updatePosition);
     };
-  }, [open, placement]);
+  }, [useNativeTopLayer, localOpen, placement]);
 
   useEffect(() => {
-    if (!open) {
+    if (useNativeTopLayer || !localOpen) {
       return;
     }
     const handlePointerDown = (event: PointerEvent): void => {
@@ -161,12 +179,12 @@ export function DownloadsControl({
       if (triggerRef.current?.contains(target) || popoverNodeRef.current?.contains(target)) {
         return;
       }
-      setOpen(false);
+      setLocalOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        setOpen(false);
+        setLocalOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
@@ -175,7 +193,7 @@ export function DownloadsControl({
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [open]);
+  }, [useNativeTopLayer, localOpen]);
 
   // Appear only when active or recent downloads exist.
   if (items.length === 0) {
@@ -205,6 +223,32 @@ export function DownloadsControl({
     lensRef(node);
   };
 
+  const handleToggle = (): void => {
+    if (useNativeTopLayer) {
+      if (topLayerOpen) {
+        invoke(bridge.closeTopPopover?.());
+        return;
+      }
+      const rect = triggerRef.current?.getBoundingClientRect();
+      invoke(
+        bridge.openTopPopover?.({
+          kind: 'downloads',
+          anchorRect: rect
+            ? {
+                x: Math.round(rect.left),
+                y: Math.round(rect.top),
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+              }
+            : undefined,
+          placement,
+        }),
+      );
+      return;
+    }
+    setLocalOpen((prev) => !prev);
+  };
+
   return (
     <>
       <button
@@ -215,7 +259,7 @@ export function DownloadsControl({
         aria-label={triggerTitle}
         aria-expanded={open}
         aria-haspopup="dialog"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={handleToggle}
       >
         <span className="downloads-pill__ring" aria-hidden="true">
           {summary.activeCount > 0 ? (
@@ -251,7 +295,7 @@ export function DownloadsControl({
         ) : null}
       </button>
 
-      {open && popoverStyle && typeof document !== 'undefined'
+      {!useNativeTopLayer && localOpen && popoverStyle && typeof document !== 'undefined'
         ? createPortal(
             <div
               ref={setPopoverNode}
