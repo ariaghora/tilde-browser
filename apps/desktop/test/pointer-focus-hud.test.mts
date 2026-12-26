@@ -6,6 +6,8 @@ import Module, { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
 import type * as PassiveHudModule from '../src/main/passive-hud-window';
+import type * as OverlayWindowModule from '../src/main/overlay-window';
+import type * as SwipeIndicatorModule from '../src/main/swipe-indicator-window';
 import type * as PaneViewManagerModule from '../src/main/pane-view-manager';
 import type * as ContractModule from '../src/shared/contract';
 import type * as TilingControllerModule from '../src/main/tiling-core-controller';
@@ -239,6 +241,8 @@ moduleInternals._load = function patchedLoad(
 const require = createRequire(import.meta.url);
 const topPopoverMod = require('../dist/main/top-popover-window.js') as typeof TopPopoverModule;
 const passiveHudMod = require('../dist/main/passive-hud-window.js') as typeof PassiveHudModule;
+const overlayWindowMod = require('../dist/main/overlay-window.js') as typeof OverlayWindowModule;
+const swipeIndicatorMod = require('../dist/main/swipe-indicator-window.js') as typeof SwipeIndicatorModule;
 const paneViewMod = require('../dist/main/pane-view-manager.js') as typeof PaneViewManagerModule;
 const contractMod = require('../dist/shared/contract.js') as typeof ContractModule;
 const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingControllerModule;
@@ -583,22 +587,71 @@ test('PassiveHudController configures click-through non-focusable child BrowserW
   assert.equal(child.destroyed, true);
 });
 
-test('PASSIVE_HUD_HTML renders native macOS toast HUD pills with monochrome glyphs and zero colored dots', () => {
+test('PASSIVE_HUD_HTML renders flat native macOS material, distinct error vs warning tones, and zero colored dots or speculars', () => {
   const html = passiveHudMod.PASSIVE_HUD_HTML;
 
   // Zero colored status dots or glowing dot halos
   assert.doesNotMatch(html, /toast-dot/i, 'PASSIVE_HUD_HTML must not include .toast-dot markup or styles');
-  assert.doesNotMatch(html, /#7aa2ff|#4cc38a|#f5b951/i, 'PASSIVE_HUD_HTML must not hardcode colored dot hexes');
+  assert.doesNotMatch(html, /#7aa2ff|122,\s*162,\s*255|#4cc38a/i, 'PASSIVE_HUD_HTML must not hardcode legacy periwinkle or mint dot hexes');
   assert.doesNotMatch(html, /0\s+0\s+0\s+3px/, 'PASSIVE_HUD_HTML must not render glowing dot ring box-shadows');
   assert.doesNotMatch(html, /inset\s+0\s+1px\s+0/, 'PASSIVE_HUD_HTML must not add harsh inner specular highlights');
+  assert.doesNotMatch(html, /\.toast-pill[^}]*:hover/, 'PASSIVE_HUD_HTML must keep toast width stable without hover jump');
 
-  // Canonical native macOS HUD surface, hairline, typography, and monochrome SVG glyphs
-  assert.match(html, /background:\s*rgba\(28,\s*29,\s*33,\s*0\.9\)/);
-  assert.match(html, /border:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.14\)/);
+  // Canonical flat native macOS HUD surface, 12% inset hairline, blur, radii, and typography
+  assert.match(html, /background:\s*rgba\(28,\s*29,\s*33,\s*0\.96\)/);
+  assert.match(html, /inset\s+0\s+0\s+0\s+1px\s+rgba\(255,\s*255,\s*255,\s*0\.12\)/);
+  assert.match(html, /blur\(24px\)\s+saturate\(1\.3\)/);
+  assert.match(html, /border-radius:\s*10px/);
+  assert.match(html, /border-radius:\s*17px/);
   assert.match(html, /font-size:\s*13px/);
-  assert.match(html, /color:\s*rgba\(160,\s*162,\s*171,\s*0\.95\)/);
+
+  // Distinct error vs warning tone treatment (glyph + tint, never collapsing error into warning)
   assert.match(html, /createToastGlyph/);
-  assert.match(html, /if\s*\(\s*tone\s*!==\s*'success'\s*&&\s*tone\s*!==\s*'warning'\s*\)\s*return\s*null/);
+  assert.match(html, /tone\s*!==\s*'success'\s*&&\s*tone\s*!==\s*'warning'\s*&&\s*tone\s*!==\s*'error'/);
+  assert.match(html, /tone\s*===\s*'error'/);
+  assert.match(html, /\.toast-pill--error\s*\{[\s\S]*?rgba\(255,\s*69,\s*58,\s*0\.30\)/);
+  assert.match(html, /\.toast-pill--error\s+\.toast-icon\s*\{[\s\S]*?#ff453a/i);
+  assert.match(html, /\.toast-pill--warning\s+\.toast-icon\s*\{[\s\S]*?#f5b951/i);
+  assert.match(html, /\.toast-pill--success\s+\.toast-icon\s*\{[\s\S]*?#30d158/i);
+  assert.doesNotMatch(
+    html,
+    /t\.tone\s*===\s*'warning'\s*\|\|\s*t\.tone\s*===\s*'error'/,
+    'error toasts must not be collapsed into warning tone',
+  );
+});
+
+test('OVERLAY_HTML uses canonical #0A84FF accent, flat native macOS material, zero glow/speculars/keycap hints, and clean drop labels', () => {
+  const html = overlayWindowMod.OVERLAY_HTML;
+
+  // Forbidden legacy styles and clutter
+  assert.doesNotMatch(html, /#7aa2ff|122,\s*162,\s*255/i, 'OVERLAY_HTML must not use legacy periwinkle');
+  assert.doesNotMatch(html, /#0a1020|10,\s*16,\s*32/i, 'OVERLAY_HTML must not use #0a1020 dark navy fills');
+  assert.doesNotMatch(html, /0\s+0\s+24px/, 'OVERLAY_HTML must not render 24px accent glow');
+  assert.doesNotMatch(html, /inset\s+0\s+1px\s+0/, 'OVERLAY_HTML must not add inner specular highlights');
+  assert.doesNotMatch(html, /modifier-hints|\.hints\b/, 'OVERLAY_HTML must not render the keycap .hints bar');
+  assert.doesNotMatch(html, /[·—]/, 'OVERLAY_HTML must not render middle-dot or em-dash separators');
+  assert.doesNotMatch(html, /sourceReflowLabel|ghost-reflow/, 'OVERLAY_HTML must not render pixel reflow dimensions');
+
+  // Canonical macOS system blue, white text on active states, flat native material, clean drop labels
+  assert.match(html, /#0a84ff/i);
+  assert.match(html, /color:\s*#ffffff/i);
+  assert.match(html, /background:\s*rgba\(28,\s*29,\s*33,\s*0\.96\)/);
+  assert.match(html, /inset\s+0\s+0\s+0\s+1px\s+rgba\(255,\s*255,\s*255,\s*0\.12\)/);
+  assert.match(html, /blur\(24px\)\s+saturate\(1\.3\)/);
+  assert.match(html, /function\s+cleanDropLabel/);
+});
+
+test('FALLBACK_SWIPE_HTML uses canonical #0A84FF accent and flat native macOS material without speculars or glow', () => {
+  const html = swipeIndicatorMod.FALLBACK_SWIPE_HTML;
+
+  assert.doesNotMatch(html, /#7aa2ff|122,\s*162,\s*255/i, 'FALLBACK_SWIPE_HTML must not use legacy periwinkle');
+  assert.doesNotMatch(html, /inset\s+0\s+1px\s+0/, 'FALLBACK_SWIPE_HTML must not add inner specular highlights');
+
+  assert.match(html, /background:\s*rgba\(28,\s*29,\s*33,\s*0\.96\)/);
+  assert.match(html, /inset\s+0\s+0\s+0\s+1px\s+rgba\(255,\s*255,\s*255,\s*0\.12\)/);
+  assert.match(html, /blur\(24px\)\s+saturate\(1\.3\)/);
+  assert.match(html, /#pill\.is-ready\s*\{[\s\S]*?background:\s*#0a84ff/i);
+  assert.match(html, /#pill\.is-ready\s*\{[\s\S]*?color:\s*#ffffff/i);
 });
 
 // ---------------------------------------------------------------------------

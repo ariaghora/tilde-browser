@@ -107,18 +107,18 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     min-width: 0;
     height: 26px;
     padding: 0 10px;
-    border-radius: 8px;
-    background: rgba(28, 29, 33, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    background: rgba(28, 29, 33, 0.96);
     box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.12),
       0 10px 28px rgba(0, 0, 0, 0.46),
       0 1px 3px rgba(0, 0, 0, 0.34);
-    -webkit-backdrop-filter: blur(20px) saturate(1.3);
-    backdrop-filter: blur(20px) saturate(1.3);
+    -webkit-backdrop-filter: blur(24px) saturate(1.3);
+    backdrop-filter: blur(24px) saturate(1.3);
     color: #ededf0;
-    font-family: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px;
-    font-weight: 450;
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 400;
     line-height: 1;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.01em;
@@ -174,15 +174,15 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     min-height: 34px;
     padding: 7px 14px;
     border-radius: 17px;
-    background: rgba(28, 29, 33, 0.9);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(28, 29, 33, 0.96);
     box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.12),
       0 10px 28px rgba(0, 0, 0, 0.46),
       0 1px 3px rgba(0, 0, 0, 0.34);
-    -webkit-backdrop-filter: blur(22px) saturate(1.35);
-    backdrop-filter: blur(22px) saturate(1.35);
+    -webkit-backdrop-filter: blur(24px) saturate(1.3);
+    backdrop-filter: blur(24px) saturate(1.3);
     color: #ededf0;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
     font-size: 13px;
     font-weight: 500;
     letter-spacing: -0.005em;
@@ -197,7 +197,22 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     flex: 0 0 auto;
     width: 14px;
     height: 14px;
-    color: rgba(160, 162, 171, 0.95);
+    color: #a0a2ab;
+  }
+  .toast-pill--success .toast-icon {
+    color: #30d158;
+  }
+  .toast-pill--warning .toast-icon {
+    color: #f5b951;
+  }
+  .toast-pill--error {
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 69, 58, 0.30),
+      0 10px 28px rgba(0, 0, 0, 0.46),
+      0 1px 3px rgba(0, 0, 0, 0.34);
+  }
+  .toast-pill--error .toast-icon {
+    color: #ff453a;
   }
   .toast-icon svg {
     display: block;
@@ -209,8 +224,8 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     overflow-wrap: anywhere;
   }
   @keyframes toast-in {
-    from { opacity: 0; transform: translate3d(0, 3px, 0) scale(0.985); }
-    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+    from { opacity: 0; transform: translate3d(0, 3px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
   }
   @media (prefers-reduced-motion: reduce) {
     #hover-pill, .toast-pill {
@@ -244,7 +259,7 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     }
 
     function createToastGlyph(tone) {
-      if (tone !== 'success' && tone !== 'warning') return null;
+      if (tone !== 'success' && tone !== 'warning' && tone !== 'error') return null;
       var wrap = document.createElement('span');
       wrap.className = 'toast-icon';
       wrap.setAttribute('aria-hidden', 'true');
@@ -260,6 +275,11 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
       if (tone === 'success') {
         svg.setAttribute('stroke-width', '2');
         svg.appendChild(createSvgPath('M20 6 9 17l-5-5'));
+      } else if (tone === 'error') {
+        svg.setAttribute('stroke-width', '1.85');
+        svg.appendChild(createSvgPath('M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z'));
+        svg.appendChild(createSvgPath('m15 9-6 6'));
+        svg.appendChild(createSvgPath('m9 9 6 6'));
       } else {
         svg.setAttribute('stroke-width', '1.85');
         svg.appendChild(createSvgPath('m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3'));
@@ -313,9 +333,16 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
       for (var i = 0; i < list.length; i += 1) {
         var t = list[i];
         var pill = document.createElement('div');
-        var tone = t.tone === 'success' ? 'success' : (t.tone === 'warning' || t.tone === 'error' ? 'warning' : 'info');
+        var tone =
+          t.tone === 'success'
+            ? 'success'
+            : t.tone === 'error'
+              ? 'error'
+              : t.tone === 'warning'
+                ? 'warning'
+                : 'info';
         pill.className = 'toast-pill toast-pill--' + tone;
-        pill.setAttribute('role', 'status');
+        pill.setAttribute('role', tone === 'error' ? 'alert' : 'status');
         var glyph = createToastGlyph(tone);
         if (glyph) {
           pill.appendChild(glyph);

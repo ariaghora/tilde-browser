@@ -33,7 +33,7 @@ interface GuardedView {
 
 const FADE_DETACH_MS = 90;
 
-const FALLBACK_SWIPE_HTML = `<!doctype html>
+export const FALLBACK_SWIPE_HTML = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
@@ -45,19 +45,19 @@ const FALLBACK_SWIPE_HTML = `<!doctype html>
   #pill {
     width: 36px; height: 52px; border-radius: 18px;
     display: flex; align-items: center; justify-content: center;
-    background: rgba(20, 22, 28, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-    color: rgba(237, 237, 240, 0.82);
+    background: rgba(28, 29, 33, 0.96);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34);
+    -webkit-backdrop-filter: blur(24px) saturate(1.3);
+    backdrop-filter: blur(24px) saturate(1.3);
+    color: #ededf0;
     will-change: transform, opacity;
-    transition: background-color 60ms cubic-bezier(0.2, 0, 0, 1), border-color 60ms cubic-bezier(0.2, 0, 0, 1), color 60ms cubic-bezier(0.2, 0, 0, 1), box-shadow 60ms cubic-bezier(0.2, 0, 0, 1);
+    transition: background-color 60ms cubic-bezier(0.2, 0, 0, 1), color 60ms cubic-bezier(0.2, 0, 0, 1), box-shadow 60ms cubic-bezier(0.2, 0, 0, 1);
     opacity: 0;
   }
   #pill.is-ready {
-    background: rgba(122, 162, 255, 0.28);
-    border-color: rgba(122, 162, 255, 0.72);
+    background: #0a84ff;
     color: #ffffff;
-    box-shadow: 0 10px 28px rgba(122, 162, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34);
   }
   #pill.is-closing {
     transition: transform 70ms cubic-bezier(0.4, 0, 1, 1), opacity 70ms cubic-bezier(0.4, 0, 1, 1);

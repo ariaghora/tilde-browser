@@ -30,51 +30,43 @@ export const OVERLAY_HTML = `<!doctype html>
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
   * { box-sizing: border-box; }
-  #root { position: fixed; inset: 0; pointer-events: none; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif; color: #ededf0; user-select: none; }
+  #root { position: fixed; inset: 0; pointer-events: none; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif; color: #ededf0; user-select: none; -webkit-font-smoothing: antialiased; }
   #root.is-active { background: rgba(8, 9, 11, 0.24); pointer-events: auto; cursor: grabbing; }
   #root > * { pointer-events: none; }
-  .source-slot { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.34); background: rgba(8, 9, 11, 0.38); box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.28); }
-  .ghost { position: absolute; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 8px; background: rgba(28, 29, 33, 0.92); border: 1px solid rgba(122, 162, 255, 0.75); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font-size: 12px; font-weight: 500; white-space: nowrap; }
-  .ghost .dot { width: 8px; height: 8px; border-radius: 50%; background: #7aa2ff; flex: none; }
-  .ghost .reflow { color: #a0a2ab; font-weight: 400; margin-left: 4px; }
-  .link-pill { position: absolute; display: flex; align-items: center; gap: 8px; max-width: 320px; height: 32px; padding: 0 10px 0 12px; border-radius: 999px; background: rgba(24, 26, 32, 0.88); border: 1px solid rgba(255, 255, 255, 0.24); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 12px 32px rgba(0, 0, 0, 0.48); backdrop-filter: blur(20px) saturate(1.6); font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .source-slot { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.24); background: rgba(8, 9, 11, 0.38); }
+  .ghost { position: absolute; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 10px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34); -webkit-backdrop-filter: blur(24px) saturate(1.3); backdrop-filter: blur(24px) saturate(1.3); color: #ededf0; font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .ghost .title { overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+  .link-pill { position: absolute; display: flex; align-items: center; gap: 8px; max-width: 320px; height: 32px; padding: 0 10px 0 12px; border-radius: 999px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34); -webkit-backdrop-filter: blur(24px) saturate(1.3); backdrop-filter: blur(24px) saturate(1.3); color: #ededf0; font-size: 12px; font-weight: 500; white-space: nowrap; }
   .link-pill .title { overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
-  .link-pill .badge { padding: 2px 8px; border-radius: 999px; background: rgba(122, 162, 255, 0.24); border: 1px solid rgba(122, 162, 255, 0.55); color: #dce7ff; font-size: 11px; font-weight: 600; flex: none; }
-  .preview { position: absolute; border-radius: 12px; border: 1.5px solid #7aa2ff; background: rgba(122, 162, 255, 0.2); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), 0 0 24px rgba(122, 162, 255, 0.28), 0 2px 12px rgba(0, 0, 0, 0.24); }
-  .remainder { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.32); background: rgba(8, 9, 11, 0.36); box-shadow: 0 0 0 1px rgba(8, 9, 11, 0.28); }
-  .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 8px; background: rgba(10, 16, 32, 0.9); border: 1px solid rgba(122, 162, 255, 0.55); font-size: 11px; font-weight: 600; color: #ededf0; white-space: nowrap; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45); }
-  .edge-hint { position: absolute; border-radius: 8px; background: rgba(22, 23, 27, 0.88); border: 1px solid rgba(255, 255, 255, 0.24); }
-  .edge-hint.active { background: rgba(122, 162, 255, 0.28); border-color: #7aa2ff; }
-  .hints { position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%); display: none; align-items: center; gap: 10px; height: 34px; padding: 0 14px; border-radius: 12px; background: rgba(22, 23, 27, 0.92); border: 1px solid rgba(255, 255, 255, 0.22); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); font-size: 11px; color: #ededf0; white-space: nowrap; }
-  .hints.is-shift .key-shift { background: #7aa2ff; color: #0a1020; }
-  .hints.is-alt .key-alt { background: #7aa2ff; color: #0a1020; }
-  .key { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 4px; background: #24262c; font-family: ui-monospace, Menlo, monospace; font-size: 11px; margin-right: 4px; }
+  .link-pill .badge { padding: 2px 8px; border-radius: 999px; background: #0a84ff; color: #ffffff; font-size: 11px; font-weight: 500; flex: none; }
+  .preview { position: absolute; border-radius: 12px; background: rgba(10, 132, 255, 0.18); box-shadow: inset 0 0 0 1.5px #0a84ff, 0 0 0 2px rgba(10, 132, 255, 0.40); }
+  .remainder { position: absolute; border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.24); background: rgba(8, 9, 11, 0.36); }
+  .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 5px 10px; border-radius: 10px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34); -webkit-backdrop-filter: blur(24px) saturate(1.3); backdrop-filter: blur(24px) saturate(1.3); font-size: 12px; font-weight: 500; color: #ededf0; white-space: nowrap; }
+  .edge-hint { position: absolute; border-radius: 10px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); }
+  .edge-hint.active { background: #0a84ff; color: #ffffff; box-shadow: inset 0 0 0 1px #0a84ff, 0 0 0 2px rgba(10, 132, 255, 0.40); }
 </style>
 </head>
 <body>
 <div id="root">
-  <div id="hints"></div>
+  <div id="edge-targets"></div>
   <div id="source" class="source-slot" style="display:none"></div>
   <div id="remainder" class="remainder" style="display:none"></div>
   <div id="preview" class="preview" style="display:none"><div id="label" class="label"></div></div>
-  <div id="ghost" class="ghost" style="display:none"><span class="dot"></span><span id="ghost-title"></span><span id="ghost-reflow" class="reflow"></span></div>
+  <div id="ghost" class="ghost" style="display:none"><span id="ghost-title" class="title"></span></div>
   <div id="link-pill" class="link-pill" style="display:none"><span id="link-pill-title" class="title"></span><span id="link-pill-badge" class="badge"></span></div>
-  <div id="modifier-hints" class="hints"><span class="key key-shift">⇧</span>Swap · <span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel</div>
 </div>
 <script>
   var root = document.getElementById('root');
   var source = document.getElementById('source');
   var ghost = document.getElementById('ghost');
   var ghostTitle = document.getElementById('ghost-title');
-  var ghostReflow = document.getElementById('ghost-reflow');
   var linkPill = document.getElementById('link-pill');
   var linkPillTitle = document.getElementById('link-pill-title');
   var linkPillBadge = document.getElementById('link-pill-badge');
   var preview = document.getElementById('preview');
   var remainder = document.getElementById('remainder');
   var label = document.getElementById('label');
-  var hints = document.getElementById('hints');
-  var modifierHints = document.getElementById('modifier-hints');
+  var edgeTargets = document.getElementById('edge-targets');
   var currentState = null;
   var finished = false;
   var dragLeaveTimer = null;
@@ -104,22 +96,46 @@ export const OVERLAY_HTML = `<!doctype html>
     el.style.height = Math.max(0, r.height) + 'px';
   }
 
-  function clearHints() {
-    while (hints.firstChild) hints.removeChild(hints.firstChild);
+  function clearEdgeTargets() {
+    while (edgeTargets.firstChild) edgeTargets.removeChild(edgeTargets.firstChild);
+  }
+
+  function cleanDropLabel(drop) {
+    if (!drop) return '';
+    switch (drop.kind) {
+      case 'pane-left': return 'Split Left';
+      case 'pane-right': return 'Split Right';
+      case 'pane-top': return 'Split Top';
+      case 'pane-bottom': return 'Split Bottom';
+      case 'pane-swap': return 'Swap Pane';
+      case 'pane-navigate': return 'Open Here';
+      case 'edge-left': return 'Dock Left';
+      case 'edge-right': return 'Dock Right';
+      case 'edge-top': return 'Dock Top';
+      case 'edge-bottom': return 'Dock Bottom';
+      case 'float-detach': return 'Float Pane';
+      case 'tab-bar': return 'New Tab';
+      case 'window-detach': return 'New Window';
+      default:
+        return String(drop.label || '')
+          .replace(/\s*[\u00b7\u2014]\s*.*$/, '')
+          .replace(/\s*\d+\s*[\u00d7x]\s*\d+\s*/gi, '')
+          .trim();
+    }
   }
 
   function actionBadgeFor(drop) {
     if (!drop) return '';
     switch (drop.kind) {
-      case 'pane-left': case 'edge-left': return 'Split left';
-      case 'pane-right': case 'edge-right': return 'Split right';
-      case 'pane-top': case 'edge-top': return 'Split top';
-      case 'pane-bottom': case 'edge-bottom': return 'Split bottom';
-      case 'pane-navigate': return 'Open here';
-      case 'float-detach': return 'Float pane';
-      case 'tab-bar': return 'New tab';
-      case 'window-detach': return 'New window';
-      default: return drop.label || '';
+      case 'pane-left': case 'edge-left': return 'Split Left';
+      case 'pane-right': case 'edge-right': return 'Split Right';
+      case 'pane-top': case 'edge-top': return 'Split Top';
+      case 'pane-bottom': case 'edge-bottom': return 'Split Bottom';
+      case 'pane-navigate': return 'Open Here';
+      case 'float-detach': return 'Float Pane';
+      case 'tab-bar': return 'New Tab';
+      case 'window-detach': return 'New Window';
+      default: return cleanDropLabel(drop);
     }
   }
 
@@ -132,7 +148,7 @@ export const OVERLAY_HTML = `<!doctype html>
       finished = false;
     }
     currentState = state;
-    clearHints();
+    clearEdgeTargets();
     if (!isActive) {
       clearDragLeaveTimer();
       root.className = '';
@@ -141,7 +157,6 @@ export const OVERLAY_HTML = `<!doctype html>
       linkPill.style.display = 'none';
       preview.style.display = 'none';
       remainder.style.display = 'none';
-      modifierHints.style.display = 'none';
       return;
     }
     var isLink = state.dragKind === 'link';
@@ -158,14 +173,14 @@ export const OVERLAY_HTML = `<!doctype html>
       var hint = document.createElement('div');
       hint.className = 'edge-hint' + (target.active ? ' active' : '');
       rectStyle(hint, target.rect);
-      hints.appendChild(hint);
+      edgeTargets.appendChild(hint);
     });
 
     var drop = state.activeDrop;
     if (drop) {
       preview.style.display = 'block';
       rectStyle(preview, drop.previewRect);
-      label.textContent = drop.label || '';
+      label.textContent = cleanDropLabel(drop);
       if (drop.remainderRect) {
         remainder.style.display = 'block';
         rectStyle(remainder, drop.remainderRect);
@@ -190,22 +205,17 @@ export const OVERLAY_HTML = `<!doctype html>
       var py = Math.min(window.innerHeight - ph - 8, Math.max(8, state.pointer.y + 18));
       linkPill.style.left = px + 'px';
       linkPill.style.top = py + 'px';
-      modifierHints.innerHTML = '<span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel';
     } else {
       linkPill.style.display = 'none';
       ghost.style.display = 'flex';
       ghostTitle.textContent = state.draggedTitle || 'Pane';
-      ghostReflow.textContent = state.sourceReflowLabel || '';
       var gw = ghost.offsetWidth || 160;
       var gh = ghost.offsetHeight || 32;
       var gx = Math.min(window.innerWidth - gw - 8, Math.max(8, state.pointer.x + 18));
       var gy = Math.min(window.innerHeight - gh - 8, Math.max(8, state.pointer.y + 18));
       ghost.style.left = gx + 'px';
       ghost.style.top = gy + 'px';
-      modifierHints.innerHTML = '<span class="key key-shift">⇧</span>Swap · <span class="key key-alt">⌥</span>Float · <span class="key">esc</span>Cancel';
     }
-    modifierHints.style.display = 'flex';
-    modifierHints.className = 'hints' + (state.shiftPressed ? ' is-shift' : '') + (state.altPressed ? ' is-alt' : '');
   }
 
   window.addEventListener('pointermove', function (e) {
