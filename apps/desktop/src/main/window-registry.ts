@@ -17,6 +17,8 @@ import type { Point, Rect } from '../shared/contract';
 /** Structural window interface so `WindowRegistry` stays 100% testable in plain Node. */
 export interface RegistrableWindow<TSender = unknown> {
   readonly windowId: number;
+  /** Browser profile ID owning this window (defaults to `'default'` when omitted). */
+  readonly profileId?: string;
   isDestroyed(): boolean;
   isVisible?(): boolean;
   getWindowBounds(): Rect;
@@ -192,6 +194,21 @@ export class WindowRegistry<
     return result;
   }
 
+  /** Returns all live windows owned by `profileId` in most-recently-focused-first order. */
+  getWindowsByProfile(profileId: string): TWindow[] {
+    return this.getAllWindows().filter((win) => (win.profileId ?? 'default') === profileId);
+  }
+
+  /** Returns the most recently focused live window owned by `profileId`, or `null`. */
+  getFocusedWindowForProfile(profileId: string): TWindow | null {
+    for (const win of this.getAllWindows()) {
+      if ((win.profileId ?? 'default') === profileId) {
+        return win;
+      }
+    }
+    return null;
+  }
+
   get size(): number {
     let count = 0;
     for (const win of this.windows.values()) {
@@ -250,12 +267,23 @@ export class WindowRegistry<
   /**
    * Finds the topmost live window whose outer bounds contain `screenPoint`,
    * excluding `excludeWindowId` when supplied.
+   *
+   * When `requiredProfileId` is provided, only returns the topmost window if it
+   * belongs to `requiredProfileId` — preventing both cross-profile drops and
+   * accidental drop-throughs behind an occluding window from another profile.
    */
-  findWindowAtScreenPoint(screenPoint: Point, excludeWindowId?: number): TWindow | null {
+  findWindowAtScreenPoint(
+    screenPoint: Point,
+    excludeWindowId?: number,
+    requiredProfileId?: string,
+  ): TWindow | null {
     for (const win of this.getAllWindows()) {
       if (excludeWindowId !== undefined && win.windowId === excludeWindowId) continue;
       if (win.isVisible && !win.isVisible()) continue;
       if (rectContainsPoint(win.getWindowBounds(), screenPoint, 0)) {
+        if (requiredProfileId !== undefined && (win.profileId ?? 'default') !== requiredProfileId) {
+          return null;
+        }
         return win;
       }
     }

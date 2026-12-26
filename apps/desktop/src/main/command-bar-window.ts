@@ -71,7 +71,10 @@ export type CommandBarActionId =
   | 'copy-url'
   | 'sleep-pane'
   | 'wake-pane'
-  | 'sleep-inactive-panes';
+  | 'sleep-inactive-panes'
+  | 'switch-profile'
+  | 'new-profile-window'
+  | 'manage-profiles';
 
 export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.freeze([
   'toggle-tab-bar',
@@ -111,6 +114,9 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'sleep-pane',
   'wake-pane',
   'sleep-inactive-panes',
+  'switch-profile',
+  'new-profile-window',
+  'manage-profiles',
 ]);
 
 export interface CommandBarActionHandlers {
@@ -148,6 +154,9 @@ export interface CommandBarActionHandlers {
   sleepPane?: () => void;
   wakePane?: () => void;
   sleepInactivePanes?: () => void;
+  switchProfile?: () => void;
+  newProfileWindow?: () => void;
+  manageProfiles?: () => void;
 }
 
 export interface CommandBarActionResult {
@@ -276,6 +285,15 @@ export function executeCommandBarAction(
     case 'sleep-inactive-panes':
       handlers.sleepInactivePanes?.();
       return { handled: true, restoreFocus: true };
+    case 'switch-profile':
+      handlers.switchProfile?.();
+      return { handled: true, restoreFocus: false };
+    case 'new-profile-window':
+      handlers.newProfileWindow?.();
+      return { handled: true, restoreFocus: false };
+    case 'manage-profiles':
+      handlers.manageProfiles?.();
+      return { handled: true, restoreFocus: false };
     default:
       return { handled: false, restoreFocus: true };
   }

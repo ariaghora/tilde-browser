@@ -11,6 +11,13 @@
 import type { Menu, MenuItemConstructorOptions } from 'electron';
 import type { DevToolsMode, SwapDirection } from '../shared/contract';
 
+export interface AppMenuProfileItem {
+  id: string;
+  name: string;
+  isActive?: boolean;
+  isDefault?: boolean;
+}
+
 export interface AppMenuCallbacks {
   // Tilde (App) menu
   openSettings?: (section?: string) => void;
@@ -61,6 +68,11 @@ export interface AppMenuCallbacks {
   clearBrowsingData?: () => void;
   clearCache?: () => void;
 
+  // Profiles menu
+  switchProfile?: (profileId: string) => void;
+  newProfileWindow?: (profileId?: string) => void;
+  manageProfiles?: () => void;
+
   // Window / Tab menu
   selectNextTab?: () => void;
   selectPreviousTab?: () => void;
@@ -72,6 +84,10 @@ export interface BuildAppMenuOptions {
   appName?: string;
   /** Target platform override for deterministic cross-platform testing (default: `process.platform`). */
   platform?: NodeJS.Platform;
+  /** Profiles listed in the native Profiles menu (defaults to Personal when omitted). */
+  profiles?: readonly AppMenuProfileItem[];
+  /** Active profile ID marked with a checkmark in the Profiles menu. */
+  activeProfileId?: string;
 }
 
 export interface ElectronMenuLike {
@@ -90,6 +106,21 @@ export function buildAppMenuTemplate(
 ): MenuItemConstructorOptions[] {
   const isMac = (options.platform ?? process.platform) === 'darwin';
   const appName = options.appName ?? 'Tilde';
+  const profileItems: readonly AppMenuProfileItem[] =
+    options.profiles && options.profiles.length > 0
+      ? options.profiles
+      : [{ id: 'default', name: 'Personal', isDefault: true, isActive: true }];
+
+  const profileSwitchItems: MenuItemConstructorOptions[] = profileItems.map((profile) => ({
+    label: profile.name,
+    type: 'checkbox',
+    checked:
+      profile.isActive === true ||
+      (options.activeProfileId !== undefined && profile.id === options.activeProfileId),
+    click: () => {
+      callbacks.switchProfile?.(profile.id);
+    },
+  }));
 
   const appMenu: MenuItemConstructorOptions[] = isMac
     ? [
@@ -500,6 +531,25 @@ export function buildAppMenuTemplate(
           label: 'Clear Cache',
           click: () => {
             callbacks.clearCache?.();
+          },
+        },
+      ],
+    },
+    {
+      label: 'Profiles',
+      submenu: [
+        ...profileSwitchItems,
+        { type: 'separator' },
+        {
+          label: 'New Profile Window',
+          click: () => {
+            callbacks.newProfileWindow?.();
+          },
+        },
+        {
+          label: 'Manage Profiles…',
+          click: () => {
+            callbacks.manageProfiles?.();
           },
         },
       ],

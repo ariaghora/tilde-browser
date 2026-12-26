@@ -21,7 +21,7 @@
  *   so password managers and content blockers target the focused pane cleanly.
  */
 
-import type { BaseWindow, BrowserWindow, WebContents } from 'electron';
+import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
 import type { ExtensionSnapshot, Rect } from '../../shared/contract';
 import {
   attachRendererDiagnostics,
@@ -235,6 +235,8 @@ export interface ExtensionPopupState {
 
 export interface ExtensionPopupHostOptions {
   hostWindow: BaseWindow;
+  /** Profile browsing Electron session so extension popups run inside the window's profile session. */
+  session?: Session;
   getExtension: (extensionId: string) => ExtensionSnapshot | null;
   /** Returns the active browsing pane target (excluding shell views and DevTools companion panes). */
   getActiveTabTarget?: () => ActiveTabTarget | null;
@@ -272,6 +274,7 @@ export class ExtensionPopupHost {
   readonly diagnostics: RendererDiagnostics = createRendererDiagnostics();
 
   private readonly hostWindow: BaseWindow;
+  private readonly browsingSession?: Session;
   private readonly getExtension: (extensionId: string) => ExtensionSnapshot | null;
   private readonly getActiveTabTarget?: () => ActiveTabTarget | null;
   private readonly onOpenUrl?: (url: string) => void;
@@ -297,6 +300,7 @@ export class ExtensionPopupHost {
 
   constructor(options: ExtensionPopupHostOptions) {
     this.hostWindow = options.hostWindow;
+    this.browsingSession = options.session;
     this.getExtension = options.getExtension;
     this.getActiveTabTarget = options.getActiveTabTarget;
     this.onOpenUrl = options.onOpenUrl;
@@ -447,8 +451,9 @@ export class ExtensionPopupHost {
       backgroundColor: '#16171b',
       show: false,
       webPreferences: {
-        // Default browsing session (no SHELL_SESSION_PARTITION) so the loaded
-        // `chrome-extension://` page receives its extension runtime & storage APIs.
+        // Profile browsing session (never SHELL_SESSION_PARTITION) so the loaded
+        // `chrome-extension://` page receives its profile's extension runtime & storage APIs.
+        ...(this.browsingSession ? { session: this.browsingSession } : {}),
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,

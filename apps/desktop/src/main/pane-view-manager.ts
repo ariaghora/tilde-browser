@@ -26,6 +26,7 @@ import type {
   BaseWindow,
   Certificate,
   ContextMenuParams,
+  Session,
   WebContents,
   WebContentsPrintOptions,
 } from 'electron';
@@ -456,6 +457,8 @@ export interface PaneViewCallbacks {
 export interface PaneViewManagerOptions {
   contentView: ContentView;
   userAgent: string;
+  /** Profile browsing Electron session (`session.defaultSession` or `session.fromPartition('persist:profile-' + id)`). */
+  session?: Session;
   panePreloadPath?: string;
   callbacks: PaneViewCallbacks;
   log?: (message: string) => void;
@@ -720,6 +723,7 @@ export function zoomedPaneBoundsFor(
 export class PaneViewManager {
   private readonly contentView: ContentView;
   private readonly userAgent: string;
+  private readonly browsingSession?: Session;
   private readonly panePreloadPath?: string;
   private readonly callbacks: PaneViewCallbacks;
   private readonly log: (message: string) => void;
@@ -754,6 +758,7 @@ export class PaneViewManager {
   constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
     this.userAgent = options.userAgent;
+    this.browsingSession = options.session;
     this.panePreloadPath = options.panePreloadPath;
     this.callbacks = options.callbacks;
     this.hostWindow = options.window;
@@ -2151,6 +2156,7 @@ export class PaneViewManager {
     const isDevToolsHost = isDevToolsPaneUrl(initialUrl);
     const view = new WebContentsView({
       webPreferences: {
+        ...(!isDevToolsHost && this.browsingSession ? { session: this.browsingSession } : {}),
         ...(!isDevToolsHost && this.panePreloadPath ? { preload: this.panePreloadPath } : {}),
         contextIsolation: true,
         sandbox: true,
@@ -2369,6 +2375,7 @@ export class PaneViewManager {
             height: decision.height,
             autoHideMenuBar: true,
             webPreferences: {
+              ...(this.browsingSession ? { session: this.browsingSession } : {}),
               contextIsolation: true,
               sandbox: true,
               nodeIntegration: false,
