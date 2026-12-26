@@ -2051,8 +2051,14 @@ export class PaneViewManager {
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
     // Load immediately if the controller URL is already known.
+    // Skip loading `about:blank` on a brand-new WebContentsView (already blank)
+    // so its async commit cannot race with an immediate user/IPC navigation.
     if (!isDevToolsHost && initialUrl) {
-      this.loadUrl(record, initialUrl);
+      if (initialUrl.toLowerCase() === 'about:blank') {
+        record.requestedUrl = 'about:blank';
+      } else {
+        this.loadUrl(record, initialUrl);
+      }
     }
     if (!isDevToolsHost) {
       const activity = this.ensureActivityState(paneId);
@@ -2207,6 +2213,13 @@ export class PaneViewManager {
     });
 
     wc.on('did-navigate', (_event, url) => {
+      if (
+        url.toLowerCase() === 'about:blank' &&
+        record.requestedUrl &&
+        record.requestedUrl.toLowerCase() !== 'about:blank'
+      ) {
+        return;
+      }
       record.requestedUrl = url;
       const certError = sameOrigin(record.lastCertificateErrorUrl, url)
         ? record.lastCertificateError
@@ -2346,6 +2359,13 @@ export class PaneViewManager {
     wc.on('did-finish-load', () => {
       this.resilience.setLoadProgress(paneId, 1.0);
       const finishedUrl = safeWebContentsUrl(wc) || record.requestedUrl || '';
+      if (
+        finishedUrl.toLowerCase() === 'about:blank' &&
+        record.requestedUrl &&
+        record.requestedUrl.toLowerCase() !== 'about:blank'
+      ) {
+        return;
+      }
       const liveTitle = resolveLivePageTitle(wc, finishedUrl, false);
       if (liveTitle) {
         if (record.lastTitle !== liveTitle) {
