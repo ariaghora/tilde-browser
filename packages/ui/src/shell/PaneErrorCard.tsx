@@ -5,9 +5,7 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ReloadIcon,
-  Trash2Icon,
 } from '../shared/icons';
-import { trackGlassPointer } from './LiquidGlass';
 import './pane-cards.css';
 
 export type PaneErrorKind =
@@ -315,7 +313,6 @@ export function PaneErrorCard({
         className="tilde-pane-error-card"
         data-kind={error.kind}
         role="alert"
-        onPointerMove={trackGlassPointer}
       >
         <div className="tilde-pane-error-header">
           <div className="tilde-pane-error-icon" aria-hidden="true">
@@ -389,10 +386,7 @@ export function PaneErrorCard({
               disabled={isBusy}
               title={`Clear cookies and cached data for ${httpOrigin} and retry`}
             >
-              <Trash2Icon size={13} strokeWidth={1.7} />
-              <span>
-                {busyAction === 'clear-site-data' ? 'Clearing\u2026' : 'Clear Site Data & Retry'}
-              </span>
+              {busyAction === 'clear-site-data' ? 'Clearing\u2026' : 'Clear Site Data & Retry'}
             </button>
           ) : null}
         </div>

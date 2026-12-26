@@ -7,10 +7,8 @@ import {
   GlobeIcon,
   LockIcon,
   SlidersHorizontalIcon,
-  Trash2Icon,
   XIcon,
 } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import './site-info.css';
 
 export type SiteSecurityState =
@@ -114,19 +112,6 @@ function ShieldAlertGlyph() {
       <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
       <path d="M12 8v4" />
       <path d="M12 16h.01" />
-    </SvgGlyph>
-  );
-}
-
-function CookieGlyph() {
-  return (
-    <SvgGlyph size={12}>
-      <path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5" />
-      <path d="M8.5 8.5v.01" />
-      <path d="M16 15.5v.01" />
-      <path d="M12 12v.01" />
-      <path d="M11 17v.01" />
-      <path d="M7 14v.01" />
     </SvgGlyph>
   );
 }
@@ -319,7 +304,6 @@ export function SiteInfoPopover({
   className,
 }: SiteInfoPopoverProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const [lensRef, lens] = useLiquidGlassLens();
   const [positionStyle, setPositionStyle] = useState<CSSProperties | null>(null);
   const [optimisticDecisions, setOptimisticDecisions] = useState<
     Partial<Record<SitePermissionType, PermissionDecision>>
@@ -409,11 +393,8 @@ export function SiteInfoPopover({
   const expiry = formatExpiryLabel(siteInfo.certificate?.validTo ?? siteInfo.expiresAt);
   const protocol = siteInfo.certificate?.protocol;
   const hasCertSummary = Boolean(issuer || expiry || protocol || siteInfo.securityDetail);
-
-  const setCardNode = (node: HTMLDivElement | null): void => {
-    cardRef.current = node;
-    lensRef(node);
-  };
+  const certParts = [issuer ? `Issued by ${issuer}` : '', expiry ? `Expires ${expiry}` : '', protocol ?? '']
+    .filter(Boolean);
 
   const handlePermissionSelect = (
     permission: SitePermissionType,
@@ -461,30 +442,23 @@ export function SiteInfoPopover({
 
   const mergedStyle: CSSProperties = {
     ...(positionStyle ?? computeClampedPopoverStyle(anchorRect, 0, window.innerWidth || 1200, window.innerHeight || 800)),
-    ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
   };
 
   const card = (
     <div
-      ref={setCardNode}
+      ref={cardRef}
       role="dialog"
       aria-label={`Site information for ${displayHost}`}
-      className={`tilde-site-info-card${lens ? ' has-lens' : ''}${className ? ` ${className}` : ''}`}
+      className={`tilde-site-info-card${className ? ` ${className}` : ''}`}
       style={mergedStyle}
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
       <div className="tilde-site-info-header">
         <div className="tilde-site-info-top-row">
-          <span
-            className={`tilde-site-info-security-badge tilde-site-info-security-badge--${siteInfo.securityState}`}
-          >
-            <span className="tilde-site-info-security-icon">{securityBadge.icon}</span>
-            <span>{securityBadge.label}</span>
-          </span>
+          <div className="tilde-site-info-host" title={siteInfo.origin}>
+            {displayHost}
+          </div>
 
           <button
             type="button"
@@ -498,33 +472,23 @@ export function SiteInfoPopover({
         </div>
 
         <div className="tilde-site-info-identity">
-          <div className="tilde-site-info-host" title={siteInfo.origin}>
-            {displayHost}
-          </div>
+          <span
+            className={`tilde-site-info-status tilde-site-info-status--${siteInfo.securityState}`}
+          >
+            <span className="tilde-site-info-security-icon">{securityBadge.icon}</span>
+            <span>{securityBadge.label}</span>
+          </span>
           <span
             className="tilde-site-info-cookies"
             title={`${Math.max(0, siteInfo.cookieCount)} cookies stored for ${displayHost}`}
           >
-            <CookieGlyph />
-            <span>{formatCookieCount(siteInfo.cookieCount)}</span>
+            {formatCookieCount(siteInfo.cookieCount)}
           </span>
         </div>
 
         {hasCertSummary ? (
           <div className="tilde-site-info-cert">
-            {issuer ? <span>Issued by {issuer}</span> : null}
-            {issuer && expiry ? (
-              <span className="tilde-site-info-cert-sep" aria-hidden="true">
-                ·
-              </span>
-            ) : null}
-            {expiry ? <span>Expires {expiry}</span> : null}
-            {(issuer || expiry) && protocol ? (
-              <span className="tilde-site-info-cert-sep" aria-hidden="true">
-                ·
-              </span>
-            ) : null}
-            {protocol ? <span>{protocol}</span> : null}
+            {certParts.length > 0 ? <span>{certParts.join(', ')}</span> : null}
             {siteInfo.securityDetail ? (
               <span className="tilde-site-info-cert-detail">{siteInfo.securityDetail}</span>
             ) : null}
@@ -605,15 +569,9 @@ export function SiteInfoPopover({
               <span>Cleared &amp; reloaded</span>
             </>
           ) : clearState === 'error' ? (
-            <>
-              <Trash2Icon size={13} />
-              <span>Could not clear site data</span>
-            </>
+            <span>Could not clear site data</span>
           ) : (
-            <>
-              <Trash2Icon size={13} />
-              <span>Clear Site Data &amp; Reload</span>
-            </>
+            <span>Clear Site Data &amp; Reload</span>
           )}
         </button>
       </div>

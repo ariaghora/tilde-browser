@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
 import type { CSSProperties } from 'react';
 import { XIcon } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import { renderSitePermissionIcon, type SitePermissionType } from './SiteInfoPopover';
 import './site-info.css';
 
@@ -78,8 +77,8 @@ function computePaneAnchoredStyle(paneRect: PermissionPromptPaneRect): CSSProper
 }
 
 /**
- * Compact non-intrusive Liquid Glass floating prompt pill anchored near the top
- * of the active window or pane for per-origin permission requests.
+ * Restrained native macOS floating permission prompt bar anchored near the top
+ * of the active window or pane for per-origin requests.
  */
 export function PermissionPromptPill({
   prompt,
@@ -91,7 +90,6 @@ export function PermissionPromptPill({
   onBlock,
   onDismiss,
 }: PermissionPromptPillProps) {
-  const [pillRef, lens] = useLiquidGlassLens();
   const requestId = prompt?.requestId ?? null;
 
   useEffect(() => {
@@ -121,24 +119,19 @@ export function PermissionPromptPill({
 
   const mergedStyle: CSSProperties = {
     ...(paneRect ? computePaneAnchoredStyle(paneRect) : undefined),
-    ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
     ...style,
   };
 
   return (
     <div
-      ref={pillRef}
       role="alertdialog"
       aria-live="polite"
       aria-label={fullLabel}
-      className={`tilde-permission-pill${lens ? ' has-lens' : ''}${className ? ` ${className}` : ''}`}
+      className={`tilde-permission-pill${className ? ` ${className}` : ''}`}
       style={mergedStyle}
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
       <span className="tilde-permission-pill__icon" aria-hidden="true">
         {renderSitePermissionIcon(prompt.permission, 14)}
       </span>
@@ -152,24 +145,24 @@ export function PermissionPromptPill({
       <div className="tilde-permission-pill__actions">
         <button
           type="button"
-          className="tilde-permission-pill__btn tilde-permission-pill__btn--allow"
-          onClick={() => onAllow(prompt.requestId)}
+          className="tilde-permission-pill__btn tilde-permission-pill__btn--block"
+          onClick={() => onBlock(prompt.requestId)}
         >
-          Allow
+          Block
         </button>
         <button
           type="button"
           className="tilde-permission-pill__btn tilde-permission-pill__btn--once"
           onClick={() => onAllowOnce(prompt.requestId)}
         >
-          Allow once
+          Allow Once
         </button>
         <button
           type="button"
-          className="tilde-permission-pill__btn tilde-permission-pill__btn--block"
-          onClick={() => onBlock(prompt.requestId)}
+          className="tilde-permission-pill__btn tilde-permission-pill__btn--allow"
+          onClick={() => onAllow(prompt.requestId)}
         >
-          Block
+          Allow
         </button>
 
         <span className="tilde-permission-pill__divider" aria-hidden="true" />

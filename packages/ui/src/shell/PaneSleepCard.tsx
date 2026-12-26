@@ -3,7 +3,6 @@ import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent
 import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
 import { PlayIcon, XIcon } from '../shared/icons';
-import { trackGlassPointer } from './LiquidGlass';
 import './pane-cards.css';
 
 export interface PaneSleepCardProps {
@@ -143,7 +142,6 @@ export function PaneSleepCard({
         aria-label={`Wake sleeping pane: ${resolvedTitle}`}
         onClick={onWake}
         onKeyDown={handleCardKeyDown}
-        onPointerMove={trackGlassPointer}
       >
         {onClose ? (
           <button
@@ -165,9 +163,6 @@ export function PaneSleepCard({
             size={24}
             className="tilde-pane-sleep-favicon"
           />
-          <span className="tilde-pane-sleep-moon-dot">
-            <MoonSleepIcon size={10} />
-          </span>
         </div>
 
         <div className="tilde-pane-sleep-identity">
@@ -181,14 +176,11 @@ export function PaneSleepCard({
           ) : null}
         </div>
 
-        <div className="tilde-pane-sleep-badge">
-          <MoonSleepIcon size={11} className="tilde-pane-sleep-badge-icon" />
-          <span>Sleeping to save memory</span>
-          {elapsed ? (
-            <span className="tilde-pane-sleep-elapsed" aria-label={`Sleeping for ${elapsed}`}>
-              &middot; {elapsed}
-            </span>
-          ) : null}
+        <div className="tilde-pane-sleep-status">
+          <MoonSleepIcon size={12} className="tilde-pane-sleep-status-icon" />
+          <span>
+            {elapsed ? `Sleeping for ${elapsed}` : 'Sleeping'}
+          </span>
         </div>
 
         <button
@@ -196,11 +188,9 @@ export function PaneSleepCard({
           className="tilde-pane-sleep-wake-btn"
           onClick={handleWakeClick}
         >
-          <PlayIcon size={12} strokeWidth={1.85} />
-          <span>Wake Pane</span>
+          <PlayIcon size={11} strokeWidth={1.9} />
+          <span>Wake</span>
         </button>
-
-        <p className="tilde-pane-sleep-hint">Click anywhere on card or press Enter to resume</p>
       </div>
     </div>
   );
