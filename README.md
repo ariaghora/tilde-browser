@@ -4,6 +4,7 @@
 
 # Tilde
 
+<!-- dowel:claim key=readme-overview-runtime kind=derived_fact supports=entity-c96738c227bf55c1,entity-4ad0e3feef7a78de -->
 Tilde is a macOS-only tiling web browser built on [castLabs Electron](https://github.com/castlabs/electron-releases) (`v45.5.0+wvcus`) with Widevine DRM support. It organizes browsing around a `Window -> Tab -> Pane` hierarchy, where each pane renders a single web page inside a native Electron `WebContentsView`.
 
 ## Features
@@ -29,6 +30,7 @@ Tilde is a macOS-only tiling web browser built on [castLabs Electron](https://gi
 
 ### Prerequisites
 
+<!-- dowel:claim key=readme-prerequisites kind=derived_fact supports=entity-e7622836fe1127cd -->
 - **macOS** (Tilde targets macOS only)
 - **Node.js** `>= 24` (declared in `packages/tiling-core/package.json`)
 - **pnpm** (`packageManager` is set to `pnpm@8.13.1` in `package.json`)
@@ -66,6 +68,7 @@ pnpm icons
 
 ### Packaging and Release (macOS)
 
+<!-- dowel:claim key=readme-packaging-unsigned kind=derived_fact supports=entity-7804142eb604e3e7,entity-c96738c227bf55c1 -->
 To build an unsigned local `Tilde.app` and `.dmg` under `apps/desktop/release/` and run local Widevine CDM + EME verification without Apple or castLabs EVS credentials:
 
 ```bash
@@ -96,6 +99,7 @@ See [`docs/RELEASE-MACOS.md`](docs/RELEASE-MACOS.md) for required environment va
 
 ## Key Shortcuts
 
+<!-- dowel:claim key=readme-key-shortcuts kind=derived_fact supports=entity-84a87c9b0472abd5 -->
 Primary macOS shortcuts from `apps/desktop/src/main/app-menu.ts`:
 
 | Action | Shortcut |
@@ -136,5 +140,6 @@ If you encounter a bug or have feedback or a feature request, please open a GitH
 
 ## Project Status and License
 
+<!-- dowel:claim key=readme-version-and-license kind=derived_fact supports=entity-7804142eb604e3e7 -->
 - **Version**: `0.1.0` (`private: true` in `package.json`)
 - **License**: No license is currently declared in this repository.
