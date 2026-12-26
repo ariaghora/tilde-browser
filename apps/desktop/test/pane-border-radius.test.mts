@@ -735,10 +735,62 @@ test('PaneViewManager applies dark #16171a backdrop and enforces corner radius a
 // 3. Static shift-left guardrails (zero ad-hoc setBorderRadius calls & no white backdrop)
 // ---------------------------------------------------------------------------
 
-function stripCommentsPreserveLines(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '))
-    .replace(/\/\/[^\n]*/g, (match) => ' '.repeat(match.length));
+function stripCommentsAndStringsPreserveLines(source: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const len = source.length;
+  const pushSpace = (ch: string) => out.push(ch === '\n' ? '\n' : ' ');
+
+  while (i < len) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < len && source[i] !== '\n') {
+        pushSpace(source[i]!);
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      pushSpace(ch);
+      pushSpace(next);
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        pushSpace(source[i]!);
+        i += 1;
+      }
+      if (i < len) {
+        pushSpace(source[i]!);
+        pushSpace(source[i + 1] ?? '');
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      pushSpace(ch);
+      i += 1;
+      while (i < len) {
+        const c = source[i]!;
+        if (c === '\\') {
+          pushSpace(c);
+          i += 1;
+          if (i < len) {
+            pushSpace(source[i]!);
+            i += 1;
+          }
+          continue;
+        }
+        pushSpace(c);
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
 }
 
 function collectTsFiles(dir: string, prefix = ''): string[] {
@@ -773,7 +825,7 @@ test('static guardrail: zero ad-hoc setBorderRadius( calls outside applyWebConte
 
   for (const relPath of files) {
     const fullPath = path.join(desktopSrcDir, relPath);
-    const code = stripCommentsPreserveLines(fs.readFileSync(fullPath, 'utf8'));
+    const code = stripCommentsAndStringsPreserveLines(fs.readFileSync(fullPath, 'utf8'));
     callRegex.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = callRegex.exec(code)) !== null) {
@@ -803,7 +855,7 @@ test('static guardrail: zero ad-hoc setBorderRadius( calls outside applyWebConte
 
 test('static guardrail: pane-view-manager.ts never hardcodes applyBorderRadius(..., this.borderRadiusRadius | PANE_VIEW_RADIUS | 11 | 12)', () => {
   const pvmPath = path.join(DESKTOP_DIR, 'src', 'main', 'pane-view-manager.ts');
-  const code = stripCommentsPreserveLines(fs.readFileSync(pvmPath, 'utf8'));
+  const code = stripCommentsAndStringsPreserveLines(fs.readFileSync(pvmPath, 'utf8'));
   const forbiddenDirectRadius =
     /\bapplyBorderRadius\s*\(\s*[^,]+,\s*(?:this\.borderRadiusRadius|PANE_VIEW_RADIUS|11|12)\s*\)/g;
   const matches: number[] = [];
@@ -821,7 +873,7 @@ test('static guardrail: pane-view-manager.ts never hardcodes applyBorderRadius(.
 test('static guardrail: PaneIsland and FloatingPaneIsland never override dark island backdrop with sampled pageBackground', () => {
   for (const rel of ['FloatingPaneIsland.tsx', 'PaneIsland.tsx']) {
     const filePath = path.join(REPO_ROOT, 'packages', 'ui', 'src', 'shell', rel);
-    const code = stripCommentsPreserveLines(fs.readFileSync(filePath, 'utf8'));
+    const code = stripCommentsAndStringsPreserveLines(fs.readFileSync(filePath, 'utf8'));
     assert.equal(
       code.includes('pageBackground'),
       false,
