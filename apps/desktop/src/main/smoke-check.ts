@@ -7651,11 +7651,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           await evaluate<void>(
             personalChromeWc,
-            `window.tilde.toggleBookmark(${JSON.stringify(profileE2ePersonalUrl)}, 'Personal Research Hub')`,
+            `window.tilde.toggleBookmark(${JSON.stringify(pPaneId)})`,
           );
           await evaluate<void>(
             workChromeWc,
-            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eWorkUrl)}, 'Work Design Spec')`,
+            `window.tilde.toggleBookmark(${JSON.stringify(wPaneId)})`,
           );
           personalRuntime.browsingStore.flush();
           workRuntime.browsingStore.flush();
