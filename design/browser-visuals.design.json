@@ -4,16 +4,14 @@
   "name": "Browser visuals",
   "modes": {},
   "tokens": {
-    "color.accent": {"type": "color", "value": "#7aa2ff"},
-    "color.accentSoft": {"type": "color", "value": "#7aa2ff40"},
-    "color.accentWash": {"type": "color", "value": "#7aa2ff26"},
+    "color.accent": {"type": "color", "value": "#0a84ff"},
+    "color.accentSoft": {"type": "color", "value": "#0a84ff66"},
+    "color.accentWash": {"type": "color", "value": "#0a84ff2e"},
     "color.backdrop": {"type": "color", "value": "#08090b"},
     "color.danger": {"type": "color", "value": "#ff6b6b"},
-    "color.glassBottom": {"type": "color", "value": "#ffffff14"},
-    "color.glassEdge": {"type": "color", "value": "#ffffff3d"},
-    "color.glassTop": {"type": "color", "value": "#ffffff29"},
+    "color.hairlineStrong": {"type": "color", "value": "#ffffff1f"},
     "color.island": {"type": "color", "value": "#16171a"},
-    "color.overlay": {"type": "color", "value": "#1c1d21"},
+    "color.overlay": {"type": "color", "value": "#1c1d21f5"},
     "color.positive": {"type": "color", "value": "#4cc38a"},
     "color.raised": {"type": "color", "value": "#24262c"},
     "color.rim": {"type": "color", "value": "#ffffff1a"},
@@ -23,14 +21,16 @@
     "color.textMuted": {"type": "color", "value": "#a0a2ab"},
     "font.mono": {"type": "fontFamily", "value": "JetBrains Mono"},
     "font.serif": {"type": "fontFamily", "value": "Source Serif 4"},
-    "font.ui": {"type": "fontFamily", "value": "Inter"},
-    "radius.control": {"type": "length", "value": 8},
+    "font.ui": {"type": "fontFamily", "value": "-apple-system"},
+    "radius.control": {"type": "length", "value": 6},
+    "radius.group": {"type": "length", "value": 8},
     "radius.island": {"type": "length", "value": 12},
+    "radius.popover": {"type": "length", "value": 10},
     "radius.window": {"type": "length", "value": 16},
     "size.header": {"type": "length", "value": 28},
     "size.sidebar": {"type": "length", "value": 216},
     "size.tab": {"type": "length", "value": 28},
-    "size.tabBar": {"type": "length", "value": 36},
+    "size.tabBar": {"type": "length", "value": 28},
     "space.gutter": {"type": "length", "value": 8},
     "space.windowInset": {"type": "length", "value": 8}
   },
@@ -2842,8 +2842,8 @@
                   "width": "hug",
                   "height": 36,
                   "fills": [{"type": "solid", "color": "$color.overlay"}],
-                  "strokes": [{"paint": {"type": "solid", "color": "$color.rimStrong"}, "width": 1, "align": "inside"}],
-                  "effects": [{"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
+                  "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
                   "layout": "flex",
                   "gap": 16,
                   "padding": [0, 16],
@@ -4141,12 +4141,12 @@
               "width": 640,
               "height": "hug",
               "fills": [{"type": "solid", "color": "$color.overlay"}],
-              "strokes": [{"paint": {"type": "solid", "color": "$color.rimStrong"}, "width": 1, "align": "inside"}],
-              "effects": [{"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
+              "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+              "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#000000b3", "x": 0, "y": 24, "blur": 64, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 2, "blur": 8, "spread": 0}],
               "layout": "flex",
               "flexDirection": "column",
               "clip": true,
-              "cornerRadius": "$radius.window",
+              "cornerRadius": "$radius.island",
               "children": [
                 {
                   "type": "frame",
@@ -4784,7 +4784,7 @@
               "id": "6EUG1U5plf",
               "name": "Pane chrome reference",
               "width": "fill",
-              "height": 804,
+              "height": "hug",
               "layout": "flex",
               "gap": 48,
               "alignItems": "start",
@@ -4794,7 +4794,7 @@
                   "id": "zhZ608Z4yj",
                   "name": "Pane header states",
                   "width": "fill",
-                  "height": "fill",
+                  "height": "hug",
                   "layout": "flex",
                   "flexDirection": "column",
                   "gap": 16,
@@ -4822,7 +4822,7 @@
                           "id": "OHVHEF1YAV",
                           "name": "One 28 pt header per island is the only ",
                           "width": "fill",
-                          "runs": [{"text": "One 28 pt header per island is the only permanent chrome. Everything else is revealed by focus, hover or a keystroke."}],
+                          "runs": [{"text": "One 28 px header per island is the only permanent chrome. Everything else is revealed by focus, hover or a keystroke."}],
                           "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                         }
                       ]
@@ -4973,7 +4973,7 @@
                               "id": "e0nDj6MH05",
                               "name": "Accent rim plus 2 pt outer glow. Domain ",
                               "width": "fill",
-                              "runs": [{"text": "Accent rim plus 2 pt outer glow. Domain pill, drag grip, float and close appear."}],
+                              "runs": [{"text": "#0A84FF accent rim plus 40% focus ring. Domain pill, drag grip, float and close appear."}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -5438,7 +5438,7 @@
                                       "name": "Selection",
                                       "width": "hug",
                                       "height": 16,
-                                      "fills": [{"type": "solid", "color": "$color.accentSoft"}],
+                                      "fills": [{"type": "solid", "color": "$color.accentWash"}],
                                       "layout": "flex",
                                       "alignItems": "center",
                                       "cornerRadius": 4,
@@ -5756,7 +5756,7 @@
                   "id": "h4nhhHWbXY",
                   "name": "Tokens · color, radius, spacing",
                   "width": 280,
-                  "height": "fill",
+                  "height": "hug",
                   "layout": "flex",
                   "flexDirection": "column",
                   "gap": 16,
@@ -5951,15 +5951,16 @@
                                 {
                                   "type": "text",
                                   "id": "nwD6PpTI8M",
-                                  "name": "overlay   #1C1D21",
-                                  "runs": [{"text": "overlay"}, {"text": "   #1C1D21", "style": {"fontFamily": "$font.mono", "fontSize": 11, "fills": [{"type": "solid", "color": "$color.textMuted"}]}}],
+                                  "name": "overlay   #1C1D21 · 96%",
+                                  "runs": [{"text": "overlay"}, {"text": "   #1C1D21 · 96%", "style": {"fontFamily": "$font.mono", "fontSize": 11, "fills": [{"type": "solid", "color": "$color.textMuted"}]}}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                                 },
                                 {
                                   "type": "text",
                                   "id": "tmyDjfX435",
-                                  "name": "command bar, HUD",
-                                  "runs": [{"text": "command bar, HUD"}],
+                                  "name": "popovers, sheets, HUD · blur(24px) saturate(1.3), 12% inset hairline",
+                                  "width": "fill",
+                                  "runs": [{"text": "popovers, sheets, HUD · blur(24px) saturate(1.3), 12% inset hairline"}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                                 }
                               ]
@@ -6045,15 +6046,16 @@
                                 {
                                   "type": "text",
                                   "id": "Cdx37VABV8",
-                                  "name": "accent   #7AA2FF",
-                                  "runs": [{"text": "accent"}, {"text": "   #7AA2FF", "style": {"fontFamily": "$font.mono", "fontSize": 11, "fills": [{"type": "solid", "color": "$color.textMuted"}]}}],
+                                  "name": "accent   #0A84FF",
+                                  "runs": [{"text": "accent"}, {"text": "   #0A84FF", "style": {"fontFamily": "$font.mono", "fontSize": 11, "fills": [{"type": "solid", "color": "$color.textMuted"}]}}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 13, "fontWeight": 500, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                                 },
                                 {
                                   "type": "text",
                                   "id": "zYKq5GtmKO",
-                                  "name": "focus rim, drop preview",
-                                  "runs": [{"text": "focus rim, drop preview"}],
+                                  "name": "macOS blue · #FFFFFF on buttons · 18% selection · 40% focus ring",
+                                  "width": "fill",
+                                  "runs": [{"text": "macOS blue · #FFFFFF on default buttons · 18% selection fill · 40% focus ring"}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                                 }
                               ]
@@ -6216,72 +6218,16 @@
                       "name": "Radii",
                       "width": "fill",
                       "height": "hug",
-                      "layout": "flex",
-                      "gap": 16,
+                      "layout": "grid",
+                      "rowGap": 12,
+                      "columnGap": 12,
+                      "gridTemplateColumns": "repeat(3, 1fr)",
                       "children": [
-                        {
-                          "type": "frame",
-                          "id": "BlcQF0TcBD",
-                          "name": "Radius · window",
-                          "width": "hug",
-                          "height": "hug",
-                          "layout": "flex",
-                          "flexDirection": "column",
-                          "gap": 8,
-                          "children": [
-                            {
-                              "type": "frame",
-                              "id": "VGQyXpmzPT",
-                              "name": "Corner",
-                              "width": 48,
-                              "height": 48,
-                              "fills": [{"type": "solid", "color": "$color.island"}],
-                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
-                              "cornerRadius": 16
-                            },
-                            {
-                              "type": "text",
-                              "id": "KgnSLMjQFk",
-                              "name": "window 16",
-                              "runs": [{"text": "window 16"}],
-                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
-                            }
-                          ]
-                        },
-                        {
-                          "type": "frame",
-                          "id": "h0FROdSjOk",
-                          "name": "Radius · island",
-                          "width": "hug",
-                          "height": "hug",
-                          "layout": "flex",
-                          "flexDirection": "column",
-                          "gap": 8,
-                          "children": [
-                            {
-                              "type": "frame",
-                              "id": "gD4uiFAoIB",
-                              "name": "Corner",
-                              "width": 48,
-                              "height": 48,
-                              "fills": [{"type": "solid", "color": "$color.island"}],
-                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
-                              "cornerRadius": 12
-                            },
-                            {
-                              "type": "text",
-                              "id": "pSXQDvlFRk",
-                              "name": "island 12",
-                              "runs": [{"text": "island 12"}],
-                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
-                            }
-                          ]
-                        },
                         {
                           "type": "frame",
                           "id": "vYeBxVQbGx",
                           "name": "Radius · control",
-                          "width": "hug",
+                          "width": "fill",
                           "height": "hug",
                           "layout": "flex",
                           "flexDirection": "column",
@@ -6295,13 +6241,129 @@
                               "height": 48,
                               "fills": [{"type": "solid", "color": "$color.island"}],
                               "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
-                              "cornerRadius": 8
+                              "cornerRadius": "$radius.control"
                             },
                             {
                               "type": "text",
                               "id": "z71FvYTcFV",
-                              "name": "control 8",
-                              "runs": [{"text": "control 8"}],
+                              "name": "control 6",
+                              "runs": [{"text": "control 6"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "OgkwWvSjfH",
+                          "name": "Radius · group",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 8,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "JW5frjSRnI",
+                              "name": "Corner",
+                              "width": 48,
+                              "height": 48,
+                              "fills": [{"type": "solid", "color": "$color.island"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
+                              "cornerRadius": "$radius.group"
+                            },
+                            {
+                              "type": "text",
+                              "id": "c0LjI5AIA3",
+                              "name": "group 8",
+                              "runs": [{"text": "group 8"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "wRJ4kzZFSA",
+                          "name": "Radius · popover",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 8,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "M2N11pFNtC",
+                              "name": "Corner",
+                              "width": 48,
+                              "height": 48,
+                              "fills": [{"type": "solid", "color": "$color.island"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
+                              "cornerRadius": "$radius.popover"
+                            },
+                            {
+                              "type": "text",
+                              "id": "3hvl3PQBfH",
+                              "name": "popover 10",
+                              "runs": [{"text": "popover 10"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "h0FROdSjOk",
+                          "name": "Radius · pane \u0026 sheet",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 8,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "gD4uiFAoIB",
+                              "name": "Corner",
+                              "width": 48,
+                              "height": 48,
+                              "fills": [{"type": "solid", "color": "$color.island"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
+                              "cornerRadius": "$radius.island"
+                            },
+                            {
+                              "type": "text",
+                              "id": "pSXQDvlFRk",
+                              "name": "pane / sheet 12",
+                              "runs": [{"text": "pane / sheet 12"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "BlcQF0TcBD",
+                          "name": "Radius · window",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 8,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "VGQyXpmzPT",
+                              "name": "Corner",
+                              "width": 48,
+                              "height": 48,
+                              "fills": [{"type": "solid", "color": "$color.island"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.accent"}, "width": 1, "align": "inside"}],
+                              "cornerRadius": "$radius.window"
+                            },
+                            {
+                              "type": "text",
+                              "id": "KgnSLMjQFk",
+                              "name": "window 16",
+                              "runs": [{"text": "window 16"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6310,7 +6372,7 @@
                           "type": "frame",
                           "id": "U5qAcOVYza",
                           "name": "Radius · favicon",
-                          "width": "hug",
+                          "width": "fill",
                           "height": "hug",
                           "layout": "flex",
                           "flexDirection": "column",
@@ -6375,7 +6437,7 @@
                               "type": "text",
                               "id": "oN5FB5DbXX",
                               "name": "8 pt",
-                              "runs": [{"text": "8 pt"}],
+                              "runs": [{"text": "8 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -6401,7 +6463,7 @@
                               "type": "text",
                               "id": "XfbEQfi8nR",
                               "name": "8 pt",
-                              "runs": [{"text": "8 pt"}],
+                              "runs": [{"text": "8 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -6427,7 +6489,7 @@
                               "type": "text",
                               "id": "kaRbNcpPBW",
                               "name": "28 pt",
-                              "runs": [{"text": "28 pt"}],
+                              "runs": [{"text": "28 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -6479,7 +6541,7 @@
                               "type": "text",
                               "id": "LaYlQm0ECC",
                               "name": "24 × 24 pt",
-                              "runs": [{"text": "24 × 24 pt"}],
+                              "runs": [{"text": "24 × 24 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -6493,7 +6555,7 @@
                   "id": "Z67RVD9CCv",
                   "name": "Tokens · type, motion, layers",
                   "width": 280,
-                  "height": "fill",
+                  "height": "hug",
                   "layout": "flex",
                   "flexDirection": "column",
                   "gap": 16,
@@ -6518,7 +6580,7 @@
                         {
                           "type": "frame",
                           "id": "CAPxCck99u",
-                          "name": "Type · Command bar input · SF Pro Text 16 Regular",
+                          "name": "Type · Sheet titles · SF Pro Text 15 Semibold",
                           "width": "fill",
                           "height": "hug",
                           "layout": "flex",
@@ -6528,15 +6590,16 @@
                             {
                               "type": "text",
                               "id": "4aWFqTQXH5",
-                              "name": "Open in split",
-                              "runs": [{"text": "Open in split"}],
-                              "style": {"fontFamily": "$font.ui", "fontSize": 16, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                              "name": "Preferences",
+                              "runs": [{"text": "Preferences"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 15, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             },
                             {
                               "type": "text",
                               "id": "msTErKk1Rc",
-                              "name": "Command bar input · SF Pro Text 16 Regul",
-                              "runs": [{"text": "Command bar input · SF Pro Text 16 Regular"}],
+                              "name": "15 px Semibold (600) · Sheet titles · SF Pro Text",
+                              "width": "fill",
+                              "runs": [{"text": "15 px Semibold (600) · Sheet titles · SF Pro Text"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6544,7 +6607,7 @@
                         {
                           "type": "frame",
                           "id": "4gM7mvvqBI",
-                          "name": "Type · Pane title, window tab · SF Pro Text 13 Medium",
+                          "name": "Type · Default · SF Pro Text 13 Regular / Medium",
                           "width": "fill",
                           "height": "hug",
                           "layout": "flex",
@@ -6561,8 +6624,46 @@
                             {
                               "type": "text",
                               "id": "YkkySMFUlA",
-                              "name": "Pane title, window tab · SF Pro Text 13 ",
-                              "runs": [{"text": "Pane title, window tab · SF Pro Text 13 Medium"}],
+                              "name": "13 px Default (400 / 500) · Controls, pane \u0026 tab titles",
+                              "width": "fill",
+                              "runs": [{"text": "13 px Default (400 / 500) · Controls, pane \u0026 tab titles"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "hIOKhaWvYe",
+                          "name": "Type · Secondary · SF Pro Text 12 Regular",
+                          "width": "fill",
+                          "height": "hug",
+                          "layout": "flex",
+                          "flexDirection": "column",
+                          "gap": 2,
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "la1dByzI3P",
+                              "name": "Sample",
+                              "width": "fill",
+                              "height": "hug",
+                              "layout": "flex",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "fVAXHb7fDe",
+                                  "name": "developer.apple.com",
+                                  "runs": [{"text": "developer.apple.com"}],
+                                  "style": {"fontFamily": "$font.ui", "fontSize": 12, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                                }
+                              ]
+                            },
+                            {
+                              "type": "text",
+                              "id": "IXRgk5ijtx",
+                              "name": "12 px Secondary (400) · Subtitles, descriptions",
+                              "width": "fill",
+                              "runs": [{"text": "12 px Secondary (400) · Subtitles, descriptions"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6570,7 +6671,7 @@
                         {
                           "type": "frame",
                           "id": "9kf7nDtZzG",
-                          "name": "Type · Domain pill, hints, chips · SF Pro Text 11",
+                          "name": "Type · Section headers \u0026 meta · SF Pro Text 11",
                           "width": "fill",
                           "height": "hug",
                           "layout": "flex",
@@ -6580,15 +6681,16 @@
                             {
                               "type": "text",
                               "id": "vCMHBeVRXx",
-                              "name": "developer.apple.com",
-                              "runs": [{"text": "developer.apple.com"}],
-                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
+                              "name": "VIEW MANAGEMENT  ·  ⌘K",
+                              "runs": [{"text": "VIEW MANAGEMENT  ·  ⌘K"}],
+                              "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "letterSpacing": "0.06em", "fills": [{"type": "solid", "color": "$color.text"}]}
                             },
                             {
                               "type": "text",
                               "id": "pRPegVaGZX",
-                              "name": "Domain pill, hints, chips · SF Pro Text ",
-                              "runs": [{"text": "Domain pill, hints, chips · SF Pro Text 11"}],
+                              "name": "11 px Section headers (600) \u0026 right-aligned meta (400)",
+                              "width": "fill",
+                              "runs": [{"text": "11 px Section headers (600) \u0026 right-aligned meta (400)"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6613,8 +6715,9 @@
                             {
                               "type": "text",
                               "id": "E87i1y8M6Q",
-                              "name": "Sizes, URLs, code · SF Mono 13",
-                              "runs": [{"text": "Sizes, URLs, code · SF Mono 13"}],
+                              "name": "13 px Regular (400) · Sizes, URLs, code · SF Mono",
+                              "width": "fill",
+                              "runs": [{"text": "13 px Regular (400) · Sizes, URLs, code · SF Mono"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6624,9 +6727,9 @@
                     {
                       "type": "text",
                       "id": "UDiIxInW9A",
-                      "name": "This canvas uses Inter and JetBrains Mon",
+                      "name": "System SF Pro (-apple-system / SF Pro Text); weights 400, 500, 600",
                       "width": "fill",
-                      "runs": [{"text": "This canvas uses Inter and JetBrains Mono as stand-ins for SF Pro and SF Mono."}],
+                      "runs": [{"text": "System SF Pro (-apple-system / SF Pro Text); canonical weights 400, 500, 600. Monospace uses SF Mono / JetBrains Mono."}],
                       "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textFaint"}]}
                     },
                     {
@@ -6668,7 +6771,7 @@
                               "id": "t4mxI3mvp6",
                               "name": "120 ms ease-out on border colour and glo",
                               "width": "fill",
-                              "runs": [{"text": "120 ms ease-out on border colour and glow opacity"}],
+                              "runs": [{"text": "120 ms ease-out on #0A84FF border colour and 40% focus ring opacity"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -6828,9 +6931,9 @@
                             {
                               "type": "text",
                               "id": "HGLxWxNQdU",
-                              "name": "NSVisualEffectView, HUD material behind ",
+                              "name": "Single flat native macOS material for popovers, menus, sheets \u0026 HUD",
                               "width": "fill",
-                              "runs": [{"text": "Translucent fill and top highlight drawn by the shell view (Electron); blur behind it is untested: active tab, command bar, drag HUD"}],
+                              "runs": [{"text": "Single flat native macOS material for popovers, menus, sheets \u0026 HUD: rgba(28, 29, 33, 0.96), blur(24px) saturate(1.3), 12% white inset hairline. No SVG displacement lens, no specular rims, no pointer glare."}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -7218,7 +7321,7 @@
                               "id": "Y5gZ0xyzTj",
                               "name": "36 pt island bar above the grid. Costs o",
                               "width": "fill",
-                              "runs": [{"text": "36 pt borderless row above the grid, straight on the backdrop. Costs one row; islands lose their traffic-light inset."}],
+                              "runs": [{"text": "28 px borderless row above the grid, straight on the backdrop (matching --size-tab: 28px). Costs one row; islands lose their traffic-light inset."}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -7436,12 +7539,12 @@
                           "width": "hug",
                           "height": "hug",
                           "fills": [{"type": "solid", "color": "$color.overlay"}],
-                          "strokes": [{"paint": {"type": "solid", "color": "$color.rim"}, "width": 1, "align": "inside"}],
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
                           "layout": "flex",
                           "gap": 4,
                           "padding": 4,
                           "alignItems": "center",
-                          "cornerRadius": 12,
+                          "cornerRadius": "$radius.popover",
                           "children": [
                             {
                               "type": "frame",
@@ -7833,9 +7936,9 @@
                                   "name": "Tab · Return of Tiling",
                                   "width": "fill",
                                   "height": "$size.tab",
-                                  "fills": [{"type": "linear", "stops": [{"color": "$color.glassTop", "at": 0}, {"color": "$color.glassBottom", "at": 1}]}],
-                                  "strokes": [],
-                                  "effects": [{"type": "shadow", "inset": true, "color": "$color.glassEdge", "x": 0, "y": 1, "blur": 0, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                                  "fills": [{"type": "solid", "color": "$color.overlay"}],
+                                  "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                                   "layout": "flex",
                                   "gap": 8,
                                   "padding": [0, 8],
@@ -7916,9 +8019,9 @@
                                 {
                                   "type": "text",
                                   "id": "w14ss8Rc6W",
-                                  "name": "Raised pill, 1 pt strong rim, bright tit",
+                                  "name": "Flat native pill: rgba(28, 29, 33, 0.96), 12% inset hairline",
                                   "width": "fill",
-                                  "runs": [{"text": "Glass pill: no outline, 1 pt top highlight, bright title, ··· menu."}],
+                                  "runs": [{"text": "Flat native pill: rgba(28, 29, 33, 0.96), 12% white inset hairline, bright title, ··· menu. No specular rim or glare."}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                                 }
                               ]
@@ -8193,9 +8296,9 @@
                                   "name": "Tab · Split tree work",
                                   "width": "fill",
                                   "height": "$size.tab",
-                                  "fills": [{"type": "linear", "stops": [{"color": "$color.glassTop", "at": 0}, {"color": "$color.glassBottom", "at": 1}]}],
-                                  "strokes": [],
-                                  "effects": [{"type": "shadow", "inset": true, "color": "$color.glassEdge", "x": 0, "y": 1, "blur": 0, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                                  "fills": [{"type": "solid", "color": "$color.overlay"}],
+                                  "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                                  "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                                   "layout": "flex",
                                   "gap": 8,
                                   "padding": [0, 8],
@@ -8325,7 +8428,7 @@
                       "flexDirection": "column",
                       "gap": 12,
                       "padding": [8, 4],
-                      "cornerRadius": "$radius.control",
+                      "cornerRadius": "$radius.group",
                       "children": [
                         {
                           "type": "frame",
@@ -8570,7 +8673,7 @@
                         {
                           "type": "frame",
                           "id": "vtzrKWqPJI",
-                          "name": "State · Active · raised pill, strong rim",
+                          "name": "State · Active · flat native pill",
                           "width": "fill",
                           "height": "hug",
                           "layout": "flex",
@@ -8591,9 +8694,9 @@
                                 {
                                   "type": "text",
                                   "id": "kPHODClTvB",
-                                  "name": "Active · raised pill, strong rim",
+                                  "name": "Active · flat native pill, 12% inset hairline",
                                   "width": "fill",
-                                  "runs": [{"text": "Active · glass pill, no outline"}],
+                                  "runs": [{"text": "Active · flat native pill, 12% inset hairline"}],
                                   "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textFaint"}]}
                                 }
                               ]
@@ -8604,9 +8707,9 @@
                               "name": "Tab · Docking notes",
                               "width": "fill",
                               "height": "$size.tab",
-                              "fills": [{"type": "linear", "stops": [{"color": "$color.glassTop", "at": 0}, {"color": "$color.glassBottom", "at": 1}]}],
-                              "strokes": [],
-                              "effects": [{"type": "shadow", "inset": true, "color": "$color.glassEdge", "x": 0, "y": 1, "blur": 0, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                              "fills": [{"type": "solid", "color": "$color.overlay"}],
+                              "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                              "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                               "layout": "flex",
                               "gap": 8,
                               "padding": [0, 8],
@@ -8868,7 +8971,7 @@
                       "id": "fLq7aIJGNF",
                       "name": "Rows and pills share one component: 28 p",
                       "width": "fill",
-                      "runs": [{"text": "Rows and pills share one component: 28 pt high, 8 pt radius, 8 pt side padding. Only the width rule differs."}],
+                      "runs": [{"text": "Rows and pills share one component: 28 px high (--size-tab: 28px), 6 px control radius (--radius-control), 8 px side padding. Only the width rule differs."}],
                       "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textFaint"}]}
                     }
                   ]
@@ -8928,7 +9031,7 @@
                               "type": "text",
                               "id": "3bxL6SCAi0",
                               "name": "36 pt",
-                              "runs": [{"text": "36 pt"}],
+                              "runs": [{"text": "28 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -8961,7 +9064,7 @@
                               "type": "text",
                               "id": "Nb6dQR4E10",
                               "name": "216 pt",
-                              "runs": [{"text": "216 pt"}],
+                              "runs": [{"text": "216 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -8994,7 +9097,7 @@
                               "type": "text",
                               "id": "R8r7iR8kGV",
                               "name": "180 – 280 pt",
-                              "runs": [{"text": "180 – 280 pt"}],
+                              "runs": [{"text": "180 – 280 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9027,7 +9130,7 @@
                               "type": "text",
                               "id": "uY9fXE8H2S",
                               "name": "28 pt",
-                              "runs": [{"text": "28 pt"}],
+                              "runs": [{"text": "28 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9060,7 +9163,7 @@
                               "type": "text",
                               "id": "Yz4Xoapsgp",
                               "name": "8 pt",
-                              "runs": [{"text": "8 pt"}],
+                              "runs": [{"text": "6 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9093,7 +9196,7 @@
                               "type": "text",
                               "id": "cldS7ztdyd",
                               "name": "0 × 8 pt",
-                              "runs": [{"text": "0 × 8 pt"}],
+                              "runs": [{"text": "0 × 8 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9126,7 +9229,7 @@
                               "type": "text",
                               "id": "Ks8UfiVwqO",
                               "name": "8 pt",
-                              "runs": [{"text": "8 pt"}],
+                              "runs": [{"text": "8 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9159,7 +9262,7 @@
                               "type": "text",
                               "id": "AamwNEUTAT",
                               "name": "120 – 200 pt",
-                              "runs": [{"text": "120 – 200 pt"}],
+                              "runs": [{"text": "120 – 200 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9192,7 +9295,7 @@
                               "type": "text",
                               "id": "ulmd4S95Yq",
                               "name": "4 pt",
-                              "runs": [{"text": "4 pt"}],
+                              "runs": [{"text": "4 px"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9225,7 +9328,7 @@
                               "type": "text",
                               "id": "cQ6JHCKTO9",
                               "name": "8 pt gutter",
-                              "runs": [{"text": "8 pt gutter"}],
+                              "runs": [{"text": "8 px gutter"}],
                               "style": {"fontFamily": "$font.mono", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -9350,9 +9453,9 @@
                             {
                               "type": "text",
                               "id": "IkBPu0Umzu",
-                              "name": "Top bar is an island (#16171A, 12 pt cor",
+                              "name": "Flat native macOS material surface note",
                               "width": "fill",
-                              "runs": [{"text": "Neither bar has a surface or an outline; both sit on the backdrop. Only the active tab is glass. Islands stay opaque so pages keep full contrast."}],
+                              "runs": [{"text": "Neither bar has a chrome fill; both sit on the backdrop. Popovers, menus \u0026 sheets use one flat native macOS material: rgba(28, 29, 33, 0.96), blur(24px) saturate(1.3), 12% white inset hairline — no SVG displacement lens, no specular rims, no pointer glare. Islands stay opaque."}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "textWrap": "pretty", "fills": [{"type": "solid", "color": "$color.textMuted"}]}
                             }
                           ]
@@ -9509,9 +9612,9 @@
                       "name": "Tab · Split tree work",
                       "width": 200,
                       "height": "$size.tab",
-                      "fills": [{"type": "linear", "stops": [{"color": "$color.glassTop", "at": 0}, {"color": "$color.glassBottom", "at": 1}]}],
-                      "strokes": [],
-                      "effects": [{"type": "shadow", "inset": true, "color": "$color.glassEdge", "x": 0, "y": 1, "blur": 0, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                      "fills": [{"type": "solid", "color": "$color.overlay"}],
+                      "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                      "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                       "layout": "flex",
                       "gap": 8,
                       "padding": [0, 8],
@@ -11069,9 +11172,9 @@
                           "name": "Tab · Split tree work",
                           "width": "fill",
                           "height": "$size.tab",
-                          "fills": [{"type": "linear", "stops": [{"color": "$color.glassTop", "at": 0}, {"color": "$color.glassBottom", "at": 1}]}],
-                          "strokes": [],
-                          "effects": [{"type": "shadow", "inset": true, "color": "$color.glassEdge", "x": 0, "y": 1, "blur": 0, "spread": 0}, {"type": "shadow", "color": "#00000080", "x": 0, "y": 1, "blur": 4, "spread": 0}],
+                          "fills": [{"type": "solid", "color": "$color.overlay"}],
+                          "strokes": [{"paint": {"type": "solid", "color": "$color.hairlineStrong"}, "width": 1, "align": "inside"}],
+                          "effects": [{"type": "backgroundBlur", "radius": 24}, {"type": "shadow", "color": "#00000059", "x": 0, "y": 1, "blur": 4, "spread": 0}],
                           "layout": "flex",
                           "gap": 8,
                           "padding": [0, 8],
