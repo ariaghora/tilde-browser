@@ -23,17 +23,42 @@
 import { clipboard, Menu, WebContentsView } from 'electron';
 import type {
   BaseWindow,
+  Certificate,
   ContextMenuParams,
   WebContents,
+  WebContentsPrintOptions,
 } from 'electron';
 import {
   IPC_CHANNELS,
   type DevToolsMode,
   type DockDirection,
+  type HttpAuthPromptSnapshot as ContractHttpAuthPromptSnapshot,
+  type PaneErrorKind as ContractPaneErrorKind,
+  type PaneErrorSnapshot as ContractPaneErrorSnapshot,
+  type PaneSnapshot,
   type Point,
   type Rect,
+  type SiteSecurityState as ContractSiteSecurityState,
   type WorkspaceSnapshot,
 } from '../shared/contract';
+import {
+  DEFAULT_MEMORY_SAVER_CONFIG,
+  MemorySaverScheduler,
+  type MemorySaverConfig,
+  type SleepCandidatePane,
+  type SleepEligibilityOptions,
+} from './memory-saver';
+import {
+  isCertificateErrorCode,
+  PaneResilienceManager,
+  type CertificateInfo,
+  type HttpAuthCredentials,
+  type HttpAuthPromptSnapshot as ResilienceHttpAuthPromptSnapshot,
+  type PaneErrorSnapshot as ResiliencePaneErrorSnapshot,
+  type PaneResilienceChangeEvent,
+  type PaneResilienceSnapshot,
+  type SiteSecurityState as ResilienceSiteSecurityState,
+} from './pane-resilience';
 import {
   buildPaneContextMenuTemplate,
   clampZoomFactor,
@@ -97,6 +122,150 @@ function safeWebContentsTitle(wc: WebContents): string {
   }
 }
 
+function safeOriginOf(rawUrl: string | null | undefined): string {
+  if (!rawUrl) return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function sameOrigin(a: string | null | undefined, b: string | null | undefined): boolean {
+  const originA = safeOriginOf(a);
+  const originB = safeOriginOf(b);
+  return Boolean(originA && originB && originA === originB);
+}
+
+function parseCertificateValidToMs(validTo: string | number | undefined): number | undefined {
+  if (typeof validTo === 'number' && Number.isFinite(validTo)) {
+    return validTo;
+  }
+  if (typeof validTo === 'string' && validTo.trim().length > 0) {
+    const parsed = Date.parse(validTo);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function extractCertificateInfo(cert: Certificate | null | undefined): CertificateInfo | null {
+  if (!cert) return null;
+  const issuer =
+    cert.issuerName ||
+    cert.issuer?.commonName ||
+    cert.issuer?.organizations?.[0] ||
+    '';
+  const subject =
+    cert.subjectName ||
+    cert.subject?.commonName ||
+    cert.subject?.organizations?.[0] ||
+    '';
+  const validTo =
+    typeof cert.validExpiry === 'number' && Number.isFinite(cert.validExpiry)
+      ? Math.round(cert.validExpiry * 1000)
+      : '';
+  const info: CertificateInfo = {
+    issuer,
+    subject,
+    validTo,
+  };
+  if (typeof cert.validStart === 'number' && Number.isFinite(cert.validStart)) {
+    info.validFrom = Math.round(cert.validStart * 1000);
+  }
+  if (typeof cert.fingerprint === 'string' && cert.fingerprint.trim().length > 0) {
+    info.fingerprint = cert.fingerprint.trim();
+  }
+  return info;
+}
+
+/** Maps a detailed `PaneResilienceManager` security state to the IPC contract `SiteSecurityState`. */
+export function mapResilienceSecurityToContract(
+  state: ResilienceSiteSecurityState,
+  hasCertError = false,
+): ContractSiteSecurityState {
+  if (hasCertError || state === 'warning') return 'cert-error';
+  if (state === 'secure') return 'secure';
+  if (state === 'insecure') return 'insecure';
+  return 'internal';
+}
+
+/** Maps a detailed `PaneResilienceManager` error snapshot to the IPC contract `PaneErrorSnapshot`. */
+export function mapResilienceErrorToContract(
+  error: ResiliencePaneErrorSnapshot,
+): ContractPaneErrorSnapshot {
+  let kind: ContractPaneErrorKind;
+  switch (error.kind) {
+    case 'dns':
+      kind = 'dns';
+      break;
+    case 'ssl':
+      kind = 'tls';
+      break;
+    case 'crash':
+      kind = 'crash';
+      break;
+    case 'offline':
+    case 'connection-refused':
+    case 'connection-reset':
+    case 'timeout':
+    case 'too-many-redirects':
+      kind = 'network';
+      break;
+    case 'blocked':
+    case 'file-not-found':
+      kind = 'http';
+      break;
+    default:
+      kind = 'unknown';
+      break;
+  }
+  return {
+    kind,
+    code: error.code ?? -1,
+    description: error.errorDescription || error.description || error.title,
+    url: error.failedUrl,
+    canGoBack: error.canGoBack,
+    occurredAt: error.timestamp,
+  };
+}
+
+/** Maps a `PaneResilienceManager` HTTP auth prompt snapshot to the IPC contract shape. */
+export function mapHttpAuthPromptToContract(
+  prompt: ResilienceHttpAuthPromptSnapshot,
+): ContractHttpAuthPromptSnapshot {
+  return {
+    id: prompt.requestId,
+    paneId: prompt.paneId,
+    url: prompt.url ?? '',
+    host: prompt.host,
+    realm: prompt.realm,
+    isProxy: prompt.isProxy,
+  };
+}
+
+/** Builds a Chromium `view-source:` URL for inspectable web/file URLs, or `null` when unsupported. */
+export function buildViewSourceUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^view-source:/i.test(trimmed) || isDevToolsPaneUrl(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'http:' && protocol !== 'https:' && protocol !== 'file:') {
+      return null;
+    }
+    return `view-source:${trimmed}`;
+  } catch {
+    return null;
+  }
+}
+
 export interface PaneNavigationEvent {
   paneId: string;
   type: 'navigate' | 'title' | 'favicon';
@@ -110,6 +279,63 @@ export interface PaneFoundInPageResult {
   activeMatchOrdinal: number;
   matches: number;
   finalUpdate: boolean;
+}
+
+export interface PaneCertificateErrorDetails {
+  url: string;
+  error: string;
+  certificate: CertificateInfo | null;
+  isMainFrame: boolean;
+}
+
+export interface PaneSecuritySummary {
+  paneId: string;
+  url: string;
+  origin: string;
+  host: string;
+  /** Contract-aligned transport security state (`'secure' | 'insecure' | 'internal' | 'cert-error'`). */
+  securityState: ContractSiteSecurityState;
+  /** Detailed resilience-engine security classification (`'secure' | 'warning' | 'insecure' | 'local' | 'internal'`). */
+  resilienceSecurityState: ResilienceSiteSecurityState;
+  certificate: CertificateInfo | null;
+  certificateIssuer?: string;
+  certificateSubject?: string;
+  certificateValidTo?: number;
+  certificateError?: string;
+  loadError: ResiliencePaneErrorSnapshot | null;
+  error: ContractPaneErrorSnapshot | null;
+  loadProgress: number;
+  isSleeping: boolean;
+}
+
+export interface SleepingPaneSnapshot {
+  paneId: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  zoomFactor: number;
+  isMuted: boolean;
+  sleptAt: number;
+}
+
+export interface PaneActivityState {
+  paneId: string;
+  tabId: string;
+  url: string;
+  title: string;
+  faviconUrl?: string;
+  isActivePane: boolean;
+  isFocused: boolean;
+  isVisibleInActiveTab: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+  isLoading: boolean;
+  isHtmlFullScreen: boolean;
+  isPinnedTab: boolean;
+  isFloating: boolean;
+  isSleeping: boolean;
+  hasDevTools: boolean;
+  lastActiveAt: number;
 }
 
 export interface PaneViewCallbacks {
@@ -134,6 +360,50 @@ export interface PaneViewCallbacks {
   onRequestClosePane?(paneId: string): void;
   /** Per-pane HTML5 fullscreen (`Element.requestFullscreen()`) entered or exited. */
   onHtmlFullScreenChange?(paneId: string, entering: boolean): void;
+  /** Link hover URL (`update-target-url`) changed for a pane, or cleared (`null`). */
+  onHoverUrlChange?(paneId: string | null, url: string | null): void;
+  /** Normalized load progress (`0..1`) updated for a pane. */
+  onLoadProgress?(paneId: string, progress: number): void;
+  /** Load error (`did-fail-load`) or renderer crash (`render-process-gone`) updated for a pane. */
+  onLoadError?(
+    paneId: string,
+    error: ResiliencePaneErrorSnapshot | null,
+    contractError: ContractPaneErrorSnapshot | null,
+  ): void;
+  /** Renderer process exited unexpectedly (`render-process-gone`). */
+  onRenderProcessGone?(
+    paneId: string,
+    error: ResiliencePaneErrorSnapshot,
+    details: { reason: string; exitCode: number },
+  ): void;
+  /**
+   * TLS certificate error observed on a pane. Return `true` only to explicitly
+   * override and trust the certificate; otherwise Chromium rejects it by default.
+   */
+  onCertificateError?(
+    paneId: string,
+    details: PaneCertificateErrorDetails,
+  ): boolean | void;
+  /** TLS / URL security state or certificate summary changed for a pane. */
+  onSecurityStateChange?(paneId: string, summary: PaneSecuritySummary): void;
+  /** HTTP Basic/Digest/Proxy authentication challenge (`login`) queued for a pane. */
+  onHttpAuthRequest?(
+    paneId: string,
+    prompt: ResilienceHttpAuthPromptSnapshot,
+    contractPrompt: ContractHttpAuthPromptSnapshot,
+  ): void;
+  /** Low-level state change emitted by `PaneResilienceManager`. */
+  onResilienceChange?(event: PaneResilienceChangeEvent): void;
+  /** Custom handler for opening `view-source:` URLs (defaults to split right / new tab). */
+  onRequestViewSource?(paneId: string, sourceUrl: string): void;
+  /** Memory Saver discarded (slept) or woke a pane's backing `WebContentsView`. */
+  onPaneSleepChange?(
+    paneId: string,
+    isSleeping: boolean,
+    sleepingSnapshot: SleepingPaneSnapshot | null,
+  ): void;
+  /** Activity signals (active/audible/focused/fullscreen/pinned) updated for Memory Saver. */
+  onPaneActivityChange?(paneId: string, activity: PaneActivityState): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -142,6 +412,16 @@ export interface PaneViewManagerOptions {
   panePreloadPath?: string;
   callbacks: PaneViewCallbacks;
   log?: (message: string) => void;
+  /** Optional externally managed `PaneResilienceManager` instance. */
+  resilience?: PaneResilienceManager;
+  /** Optional externally managed `MemorySaverScheduler` instance. */
+  memorySaver?: MemorySaverScheduler;
+  /** Initial Memory Saver configuration when `PaneViewManager` creates its own scheduler. */
+  memorySaverConfig?: MemorySaverConfig;
+  /** Optional Memory Saver sweep interval (ms) when creating an internal scheduler. */
+  memorySaverSweepIntervalMs?: number;
+  /** Optional clock for deterministic timestamps (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 export interface PaneViewSyncOptions {
@@ -151,6 +431,10 @@ export interface PaneViewSyncOptions {
   htmlFullScreenPaneId?: string | null;
   /** Current window content dimensions `{ width, height }` for full-bleed fullscreen sizing. */
   windowContentSize?: { width: number; height: number };
+  /** Optional set of pinned tab IDs so Memory Saver protects panes in pinned tabs. */
+  pinnedTabIds?: ReadonlySet<string>;
+  /** Optional paneId -> tabId mapping for background tabs across the window. */
+  paneTabMap?: ReadonlyMap<string, string>;
 }
 
 export interface PaneViewCapabilities {
@@ -159,6 +443,7 @@ export interface PaneViewCapabilities {
   borderRadiusRadius: number;
   setVisibleSupported: boolean;
   viewCount: number;
+  sleepingCount: number;
 }
 
 export interface PaneDevToolsState {
@@ -184,6 +469,11 @@ interface PaneViewRecord {
   zoomFactor: number;
   isDevToolsHost: boolean;
   isHtmlFullScreen: boolean;
+  disposing: boolean;
+  lastCertificateError: string | null;
+  lastCertificateErrorUrl: string | null;
+  lastTitle: string;
+  lastFaviconUrl?: string;
 }
 
 /** Reads the colour a page paints behind its content. Runs in the page. */
@@ -236,6 +526,70 @@ export function paneViewBoundsFor(pane: { rect: Rect; contentRect: Rect }): Rect
   };
 }
 
+/**
+ * Computes the workspace content area excluding the top bar or sidebar tab bar.
+ */
+export function workspaceContentRectFor(
+  snapshot: Pick<
+    WorkspaceSnapshot,
+    'workspaceRect' | 'topBarRect' | 'sidebarRect' | 'tabBarMode'
+  >,
+): Rect {
+  const ws = snapshot.workspaceRect;
+  if (snapshot.tabBarMode === 'top' && snapshot.topBarRect.height > 0) {
+    const top = Math.max(
+      ws.y,
+      snapshot.topBarRect.y + snapshot.topBarRect.height + LAYOUT.gutter,
+    );
+    return {
+      x: ws.x,
+      y: top,
+      width: ws.width,
+      height: Math.max(0, ws.y + ws.height - top),
+    };
+  }
+  if (snapshot.tabBarMode === 'side' && snapshot.sidebarRect.width > 0) {
+    const left = Math.max(
+      ws.x,
+      snapshot.sidebarRect.x + snapshot.sidebarRect.width + LAYOUT.gutter,
+    );
+    return {
+      x: left,
+      y: ws.y,
+      width: Math.max(0, ws.x + ws.width - left),
+      height: ws.height,
+    };
+  }
+  return { ...ws };
+}
+
+/**
+ * Integral bounds of a zoomed pane filling the full workspace content area,
+ * respecting pinned vs auto-hide titlebars and `PANE_VIEW_RIM_INSET`.
+ */
+export function zoomedPaneBoundsFor(
+  pane: Pick<PaneSnapshot, 'rect' | 'headerRect' | 'contentRect'>,
+  snapshot: Pick<
+    WorkspaceSnapshot,
+    'workspaceRect' | 'topBarRect' | 'sidebarRect' | 'tabBarMode' | 'paneHeaderAutoHide'
+  >,
+): Rect {
+  const area = workspaceContentRectFor(snapshot);
+  const autoHide =
+    snapshot.paneHeaderAutoHide === true ||
+    Math.round(pane.contentRect.y) <= Math.round(pane.rect.y);
+  const headerHeight = autoHide
+    ? 0
+    : Math.min(Math.max(0, pane.headerRect.height), area.height);
+  const contentRect: Rect = {
+    x: area.x,
+    y: area.y + headerHeight,
+    width: area.width,
+    height: Math.max(0, area.height - headerHeight),
+  };
+  return paneViewBoundsFor({ rect: area, contentRect });
+}
+
 export class PaneViewManager {
   private readonly contentView: ContentView;
   private readonly userAgent: string;
@@ -247,6 +601,18 @@ export class PaneViewManager {
   private readonly targetByCompanion = new Map<string, string>();
   private readonly closingDevToolsTargets = new Set<string>();
   private readonly hostWindow?: BaseWindow;
+  private readonly now: () => number;
+  private readonly resilience: PaneResilienceManager;
+  private readonly ownsResilience: boolean;
+  private readonly hasExternalResilience: boolean;
+  private unsubscribeResilience: (() => void) | null = null;
+  private readonly memorySaver: MemorySaverScheduler;
+  private readonly ownsMemorySaver: boolean;
+  private readonly sleepingPanes = new Map<string, SleepingPaneSnapshot>();
+  private readonly paneActivity = new Map<string, PaneActivityState>();
+  private readonly pinnedTabIds = new Set<string>();
+  private lastSyncedSnapshot: WorkspaceSnapshot | null = null;
+  private lastSyncedOptions: PaneViewSyncOptions | null = null;
 
   private borderRadiusSupported = false;
   private borderRadiusApplied = false;
@@ -261,6 +627,56 @@ export class PaneViewManager {
     this.callbacks = options.callbacks;
     this.hostWindow = options.window;
     this.log = options.log ?? ((message) => console.log(`[tilde:panes] ${message}`));
+    this.now = options.now ?? Date.now;
+
+    this.hasExternalResilience = Boolean(options.resilience);
+    this.ownsResilience = !options.resilience;
+    this.resilience = options.resilience ?? new PaneResilienceManager({ now: this.now });
+    this.unsubscribeResilience = this.resilience.onChange((event) => {
+      this.handleResilienceChange(event);
+    });
+
+    this.ownsMemorySaver = !options.memorySaver;
+    this.memorySaver =
+      options.memorySaver ??
+      new MemorySaverScheduler({
+        config: options.memorySaverConfig ?? DEFAULT_MEMORY_SAVER_CONFIG,
+        getCandidatePanes: () => this.getMemorySaverCandidates(),
+        onSleepPanes: (paneIds) => {
+          for (const paneId of paneIds) {
+            this.discardPaneView(paneId);
+          }
+        },
+        sweepIntervalMs: options.memorySaverSweepIntervalMs,
+        now: this.now,
+      });
+    if (this.ownsMemorySaver && options.memorySaverConfig?.enabled) {
+      this.memorySaver.start();
+    }
+  }
+
+  getResilienceManager(): PaneResilienceManager {
+    return this.resilience;
+  }
+
+  getPaneResilienceState(paneId: string): PaneResilienceSnapshot {
+    return this.resilience.getPaneState(paneId);
+  }
+
+  getHoverUrl(paneId?: string): string | null {
+    return this.resilience.getHoverUrl(paneId);
+  }
+
+  handleWindowBlur(): void {
+    this.resilience.handleWindowBlur();
+  }
+
+  respondHttpAuth(requestId: string, credentials: HttpAuthCredentials | null): boolean {
+    return this.resilience.respondAuth(requestId, credentials);
+  }
+
+  cancelHttpAuthForPane(paneId: string): number {
+    return this.resilience.cancelForPane(paneId);
   }
 
   getCapabilities(): PaneViewCapabilities {
@@ -270,6 +686,7 @@ export class PaneViewManager {
       borderRadiusRadius: this.borderRadiusRadius,
       setVisibleSupported: this.setVisibleSupported,
       viewCount: this.records.size,
+      sleepingCount: this.sleepingPanes.size,
     };
   }
 
@@ -373,6 +790,20 @@ export class PaneViewManager {
 
   /** Resolves the topmost mounted pane containing window-content `point`, if any. */
   getPaneIdAtPoint(point: Point, snapshot: WorkspaceSnapshot): string | null {
+    if (snapshot.zoomedPaneId) {
+      const zoomedPane = snapshot.panes.find((p) => p.id === snapshot.zoomedPaneId);
+      if (zoomedPane) {
+        const area = workspaceContentRectFor(snapshot);
+        if (
+          point.x >= area.x &&
+          point.x <= area.x + area.width &&
+          point.y >= area.y &&
+          point.y <= area.y + area.height
+        ) {
+          return zoomedPane.id;
+        }
+      }
+    }
     const floating = [...(snapshot.floatingPanes ?? [])].sort((a, b) => b.zIndex - a.zIndex);
     for (const fp of floating) {
       if (
@@ -398,7 +829,11 @@ export class PaneViewManager {
   }
 
   focusPaneView(paneId: string): void {
+    if (this.sleepingPanes.has(paneId)) {
+      this.wakePaneView(paneId);
+    }
     const record = this.records.get(paneId);
+    this.recordFocusActivity(paneId, true);
     if (!record || !record.mounted) return;
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
@@ -410,13 +845,197 @@ export class PaneViewManager {
   }
 
   reload(paneId: string): void {
+    if (this.sleepingPanes.has(paneId)) {
+      this.wakePaneView(paneId);
+      return;
+    }
     const wc = this.getWebContents(paneId);
     if (!wc) return;
+    const record = this.records.get(paneId);
+    if (record) {
+      record.lastCertificateError = null;
+      record.lastCertificateErrorUrl = null;
+    }
+    this.resilience.clearLoadError(paneId);
     try {
       wc.reload();
     } catch (error) {
       this.log(`reload failed for pane ${paneId}: ${String(error)}`);
     }
+  }
+
+  /**
+   * Retries loading a failed, crashed, or sleeping pane.
+   * Wakes sleeping panes, recreates destroyed WebContents if needed, clears
+   * recorded load/crash errors, and navigates or reloads cleanly.
+   */
+  retryPane(paneId: string): boolean {
+    if (this.sleepingPanes.has(paneId)) {
+      return this.wakePaneView(paneId);
+    }
+
+    const resilienceState = this.resilience.getPaneState(paneId);
+    const record = this.records.get(paneId);
+    if (!record) {
+      const fallbackUrl = resilienceState.loadError?.failedUrl || resilienceState.url;
+      if (!fallbackUrl) return false;
+      this.resilience.clearLoadError(paneId);
+      this.ensureRecord(paneId, fallbackUrl);
+      this.mountWokenOrRecreatedRecord(paneId);
+      return true;
+    }
+
+    const wc = record.view.webContents;
+    const currentUrl = wc.isDestroyed() ? '' : safeWebContentsUrl(wc);
+    const failedUrl = resilienceState.loadError?.failedUrl || '';
+    const targetUrl = failedUrl || record.requestedUrl || currentUrl || resilienceState.url;
+    const wasCrash = Boolean(resilienceState.loadError?.isCrash);
+
+    record.lastCertificateError = null;
+    record.lastCertificateErrorUrl = null;
+    this.resilience.clearLoadError(paneId);
+
+    if (wc.isDestroyed()) {
+      const savedZoom = record.zoomFactor;
+      const savedMuted = this.paneActivity.get(paneId)?.isMuted ?? false;
+      this.disposeRecord(record);
+      this.records.delete(paneId);
+      if (!targetUrl) return false;
+      const recreated = this.ensureRecord(paneId, targetUrl, savedMuted);
+      if (Math.abs(savedZoom - 1.0) > 0.005) {
+        this.setZoomFactor(paneId, savedZoom);
+      }
+      this.mountWokenOrRecreatedRecord(paneId);
+      return Boolean(recreated);
+    }
+
+    const isCrashed =
+      wasCrash ||
+      (typeof wc.isCrashed === 'function' && wc.isCrashed());
+
+    if (
+      targetUrl &&
+      (isCrashed ||
+        !currentUrl ||
+        currentUrl === 'about:blank' ||
+        (failedUrl && failedUrl !== currentUrl))
+    ) {
+      this.loadUrl(record, targetUrl);
+      return true;
+    }
+
+    try {
+      wc.reload();
+      return true;
+    } catch (error) {
+      this.log(`retryPane reload failed for pane ${paneId}: ${String(error)}`);
+      if (targetUrl) {
+        this.loadUrl(record, targetUrl);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Inspects the current TLS / URL security state, certificate metadata, and
+   * resilience status for `paneId`.
+   */
+  getPaneSecuritySummary(paneId: string): PaneSecuritySummary {
+    const record = this.records.get(paneId);
+    const sleeping = this.sleepingPanes.get(paneId);
+    const wc = this.getWebContents(paneId);
+    const liveUrl = wc ? safeWebContentsUrl(wc) : '';
+    const currentState = this.resilience.getPaneState(paneId);
+    const url = liveUrl || record?.requestedUrl || sleeping?.url || currentState.url || '';
+
+    const certError =
+      record?.lastCertificateError &&
+      (!record.lastCertificateErrorUrl || !url || sameOrigin(record.lastCertificateErrorUrl, url))
+        ? record.lastCertificateError
+        : undefined;
+
+    if (url && (url !== currentState.url || Boolean(certError))) {
+      this.resilience.setSecurityState(paneId, url, certError ?? false);
+    }
+
+    const refreshed = this.resilience.getPaneState(paneId);
+    const cert = refreshed.certificateInfo;
+    const effectiveCertError =
+      certError ??
+      (refreshed.loadError?.kind === 'ssl' ? refreshed.loadError.errorDescription : undefined);
+    const hasCertError = Boolean(effectiveCertError) || refreshed.securityState === 'warning';
+    const validToMs = parseCertificateValidToMs(cert?.validTo);
+
+    return {
+      paneId,
+      url,
+      origin: safeOriginOf(url),
+      host: hostnameOf(url),
+      securityState: mapResilienceSecurityToContract(refreshed.securityState, hasCertError),
+      resilienceSecurityState: refreshed.securityState,
+      certificate: cert,
+      ...(cert?.issuer ? { certificateIssuer: cert.issuer } : {}),
+      ...(cert?.subject ? { certificateSubject: cert.subject } : {}),
+      ...(validToMs !== undefined ? { certificateValidTo: validToMs } : {}),
+      ...(effectiveCertError ? { certificateError: effectiveCertError } : {}),
+      loadError: refreshed.loadError,
+      error: refreshed.loadError ? mapResilienceErrorToContract(refreshed.loadError) : null,
+      loadProgress: refreshed.loadProgress,
+      isSleeping: this.sleepingPanes.has(paneId),
+    };
+  }
+
+  /** Triggers native OS print dialog for `paneId`'s live WebContents. */
+  printPane(paneId: string, options: WebContentsPrintOptions = {}): Promise<boolean> {
+    const wc = this.getWebContents(paneId);
+    if (!wc) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      try {
+        wc.print(
+          {
+            silent: false,
+            printBackground: true,
+            ...options,
+          },
+          (success, failureReason) => {
+            if (!success && failureReason && failureReason !== 'cancelled') {
+              this.log(`printPane failed for pane ${paneId}: ${failureReason}`);
+            }
+            resolve(Boolean(success));
+          },
+        );
+      } catch (error) {
+        this.log(`printPane threw for pane ${paneId}: ${String(error)}`);
+        resolve(false);
+      }
+    });
+  }
+
+  /**
+   * Opens a `view-source:` view of `paneId`'s current page in a split pane or new tab.
+   * Returns the resolved `view-source:` URL, or `null` if the pane URL is not inspectable.
+   */
+  viewPaneSource(paneId: string): string | null {
+    const wc = this.getWebContents(paneId);
+    const record = this.records.get(paneId);
+    const sleeping = this.sleepingPanes.get(paneId);
+    const currentUrl =
+      (wc ? safeWebContentsUrl(wc) : '') ||
+      record?.requestedUrl ||
+      sleeping?.url ||
+      '';
+    const sourceUrl = buildViewSourceUrl(currentUrl);
+    if (!sourceUrl) return null;
+
+    if (this.callbacks.onRequestViewSource) {
+      this.callbacks.onRequestViewSource(paneId, sourceUrl);
+    } else if (this.callbacks.onRequestSplit) {
+      this.callbacks.onRequestSplit(paneId, 'right', sourceUrl);
+    } else {
+      this.callbacks.onRequestNewTab(sourceUrl);
+    }
+    return sourceUrl;
   }
 
   goBack(paneId: string): void {
@@ -693,12 +1312,310 @@ export class PaneViewManager {
     this.closingDevToolsTargets.clear();
   }
 
+  // ------------------------------------------------ Memory Saver discard / wake
+
+  getMemorySaver(): MemorySaverScheduler {
+    return this.memorySaver;
+  }
+
+  updateMemorySaverConfig(config: MemorySaverConfig): void {
+    this.memorySaver.updateConfig(config);
+    if (this.ownsMemorySaver && config.enabled && !this.memorySaver.isStarted()) {
+      this.memorySaver.start();
+    }
+  }
+
+  startMemorySaver(): void {
+    this.memorySaver.start();
+  }
+
+  stopMemorySaver(): void {
+    this.memorySaver.stop();
+  }
+
+  sweepMemorySaverNow(options?: SleepEligibilityOptions): string[] {
+    return this.memorySaver.sweepNow(options);
+  }
+
+  isSleeping(paneId: string): boolean {
+    return this.sleepingPanes.has(paneId);
+  }
+
+  getSleepingPane(paneId: string): SleepingPaneSnapshot | null {
+    const entry = this.sleepingPanes.get(paneId);
+    return entry ? { ...entry } : null;
+  }
+
+  getSleepingPaneIds(): string[] {
+    return [...this.sleepingPanes.keys()];
+  }
+
+  getPaneActivity(paneId: string): PaneActivityState | null {
+    const state = this.paneActivity.get(paneId);
+    return state ? { ...state } : null;
+  }
+
+  /**
+   * Updates Memory Saver activity signals for `paneId` (active, focused, audible,
+   * fullscreen, pinned) and refreshes `lastActiveAt` when the pane is active.
+   */
+  markPaneActivity(
+    paneId: string,
+    patch: Partial<
+      Pick<
+        PaneActivityState,
+        | 'tabId'
+        | 'isActivePane'
+        | 'isFocused'
+        | 'isPinnedTab'
+        | 'isAudible'
+        | 'isHtmlFullScreen'
+        | 'isFloating'
+        | 'isVisibleInActiveTab'
+      >
+    > = {},
+  ): void {
+    const state = this.ensureActivityState(paneId);
+    Object.assign(state, patch);
+    if (
+      patch.isActivePane ||
+      patch.isFocused ||
+      patch.isAudible ||
+      patch.isHtmlFullScreen ||
+      Object.keys(patch).length === 0
+    ) {
+      state.lastActiveAt = this.now();
+    }
+    if (patch.tabId && patch.isPinnedTab === undefined) {
+      state.isPinnedTab = this.pinnedTabIds.has(patch.tabId);
+    }
+    this.callbacks.onPaneActivityChange?.(paneId, { ...state });
+  }
+
+  /** Updates pinned-tab protection for Memory Saver across all panes belonging to `tabId`. */
+  setTabPinned(tabId: string, pinned: boolean): void {
+    if (pinned) {
+      this.pinnedTabIds.add(tabId);
+    } else {
+      this.pinnedTabIds.delete(tabId);
+    }
+    for (const state of this.paneActivity.values()) {
+      if (state.tabId === tabId && state.isPinnedTab !== pinned) {
+        state.isPinnedTab = pinned;
+        this.callbacks.onPaneActivityChange?.(state.paneId, { ...state });
+      }
+    }
+  }
+
+  /**
+   * Builds the live `SleepCandidatePane` list reported to `MemorySaverScheduler`.
+   * Active, focused, and HTML5-fullscreen panes are reported as `isActivePane: true`,
+   * and audible/pinned/loading/DevTools flags are synchronized from live views so
+   * active or media-playing panes are never discarded.
+   */
+  getMemorySaverCandidates(): SleepCandidatePane[] {
+    const candidates: SleepCandidatePane[] = [];
+    const seen = new Set<string>();
+
+    for (const [paneId, state] of this.paneActivity.entries()) {
+      seen.add(paneId);
+      const record = this.records.get(paneId);
+      const wc = record && !record.view.webContents.isDestroyed() ? record.view.webContents : null;
+      const liveAudible = wc ? this.isAudible(wc) : false;
+      const liveLoading = wc ? wc.isLoading() : false;
+      const liveUrl = (wc ? safeWebContentsUrl(wc) : '') || record?.requestedUrl || state.url;
+      const isFullScreen = state.isHtmlFullScreen || record?.isHtmlFullScreen === true;
+      const hasDevTools =
+        state.hasDevTools ||
+        this.devToolsByTarget.has(paneId) ||
+        this.isDevToolsCompanionPane(paneId) ||
+        Boolean(wc?.isDevToolsOpened());
+      const isPinnedTab = state.isPinnedTab || (state.tabId ? this.pinnedTabIds.has(state.tabId) : false);
+      const isSleeping = this.sleepingPanes.has(paneId);
+
+      if (liveAudible || isFullScreen || state.isFocused || state.isActivePane) {
+        state.lastActiveAt = Math.max(state.lastActiveAt, this.now());
+      }
+      state.isAudible = liveAudible;
+      state.isLoading = liveLoading;
+      state.isHtmlFullScreen = isFullScreen;
+      state.hasDevTools = hasDevTools;
+      state.isPinnedTab = isPinnedTab;
+      state.isSleeping = isSleeping;
+      if (liveUrl) state.url = liveUrl;
+
+      candidates.push({
+        paneId,
+        tabId: state.tabId,
+        url: state.url,
+        isActivePane: state.isActivePane || state.isFocused || isFullScreen,
+        isVisibleInActiveTab: state.isVisibleInActiveTab,
+        isAudible: liveAudible,
+        isPinnedTab,
+        isLoading: liveLoading,
+        isSleeping,
+        hasDevTools,
+        isFloating: state.isFloating,
+        lastActiveAt: state.lastActiveAt,
+      });
+    }
+
+    for (const [paneId, record] of this.records.entries()) {
+      if (seen.has(paneId)) continue;
+      const wc = !record.view.webContents.isDestroyed() ? record.view.webContents : null;
+      const url = (wc ? safeWebContentsUrl(wc) : '') || record.requestedUrl || '';
+      candidates.push({
+        paneId,
+        tabId: '',
+        url,
+        isActivePane: record.isHtmlFullScreen,
+        isVisibleInActiveTab: record.mounted,
+        isAudible: wc ? this.isAudible(wc) : false,
+        isPinnedTab: false,
+        isLoading: wc ? wc.isLoading() : false,
+        isSleeping: false,
+        hasDevTools:
+          this.devToolsByTarget.has(paneId) ||
+          this.isDevToolsCompanionPane(paneId) ||
+          Boolean(wc?.isDevToolsOpened()),
+        isFloating: false,
+        lastActiveAt: this.now(),
+      });
+    }
+
+    return candidates;
+  }
+
+  /**
+   * Discards (destroys) the `WebContentsView` for `paneId` to reclaim Chromium
+   * renderer memory while retaining its snapshot URL, title, favicon, zoom, and
+   * mute state so it can be recreated seamlessly on wake.
+   */
+  discardPaneView(
+    paneId: string,
+    savedSnapshot?: { url?: string; title?: string; faviconUrl?: string },
+  ): boolean {
+    if (this.sleepingPanes.has(paneId)) return false;
+    if (this.isDevToolsCompanionPane(paneId) || this.devToolsByTarget.has(paneId)) {
+      return false;
+    }
+
+    const record = this.records.get(paneId);
+    const activity = this.paneActivity.get(paneId);
+    if (!record && !activity && !savedSnapshot?.url) {
+      return false;
+    }
+
+    const wc = record && !record.view.webContents.isDestroyed() ? record.view.webContents : null;
+    if (record?.isHtmlFullScreen || wc?.isDevToolsOpened()) {
+      return false;
+    }
+
+    const url =
+      savedSnapshot?.url ||
+      (wc ? safeWebContentsUrl(wc) : '') ||
+      record?.requestedUrl ||
+      activity?.url ||
+      '';
+    const title =
+      savedSnapshot?.title ||
+      (wc ? safeWebContentsTitle(wc) : '') ||
+      record?.lastTitle ||
+      activity?.title ||
+      hostnameOf(url) ||
+      'Sleeping Pane';
+    const faviconUrl = savedSnapshot?.faviconUrl ?? record?.lastFaviconUrl ?? activity?.faviconUrl;
+    const isMuted = wc ? this.isMuted(wc) : (activity?.isMuted ?? false);
+    const zoomFactor = record?.zoomFactor ?? 1.0;
+
+    const sleeping: SleepingPaneSnapshot = {
+      paneId,
+      url,
+      title,
+      ...(faviconUrl ? { faviconUrl } : {}),
+      zoomFactor,
+      isMuted,
+      sleptAt: this.now(),
+    };
+
+    this.sleepingPanes.set(paneId, sleeping);
+    this.resilience.cancelForPane(paneId);
+    this.resilience.clearHoverUrl(paneId);
+
+    if (record) {
+      record.disposing = true;
+      this.disposeRecord(record);
+      this.records.delete(paneId);
+    }
+
+    const state = this.ensureActivityState(paneId);
+    state.url = url;
+    state.title = title;
+    if (faviconUrl) state.faviconUrl = faviconUrl;
+    state.isSleeping = true;
+    state.isLoading = false;
+    state.isAudible = false;
+    state.isFocused = false;
+    state.isMuted = isMuted;
+    this.callbacks.onPaneActivityChange?.(paneId, { ...state });
+
+    this.callbacks.onMetadata(paneId, {
+      url,
+      title,
+      ...(faviconUrl ? { faviconUrl } : {}),
+      isLoading: false,
+      isAudible: false,
+      isMuted,
+    });
+    this.callbacks.onPaneSleepChange?.(paneId, true, { ...sleeping });
+    return true;
+  }
+
+  /**
+   * Wakes a sleeping pane by recreating its `WebContentsView`, restoring zoom
+   * and mute settings, navigating to its saved URL, and mounting it if visible
+   * in the current workspace snapshot.
+   */
+  wakePaneView(paneId: string, overrideUrl?: string): boolean {
+    const sleeping = this.sleepingPanes.get(paneId);
+    if (!sleeping) {
+      return false;
+    }
+    this.sleepingPanes.delete(paneId);
+
+    const targetUrl = overrideUrl || sleeping.url;
+    const record = this.ensureRecord(paneId, targetUrl, sleeping.isMuted);
+    record.lastTitle = sleeping.title;
+    if (sleeping.faviconUrl) {
+      record.lastFaviconUrl = sleeping.faviconUrl;
+    }
+    if (Math.abs(sleeping.zoomFactor - 1.0) > 0.005) {
+      this.setZoomFactor(paneId, sleeping.zoomFactor);
+    }
+
+    const state = this.ensureActivityState(paneId);
+    state.url = targetUrl;
+    state.title = sleeping.title;
+    if (sleeping.faviconUrl) state.faviconUrl = sleeping.faviconUrl;
+    state.isSleeping = false;
+    state.isMuted = sleeping.isMuted;
+    state.lastActiveAt = this.now();
+    this.callbacks.onPaneActivityChange?.(paneId, { ...state });
+
+    this.mountWokenOrRecreatedRecord(paneId);
+    this.callbacks.onPaneSleepChange?.(paneId, false, null);
+    return true;
+  }
+
   /**
    * Reconcile mounted WebContentsViews with both tiled and floating panes of
    * the active workspace snapshot. Returns true when any view was newly
    * attached.
    */
   sync(snapshot: WorkspaceSnapshot | null, options: PaneViewSyncOptions): boolean {
+    this.lastSyncedSnapshot = snapshot;
+    this.lastSyncedOptions = options;
+
     for (const [paneId, record] of [...this.records.entries()]) {
       if (!options.openPaneIds.has(paneId)) {
         if (record.isHtmlFullScreen) {
@@ -710,12 +1627,38 @@ export class PaneViewManager {
         } else if (this.devToolsByTarget.has(paneId)) {
           this.handleInspectedPaneClosed(paneId, options.openPaneIds);
         }
+        record.disposing = true;
         this.disposeRecord(record);
         this.records.delete(paneId);
+        this.resilience.clearPane(paneId);
+        this.paneActivity.delete(paneId);
+      }
+    }
+
+    for (const sleepingId of [...this.sleepingPanes.keys()]) {
+      if (!options.openPaneIds.has(sleepingId)) {
+        this.sleepingPanes.delete(sleepingId);
+        this.resilience.clearPane(sleepingId);
+        this.paneActivity.delete(sleepingId);
+      }
+    }
+
+    for (const activityId of [...this.paneActivity.keys()]) {
+      if (!options.openPaneIds.has(activityId)) {
+        this.paneActivity.delete(activityId);
+        this.resilience.clearPane(activityId);
       }
     }
 
     if (!snapshot) return false;
+
+    this.syncPinnedTabsFromSnapshot(snapshot, options.pinnedTabIds);
+    if (snapshot.activePaneId) {
+      this.resilience.setActivePane(snapshot.activePaneId);
+    }
+    if (!snapshot.windowFocused) {
+      this.resilience.handleWindowBlur();
+    }
 
     let attached = false;
     const activeIds = new Set<string>();
@@ -723,32 +1666,127 @@ export class PaneViewManager {
       ...snapshot.panes,
       ...[...(snapshot.floatingPanes ?? [])].sort((a, b) => a.zIndex - b.zIndex),
     ];
+    const floatingIds = new Set<string>((snapshot.floatingPanes ?? []).map((fp) => fp.id));
     const activeHtmlFsPaneId =
       options.htmlFullScreenPaneId &&
       orderedPanes.some((pane) => pane.id === options.htmlFullScreenPaneId)
         ? options.htmlFullScreenPaneId
         : null;
+    const activeZoomedPaneId =
+      !activeHtmlFsPaneId &&
+      snapshot.zoomedPaneId &&
+      orderedPanes.some((pane) => pane.id === snapshot.zoomedPaneId)
+        ? snapshot.zoomedPaneId
+        : null;
     const windowContentSize = options.windowContentSize ?? snapshot.windowSize;
 
     for (const pane of orderedPanes) {
       activeIds.add(pane.id);
+      const tabId = options.paneTabMap?.get(pane.id) ?? snapshot.activeTabId;
+      const isFloating = floatingIds.has(pane.id);
+      const isActivePane = pane.id === snapshot.activePaneId || pane.isActive;
+      const isZoomedTarget = activeZoomedPaneId !== null && pane.id === activeZoomedPaneId;
+      const isHiddenByZoom = activeZoomedPaneId !== null && pane.id !== activeZoomedPaneId;
+
+      // Snapshot explicitly marks this pane sleeping -> ensure view is discarded and stay sleeping.
+      if (pane.isSleeping === true) {
+        if (this.records.has(pane.id)) {
+          this.discardPaneView(pane.id, {
+            url: pane.url,
+            title: pane.title,
+            faviconUrl: pane.faviconUrl,
+          });
+        } else if (!this.sleepingPanes.has(pane.id)) {
+          this.sleepingPanes.set(pane.id, {
+            paneId: pane.id,
+            url: pane.url,
+            title: pane.title,
+            ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
+            zoomFactor: pane.zoomLevel ?? 1.0,
+            isMuted: pane.isMuted,
+            sleptAt: pane.sleptAt ?? this.now(),
+          });
+        }
+        this.syncPaneActivityFromSnapshot(pane, {
+          tabId,
+          isFloating,
+          isActivePane: false,
+          isVisibleInActiveTab: true,
+          isHtmlFullScreen: false,
+          isSleeping: true,
+        });
+        continue;
+      }
+
+      // Pane was discarded by Memory Saver: wake on demand when explicitly marked awake,
+      // focused/active, zoomed, or navigated to a new URL; otherwise keep discarded.
+      const existingSleeping = this.sleepingPanes.get(pane.id);
+      if (existingSleeping) {
+        const urlChanged = Boolean(pane.url && pane.url !== existingSleeping.url);
+        const shouldWake =
+          pane.isSleeping === false ||
+          isActivePane ||
+          isZoomedTarget ||
+          pane.id === activeHtmlFsPaneId ||
+          urlChanged;
+        if (!shouldWake) {
+          this.syncPaneActivityFromSnapshot(pane, {
+            tabId,
+            isFloating,
+            isActivePane: false,
+            isVisibleInActiveTab: true,
+            isHtmlFullScreen: false,
+            isSleeping: true,
+          });
+          continue;
+        }
+        this.wakePaneView(pane.id, pane.url || undefined);
+      }
+
       const record = this.ensureRecord(pane.id, pane.url, pane.isMuted);
+      if (pane.title) record.lastTitle = pane.title;
+      if (pane.faviconUrl) record.lastFaviconUrl = pane.faviconUrl;
       if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
         this.loadUrl(record, pane.url);
       }
-      const presentation = resolvePanePresentation({
-        paneId: pane.id,
-        normalBounds: paneViewBoundsFor(pane),
-        htmlFullScreenPaneId: activeHtmlFsPaneId,
-        windowContentSize,
-        defaultBorderRadius: this.borderRadiusRadius,
+
+      this.syncPaneActivityFromSnapshot(pane, {
+        tabId,
+        isFloating,
+        isActivePane,
+        isVisibleInActiveTab: true,
+        isHtmlFullScreen: record.isHtmlFullScreen || pane.id === activeHtmlFsPaneId,
+        isSleeping: false,
       });
-      this.applyBorderRadius(record, presentation.borderRadius);
-      if (presentation.mounted) {
-        this.applyRawBounds(record, presentation.bounds);
+
+      if (activeHtmlFsPaneId) {
+        const presentation = resolvePanePresentation({
+          paneId: pane.id,
+          normalBounds: paneViewBoundsFor(pane),
+          htmlFullScreenPaneId: activeHtmlFsPaneId,
+          windowContentSize,
+          defaultBorderRadius: this.borderRadiusRadius,
+        });
+        this.applyBorderRadius(record, presentation.borderRadius);
+        if (presentation.mounted) {
+          this.applyRawBounds(record, presentation.bounds);
+          if (this.mount(record)) attached = true;
+        } else {
+          this.unmount(record);
+        }
+      } else if (isZoomedTarget) {
+        // Zoomed pane fills the full workspace content area while siblings stay alive & unmounted.
+        this.applyBorderRadius(record, this.borderRadiusRadius);
+        this.applyRawBounds(record, zoomedPaneBoundsFor(pane, snapshot));
         if (this.mount(record)) attached = true;
-      } else {
+      } else if (isHiddenByZoom) {
+        this.applyBorderRadius(record, this.borderRadiusRadius);
         this.unmount(record);
+        this.resilience.clearHoverUrl(pane.id);
+      } else {
+        this.applyBorderRadius(record, this.borderRadiusRadius);
+        this.applyRawBounds(record, paneViewBoundsFor(pane));
+        if (this.mount(record)) attached = true;
       }
     }
 
@@ -756,6 +1794,20 @@ export class PaneViewManager {
       if (!activeIds.has(record.paneId)) {
         this.applyBorderRadius(record, this.borderRadiusRadius);
         this.unmount(record);
+        this.resilience.clearHoverUrl(record.paneId);
+        this.syncBackgroundPaneActivity(record, options.paneTabMap?.get(record.paneId));
+      }
+    }
+
+    for (const [paneId, state] of this.paneActivity.entries()) {
+      if (!activeIds.has(paneId) && !this.records.has(paneId)) {
+        const mappedTabId = options.paneTabMap?.get(paneId);
+        if (mappedTabId) state.tabId = mappedTabId;
+        state.isActivePane = false;
+        state.isFocused = false;
+        state.isVisibleInActiveTab = false;
+        state.isPinnedTab = state.tabId ? this.pinnedTabIds.has(state.tabId) : false;
+        state.isSleeping = this.sleepingPanes.has(paneId);
       }
     }
     return attached;
@@ -767,11 +1819,27 @@ export class PaneViewManager {
   }
 
   disposeAll(): void {
+    if (this.ownsMemorySaver) {
+      this.memorySaver.dispose();
+    }
     this.closeAllDevTools();
     for (const record of [...this.records.values()]) {
+      record.disposing = true;
       this.disposeRecord(record);
     }
     this.records.clear();
+    this.sleepingPanes.clear();
+    this.paneActivity.clear();
+    this.pinnedTabIds.clear();
+    this.lastSyncedSnapshot = null;
+    this.lastSyncedOptions = null;
+    if (this.unsubscribeResilience) {
+      this.unsubscribeResilience();
+      this.unsubscribeResilience = null;
+    }
+    if (this.ownsResilience) {
+      this.resilience.dispose();
+    }
   }
 
   // ---------------------------------------------------------------- internals
@@ -903,6 +1971,10 @@ export class PaneViewManager {
       zoomFactor: 1.0,
       isDevToolsHost,
       isHtmlFullScreen: false,
+      disposing: false,
+      lastCertificateError: null,
+      lastCertificateErrorUrl: null,
+      lastTitle: hostnameOf(initialUrl) || 'New Tab',
     };
     this.records.set(paneId, record);
     if (isDevToolsHost) {
@@ -921,6 +1993,12 @@ export class PaneViewManager {
     // Load immediately if the controller URL is already known.
     if (!isDevToolsHost && initialUrl) {
       this.loadUrl(record, initialUrl);
+    }
+    if (!isDevToolsHost) {
+      const activity = this.ensureActivityState(paneId);
+      if (initialUrl) activity.url = initialUrl;
+      activity.isMuted = initialMuted;
+      activity.isSleeping = false;
     }
     return record;
   }
@@ -990,10 +2068,102 @@ export class PaneViewManager {
       this.showContextMenu(record, params);
     });
 
+    wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace) return;
+      if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
+        record.lastCertificateError = null;
+        record.lastCertificateErrorUrl = null;
+      }
+      this.resilience.handleNavigationStart(paneId, url, { initialProgress: 0.15 });
+      const activity = this.ensureActivityState(paneId);
+      activity.url = url;
+      activity.isLoading = true;
+      activity.lastActiveAt = this.now();
+    });
+
+    wc.on('did-redirect-navigation', (_event, url, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace) return;
+      if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
+        record.lastCertificateError = null;
+        record.lastCertificateErrorUrl = null;
+      }
+      this.resilience.setSecurityState(paneId, url, record.lastCertificateError ?? false);
+      this.resilience.setLoadProgress(paneId, 0.25);
+    });
+
+    wc.on('update-target-url', (_event, url) => {
+      this.resilience.setHoverUrl(paneId, url);
+    });
+
+    wc.on('login', (event, authenticationResponseDetails, authInfo, callback) => {
+      const hasHandler =
+        Boolean(this.callbacks.onHttpAuthRequest) ||
+        Boolean(this.callbacks.onResilienceChange) ||
+        this.hasExternalResilience;
+      event.preventDefault();
+      if (!hasHandler) {
+        this.log(
+          `pane ${paneId} HTTP auth challenge for ${authInfo.host} cancelled (no handler registered)`,
+        );
+        callback();
+        return;
+      }
+      const prompt = this.resilience.enqueueAuth(
+        {
+          paneId,
+          host: authInfo.host,
+          port: authInfo.port,
+          realm: authInfo.realm,
+          scheme: authInfo.scheme,
+          isProxy: authInfo.isProxy,
+          url: authenticationResponseDetails.url,
+        },
+        callback,
+      );
+      this.callbacks.onHttpAuthRequest?.(paneId, prompt, mapHttpAuthPromptToContract(prompt));
+    });
+
+    wc.on('certificate-error', (event, url, error, certificate, callback, isMainFrame) => {
+      const certInfo = extractCertificateInfo(certificate);
+      const mainFrame = isMainFrame !== false;
+      if (mainFrame) {
+        record.lastCertificateError = error;
+        record.lastCertificateErrorUrl = url;
+        if (certInfo) {
+          this.resilience.setCertificateInfo(paneId, certInfo);
+        }
+        this.resilience.setSecurityState(paneId, url, error);
+      }
+      const overrideTrusted = this.callbacks.onCertificateError?.(paneId, {
+        url,
+        error,
+        certificate: certInfo,
+        isMainFrame: mainFrame,
+      });
+      if (overrideTrusted === true) {
+        event.preventDefault();
+        callback(true);
+      }
+    });
+
     wc.on('did-navigate', (_event, url) => {
       record.requestedUrl = url;
+      const certError = sameOrigin(record.lastCertificateErrorUrl, url)
+        ? record.lastCertificateError
+        : null;
+      if (!certError) {
+        record.lastCertificateError = null;
+        record.lastCertificateErrorUrl = null;
+      }
+      this.resilience.handleNavigationCommit(paneId, url, certError ?? false);
+      this.resilience.setLoadProgress(paneId, 0.55);
+      const activity = this.ensureActivityState(paneId);
+      activity.url = url;
+      activity.lastActiveAt = this.now();
       this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
       const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      record.lastTitle = currentTitle;
+      activity.title = currentTitle;
       this.callbacks.onNavigationEvent?.({
         paneId,
         type: 'navigate',
@@ -1012,8 +2182,17 @@ export class PaneViewManager {
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (!isMainFrame) return;
       record.requestedUrl = url;
+      const certError = sameOrigin(record.lastCertificateErrorUrl, url)
+        ? record.lastCertificateError
+        : null;
+      this.resilience.setSecurityState(paneId, url, certError ?? false);
+      const activity = this.ensureActivityState(paneId);
+      activity.url = url;
+      activity.lastActiveAt = this.now();
       this.callbacks.onMetadata(paneId, { ...this.navigationPatch(record), url });
       const currentTitle = safeWebContentsTitle(wc) || hostnameOf(url) || url;
+      record.lastTitle = currentTitle;
+      activity.title = currentTitle;
       this.callbacks.onNavigationEvent?.({
         paneId,
         type: 'navigate',
@@ -1026,6 +2205,9 @@ export class PaneViewManager {
       const currentUrl = safeWebContentsUrl(wc);
       const fallback = hostnameOf(currentUrl) || 'New Tab';
       const cleanTitle = title.trim() ? title : fallback;
+      record.lastTitle = cleanTitle;
+      const activity = this.ensureActivityState(paneId);
+      activity.title = cleanTitle;
       this.callbacks.onMetadata(paneId, { title: cleanTitle });
       if (currentUrl) {
         this.callbacks.onNavigationEvent?.({
@@ -1040,6 +2222,9 @@ export class PaneViewManager {
     wc.on('page-favicon-updated', (_event, favicons) => {
       const faviconUrl = favicons.find((icon) => typeof icon === 'string' && icon.length > 0);
       if (faviconUrl) {
+        record.lastFaviconUrl = faviconUrl;
+        const activity = this.ensureActivityState(paneId);
+        activity.faviconUrl = faviconUrl;
         this.callbacks.onMetadata(paneId, { faviconUrl });
         const currentUrl = safeWebContentsUrl(wc);
         if (currentUrl) {
@@ -1063,49 +2248,98 @@ export class PaneViewManager {
     });
 
     wc.on('did-start-loading', () => {
+      const currentUrl = safeWebContentsUrl(wc) || record.requestedUrl || undefined;
+      this.resilience.handleNavigationStart(paneId, currentUrl, { initialProgress: 0.12 });
+      const activity = this.ensureActivityState(paneId);
+      activity.isLoading = true;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onMetadata(paneId, { isLoading: true });
     });
 
     wc.on('did-stop-loading', () => {
+      this.resilience.handleNavigationFinish(paneId);
+      const activity = this.ensureActivityState(paneId);
+      activity.isLoading = false;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onMetadata(paneId, { isLoading: false, ...this.navigationPatch(record) });
     });
 
     wc.on('dom-ready', () => {
+      this.resilience.setLoadProgress(paneId, 0.8);
       this.pushNavState(record);
+    });
+
+    wc.on('did-finish-load', () => {
+      this.resilience.setLoadProgress(paneId, 1.0);
     });
 
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return; // -3 = ERR_ABORTED
       this.log(`pane ${paneId} did-fail-load (${errorCode} ${errorDescription}) ${validatedURL}`);
-      this.callbacks.onMetadata(paneId, { isLoading: false });
+      const failedUrl = validatedURL || record.requestedUrl || safeWebContentsUrl(wc);
+      if (isCertificateErrorCode(errorCode, errorDescription)) {
+        record.lastCertificateError = errorDescription || String(errorCode);
+        record.lastCertificateErrorUrl = failedUrl;
+      }
+      const nav = this.navigationPatch(record);
+      const recorded = this.resilience.recordLoadError(
+        paneId,
+        errorCode,
+        errorDescription,
+        failedUrl,
+        Boolean(nav.canGoBack),
+      );
+      const activity = this.ensureActivityState(paneId);
+      activity.isLoading = false;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
+      this.callbacks.onMetadata(paneId, { ...nav, isLoading: false });
+      if (recorded) {
+        this.callbacks.onLoadError?.(paneId, recorded, mapResilienceErrorToContract(recorded));
+      }
     });
 
     wc.on('media-started-playing', () => {
+      const audible = this.isAudible(wc);
+      const muted = this.isMuted(wc);
+      this.recordAudibleActivity(paneId, audible, muted);
       this.callbacks.onMetadata(paneId, {
-        isAudible: this.isAudible(wc),
-        isMuted: this.isMuted(wc),
+        isAudible: audible,
+        isMuted: muted,
       });
     });
 
     wc.on('media-paused', () => {
+      const audible = this.isAudible(wc);
+      const muted = this.isMuted(wc);
+      this.recordAudibleActivity(paneId, audible, muted);
       this.callbacks.onMetadata(paneId, {
-        isAudible: this.isAudible(wc),
-        isMuted: this.isMuted(wc),
+        isAudible: audible,
+        isMuted: muted,
       });
     });
 
     (wc as unknown as { on(event: string, listener: () => void): void }).on(
       'audio-state-changed',
       () => {
+        const audible = this.isAudible(wc);
+        const muted = this.isMuted(wc);
+        this.recordAudibleActivity(paneId, audible, muted);
         this.callbacks.onMetadata(paneId, {
-          isAudible: this.isAudible(wc),
-          isMuted: this.isMuted(wc),
+          isAudible: audible,
+          isMuted: muted,
         });
       },
     );
 
     wc.on('focus', () => {
+      this.recordFocusActivity(paneId, true);
+      this.resilience.setActivePane(paneId);
       this.callbacks.onFocus(paneId);
+    });
+
+    wc.on('blur', () => {
+      this.recordFocusActivity(paneId, false);
+      this.resilience.clearHoverUrl(paneId);
     });
 
     wc.on('devtools-opened', () => {
@@ -1114,6 +2348,9 @@ export class PaneViewManager {
       if (!existing) {
         this.devToolsByTarget.set(paneId, { targetPaneId: paneId, mode });
       }
+      const activity = this.ensureActivityState(paneId);
+      activity.hasDevTools = true;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onDevToolsStateChange?.(paneId, true, mode);
     });
 
@@ -1128,16 +2365,27 @@ export class PaneViewManager {
           this.callbacks.onRequestClosePane?.(companionId);
         });
       }
+      const activity = this.ensureActivityState(paneId);
+      activity.hasDevTools = false;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onDevToolsStateChange?.(paneId, false, null);
     });
 
     wc.on('enter-html-full-screen', () => {
       record.isHtmlFullScreen = true;
+      const activity = this.ensureActivityState(paneId);
+      activity.isHtmlFullScreen = true;
+      activity.lastActiveAt = this.now();
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onHtmlFullScreenChange?.(paneId, true);
     });
 
     wc.on('leave-html-full-screen', () => {
       record.isHtmlFullScreen = false;
+      const activity = this.ensureActivityState(paneId);
+      activity.isHtmlFullScreen = false;
+      activity.lastActiveAt = this.now();
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
       this.callbacks.onHtmlFullScreenChange?.(paneId, false);
     });
 
@@ -1145,6 +2393,10 @@ export class PaneViewManager {
       if (record.isHtmlFullScreen) {
         record.isHtmlFullScreen = false;
         this.callbacks.onHtmlFullScreenChange?.(paneId, false);
+      }
+      if (!record.disposing) {
+        this.resilience.cancelForPane(paneId);
+        this.resilience.clearHoverUrl(paneId);
       }
     });
 
@@ -1154,6 +2406,25 @@ export class PaneViewManager {
         record.isHtmlFullScreen = false;
         this.callbacks.onHtmlFullScreenChange?.(paneId, false);
       }
+      if (record.disposing || this.sleepingPanes.has(paneId) || details.reason === 'clean-exit') {
+        return;
+      }
+      const failedUrl = safeWebContentsUrl(wc) || record.requestedUrl || '';
+      const nav = this.navigationPatch(record);
+      const crash = this.resilience.recordCrash(
+        paneId,
+        details.reason,
+        failedUrl,
+        Boolean(nav.canGoBack),
+      );
+      const activity = this.ensureActivityState(paneId);
+      activity.isLoading = false;
+      activity.isAudible = false;
+      activity.isHtmlFullScreen = false;
+      this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
+      this.callbacks.onMetadata(paneId, { isLoading: false, isAudible: false });
+      this.callbacks.onLoadError?.(paneId, crash, mapResilienceErrorToContract(crash));
+      this.callbacks.onRenderProcessGone?.(paneId, crash, details);
     });
   }
 
@@ -1408,5 +2679,204 @@ export class PaneViewManager {
         // ignore
       }
     }
+  }
+
+  private handleResilienceChange(event: PaneResilienceChangeEvent): void {
+    this.callbacks.onResilienceChange?.(event);
+
+    if (
+      event.reason === 'hover' ||
+      event.reason === 'pane-switch' ||
+      event.reason === 'window-blur' ||
+      event.reason === 'pane-cleared'
+    ) {
+      this.callbacks.onHoverUrlChange?.(event.paneId ?? null, event.snapshot.hoverUrl);
+    }
+
+    if (
+      event.paneId &&
+      (event.reason === 'progress' ||
+        event.reason === 'navigation-start' ||
+        event.reason === 'navigation-finish')
+    ) {
+      const progress = event.snapshot.panes[event.paneId]?.loadProgress ?? 0;
+      this.callbacks.onLoadProgress?.(event.paneId, progress);
+    }
+
+    if (
+      event.paneId &&
+      (event.reason === 'security' ||
+        event.reason === 'certificate' ||
+        event.reason === 'navigation-commit')
+    ) {
+      this.callbacks.onSecurityStateChange?.(
+        event.paneId,
+        this.getPaneSecuritySummary(event.paneId),
+      );
+    }
+
+    if (event.paneId && event.reason === 'clear-error') {
+      this.callbacks.onLoadError?.(event.paneId, null, null);
+    }
+  }
+
+  private ensureActivityState(paneId: string): PaneActivityState {
+    let state = this.paneActivity.get(paneId);
+    if (!state) {
+      state = {
+        paneId,
+        tabId: '',
+        url: '',
+        title: '',
+        isActivePane: false,
+        isFocused: false,
+        isVisibleInActiveTab: false,
+        isAudible: false,
+        isMuted: false,
+        isLoading: false,
+        isHtmlFullScreen: false,
+        isPinnedTab: false,
+        isFloating: false,
+        isSleeping: this.sleepingPanes.has(paneId),
+        hasDevTools: this.devToolsByTarget.has(paneId) || this.isDevToolsCompanionPane(paneId),
+        lastActiveAt: this.now(),
+      };
+      this.paneActivity.set(paneId, state);
+    }
+    return state;
+  }
+
+  private recordFocusActivity(paneId: string, focused: boolean): void {
+    if (focused) {
+      for (const other of this.paneActivity.values()) {
+        if (other.paneId !== paneId && other.isFocused) {
+          other.isFocused = false;
+        }
+      }
+    }
+    const state = this.ensureActivityState(paneId);
+    state.isFocused = focused;
+    if (focused) {
+      state.isActivePane = true;
+      state.lastActiveAt = this.now();
+    }
+    this.callbacks.onPaneActivityChange?.(paneId, { ...state });
+  }
+
+  private recordAudibleActivity(paneId: string, audible: boolean, muted: boolean): void {
+    const state = this.ensureActivityState(paneId);
+    state.isAudible = audible;
+    state.isMuted = muted;
+    if (audible) {
+      state.lastActiveAt = this.now();
+    }
+    this.callbacks.onPaneActivityChange?.(paneId, { ...state });
+  }
+
+  private syncPinnedTabsFromSnapshot(
+    snapshot: WorkspaceSnapshot,
+    explicitPinnedTabIds?: ReadonlySet<string>,
+  ): void {
+    for (const tab of snapshot.tabs) {
+      if (tab.pinned === true) {
+        this.pinnedTabIds.add(tab.id);
+      } else if (tab.pinned === false) {
+        this.pinnedTabIds.delete(tab.id);
+      }
+    }
+    if (explicitPinnedTabIds) {
+      for (const tabId of explicitPinnedTabIds) {
+        this.pinnedTabIds.add(tabId);
+      }
+    }
+  }
+
+  private syncPaneActivityFromSnapshot(
+    pane: PaneSnapshot,
+    context: {
+      tabId: string;
+      isFloating: boolean;
+      isActivePane: boolean;
+      isVisibleInActiveTab: boolean;
+      isHtmlFullScreen: boolean;
+      isSleeping: boolean;
+    },
+  ): void {
+    const state = this.ensureActivityState(pane.id);
+    const record = this.records.get(pane.id);
+    const wc = record && !record.view.webContents.isDestroyed() ? record.view.webContents : null;
+    const liveAudible = wc ? this.isAudible(wc) : pane.isAudible;
+    const liveMuted = wc ? this.isMuted(wc) : pane.isMuted;
+    const liveLoading = wc ? wc.isLoading() : pane.isLoading;
+
+    state.tabId = context.tabId || state.tabId;
+    state.url = pane.url || state.url;
+    state.title = pane.title || state.title;
+    if (pane.faviconUrl) state.faviconUrl = pane.faviconUrl;
+    state.isFloating = context.isFloating;
+    state.isActivePane = context.isActivePane;
+    state.isVisibleInActiveTab = context.isVisibleInActiveTab;
+    state.isAudible = liveAudible;
+    state.isMuted = liveMuted;
+    state.isLoading = liveLoading;
+    state.isHtmlFullScreen = context.isHtmlFullScreen;
+    state.isPinnedTab = state.tabId ? this.pinnedTabIds.has(state.tabId) : false;
+    state.isSleeping = context.isSleeping;
+    state.hasDevTools =
+      this.devToolsByTarget.has(pane.id) ||
+      this.isDevToolsCompanionPane(pane.id) ||
+      Boolean(wc?.isDevToolsOpened());
+    if (context.isActivePane || state.isFocused || liveAudible || context.isHtmlFullScreen) {
+      state.lastActiveAt = this.now();
+    }
+  }
+
+  private syncBackgroundPaneActivity(record: PaneViewRecord, mappedTabId?: string): void {
+    const state = this.ensureActivityState(record.paneId);
+    const wc = !record.view.webContents.isDestroyed() ? record.view.webContents : null;
+    const liveAudible = wc ? this.isAudible(wc) : false;
+    const liveMuted = wc ? this.isMuted(wc) : state.isMuted;
+    const liveLoading = wc ? wc.isLoading() : false;
+    if (mappedTabId) state.tabId = mappedTabId;
+    state.isActivePane = false;
+    state.isFocused = false;
+    state.isVisibleInActiveTab = false;
+    state.isAudible = liveAudible;
+    state.isMuted = liveMuted;
+    state.isLoading = liveLoading;
+    state.isHtmlFullScreen = record.isHtmlFullScreen;
+    state.isPinnedTab = state.tabId ? this.pinnedTabIds.has(state.tabId) : false;
+    state.isSleeping = false;
+    state.hasDevTools =
+      this.devToolsByTarget.has(record.paneId) ||
+      this.isDevToolsCompanionPane(record.paneId) ||
+      Boolean(wc?.isDevToolsOpened());
+    if (liveAudible || record.isHtmlFullScreen) {
+      state.lastActiveAt = this.now();
+    }
+  }
+
+  private mountWokenOrRecreatedRecord(paneId: string): void {
+    const snapshot = this.lastSyncedSnapshot;
+    const record = this.records.get(paneId);
+    if (!snapshot || !record) return;
+    const orderedPanes = [
+      ...snapshot.panes,
+      ...(snapshot.floatingPanes ?? []),
+    ];
+    const pane = orderedPanes.find((p) => p.id === paneId);
+    if (!pane) return;
+
+    const activeHtmlFsPaneId = this.lastSyncedOptions?.htmlFullScreenPaneId ?? null;
+    if (activeHtmlFsPaneId && activeHtmlFsPaneId !== paneId) return;
+    if (snapshot.zoomedPaneId && snapshot.zoomedPaneId !== paneId && !activeHtmlFsPaneId) return;
+
+    const bounds =
+      snapshot.zoomedPaneId === paneId && !activeHtmlFsPaneId
+        ? zoomedPaneBoundsFor(pane, snapshot)
+        : paneViewBoundsFor(pane);
+    this.applyBorderRadius(record, this.borderRadiusRadius);
+    this.applyRawBounds(record, bounds);
+    this.mount(record);
   }
 }
