@@ -113,10 +113,15 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
   threeCols = resizeGutter(threeCols, '', 200, WINDOW);
 
   const eqThree = equalizeSplits(threeCols);
+  const eqThreeRoot = eqThree.tabs.at(-1)!.root;
+  assert.ok(eqThreeRoot && eqThreeRoot.type === 'split');
+  assert.ok(Math.abs(eqThreeRoot.ratio - 1 / 3) < 1e-12);
+  assert.ok(eqThreeRoot.second.type === 'split');
+  assert.equal(eqThreeRoot.second.ratio, 0.5);
   const eqThreeSnap = computeWorkspaceSnapshot(eqThree, WINDOW, true);
   assert.equal(eqThreeSnap.panes.length, 3);
   const widths = eqThreeSnap.panes.map((p) => p.rect.width);
-  assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, `expected equal widths, got ${widths}`);
+  assert.ok(Math.max(...widths) - Math.min(...widths) <= 8, `expected balanced widths, got ${widths}`);
 
   // 3. Four vertically stacked panes become equal height (1/4 each)
   let fourRows = createTab(initial, { url: 'https://r1.example', title: 'R1' });
@@ -124,12 +129,15 @@ test('equalizeSplits balances nested splits proportionally so N side-by-side or 
     fourRows = splitPane(fourRows, fourRows.activePaneId, 'vertical', `https://r${i + 2}.example`);
   }
   const eqFour = equalizeSplits(fourRows);
+  const eqFourRoot = eqFour.tabs.at(-1)!.root;
+  assert.ok(eqFourRoot && eqFourRoot.type === 'split');
+  assert.ok(Math.abs(eqFourRoot.ratio - 0.25) < 1e-12);
   const eqFourSnap = computeWorkspaceSnapshot(eqFour, WINDOW, true);
   assert.equal(eqFourSnap.panes.length, 4);
   const heights = eqFourSnap.panes.map((p) => p.rect.height);
   assert.ok(
-    Math.max(...heights) - Math.min(...heights) <= 1,
-    `expected equal heights, got ${heights}`,
+    Math.max(...heights) - Math.min(...heights) <= 8,
+    `expected balanced heights, got ${heights}`,
   );
 
   // 4. Single-pane tab is a no-op
