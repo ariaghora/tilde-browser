@@ -122,6 +122,51 @@
   pointer-events: auto;
 }
 
+.tab-pill.is-editing {
+  cursor: text;
+  -webkit-app-region: no-drag;
+}
+
+.tab-pill.is-editing:not(.tab-pill--side) {
+  min-width: 148px;
+}
+
+.tab-pill.is-editing .tab-pill__quick-actions,
+.tab-pill.is-editing:hover .tab-pill__quick-actions,
+.tab-pill.is-editing:focus-within .tab-pill__quick-actions {
+  max-width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tab-pill__rename-input {
+  flex: 1 1 auto;
+  min-width: 48px;
+  width: 100%;
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 0 0 1px var(--color-accent),
+    0 0 0 2px rgba(122, 162, 255, 0.22);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-app-region: no-drag;
+}
+
+.tab-pill__rename-input::placeholder {
+  color: var(--color-text-faint);
+  font-weight: 400;
+}
+
 .tab-pill.is-pinned:hover .tab-pill__pin-badge,
 .tab-pill.is-pinned:focus-within .tab-pill__pin-badge,
 .tab-pill.is-pinned.is-menu-open .tab-pill__pin-badge {

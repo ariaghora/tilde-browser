@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -12,8 +13,10 @@ import {
   CopyIcon,
   MoonIcon,
   MoreHorizontalIcon,
+  PencilIcon,
   PinIcon,
   PinOffIcon,
+  RefreshCwIcon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
@@ -29,6 +32,10 @@ export interface TabItemProps {
   onToggleMute?: (tabId: string) => void;
   onTogglePin?: (tabId: string, pinned: boolean) => void;
   onDuplicate?: (tabId: string) => void;
+  onRename?: (tabId: string, title: string) => void;
+  /** When true, opens inline rename mode immediately (triggered from menu or Command Bar). */
+  isEditingExternal?: boolean;
+  onEditingEnd?: () => void;
   draggable?: boolean;
   isDragging?: boolean;
   isDropBefore?: boolean;
@@ -52,6 +59,9 @@ export function TabItem({
   onToggleMute,
   onTogglePin,
   onDuplicate,
+  onRename,
+  isEditingExternal,
+  onEditingEnd,
   draggable,
   isDragging,
   isDropBefore,
@@ -71,9 +81,60 @@ export function TabItem({
   const [lensRef, lens] = useLiquidGlassLens();
   const tabNodeRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameDoneRef = useRef(false);
   const [menuPosition, setMenuPosition] = useState<TabMenuPosition | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
 
   const menuOpen = menuPosition !== null;
+
+  const startRename = (): void => {
+    if (!onRename) return;
+    setMenuPosition(null);
+    renameDoneRef.current = false;
+    setDraft(tab.title);
+    setEditing(true);
+  };
+
+  const commitRename = (): void => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    const trimmed = draft.trim();
+    setEditing(false);
+    onEditingEnd?.();
+    if (!onRename) return;
+    if (trimmed.length === 0) {
+      onRename(tab.id, '');
+    } else if (trimmed !== tab.title) {
+      onRename(tab.id, trimmed);
+    }
+  };
+
+  const cancelRename = (): void => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    setEditing(false);
+    setDraft('');
+    onEditingEnd?.();
+  };
+
+  useEffect(() => {
+    if (isEditingExternal && onRename && !editing) {
+      renameDoneRef.current = false;
+      setDraft(tab.title);
+      setEditing(true);
+    }
+  }, [isEditingExternal, onRename, editing, tab.title]);
+
+  useEffect(() => {
+    if (!editing) return;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editing]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -117,7 +178,8 @@ export function TabItem({
     const vw = window.innerWidth || 1200;
     const vh = window.innerHeight || 800;
     const menuWidth = 172;
-    const menuHeight = showAudioBadge && onToggleMute ? 132 : 104;
+    const extraRenameRows = (onRename ? 1 : 0) + (onRename && tab.hasCustomTitle ? 1 : 0);
+    const menuHeight = (showAudioBadge && onToggleMute ? 132 : 104) + extraRenameRows * 28;
     let maxRight = vw - 8;
     if (variant === 'side') {
       const sidebar = tabNodeRef.current?.closest('.side-tab-bar');
@@ -141,6 +203,15 @@ export function TabItem({
     event.preventDefault();
     event.stopPropagation();
     openContextMenuAt(event.clientX, event.clientY);
+  };
+
+  const handleDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (!onRename || editing) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    startRename();
   };
 
   const handleToggleMenuButton = (event: ReactMouseEvent<HTMLButtonElement>): void => {
@@ -172,27 +243,37 @@ export function TabItem({
         ref={setTabNode}
         role="tab"
         aria-selected={tab.isActive}
-        tabIndex={0}
-        draggable={draggable}
-        className={`tab-pill${variant === 'side' ? ' tab-pill--side' : ''}${tab.isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${hasSleepingPanes ? ' is-sleeping' : ''}${isAllSleeping ? ' is-all-sleeping' : ''}${menuOpen ? ' is-menu-open' : ''}${lens ? ' has-lens' : ''}${isDragging ? ' is-dragging' : ''}${isDropBefore ? ' is-drop-before' : ''}`}
+        tabIndex={editing ? -1 : 0}
+        draggable={editing ? false : draggable}
+        className={`tab-pill${variant === 'side' ? ' tab-pill--side' : ''}${tab.isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${hasSleepingPanes ? ' is-sleeping' : ''}${isAllSleeping ? ' is-all-sleeping' : ''}${menuOpen ? ' is-menu-open' : ''}${editing ? ' is-editing' : ''}${lens ? ' has-lens' : ''}${isDragging ? ' is-dragging' : ''}${isDropBefore ? ' is-drop-before' : ''}`}
         style={lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined}
         title={tabTooltip}
-        onClick={() => onSelect(tab.id)}
+        onClick={() => {
+          if (!editing) onSelect(tab.id);
+        }}
+        onDoubleClick={handleDoubleClick}
         onContextMenu={handleContextMenu}
         onPointerMove={trackGlassPointer}
-        onDragStart={onDragStart ? (event) => onDragStart(tab.id, event) : undefined}
+        onDragStart={
+          editing
+            ? (event) => event.preventDefault()
+            : onDragStart
+              ? (event) => onDragStart(tab.id, event)
+              : undefined
+        }
         onDragOver={onDragOver ? (event) => onDragOver(tab.id, event) : undefined}
         onDragLeave={onDragLeave ? (event) => onDragLeave(tab.id, event) : undefined}
         onDrop={onDrop ? (event) => onDrop(tab.id, event) : undefined}
         onDragEnd={onDragEnd}
         onKeyDown={(event) => {
+          if (editing) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             onSelect(tab.id);
           }
         }}
         onAuxClick={(event) => {
-          if (event.button === 1 && !isPinned) {
+          if (!editing && event.button === 1 && !isPinned) {
             event.preventDefault();
             onClose(tab.id);
           }
@@ -207,7 +288,35 @@ export function TabItem({
             <Favicon faviconUrl={tab.faviconUrl} title={title} size={16} />
           )}
         </span>
-        <span className="tab-pill__title">{title}</span>
+        {editing ? (
+          <input
+            ref={renameInputRef}
+            type="text"
+            className="tab-pill__rename-input"
+            value={draft}
+            aria-label={`Rename tab ${title}`}
+            placeholder="Auto (pane title)"
+            draggable={false}
+            onChange={(event) => setDraft(event.target.value)}
+            onClick={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+            onDragStart={(event) => event.preventDefault()}
+            onKeyDown={(event: ReactKeyboardEvent<HTMLInputElement>) => {
+              event.stopPropagation();
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                commitRename();
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                cancelRename();
+              }
+            }}
+            onBlur={commitRename}
+          />
+        ) : (
+          <span className="tab-pill__title">{title}</span>
+        )}
         {hasSleepingPanes ? (
           <span
             className="tab-pill__sleep-badge"
@@ -331,6 +440,34 @@ export function TabItem({
               onClick={(event) => event.stopPropagation()}
               onContextMenu={(event) => event.preventDefault()}
             >
+              {onRename ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tab-context-menu__item"
+                  onClick={() => startRename()}
+                >
+                  <PencilIcon size={12} />
+                  <span>Rename Tab…</span>
+                </button>
+              ) : null}
+              {onRename && tab.hasCustomTitle ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tab-context-menu__item"
+                  onClick={() => {
+                    setMenuPosition(null);
+                    onRename(tab.id, '');
+                  }}
+                >
+                  <RefreshCwIcon size={12} />
+                  <span>Reset Tab Name</span>
+                </button>
+              ) : null}
+              {onRename && (onTogglePin || onDuplicate || (showAudioBadge && onToggleMute)) ? (
+                <div className="tab-context-menu__divider" role="separator" />
+              ) : null}
               {onTogglePin ? (
                 <button
                   type="button"
@@ -373,7 +510,7 @@ export function TabItem({
                   <span>{tab.isMuted ? 'Unmute tab' : 'Mute tab'}</span>
                 </button>
               ) : null}
-              {onTogglePin || onDuplicate || (showAudioBadge && onToggleMute) ? (
+              {onRename || onTogglePin || onDuplicate || (showAudioBadge && onToggleMute) ? (
                 <div className="tab-context-menu__divider" role="separator" />
               ) : null}
               <button

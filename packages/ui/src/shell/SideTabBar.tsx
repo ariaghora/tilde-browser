@@ -34,6 +34,8 @@ import './tabbar-milestone.css';
 export interface SideTabBarProps {
   state: WorkspaceSnapshot;
   bridge: TildeShellBridge;
+  renamingTabId?: string | null;
+  onClearRenamingTab?: () => void;
 }
 
 interface TabSection {
@@ -133,7 +135,12 @@ function buildTabSections(
   return sections;
 }
 
-export function SideTabBar({ state, bridge }: SideTabBarProps) {
+export function SideTabBar({
+  state,
+  bridge,
+  renamingTabId,
+  onClearRenamingTab,
+}: SideTabBarProps) {
   const { sidebarRect } = state;
   const width = sidebarRect.width || state.sidebarWidth;
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
@@ -637,6 +644,11 @@ export function SideTabBar({ state, bridge }: SideTabBarProps) {
                         onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
                         onTogglePin={(tabId, pinned) => invoke(bridge.setTabPinned?.(tabId, pinned))}
                         onDuplicate={(tabId) => invoke(bridge.duplicateTab?.(tabId))}
+                        onRename={(tabId, title) => invoke(bridge.renameTab?.(tabId, title))}
+                        isEditingExternal={renamingTabId === tab.id}
+                        onEditingEnd={() => {
+                          if (renamingTabId === tab.id) onClearRenamingTab?.();
+                        }}
                         onDragStart={handleTabDragStart}
                         onDragOver={(tabId, event) =>
                           handleTabDragOver(section.key, tabId, event)

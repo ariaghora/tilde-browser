@@ -19,9 +19,16 @@ import './tabbar-milestone.css';
 export interface TopTabBarProps {
   state: WorkspaceSnapshot;
   bridge: TildeShellBridge;
+  renamingTabId?: string | null;
+  onClearRenamingTab?: () => void;
 }
 
-export function TopTabBar({ state, bridge }: TopTabBarProps) {
+export function TopTabBar({
+  state,
+  bridge,
+  renamingTabId,
+  onClearRenamingTab,
+}: TopTabBarProps) {
   const { topBarRect } = state;
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const [dropBeforeTabId, setDropBeforeTabId] = useState<string | null>(null);
@@ -145,6 +152,11 @@ export function TopTabBar({ state, bridge }: TopTabBarProps) {
             onToggleMute={(tabId) => invoke(bridge.toggleTabMute?.(tabId))}
             onTogglePin={(tabId, pinned) => invoke(bridge.setTabPinned?.(tabId, pinned))}
             onDuplicate={(tabId) => invoke(bridge.duplicateTab?.(tabId))}
+            onRename={(tabId, title) => invoke(bridge.renameTab?.(tabId, title))}
+            isEditingExternal={renamingTabId === tab.id}
+            onEditingEnd={() => {
+              if (renamingTabId === tab.id) onClearRenamingTab?.();
+            }}
             onDragStart={handleTabDragStart}
             onDragOver={(tabId, event) => {
               if (!isTildeTabDrag(event) || draggingTabId === tabId) return;

@@ -74,12 +74,15 @@ export function App() {
   const bridge = getShellBridge();
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [editingPaneId, setEditingPaneId] = useState<string | null>(null);
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [mockPermissions, setMockPermissions] = useState<SitePermissionEntry[]>([]);
   const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
   const [mockClearBusy, setMockClearBusy] = useState(false);
   const [mockClearResult, setMockClearResult] = useState<ClearBrowsingDataResult | null>(null);
   const lastFocusRequest = useRef<string | number | undefined>(undefined);
   const focusRequestSeen = useRef(false);
+  const lastTabRenameRequest = useRef<string | number | undefined>(undefined);
+  const tabRenameRequestSeen = useRef(false);
   const mockMode = !hasInjectedShellBridge();
   const reducedMotion = Boolean(state?.settings?.reducedMotion);
 
@@ -146,6 +149,8 @@ export function App() {
 
   const urlFocusRequestId = state?.urlFocusRequestId;
   const activePaneId = state?.activePaneId;
+  const tabRenameRequestId = state?.tabRenameRequestId;
+  const activeTabId = state?.activeTabId;
 
   useEffect(() => {
     if (urlFocusRequestId === undefined) {
@@ -178,6 +183,35 @@ export function App() {
       setEditingPaneId(null);
     }
   }, [editingPaneId, state]);
+
+  useEffect(() => {
+    if (tabRenameRequestId === undefined) {
+      return;
+    }
+    if (!tabRenameRequestSeen.current) {
+      tabRenameRequestSeen.current = true;
+      lastTabRenameRequest.current = tabRenameRequestId;
+      if (activeTabId) {
+        setRenamingTabId(activeTabId);
+      }
+      return;
+    }
+    if (tabRenameRequestId !== lastTabRenameRequest.current) {
+      lastTabRenameRequest.current = tabRenameRequestId;
+      if (activeTabId) {
+        setRenamingTabId(activeTabId);
+      }
+    }
+  }, [tabRenameRequestId, activeTabId]);
+
+  useEffect(() => {
+    if (!renamingTabId || !state) {
+      return;
+    }
+    if (!state.tabs.some((tab) => tab.id === renamingTabId)) {
+      setRenamingTabId(null);
+    }
+  }, [renamingTabId, state]);
 
   // Wake Tilde's docking overlay when an external URL is dragged onto shell chrome
   // (tab bar, pane headers, gutters, or window edge insets). Ignores internal tab drags.
@@ -376,8 +410,22 @@ export function App() {
       data-tab-bar={state.tabBarMode}
       data-reduced-motion={reducedMotion ? 'true' : undefined}
     >
-      {state.tabBarMode === 'top' ? <TopTabBar state={state} bridge={bridge} /> : null}
-      {state.tabBarMode === 'side' ? <SideTabBar state={state} bridge={bridge} /> : null}
+      {state.tabBarMode === 'top' ? (
+        <TopTabBar
+          state={state}
+          bridge={bridge}
+          renamingTabId={renamingTabId}
+          onClearRenamingTab={() => setRenamingTabId(null)}
+        />
+      ) : null}
+      {state.tabBarMode === 'side' ? (
+        <SideTabBar
+          state={state}
+          bridge={bridge}
+          renamingTabId={renamingTabId}
+          onClearRenamingTab={() => setRenamingTabId(null)}
+        />
+      ) : null}
       <div className="workspace-layer">
         {state.panes.map((pane) => (
           <PaneIsland

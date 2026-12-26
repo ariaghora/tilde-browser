@@ -33,6 +33,7 @@ import {
   PanelLeftCloseIcon,
   PanelLeftIcon,
   PanelTopIcon,
+  PencilIcon,
   PictureInPicture2Icon,
   PinIcon,
   PinOffIcon,
@@ -499,6 +500,12 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         title: 'Duplicate Active Tab',
         keywords: 'duplicate clone copy tab workspace layout',
         icon: <LayersIcon size={16} />,
+      },
+      {
+        actionId: 'rename-tab',
+        title: 'Rename Active Tab',
+        keywords: 'rename title label custom name tab reset',
+        icon: <PencilIcon size={16} />,
       },
       {
         actionId: 'toggle-pin-tab',

@@ -102,6 +102,7 @@ interface MockFloatingPaneState {
 interface MockTabState {
   id: string;
   title: string;
+  customTitle?: string;
   group: string;
   pinned?: boolean;
   root: MockNode | null;
@@ -118,6 +119,8 @@ interface MockStore {
   zCounter: number;
   urlFocusRequestId: number | undefined;
   urlFocusCounter: number;
+  tabRenameRequestId: number | undefined;
+  tabRenameCounter: number;
   paneHeaderAutoHide: boolean;
   commandBarOpen: boolean;
   commandBarInitialQuery: string;
@@ -392,11 +395,11 @@ function makePane(
 }
 
 function createTabState(group: string, url?: string, zoomLevel = 1): MockTabState {
-  const normalized = url ? normalizeAddressInput(url) : { url: 'about:blank', title: 'New tab' };
+  const normalized = url ? normalizeAddressInput(url) : { url: 'about:blank', title: 'New Tab' };
   const pane = makePane(nextId('pane'), normalized.url, normalized.title, { zoomLevel });
   return {
     id: nextId('tab'),
-    title: url ? normalized.title : 'New tab',
+    title: url ? normalized.title : 'New Tab',
     group,
     pinned: false,
     root: { kind: 'pane', pane },
@@ -482,10 +485,17 @@ function createInitialStore(): MockStore {
   };
 
   const tabs: MockTabState[] = [
-    { id: 'tab-work', title: 'Split tree work', group: 'Work', root: workRoot },
+    {
+      id: 'tab-work',
+      title: 'Split tree work',
+      customTitle: 'Split tree work',
+      group: 'Work',
+      root: workRoot,
+    },
     {
       id: 'tab-pr',
       title: 'PR review',
+      customTitle: 'PR review',
       group: 'Work',
       root: {
         kind: 'split',
@@ -505,6 +515,7 @@ function createInitialStore(): MockStore {
     {
       id: 'tab-tiling',
       title: 'Return of Tiling',
+      customTitle: 'Return of Tiling',
       group: 'Reading',
       root: { kind: 'pane', pane: tiling },
     },
@@ -711,6 +722,8 @@ function createInitialStore(): MockStore {
     urlFocusRequestId: undefined,
     paneHeaderAutoHide: settings.paneHeaderAutoHide,
     urlFocusCounter: 0,
+    tabRenameRequestId: undefined,
+    tabRenameCounter: 0,
     commandBarOpen: false,
     commandBarInitialQuery: '',
     commandBarCommandsOnly: false,
@@ -1042,6 +1055,44 @@ function ensureActivePane(store: MockStore): void {
   }
 }
 
+function deriveMockPaneTitle(pane: MockPaneState | undefined): string | null {
+  if (!pane) return null;
+  const trimmed = pane.title.replace(/\s+/g, ' ').trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed && lower !== 'about:blank' && lower !== 'new tab') {
+    return trimmed;
+  }
+  if (pane.url && pane.url.toLowerCase() !== 'about:blank') {
+    const fallback = deriveTitleForUrl(pane.url);
+    if (fallback && fallback.toLowerCase() !== 'new tab' && fallback.toLowerCase() !== 'about:blank') {
+      return fallback;
+    }
+  }
+  return null;
+}
+
+function deriveMockTabTitle(
+  tab: MockTabState,
+  allTabPanes: readonly MockPaneState[],
+  activePaneId: string,
+): string {
+  const custom = tab.customTitle?.trim() || '';
+  if (custom) return custom;
+  if (allTabPanes.length === 1) {
+    return deriveMockPaneTitle(allTabPanes[0]) ?? 'New Tab';
+  }
+  if (allTabPanes.length > 1) {
+    const active = allTabPanes.find((pane) => pane.id === activePaneId);
+    const activeTitle = deriveMockPaneTitle(active);
+    if (activeTitle) return activeTitle;
+    for (const pane of allTabPanes) {
+      const candidate = deriveMockPaneTitle(pane);
+      if (candidate) return candidate;
+    }
+  }
+  return 'New Tab';
+}
+
 function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
   ensureActivePane(store);
   const geometry = computeGeometry(store);
@@ -1069,9 +1120,13 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     const audiblePanes = allTabPanes.filter((pane) => pane.isAudible);
     const mutedPanes = allTabPanes.filter((pane) => pane.isMuted);
     const sleepingPaneCount = allTabPanes.filter((pane) => pane.isSleeping).length;
+    const effectiveTitle = deriveMockTabTitle(tab, allTabPanes, store.activePaneId);
+    tab.title = effectiveTitle;
+    const hasCustomTitle = Boolean(tab.customTitle?.trim());
     return {
       id: tab.id,
-      title: tab.title,
+      title: effectiveTitle,
+      ...(hasCustomTitle ? { hasCustomTitle: true } : {}),
       group: tab.group,
       paneCount: panes.length + tabFloating.length,
       isActive: tab.id === activeTab.id,
@@ -1162,6 +1217,7 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     gutters: layout.gutters,
     activePaneId: store.activePaneId,
     urlFocusRequestId: store.urlFocusRequestId,
+    tabRenameRequestId: store.tabRenameRequestId,
     paneHeaderAutoHide: store.paneHeaderAutoHide,
     commandBarOpen: store.commandBarOpen,
     findInPage: store.findInPage ? { ...store.findInPage } : null,
@@ -2571,7 +2627,7 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!location) {
         return;
       }
-      const { pane, tab } = location;
+      const { pane } = location;
       const parsed = normalizeAddressInputWithSettings(input, store.settings);
       pane.history = pane.history.slice(0, pane.historyIndex + 1);
       pane.history.push(parsed.url);
@@ -2583,9 +2639,6 @@ export function createMockShellBridge(): TildeShellBridge {
       pane.isSleeping = false;
       pane.sleptAt = undefined;
       recordHistory(store, parsed.url, parsed.title);
-      if (tab.title === 'New tab') {
-        tab.title = parsed.title;
-      }
       runMockLoad(pane, 550);
     },
 
@@ -3823,6 +3876,25 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
     },
 
+    async renameTab(tabId: string, title: string) {
+      const tab = store.tabs.find((candidate) => candidate.id === tabId);
+      if (!tab) {
+        return;
+      }
+      const trimmed = title.trim();
+      if (trimmed.length > 0) {
+        tab.customTitle = trimmed;
+        tab.title = trimmed;
+      } else {
+        delete tab.customTitle;
+        const panes = collectPanes(tab.root);
+        const tabFloating = store.floatingPanes.filter((entry) => entry.tabId === tab.id);
+        const allTabPanes = [...panes, ...tabFloating.map((entry) => entry.pane)];
+        tab.title = deriveMockTabTitle(tab, allTabPanes, store.activePaneId);
+      }
+      emit();
+    },
+
     async duplicateTab(tabId?: string) {
       const sourceId = tabId ?? store.activeTabId;
       const index = store.tabs.findIndex((candidate) => candidate.id === sourceId);
@@ -3831,6 +3903,7 @@ export function createMockShellBridge(): TildeShellBridge {
       const duplicated: MockTabState = {
         id: nextId('tab'),
         title: source.title,
+        ...(source.customTitle ? { customTitle: source.customTitle } : {}),
         group: source.group,
         pinned: false,
         root: clonedRoot,
@@ -4168,6 +4241,15 @@ export function createMockCommandBridge(): TildeCommandBridge {
         case 'duplicate-tab':
           await shell.duplicateTab?.(store.activeTabId);
           break;
+        case 'rename-tab': {
+          if (store.tabBarMode === 'hidden') {
+            store.tabBarMode = 'top';
+          }
+          store.tabRenameCounter += 1;
+          store.tabRenameRequestId = store.tabRenameCounter;
+          emit();
+          break;
+        }
         case 'toggle-pin-tab': {
           const activeTab = getActiveTab(store);
           await shell.setTabPinned?.(activeTab.id, !activeTab.pinned);

@@ -114,6 +114,8 @@ export interface GutterSnapshot {
 export interface TabSummary {
   id: string;
   title: string;
+  /** True when the tab has an explicit user-assigned custom title. */
+  hasCustomTitle?: boolean;
   group: string;
   faviconUrl?: string;
   paneCount: number;
@@ -412,6 +414,12 @@ export interface WorkspaceSnapshot {
    * URL field on the active pane once.
    */
   urlFocusRequestId?: string | number;
+  /**
+   * Opaque token bumped by the main process whenever the user triggers
+   * "Rename Tab…" via menu or Command Bar. Opens the inline rename editor
+   * on the active tab once.
+   */
+  tabRenameRequestId?: string | number;
   /** True when pane titlebars hide and float over the page, which fills the pane. */
   paneHeaderAutoHide: boolean;
   /** Electron only: the floating titlebar view currently above the page views. */
@@ -707,6 +715,7 @@ export interface TildeShellBridge {
   rotateSplit?(paneId?: string): Promise<void>;
   swapPane?(direction: SwapDirection, paneId?: string): Promise<void>;
   setTabPinned?(tabId: string, pinned: boolean): Promise<void>;
+  renameTab?(tabId: string, title: string): Promise<void>;
   duplicateTab?(tabId?: string): Promise<void>;
   duplicatePane?(paneId?: string): Promise<void>;
   sleepPane?(paneId: string): Promise<void>;
