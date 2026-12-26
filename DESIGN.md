@@ -6,6 +6,7 @@ Authoritative native macOS dark-mode design specification for humans and coding 
 
 ## 1. Surface Hierarchy & Flat Material Policy
 
+<!-- dowel:claim key=flat-macos-material-policy kind=rationale supports=entity-c99d556d64eeb2dd,entity-c99d526d64eeadc4,entity-2cd879fc9dd3436d -->
 Tilde uses **one flat native macOS material everywhere** across window chrome, popovers, menus, HUDs, tabs, and sheets.
 
 - **Banned material effects:** Never use SVG displacement lens filters (`feDisplacementMap`, `LiquidGlassLensFilter`), multi-layer specular rims, gradient surface fills, or pointer-tracking glare (`trackGlassPointer`).
@@ -37,6 +38,7 @@ Prefer `box-shadow: inset 0 0 0 1px var(--hairline-*)` on elevated surfaces so s
 
 ### Single Canonical Accent: macOS System Blue `#0A84FF`
 
+<!-- dowel:claim key=canonical-macos-blue-accent kind=rationale supports=entity-2cd879fc9dd3436d,entity-a8333f3d3f6b851c,entity-35c1d7c008f1f67f -->
 Tilde uses **macOS dark-mode system blue** (`--color-accent: #0a84ff`) with white foreground (`--color-on-accent: #ffffff`) on default primary buttons. Never use legacy periwinkle (`#7AA2FF`) or ad-hoc blue opacities.
 
 Strictly **three strengths only**:
@@ -164,6 +166,7 @@ Tilde's animations are crisp, fast, and non-bouncy, bounded to `130ms` max for i
 | `--ease-fast-out` | `cubic-bezier(0.2, 0, 0, 1)` | Entrances and state changes. |
 | `--ease-fast-in` | `cubic-bezier(0.4, 0, 1, 1)` | Exits and dismissals. |
 
+<!-- dowel:claim key=reduced-motion-collapse kind=derived_fact supports=entity-40625fdf3fece859,entity-f91016bf14c6ed03 -->
 Both `[data-reduced-motion='true']` and `@media (prefers-reduced-motion: reduce)` collapse every `--dur-*` token to `0ms`.
 
 ---
@@ -181,6 +184,7 @@ All shared UI building blocks live in `packages/ui/src/primitives/` and consume 
 
 ## 12. Automated "Never Ship" Visual Guardrails
 
+<!-- dowel:claim key=overlay-and-visual-guardrails kind=derived_fact supports=entity-a39d4c4f344e9df0 -->
 Run via `pnpm --dir apps/desktop test` alongside `apps/desktop/test/overlay-layering-guardrail.test.mts`. Changes that violate any rule below fail CI and must not ship:
 
 1. **Zero-occlusion layering:** Base shell chrome under `packages/ui/src/shell/` never renders `createPortal`, `role="menu"`, `role="listbox"`, `role="dialog"`, or `aria-modal` (`apps/desktop/test/overlay-layering-guardrail.test.mts`).
