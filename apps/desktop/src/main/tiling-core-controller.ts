@@ -2,6 +2,7 @@
  * Workspace controller backed by `@tilde/tiling-core`'s WorkspaceEngine.
  */
 import {
+  DEFAULT_SIDEBAR_WIDTH,
   WorkspaceEngine,
   applyDrop,
   collectLeafIds,
@@ -140,6 +141,100 @@ function cloneSplitTree(node: SplitTreeNode | null): SplitTreeNode | null {
   };
 }
 
+export interface ResolveInitialWindowUrlInput {
+  explicitUrl?: string;
+  envHomeUrl?: string;
+  startupBehavior?: 'restore' | 'blank' | 'homepage';
+  homepageUrl?: string;
+}
+
+/**
+ * Resolves the initial URL for a freshly opened Tilde window when no saved
+ * `WorkspaceState` is being restored.
+ *
+ * Precedence:
+ * 1. Explicit `explicitUrl` (`options.initialUrl`)
+ * 2. `envHomeUrl` (`process.env.TILDE_HOME_URL`)
+ * 3. `'about:blank'` whenever `startupBehavior === 'blank'`
+ * 4. Configured `homepageUrl` when `startupBehavior === 'homepage'` or non-blank
+ * 5. `'about:blank'`
+ */
+export function resolveInitialWindowUrl(input: ResolveInitialWindowUrlInput = {}): string {
+  const explicit = input.explicitUrl?.trim();
+  if (explicit) return explicit;
+
+  const envUrl = input.envHomeUrl?.trim();
+  if (envUrl) return envUrl;
+
+  if (input.startupBehavior === 'blank') {
+    return 'about:blank';
+  }
+
+  const configuredHomepage = input.homepageUrl?.trim();
+  if (
+    configuredHomepage &&
+    (input.startupBehavior === 'homepage' || configuredHomepage.toLowerCase() !== 'about:blank')
+  ) {
+    return configuredHomepage;
+  }
+
+  return 'about:blank';
+}
+
+/**
+ * Creates a clean standalone 1-tab, 1-pane `WorkspaceState` with no demo tabs
+ * and no `customTitle`, so the tab title automatically tracks navigation.
+ */
+export function createSingleTabWorkspaceState(
+  url = 'about:blank',
+  options: { tabBarMode?: WorkspaceState['tabBarMode']; paneHeaderAutoHide?: boolean } = {},
+): WorkspaceState {
+  const tabId = 'tab-1';
+  const paneId = 'pane-1';
+  const paneTitle = paneTitleForUrl(url);
+  const pane: PaneState = {
+    id: paneId,
+    url,
+    title: paneTitle,
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    isAudible: false,
+    isMuted: false,
+    isSleeping: false,
+    lastActiveAt: Date.now(),
+  };
+  const panes: Record<string, PaneState> = { [paneId]: pane };
+  const tabBase: WorkspaceState['tabs'][number] = {
+    id: tabId,
+    title: paneTitle,
+    root: { type: 'leaf', paneId },
+    activePaneId: paneId,
+    paneFocusOrder: [paneId],
+    isPinned: false,
+  };
+  const tab: WorkspaceState['tabs'][number] = {
+    ...tabBase,
+    title: deriveTabTitle(tabBase, panes, []),
+  };
+  const tabBarMode = options.tabBarMode ?? 'top';
+  return {
+    tabBarMode,
+    lastVisibleTabBarMode: tabBarMode === 'hidden' ? 'top' : tabBarMode,
+    sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+    paneHeaderAutoHide: options.paneHeaderAutoHide ?? true,
+    tabs: [tab],
+    activeTabId: tabId,
+    panes,
+    floatingPanes: [],
+    activePaneId: paneId,
+    nextTabSeq: 2,
+    nextPaneSeq: 2,
+    closedHistory: [],
+    zoomedPaneId: null,
+  };
+}
+
 /**
  * Creates a clean standalone `WorkspaceState` initialized from a detached tab
  * transfer payload (preserving its full split tree, pane URLs, and floating panes).
@@ -148,7 +243,7 @@ export function createWorkspaceStateFromTabTransfer(
   payload: TransferredTabPayload,
   options: { tabBarMode?: WorkspaceState['tabBarMode']; paneHeaderAutoHide?: boolean } = {},
 ): WorkspaceState {
-  const base = WorkspaceEngine.createInitial();
+  const base = createSingleTabWorkspaceState('about:blank', options);
   const idMap = new Map<string, string>();
   let paneSeq = 1;
   const panes: Record<string, PaneState> = {};
@@ -281,16 +376,13 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     if (options.initialState) {
       this.state = options.initialState;
     } else {
-      let state = WorkspaceEngine.createInitial();
       const initialUrl = options.initialUrl?.trim();
       if (initialUrl) {
         const normalized = this.normalizeAddress(initialUrl);
-        state = WorkspaceEngine.updatePaneMeta(state, state.activePaneId, {
-          url: normalized,
-          title: paneTitleForUrl(normalized),
-        });
+        this.state = createSingleTabWorkspaceState(normalized);
+      } else {
+        this.state = WorkspaceEngine.createInitial();
       }
-      this.state = state;
     }
   }
 

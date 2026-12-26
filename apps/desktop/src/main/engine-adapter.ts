@@ -67,7 +67,7 @@ export const LAYOUT = {
   gutterHitPadding: GUTTER_HIT_SIZE - GUTTER_SIZE,
 } as const;
 
-const DEFAULT_HOME_URL = 'https://example.com';
+const DEFAULT_HOME_URL = 'about:blank';
 const RATIO_MIN = 0.08;
 const RATIO_MAX = 0.92;
 
@@ -849,7 +849,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     if (options.searchSettings) {
       this.setSearchSettings(options.searchSettings);
     }
-    this.initialUrl = options.initialUrl ?? DEFAULT_HOME_URL;
+    this.initialUrl = options.initialUrl?.trim() || DEFAULT_HOME_URL;
     this.createTabInternal(this.initialUrl);
   }
 

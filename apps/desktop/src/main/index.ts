@@ -63,6 +63,7 @@ import {
   createTilingCoreWorkspaceController,
   createWorkspaceStateFromPaneTransfer,
   createWorkspaceStateFromTabTransfer,
+  resolveInitialWindowUrl,
 } from './tiling-core-controller';
 import {
   MainWindow,
@@ -462,10 +463,18 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     initialBounds = computeCascadedWindowBounds(sourceBounds, workArea);
   }
 
+  const resolvedInitialUrl = options.initialState
+    ? undefined
+    : resolveInitialWindowUrl({
+        explicitUrl: options.initialUrl,
+        envHomeUrl: process.env.TILDE_HOME_URL,
+        startupBehavior: activeSettings.general.startupBehavior,
+        homepageUrl: activeSettings.general.homepageUrl,
+      });
+
   const controller = createTilingCoreWorkspaceController({
     initialState: options.initialState,
-    initialUrl:
-      options.initialState ? undefined : options.initialUrl ?? (process.env.TILDE_HOME_URL || undefined),
+    initialUrl: resolvedInitialUrl,
     searchSettings: {
       searchEngine: activeSettings.general.searchEngine,
       customSearchUrl: activeSettings.general.customSearchUrl,
@@ -629,14 +638,9 @@ async function openOrRestoreProfileWindows(
     }
   }
 
-  const startupUrl =
-    activeSettings.general.startupBehavior === 'homepage'
-      ? activeSettings.general.homepageUrl.trim() || undefined
-      : undefined;
   return createMainWindow({
     profileId: targetProfileId,
     cascadeFrom: options.cascadeFrom ?? mainWindowRegistry.getFocusedWindow(),
-    ...(startupUrl ? { initialUrl: startupUrl } : {}),
   });
 }
 

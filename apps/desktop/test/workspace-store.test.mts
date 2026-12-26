@@ -961,3 +961,149 @@ test('WorkspaceStore loads legacy workspace.json containing groups, nextGroupSeq
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('fresh single-tab workspace state opens a clean blank tab with zero demo tabs and respects startup behaviors', () => {
+  // 1. resolveInitialWindowUrl covers blank, homepage, restore, explicitUrl, and TILDE_HOME_URL.
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      startupBehavior: 'restore',
+      homepageUrl: 'about:blank',
+    }),
+    'about:blank',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      startupBehavior: 'blank',
+      homepageUrl: 'https://kagi.com',
+    }),
+    'about:blank',
+    'startupBehavior=blank must always open about:blank even when a custom homepageUrl is configured',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      startupBehavior: 'homepage',
+      homepageUrl: 'https://kagi.com',
+    }),
+    'https://kagi.com',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      startupBehavior: 'homepage',
+      homepageUrl: '   ',
+    }),
+    'about:blank',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      startupBehavior: 'restore',
+      homepageUrl: 'https://start.tilde.dev',
+    }),
+    'https://start.tilde.dev',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      envHomeUrl: 'https://env.example.org',
+      startupBehavior: 'blank',
+      homepageUrl: 'https://kagi.com',
+    }),
+    'https://env.example.org',
+  );
+  assert.equal(
+    controllerMod.resolveInitialWindowUrl({
+      explicitUrl: 'https://explicit.example.org',
+      envHomeUrl: 'https://env.example.org',
+      startupBehavior: 'blank',
+    }),
+    'https://explicit.example.org',
+  );
+
+  // 2. Fresh blank window/profile produces 1 tab ("New Tab", no customTitle), 1 pane ("about:blank"), 0 floating panes, 0 demo tabs.
+  const blankController = controllerMod.createTilingCoreWorkspaceController({
+    initialUrl: 'about:blank',
+  });
+  blankController.setTabBarMode('side');
+  blankController.setPaneHeaderAutoHide(false);
+  const blankSnap = blankController.getSnapshot();
+  const blankState = blankController.getWorkspaceState!();
+
+  assert.equal(blankSnap.tabs.length, 1);
+  assert.equal(blankSnap.tabs[0]!.title, 'New Tab');
+  assert.equal(blankSnap.tabs[0]!.hasCustomTitle, undefined);
+  assert.equal(blankState.tabs[0]!.customTitle, undefined);
+  assert.equal(blankSnap.panes.length, 1);
+  assert.equal(blankSnap.panes[0]!.url, 'about:blank');
+  assert.equal(blankSnap.panes[0]!.title, 'New Tab');
+  assert.equal(blankSnap.floatingPanes.length, 0);
+  assert.equal(blankSnap.tabBarMode, 'side');
+  assert.equal(blankController.isPaneHeaderAutoHide(), false);
+  assert.equal(
+    blankSnap.tabs.some((tab) =>
+      ['Split tree work', 'PR review', 'Return of Tiling', 'Docking notes', 'Lo-fi radio'].includes(
+        tab.title,
+      ),
+    ),
+    false,
+    'fresh window must never contain Slice 1 demo tabs',
+  );
+
+  // Navigating the initial blank pane automatically updates the tab title (no customTitle lock).
+  const blankPaneId = blankSnap.panes[0]!.id;
+  blankController.navigatePane(blankPaneId, 'https://docs.example.com');
+  blankController.updatePaneMetadata(blankPaneId, {
+    url: 'https://docs.example.com',
+    title: 'Example Docs',
+  });
+  assert.equal(blankController.getSnapshot().tabs[0]!.title, 'Example Docs');
+  assert.equal(blankController.getWorkspaceState!().tabs[0]!.customTitle, undefined);
+
+  // 3. Homepage startup behavior produces 1 tab + 1 pane loaded at the configured homepage URL.
+  const homepageUrl = controllerMod.resolveInitialWindowUrl({
+    startupBehavior: 'homepage',
+    homepageUrl: 'https://kagi.com',
+  });
+  const homepageController = controllerMod.createTilingCoreWorkspaceController({
+    initialUrl: homepageUrl,
+  });
+  const homepageSnap = homepageController.getSnapshot();
+  assert.equal(homepageSnap.tabs.length, 1);
+  assert.equal(homepageSnap.panes.length, 1);
+  assert.equal(homepageSnap.panes[0]!.url, 'https://kagi.com');
+  assert.equal(homepageSnap.panes[0]!.title, 'kagi.com');
+  assert.equal(homepageSnap.tabs[0]!.title, 'kagi.com');
+  assert.equal(homepageController.getWorkspaceState!().tabs[0]!.customTitle, undefined);
+  assert.equal(homepageSnap.floatingPanes.length, 0);
+
+  // 4. Existing saved workspace.json restores all saved tabs/panes intact under restore mode.
+  const dir = makeTempDir('tilde-restore-clean-');
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      debounceMs: 0,
+      autoBindBeforeQuit: false,
+    });
+    const savedState = makeSampleWorkspaceState();
+    assert.equal(store.saveWindowsNow([{ state: savedState }]), true);
+
+    const restoredEntries = store.loadWindows();
+    assert.equal(restoredEntries.length, 1);
+    const restoredController = controllerMod.createTilingCoreWorkspaceController({
+      initialState: restoredEntries[0]!.state,
+    });
+    const restoredSnap = restoredController.getSnapshot();
+    assert.equal(restoredSnap.tabs.length, savedState.tabs.length);
+    assert.deepEqual(
+      restoredSnap.tabs.map((t) => t.id),
+      savedState.tabs.map((t) => t.id),
+    );
+    assert.equal(restoredSnap.activeTabId, savedState.activeTabId);
+    assert.equal(restoredSnap.activePaneId, savedState.activePaneId);
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 5. Parameterless controller construction preserves multi-pane initial state for existing tests.
+  const defaultController = controllerMod.createTilingCoreWorkspaceController();
+  assert.ok(defaultController.getSnapshot().tabs.length > 1);
+  assert.ok(defaultController.getSnapshot().panes.length > 1);
+});
