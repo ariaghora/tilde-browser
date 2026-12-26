@@ -118,8 +118,8 @@ export const OVERLAY_HTML = `<!doctype html>
       case 'window-detach': return 'New Window';
       default:
         return String(drop.label || '')
-          .replace(/\s*[\u00b7\u2014]\s*.*$/, '')
-          .replace(/\s*\d+\s*[\u00d7x]\s*\d+\s*/gi, '')
+          .replace(/\\s*[\\u00b7\\u2014]\\s*.*$/, '')
+          .replace(/\\s*\\d+\\s*[\\u00d7x]\\s*\\d+\\s*/gi, '')
           .trim();
     }
   }
