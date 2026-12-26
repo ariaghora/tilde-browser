@@ -98,6 +98,7 @@ export class FloatingHeaderController {
   private suppressed = false;
   private disposed = false;
   private mounted = false;
+  private pendingFocus = false;
   private panes: PaneSnapshot[] = [];
   private occluders: readonly Rect[] = [];
   private current: { paneId: string; visible: boolean } | null = null;
@@ -179,6 +180,34 @@ export class FloatingHeaderController {
     }
   }
 
+  isHeld(): boolean {
+    return this.hold;
+  }
+
+  isPendingFocus(): boolean {
+    return this.pendingFocus;
+  }
+
+  requestFocus(): void {
+    try {
+      if (this.window.isDestroyed() || !this.window.isFocused()) return;
+    } catch {
+      return;
+    }
+    this.pendingFocus = true;
+  }
+
+  consumePendingFocus(): boolean {
+    if (!this.pendingFocus || !this.mounted || !this.current?.visible) return false;
+    try {
+      if (this.window.isDestroyed() || !this.window.isFocused()) return false;
+    } catch {
+      return false;
+    }
+    this.pendingFocus = false;
+    return true;
+  }
+
   focus(): void {
     const wc = this.getWebContents();
     if (!wc || !this.mounted) return;
@@ -187,6 +216,7 @@ export class FloatingHeaderController {
     } catch {
       return;
     }
+    this.pendingFocus = false;
     try {
       wc.focus();
     } catch {
@@ -212,6 +242,7 @@ export class FloatingHeaderController {
       this.current = null;
       this.candidate = null;
       this.hold = false;
+      this.pendingFocus = false;
       this.unmount();
     }
     this.updatePolling();
@@ -228,8 +259,13 @@ export class FloatingHeaderController {
 
   /** Keeps the titlebar open, for example while its URL field is being edited. */
   setHold(hold: boolean): void {
+    const wasHeld = this.hold;
     this.hold = hold;
-    this.lastInsideAt = Date.now();
+    if (hold) {
+      this.lastInsideAt = Date.now();
+    } else if (wasHeld) {
+      this.graceUntil = 0;
+    }
   }
 
   /**
@@ -244,6 +280,7 @@ export class FloatingHeaderController {
     this.candidate = null;
     if (active) {
       this.clearDetachTimer();
+      this.pendingFocus = false;
       return;
     }
     if (this.current) {
@@ -484,6 +521,7 @@ export class FloatingHeaderController {
   private beginHide(): void {
     const current = this.current;
     if (!current || !current.visible) return;
+    this.pendingFocus = false;
     current.visible = false;
     this.onChange();
     this.clearDetachTimer();

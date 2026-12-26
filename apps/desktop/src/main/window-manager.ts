@@ -654,6 +654,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private lastFocusedBrowsingPaneId: string | null = null;
   private knownPaneIds = new Set<string>();
   private lastUrlFocusRequestId: string | number | undefined;
+  private suppressAutoFocusNewPane = false;
   private lastReportedTabCount = -1;
   private armedLinkDrag: {
     sourcePaneId: string;
@@ -1195,7 +1196,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   // ----------------------------------------------------------- public actions
 
   createTab(url?: string): void {
-    this.controller.createTab(url !== undefined ? { url } : undefined);
+    const trimmedUrl = url?.trim();
+    const shouldFocusAddressBar = !trimmedUrl;
+    if (shouldFocusAddressBar && this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
+    if (shouldFocusAddressBar) {
+      this.suppressAutoFocusNewPane = true;
+      try {
+        this.controller.createTab(undefined);
+      } finally {
+        this.suppressAutoFocusNewPane = false;
+      }
+      this.focusActiveUrlBar();
+      return;
+    }
+    this.controller.createTab({ url: trimmedUrl });
     const activePaneId = this.controller.getSnapshot().activePaneId;
     if (activePaneId) this.paneViews.focusPaneView(activePaneId);
   }
@@ -1351,22 +1367,31 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (activeIsFloating) {
       this.controller.requestUrlBarFocus(snapshot.activePaneId);
       this.refresh(false);
-      this.floatingChrome.focusPaneChrome(snapshot.activePaneId);
+      if (this.isWindowFocused()) {
+        this.floatingChrome.focusPaneChrome(snapshot.activePaneId);
+      }
       return;
     }
     // Reveal first, so the snapshot that carries the request already has the titlebar.
     const floating =
-      this.isPaneHeaderAutoHide() && this.header.reveal(snapshot.activePaneId, 900);
+      this.isPaneHeaderAutoHide() && this.header.reveal(snapshot.activePaneId, 1500);
+    if (floating && this.isWindowFocused()) {
+      this.header.requestFocus();
+    }
     this.controller.requestUrlBarFocus(snapshot.activePaneId);
     if (floating) {
-      this.refresh(true);
-      this.header.focus();
+      this.refresh(false);
+      if (this.header.consumePendingFocus()) {
+        this.header.focus();
+      }
       return;
     }
-    try {
-      this.chromeView.webContents.focus();
-    } catch {
-      // ignore
+    if (this.isWindowFocused()) {
+      try {
+        this.chromeView.webContents.focus();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -1385,11 +1410,36 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (snapshot.activePaneId) this.paneViews.goForward(snapshot.activePaneId);
   }
 
+  splitPane(paneId: string, direction: DockDirection, url?: string): string | null {
+    const trimmedUrl = url?.trim();
+    const shouldFocusAddressBar = !trimmedUrl;
+    if (shouldFocusAddressBar && this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
+    let newPaneId: string | null = null;
+    if (shouldFocusAddressBar) {
+      this.suppressAutoFocusNewPane = true;
+      try {
+        newPaneId = this.controller.splitPane(paneId, direction, undefined);
+      } finally {
+        this.suppressAutoFocusNewPane = false;
+      }
+    } else {
+      newPaneId = this.controller.splitPane(paneId, direction, trimmedUrl);
+    }
+    if (!newPaneId) return null;
+    if (shouldFocusAddressBar) {
+      this.focusActiveUrlBar();
+    } else {
+      this.paneViews.focusPaneView(newPaneId);
+    }
+    return newPaneId;
+  }
+
   splitActivePane(direction: DockDirection): void {
     const snapshot = this.controller.getSnapshot();
     if (!snapshot.activePaneId) return;
-    const newPaneId = this.controller.splitPane(snapshot.activePaneId, direction);
-    if (newPaneId) this.paneViews.focusPaneView(newPaneId);
+    this.splitPane(snapshot.activePaneId, direction);
   }
 
   toggleTabBar(): void {
@@ -4935,6 +4985,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.swipeIndicator.hideImmediate();
     }
     this.reconcileViewStack(snapshot);
+    if (this.header.consumePendingFocus()) {
+      this.header.focus();
+    }
 
     this.passiveHud.syncState({
       hoveredLinkUrl: htmlFsActive ? null : this.hoveredLinkUrl,
@@ -4950,6 +5003,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
     if (
       isNewlyCreatedActivePane &&
+      !this.suppressAutoFocusNewPane &&
+      !this.header.isPendingFocus() &&
+      !this.header.isHeld() &&
       activePaneId &&
       this.isWindowFocused() &&
       !this.dragActive &&
@@ -5281,6 +5337,47 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ) {
         event.preventDefault();
         this.requestNewWindow();
+        return;
+      }
+
+      // ⌘T: open a new blank/default tab and focus its address bar.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.code === 'KeyT' || input.key.toLowerCase() === 't') &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        event.preventDefault();
+        this.createTab();
+        return;
+      }
+
+      // ⌘D / ⇧⌘D: open a new split pane (right / down) and focus its address bar.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        (input.code === 'KeyD' || input.key.toLowerCase() === 'd') &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        event.preventDefault();
+        this.splitActivePane(input.shift ? 'bottom' : 'right');
+        return;
+      }
+
+      // ⌘L: focus the inline URL bar on the active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.code === 'KeyL' || input.key.toLowerCase() === 'l') &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        event.preventDefault();
+        this.focusActiveUrlBar();
         return;
       }
 
@@ -5933,9 +6030,7 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.createTab,
     shellHandler((win, options?: unknown) => {
-      win.controller.createTab(sanitizeCreateTabOptions(options));
-      const activePaneId = win.controller.getSnapshot().activePaneId;
-      if (activePaneId) win.paneViews.focusPaneView(activePaneId);
+      win.createTab(sanitizeCreateTabOptions(options)?.url);
     }),
   );
 
@@ -6044,12 +6139,11 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.splitPane,
     shellHandler((win, paneId: unknown, direction: unknown, url?: unknown) => {
-      const newPaneId = win.controller.splitPane(
+      win.splitPane(
         asString(paneId),
         sanitizeDockDirection(direction),
         asOptionalString(url),
       );
-      if (newPaneId) win.paneViews.focusPaneView(newPaneId);
     }),
   );
 

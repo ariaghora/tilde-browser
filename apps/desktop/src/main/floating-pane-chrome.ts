@@ -159,6 +159,11 @@ export class FloatingPaneChromeManager {
   focusPaneChrome(paneId: string): boolean {
     const record = this.records.get(paneId);
     if (!record || !record.mounted) return false;
+    try {
+      if (this.window.isDestroyed() || !this.window.isFocused()) return false;
+    } catch {
+      return false;
+    }
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return false;
     try {

@@ -172,26 +172,37 @@ export function App() {
   const tabRenameRequestId = state?.tabRenameRequestId;
   const tabRenameTargetId = state?.tabRenameTargetId;
   const activeTabId = state?.activeTabId;
+  const autoHideElectron = !mockMode && Boolean(state?.paneHeaderAutoHide);
+  const activeIsFloating = Boolean(
+    activePaneId && (state?.floatingPanes ?? []).some((pane) => pane.id === activePaneId),
+  );
+
+  useEffect(() => {
+    if (autoHideElectron && editingPaneId !== null) {
+      setEditingPaneId(null);
+    }
+  }, [autoHideElectron, editingPaneId]);
 
   useEffect(() => {
     if (urlFocusRequestId === undefined) {
       return;
     }
+    const shouldEditInChrome = !autoHideElectron && (!activeIsFloating || mockMode);
     if (!focusRequestSeen.current) {
       focusRequestSeen.current = true;
       lastFocusRequest.current = urlFocusRequestId;
-      if (activePaneId) {
+      if (activePaneId && shouldEditInChrome) {
         setEditingPaneId(activePaneId);
       }
       return;
     }
     if (urlFocusRequestId !== lastFocusRequest.current) {
       lastFocusRequest.current = urlFocusRequestId;
-      if (activePaneId) {
+      if (activePaneId && shouldEditInChrome) {
         setEditingPaneId(activePaneId);
       }
     }
-  }, [urlFocusRequestId, activePaneId]);
+  }, [urlFocusRequestId, activePaneId, autoHideElectron, activeIsFloating, mockMode]);
 
   useEffect(() => {
     if (!editingPaneId || !state) {

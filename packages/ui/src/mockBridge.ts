@@ -2842,14 +2842,19 @@ export function createMockShellBridge(): TildeShellBridge {
     },
 
     async createTab(options) {
+      const explicitUrl = options?.url?.trim();
       const tab = createTabState(
-        options?.url ?? (store.settings.newPaneUrl !== 'about:blank' ? store.settings.newPaneUrl : undefined),
+        explicitUrl || (store.settings.newPaneUrl !== 'about:blank' ? store.settings.newPaneUrl : undefined),
         store.settings.defaultZoomLevel,
       );
       store.tabs.push(tab);
       store.activeTabId = tab.id;
       store.activePaneId = collectPanes(tab.root)[0]?.id ?? '';
       store.zoomedPaneId = null;
+      if (!explicitUrl) {
+        store.urlFocusCounter += 1;
+        store.urlFocusRequestId = store.urlFocusCounter;
+      }
       emit();
     },
 
@@ -2984,8 +2989,9 @@ export function createMockShellBridge(): TildeShellBridge {
       if (!tab.root) {
         return;
       }
+      const explicitUrl = url?.trim();
       const targetUrl =
-        url ??
+        explicitUrl ||
         (store.settings.newPaneUrl && store.settings.newPaneUrl !== 'about:blank'
           ? store.settings.newPaneUrl
           : 'https://tilde.example/new-pane');
@@ -3006,6 +3012,10 @@ export function createMockShellBridge(): TildeShellBridge {
       store.activePaneId = newPane.id;
       recordMockPaneFocus(tab, newPane.id);
       store.zoomedPaneId = null;
+      if (!explicitUrl) {
+        store.urlFocusCounter += 1;
+        store.urlFocusRequestId = store.urlFocusCounter;
+      }
       emit();
     },
 

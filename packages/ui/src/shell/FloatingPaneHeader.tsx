@@ -115,15 +115,27 @@ export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}
   }, [visible]);
 
   // ⌘L: the main process reveals the titlebar and bumps the request id.
+  // Only enter editing once the floating header is visible for the active tiled pane
+  // so animated splits (0px frame 0) never drop the focus request.
   useEffect(() => {
     if (urlFocusRequestId === undefined || urlFocusRequestId === seenFocusRequest.current) {
       return;
     }
-    seenFocusRequest.current = urlFocusRequestId;
-    if (floatingPaneId) {
-      setEditing(true);
+    const autoHide = state?.paneHeaderAutoHide !== false;
+    const activePaneId = state?.activePaneId;
+    const activeIsTiled = Boolean(
+      activePaneId && state?.panes.some((candidate) => candidate.id === activePaneId),
+    );
+    if (!autoHide || !activeIsTiled) {
+      seenFocusRequest.current = urlFocusRequestId;
+      return;
     }
-  }, [urlFocusRequestId, floatingPaneId]);
+    if (!floatingPaneId || !visible || floatingPaneId !== activePaneId) {
+      return;
+    }
+    seenFocusRequest.current = urlFocusRequestId;
+    setEditing(true);
+  }, [urlFocusRequestId, floatingPaneId, visible, state?.paneHeaderAutoHide, state?.activePaneId, state?.panes]);
 
   const topPopoverForPane = Boolean(
     pane &&

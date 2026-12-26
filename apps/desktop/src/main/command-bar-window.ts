@@ -197,7 +197,7 @@ export function executeCommandBarAction(
       return { handled: true, restoreFocus: false };
     case 'new-tab':
       handlers.newTab?.();
-      return { handled: true, restoreFocus: true };
+      return { handled: true, restoreFocus: false };
     case 'new-window':
       handlers.newWindow?.();
       return { handled: true, restoreFocus: false };
