@@ -629,3 +629,87 @@ test('will-redirect ignores subframe Google auth redirects so Netflix panes keep
   }
   assert.equal(currentUa, profile.userAgent);
 });
+
+test('will-navigate ignores subframe Google auth iframes (e.g. YouTube passive login) and mainFrame leaves Safari despite Google auth referrer', () => {
+  const profile = identity.buildBrowserIdentityProfile({
+    chromeVersion: '156.0.8078.109',
+    platform: 'darwin',
+    arch: 'arm64',
+    osVersion: '15.3.1',
+  });
+
+  let beforeSendCb:
+    | ((
+        details: {
+          url: string;
+          method?: string;
+          referrer?: string;
+          resourceType?: string;
+          webContentsId?: number;
+          requestHeaders: Record<string, string>;
+        },
+        callback: (response: { requestHeaders?: Record<string, string> }) => void,
+      ) => void)
+    | null = null;
+
+  const mockSession: BrowserIdentityModule.BrowserIdentitySessionLike = {
+    setUserAgent() {},
+    webRequest: {
+      onHeadersReceived() {},
+      onBeforeSendHeaders(listener) {
+        beforeSendCb = listener;
+      },
+    },
+  };
+
+  identity.configureBrowserIdentitySession(mockSession, { profile });
+
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  let currentUa = profile.userAgent;
+  const fakeWc = {
+    id: 88,
+    session: mockSession,
+    isDestroyed: () => false,
+    getUserAgent: () => currentUa,
+    setUserAgent: (ua: string) => {
+      currentUa = ua;
+    },
+    on: (event: string, fn: (...args: unknown[]) => void) => {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+  };
+
+  assert.equal(
+    identity.prepareWebContentsForUrl(fakeWc as never, 'https://www.youtube.com/'),
+    profile.userAgent,
+  );
+
+  // Subframe will-navigate to accounts.google.com (positional and Electron 45 event-object styles)
+  // must NOT flip the YouTube pane into Safari mode.
+  for (const fn of listeners.get('will-navigate') ?? []) {
+    fn({}, 'https://accounts.google.com/ServiceLogin?service=youtube&passive=true', false, false);
+    fn({ isMainFrame: false, isSameDocument: false }, 'https://accounts.google.com/ServiceLogin?service=youtube&passive=true');
+  }
+  assert.equal(currentUa, profile.userAgent);
+
+  // Subsequent mainFrame landing on YouTube with accounts.google.com referrer must restore Chrome UA immediately.
+  let youtubeLandingHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://www.youtube.com/',
+      referrer: 'https://accounts.google.com/',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 88,
+      requestHeaders: { 'User-Agent': identity.GOOGLE_AUTH_SAFARI_USER_AGENT },
+    },
+    (res) => {
+      youtubeLandingHeaders = res.requestHeaders;
+    },
+  );
+  assert.ok(youtubeLandingHeaders);
+  assert.equal(youtubeLandingHeaders['User-Agent'], profile.userAgent);
+  assert.equal(youtubeLandingHeaders['Sec-CH-UA'], profile.secChUa);
+});

@@ -202,10 +202,10 @@ async function waitForPaneWebContents(
 function startSmokeHttpServer(): Promise<{
   server: http.Server;
   baseUrl: string;
-  redirectHits: { a: number; b: number; final: number };
+  redirectHits: { a: number; b: number; final: number; spaReload: number };
 }> {
   return new Promise((resolve, reject) => {
-    const redirectHits = { a: 0, b: 0, final: 0 };
+    const redirectHits = { a: 0, b: 0, final: 0, spaReload: 0 };
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
       if (urlPath === '/identity-fetch') {
@@ -253,10 +253,15 @@ function startSmokeHttpServer(): Promise<{
         return;
       }
       if (urlPath === '/redirect-final') {
-        redirectHits.final += 1;
+        const isSpaVideo2 = req.url === '/redirect-final?v=2';
+        if (isSpaVideo2) {
+          redirectHits.spaReload += 1;
+        } else {
+          redirectHits.final += 1;
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(
-          '<!doctype html><html><head><meta charset="utf-8"><title>Redirect Final Target</title></head><body><h1>Redirect Final Target</h1></body></html>',
+          `<!doctype html><html><head><meta charset="utf-8"><title>${isSpaVideo2 ? 'Redirect SPA Video 2' : 'Redirect Final Target'}</title></head><body><h1>${isSpaVideo2 ? 'Redirect SPA Video 2' : 'Redirect Final Target'}</h1></body></html>`,
         );
         return;
       }
@@ -2711,18 +2716,54 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const afterRedirectSnap = await getShellState();
             const updatedPane = afterRedirectSnap.panes.find((p) => p.id === redirectPane.id);
             const finalUrl = redirectWc.getURL();
+
+            // Also verify SPA history.pushState (e.g. clicking a YouTube video thumbnail)
+            // followed by Cmd+R reload stays on the pushed URL without bouncing to previous URL.
+            const spaUrl = `${baseUrl}/redirect-final?v=2`;
+            await evaluate<void>(
+              redirectWc,
+              `history.pushState({ v: 2 }, '', '/redirect-final?v=2'); document.title = 'Redirect SPA Video 2';`,
+            );
+            const spaSynced = await waitForAsync(async () => {
+              const s = await getShellState();
+              const p = s.panes.find((entry) => entry.id === redirectPane.id);
+              return redirectWc.getURL() === spaUrl && p?.url === spaUrl;
+            }, 4000, 50);
+            await delay(250);
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.reloadPane(${JSON.stringify(redirectPane.id)})`,
+            );
+            const spaReloaded = await waitFor(
+              () =>
+                !redirectWc.isLoading() &&
+                redirectWc.getURL() === spaUrl &&
+                redirectHits.spaReload === 1,
+              6000,
+              50,
+            );
+            await delay(250);
+            const afterSpaReloadSnap = await getShellState();
+            const afterSpaPane = afterSpaReloadSnap.panes.find((p) => p.id === redirectPane.id);
             multiHopRedirectNoLoop = Boolean(
               settled &&
                 finalUrl === redirectFinalUrl &&
                 updatedPane?.url === redirectFinalUrl &&
+                spaSynced &&
+                spaReloaded &&
+                redirectWc.getURL() === spaUrl &&
+                afterSpaPane?.url === spaUrl &&
                 redirectHits.a === 1 &&
                 redirectHits.b === 1 &&
-                redirectHits.final === 1,
+                redirectHits.final === 1 &&
+                redirectHits.spaReload === 1,
             );
             multiHopRedirectReport = {
               ok: multiHopRedirectNoLoop,
               finalUrl,
               snapshotUrl: updatedPane?.url ?? null,
+              spaUrl: redirectWc.getURL(),
+              spaSnapshotUrl: afterSpaPane?.url ?? null,
               hits: { ...redirectHits },
             };
           }

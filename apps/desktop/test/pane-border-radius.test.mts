@@ -1068,6 +1068,51 @@ test('PaneViewManager does not loop loadURL on multi-hop redirects or SPA naviga
       callsBeforeAba + 1,
       'A->B->A?done=1 redirect + mid-load SPA replaceState storm must call loadURL strictly once',
     );
+
+    // YouTube SPA video-to-video click -> reload + GitHub regular page link click must never ping-pong
+    // or revert reload to the previous video/page.
+    const ytHome = 'https://www.youtube.com/';
+    const ytVideo1 = 'https://www.youtube.com/watch?v=video-one';
+    const ytVideo2 = 'https://www.youtube.com/watch?v=video-two';
+    const callsBeforeYt = view.webContents.loadCalls.length;
+    activeUrl = ytHome;
+    syncFromMainWindow();
+    assert.equal(view.webContents.loadCalls.length, callsBeforeYt + 1);
+    view.webContents.lastUrl = ytHome;
+    view.webContents.emit('did-navigate', {}, ytHome);
+    view.webContents.emit('did-finish-load');
+    // Click thumbnail 1 (SPA pushState -> did-navigate-in-page)
+    view.webContents.lastUrl = ytVideo1;
+    view.webContents.emit('did-navigate-in-page', {}, ytVideo1, true);
+    view.webContents.emit('page-title-updated', {}, 'Video One - YouTube');
+    syncFromMainWindow();
+    assert.equal(activeUrl, ytVideo1);
+    // Click thumbnail 2 (SPA pushState -> did-navigate-in-page)
+    view.webContents.lastUrl = ytVideo2;
+    view.webContents.emit('did-navigate-in-page', {}, ytVideo2, true);
+    view.webContents.emit('page-title-updated', {}, 'Video Two - YouTube');
+    syncFromMainWindow();
+    assert.equal(activeUrl, ytVideo2);
+    assert.equal(
+      view.webContents.loadCalls.length,
+      callsBeforeYt + 1,
+      'YouTube SPA thumbnail clicks must never trigger extra loadURL calls or bounce back to previous video',
+    );
+    // GitHub regular link click (repo -> home full navigation) must never bounce back to previous repo URL
+    const ghRepo = 'https://github.com/electron/electron';
+    const ghHome = 'https://github.com/';
+    activeUrl = ghRepo;
+    syncFromMainWindow();
+    const callsAfterGhRepo = view.webContents.loadCalls.length;
+    view.webContents.lastUrl = ghRepo;
+    view.webContents.emit('did-navigate', {}, ghRepo);
+    view.webContents.emit('did-start-navigation', {}, ghHome, false, true);
+    view.webContents.lastUrl = ghHome;
+    view.webContents.emit('did-navigate', {}, ghHome);
+    view.webContents.emit('did-finish-load');
+    syncFromMainWindow();
+    assert.equal(activeUrl, ghHome);
+    assert.equal(view.webContents.loadCalls.length, callsAfterGhRepo);
   } finally {
     manager.disposeAll();
   }

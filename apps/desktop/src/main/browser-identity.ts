@@ -510,10 +510,11 @@ export function normalizeRequestHeaders(
   const headers: Record<string, string> = { ...details.requestHeaders };
   let modified = false;
 
+  const isMainFrame = details.resourceType === 'mainFrame';
   const useGoogleAuthSafari = Boolean(
     options.useGoogleAuthSafari ||
       isGoogleAuthHost(details.url) ||
-      (typeof details.referrer === 'string' && isGoogleAuthHost(details.referrer)),
+      (!isMainFrame && typeof details.referrer === 'string' && isGoogleAuthHost(details.referrer)),
   );
   if (useGoogleAuthSafari) {
     if (stripClientHintHeaders(headers)) {
@@ -632,6 +633,20 @@ function syncWebContentsIdentityForUrl(
   return null;
 }
 
+function isMainFrameDocumentNavigation(
+  event: unknown,
+  isInPlace?: boolean,
+  isMainFrame?: boolean,
+): boolean {
+  const details =
+    event && typeof event === 'object'
+      ? (event as { isMainFrame?: unknown; isSameDocument?: unknown })
+      : null;
+  if (details?.isMainFrame === false || isMainFrame === false) return false;
+  if (details?.isSameDocument === true || isInPlace === true) return false;
+  return true;
+}
+
 function attachScopedGoogleAuthListeners(
   wc: WebContents,
   tracker: SessionIdentityTracker,
@@ -639,23 +654,24 @@ function attachScopedGoogleAuthListeners(
   if (trackedWebContents.has(wc)) return;
   trackedWebContents.add(wc);
 
-  wc.on('will-navigate', (_event, url) => {
+  wc.on('will-navigate', (event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
       syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
       // ignore destroyed/malformed navigation events
     }
   });
-  wc.on('will-redirect', (_event, url, isInPlace, isMainFrame) => {
-    if (isMainFrame === false || isInPlace === true) return;
+  wc.on('will-redirect', (event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
       syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
       // ignore
     }
   });
-  wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
-    if (!isMainFrame || isInPlace) return;
+  wc.on('did-start-navigation', (event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
       syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
@@ -872,11 +888,14 @@ export function configureBrowserIdentitySession(
             }
           }
 
+          const isMainFrame = details.resourceType === 'mainFrame';
           const useGoogleAuthSafari =
             isGoogleAuthHost(details.url) ||
             (typeof details.webContentsId === 'number' &&
               tracker.googleAuthWebContentsIds.has(details.webContentsId)) ||
-            (typeof details.referrer === 'string' && isGoogleAuthHost(details.referrer));
+            (!isMainFrame &&
+              typeof details.referrer === 'string' &&
+              isGoogleAuthHost(details.referrer));
 
           let requestedHints: ReadonlySet<string> | null = null;
           if (!useGoogleAuthSafari && isPotentiallyTrustworthyHttpUrl(details.url)) {
