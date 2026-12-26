@@ -82,8 +82,7 @@ export function TopTabBar({
       return;
     }
     if (tabId === beforeTabId) return;
-    const tab = state.tabs.find((candidate) => candidate.id === tabId);
-    invoke(bridge.moveTabToGroup?.(tabId, tab?.group ?? '', beforeTabId));
+    invoke(bridge.moveTabToGroup?.(tabId, '', beforeTabId));
   };
 
   const handleTabDragEnd = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {

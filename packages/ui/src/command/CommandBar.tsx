@@ -283,15 +283,13 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
           continue;
         }
         const titleMatch = fuzzyMatch(normalizedQuery, tab.title);
-        const groupMatch = !titleMatch && tab.group ? fuzzyMatch(normalizedQuery, tab.group) : null;
-        if (normalizedQuery && !titleMatch && !groupMatch) {
+        if (normalizedQuery && !titleMatch) {
           continue;
         }
         openItems.push({
           id: `tab-${tab.id}`,
           group: 'open',
           title: tab.title,
-          subtitle: tab.group || undefined,
           meta: tab.paneCount > 1 ? `${tab.paneCount} panes` : 'Tab',
           icon: tab.faviconUrl ? (
             <Favicon faviconUrl={tab.faviconUrl} title={tab.title} size={16} />
@@ -299,7 +297,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
             <LayersIcon size={16} />
           ),
           matchIndices: titleMatch?.indices ?? [],
-          score: (titleMatch?.score ?? groupMatch?.score ?? 0) + 1,
+          score: (titleMatch?.score ?? 0) + 1,
           request: { kind: 'tab', tabId: tab.id },
         });
       }

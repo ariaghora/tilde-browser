@@ -75,7 +75,6 @@ export function App() {
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [editingPaneId, setEditingPaneId] = useState<string | null>(null);
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
-  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [mockPermissions, setMockPermissions] = useState<SitePermissionEntry[]>([]);
   const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
   const [mockClearBusy, setMockClearBusy] = useState(false);
@@ -84,8 +83,6 @@ export function App() {
   const focusRequestSeen = useRef(false);
   const lastTabRenameRequest = useRef<string | number | undefined>(undefined);
   const tabRenameRequestSeen = useRef(false);
-  const lastGroupRenameRequest = useRef<string | number | undefined>(undefined);
-  const groupRenameRequestSeen = useRef(false);
   const mockMode = !hasInjectedShellBridge();
   const reducedMotion = Boolean(state?.settings?.reducedMotion);
 
@@ -154,8 +151,6 @@ export function App() {
   const activePaneId = state?.activePaneId;
   const tabRenameRequestId = state?.tabRenameRequestId;
   const tabRenameTargetId = state?.tabRenameTargetId;
-  const groupRenameRequestId = state?.groupRenameRequestId;
-  const groupRenameTargetId = state?.groupRenameTargetId;
   const activeTabId = state?.activeTabId;
 
   useEffect(() => {
@@ -210,26 +205,6 @@ export function App() {
       }
     }
   }, [tabRenameRequestId, tabRenameTargetId, activeTabId]);
-
-  useEffect(() => {
-    if (groupRenameRequestId === undefined) {
-      return;
-    }
-    if (!groupRenameRequestSeen.current) {
-      groupRenameRequestSeen.current = true;
-      lastGroupRenameRequest.current = groupRenameRequestId;
-      if (groupRenameTargetId) {
-        setRenamingGroupId(groupRenameTargetId);
-      }
-      return;
-    }
-    if (groupRenameRequestId !== lastGroupRenameRequest.current) {
-      lastGroupRenameRequest.current = groupRenameRequestId;
-      if (groupRenameTargetId) {
-        setRenamingGroupId(groupRenameTargetId);
-      }
-    }
-  }, [groupRenameRequestId, groupRenameTargetId]);
 
   useEffect(() => {
     if (!renamingTabId || !state) {
@@ -448,8 +423,6 @@ export function App() {
           bridge={bridge}
           renamingTabId={renamingTabId}
           onClearRenamingTab={() => setRenamingTabId(null)}
-          renamingGroupId={renamingGroupId}
-          onClearRenamingGroup={() => setRenamingGroupId(null)}
         />
       ) : null}
       <div className="workspace-layer">

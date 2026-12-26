@@ -162,7 +162,6 @@ test('overlay layering guardrail: ExtensionsControl only uses createPortal when 
 test('overlay layering guardrail: TopPopoverKind parity across contract, bridge-types, and window-manager sanitizer', () => {
   const requiredMenuKinds = [
     'tab-context-menu',
-    'tab-group-menu',
     'pane-devtools-menu',
     'pane-overflow-menu',
     'tabbar-overflow-menu',

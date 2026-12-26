@@ -34,8 +34,6 @@ import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '.
 import {
   ArrowUpRightIcon,
   CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   Code2Icon,
   Columns2Icon,
   CommandIcon,
@@ -58,14 +56,12 @@ import {
   PinIcon,
   PinOffIcon,
   PlayIcon,
-  PlusIcon,
   PrinterIcon,
   RefreshCwIcon,
   RotateCwIcon,
   Rows2Icon,
   SearchIcon,
   StarIcon,
-  Trash2Icon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
@@ -1198,99 +1194,6 @@ function TopTabContextMenu({
   );
 }
 
-interface TopTabGroupMenuProps {
-  workspace: WorkspaceSnapshot;
-  topPopover: TopPopoverState;
-  viewport: ViewportSize;
-  bridge: TildeShellBridge;
-  onClose: () => void;
-}
-
-function TopTabGroupMenu({
-  workspace,
-  topPopover,
-  viewport,
-  bridge,
-  onClose,
-}: TopTabGroupMenuProps) {
-  const rawGroupId = topPopover.groupId?.trim() ?? '';
-  const normalized = rawGroupId.toLowerCase();
-  const matchedGroup = (workspace.tabGroups ?? []).find(
-    (group) =>
-      group.id === rawGroupId ||
-      group.name === rawGroupId ||
-      group.name.toLowerCase() === normalized,
-  );
-  const fallbackTabGroup = !matchedGroup
-    ? workspace.tabs.find((tab) => tab.group.trim().toLowerCase() === normalized)?.group.trim()
-    : undefined;
-  const groupName = matchedGroup?.name ?? fallbackTabGroup ?? rawGroupId;
-  const collapsed = Boolean(matchedGroup?.collapsed);
-
-  const style = useMemo(
-    () => computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 196, 132, 'left'),
-    [topPopover.anchorRect, viewport],
-  );
-
-  if (!groupName) {
-    return null;
-  }
-
-  return (
-    <Menu
-      className="tilde-top-popover-menu"
-      style={style}
-      aria-label={`${groupName} group menu`}
-      data-no-drag
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => event.stopPropagation()}
-      onContextMenu={(event) => event.preventDefault()}
-    >
-      <MenuItem
-        icon={<PencilIcon size={16} />}
-        onClick={() => {
-          if (bridge.requestGroupRename) {
-            invoke(bridge.requestGroupRename(groupName));
-          } else {
-            onClose();
-          }
-        }}
-      >
-        Rename Group…
-      </MenuItem>
-      <MenuItem
-        icon={<PlusIcon size={16} />}
-        onClick={() => {
-          invoke(bridge.createTab({ group: groupName }));
-          onClose();
-        }}
-      >
-        New Tab in Group
-      </MenuItem>
-      <MenuItem
-        icon={collapsed ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}
-        onClick={() => {
-          invoke(bridge.toggleTabGroupCollapsed?.(groupName, !collapsed));
-          onClose();
-        }}
-      >
-        {collapsed ? 'Expand Group' : 'Collapse Group'}
-      </MenuItem>
-      <MenuSeparator />
-      <MenuItem
-        icon={<Trash2Icon size={16} />}
-        destructive
-        onClick={() => {
-          invoke(bridge.deleteTabGroup?.(groupName));
-          onClose();
-        }}
-      >
-        Delete Group
-      </MenuItem>
-    </Menu>
-  );
-}
-
 interface TopPaneDevToolsMenuProps {
   pane: PaneSnapshot;
   topPopover: TopPopoverState;
@@ -1736,7 +1639,6 @@ export function TopPopoverHost({
     popoverKind === 'url-autocomplete' ||
     popoverKind === 'site-info' ||
     popoverKind === 'tab-context-menu' ||
-    popoverKind === 'tab-group-menu' ||
     popoverKind === 'pane-devtools-menu' ||
     popoverKind === 'pane-overflow-menu' ||
     popoverKind === 'tabbar-overflow-menu';
@@ -1814,7 +1716,6 @@ export function TopPopoverHost({
     const handlesGlobalEsc =
       popoverKind === 'downloads' ||
       popoverKind === 'tab-context-menu' ||
-      popoverKind === 'tab-group-menu' ||
       popoverKind === 'pane-devtools-menu' ||
       popoverKind === 'pane-overflow-menu' ||
       popoverKind === 'tabbar-overflow-menu';
@@ -2028,16 +1929,6 @@ export function TopPopoverHost({
       {popoverKind === 'tab-context-menu' && topPopover && contextMenuTab ? (
         <TopTabContextMenu
           tab={contextMenuTab}
-          topPopover={topPopover}
-          viewport={viewport}
-          bridge={bridge}
-          onClose={handleCloseTopPopover}
-        />
-      ) : null}
-
-      {popoverKind === 'tab-group-menu' && topPopover && state ? (
-        <TopTabGroupMenu
-          workspace={state}
           topPopover={topPopover}
           viewport={viewport}
           bridge={bridge}

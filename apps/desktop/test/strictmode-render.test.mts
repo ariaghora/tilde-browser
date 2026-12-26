@@ -330,15 +330,6 @@ async function runAll(): Promise<void> {
         },
       },
       {
-        kind: 'tab-group-menu',
-        payload: {
-          kind: 'tab-group-menu',
-          groupId: snap.tabGroups?.[0]?.id ?? 'Work',
-          anchorRect: { x: 140, y: 120, width: 20, height: 20 },
-          placement: 'side',
-        },
-      },
-      {
         kind: 'pane-devtools-menu',
         payload: {
           kind: 'pane-devtools-menu',

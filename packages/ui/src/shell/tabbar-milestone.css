@@ -1,18 +1,5 @@
 /* Scoped styles for tab bars and TabItem. */
 
-/* Keep the side-footer profile label flexible when narrow (180px min width). */
-.side-footer__profile {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.side-footer__label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Pinned & sleeping tab indicators --------------------------------------- */
 
 .tab-pill.is-pinned:not(.tab-pill--side) {

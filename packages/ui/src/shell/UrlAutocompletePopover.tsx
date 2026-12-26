@@ -204,7 +204,7 @@ export function buildLocalUrlSuggestions(
       }
       const id = `tab:${tab.id}`;
       if (seenIds.has(id)) continue;
-      const score = scoreItem(tab.title, tab.group, 36);
+      const score = scoreItem(tab.title, '', 36);
       if (score === null) {
         continue;
       }
@@ -213,9 +213,7 @@ export function buildLocalUrlSuggestions(
         id,
         kind: 'tab',
         title: tab.title || 'Untitled',
-        url: tab.group
-          ? `${tab.group}, ${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`
-          : `${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`,
+        url: `${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`,
         faviconUrl: tab.faviconUrl,
         badge: 'Switch tab',
         tabId: tab.id,
