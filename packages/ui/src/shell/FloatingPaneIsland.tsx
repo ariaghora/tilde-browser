@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
   FloatingPaneSnapshot,
+  PaneErrorSnapshot as BridgePaneErrorSnapshot,
   Rect,
   TildeShellBridge,
   UrlSuggestion,
@@ -24,6 +26,12 @@ import {
   XIcon,
 } from '../shared/icons';
 import { MockPage } from './MockPage';
+import {
+  PaneErrorCard,
+  type PaneErrorKind as CardPaneErrorKind,
+  type PaneErrorSnapshot as CardPaneErrorSnapshot,
+} from './PaneErrorCard';
+import { PaneSleepCard } from './PaneSleepCard';
 import {
   UrlAutocompletePopover,
   useUrlSuggestions,
@@ -72,10 +80,23 @@ export function FloatingPaneIsland({
   const suppressClickRef = useRef(false);
   const cleanupRef = useRef<(() => void) | null>(null);
   const rafRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const [draft, setDraft] = useState(pane.url);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [isMoving, setIsMoving] = useState(false);
   const [resizingDir, setResizingDir] = useState<ResizeDirection | null>(null);
+  const [busyAction, setBusyAction] = useState<'reload' | 'clear-site-data' | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setBusyAction(null);
+  }, [pane.error?.occurredAt, pane.error?.url, pane.error?.code]);
 
   const suggestions = useUrlSuggestions({
     open: editingUrl,
@@ -577,9 +598,73 @@ export function FloatingPaneIsland({
   const showZoomPill =
     !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
 
+  const isZoomed = Boolean(
+    pane.isZoomed || (workspace?.zoomedPaneId && workspace.zoomedPaneId === pane.id),
+  );
+  const errorCardSnapshot = useMemo(
+    () => (pane.error ? toErrorCardSnapshot(pane.error, pane.url) : null),
+    [pane.error, pane.url],
+  );
+  const hasError = Boolean(errorCardSnapshot);
+  const isSleeping = Boolean(pane.isSleeping && !hasError);
+
+  const handleRetry = async (): Promise<void> => {
+    setBusyAction('reload');
+    try {
+      await (bridge.retryPane ? bridge.retryPane(pane.id) : bridge.reloadPane(pane.id));
+    } catch (error) {
+      console.error('[tilde] retryPane failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleGoBack = (): void => {
+    invoke(bridge.goBack(pane.id));
+  };
+
+  const handleClearSiteData = async (origin: string): Promise<void> => {
+    if (!bridge.clearSiteData) {
+      return;
+    }
+    const targetUrl = pane.error?.url || origin;
+    setBusyAction('clear-site-data');
+    try {
+      await bridge.clearSiteData(targetUrl, pane.id);
+    } catch (error) {
+      console.error('[tilde] clearSiteData failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleWake = (): void => {
+    invoke(bridge.wakePane?.(pane.id));
+  };
+
+  const handleClose = (): void => {
+    invoke(bridge.closePane(pane.id));
+  };
+
+  const handleSleepingStageClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (!isSleeping) {
+      return;
+    }
+    const target = event.target as Element | null;
+    if (target?.closest('.tilde-pane-sleep-card, button')) {
+      return;
+    }
+    handleWake();
+  };
+
   return (
     <section
-      className={`floating-pane${chromeSurface ? ' is-chrome-surface' : ''}${pane.isActive ? ' is-active' : ''}${pane.alwaysOnTop ? ' is-pinned' : ''}${isMoving ? ' is-moving' : ''}${resizingDir ? ' is-resizing' : ''}`}
+      className={`floating-pane${chromeSurface ? ' is-chrome-surface' : ''}${pane.isActive ? ' is-active' : ''}${pane.alwaysOnTop ? ' is-pinned' : ''}${isZoomed ? ' is-zoomed' : ''}${isMoving ? ' is-moving' : ''}${resizingDir ? ' is-resizing' : ''}`}
+      data-zoomed={isZoomed ? 'true' : undefined}
       style={
         chromeSurface
           ? undefined
@@ -589,6 +674,12 @@ export function FloatingPaneIsland({
               width: pane.rect.width,
               height: pane.rect.height,
               zIndex: 40 + pane.zIndex,
+              ...(isZoomed
+                ? {
+                    boxShadow:
+                      '0 0 0 2px var(--color-accent-soft), 0 0 20px rgba(122, 162, 255, 0.24), var(--overlay-shadow)',
+                  }
+                : undefined),
             }
       }
       aria-label={`${title} floating pane`}
@@ -768,10 +859,50 @@ export function FloatingPaneIsland({
 
       <div
         className="floating-pane__content"
-        style={!mockMode && pane.pageBackground ? { background: pane.pageBackground } : undefined}
+        style={
+          !mockMode && pane.pageBackground && !hasError && !isSleeping
+            ? { background: pane.pageBackground }
+            : undefined
+        }
+        onClick={isSleeping ? handleSleepingStageClick : undefined}
       >
-        {mockMode ? <MockPage pane={pane} /> : null}
+        {errorCardSnapshot ? (
+          <PaneErrorCard
+            error={errorCardSnapshot}
+            onReload={handleRetry}
+            onGoBack={handleGoBack}
+            onClearSiteData={bridge.clearSiteData ? handleClearSiteData : undefined}
+            busyAction={busyAction}
+          />
+        ) : isSleeping ? (
+          <PaneSleepCard
+            title={pane.title}
+            url={pane.url}
+            faviconUrl={pane.faviconUrl}
+            sleptAt={pane.sleptAt}
+            onWake={handleWake}
+            onClose={handleClose}
+          />
+        ) : mockMode ? (
+          <MockPage pane={pane} />
+        ) : null}
       </div>
+
+      {isZoomed ? (
+        <div
+          className="pane-zoom-rim"
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            borderRadius: 'inherit',
+            pointerEvents: 'none',
+            zIndex: 6,
+            boxShadow:
+              'inset 0 0 0 1.5px var(--color-accent), inset 0 1px 0 rgba(214, 232, 255, 0.45)',
+          }}
+        />
+      ) : null}
 
       {RESIZE_HANDLES.map(({ dir, label }) => (
         <div
@@ -785,4 +916,47 @@ export function FloatingPaneIsland({
       ))}
     </section>
   );
+}
+
+function mapPaneErrorKind(error: BridgePaneErrorSnapshot): CardPaneErrorKind {
+  const desc = error.description.toLowerCase();
+  switch (error.kind) {
+    case 'dns':
+      return 'dns';
+    case 'tls':
+      return 'ssl';
+    case 'crash':
+      return desc.includes('oom') || desc.includes('out of memory') ? 'oom' : 'crashed';
+    case 'network':
+      return error.code === -7 || desc.includes('timed_out') || desc.includes('timeout')
+        ? 'timeout'
+        : 'network';
+    case 'http':
+    case 'unknown':
+    default:
+      return 'unknown';
+  }
+}
+
+function toErrorCardSnapshot(
+  error: BridgePaneErrorSnapshot,
+  fallbackUrl: string,
+): CardPaneErrorSnapshot {
+  const kind = mapPaneErrorKind(error);
+  const isHttp = error.kind === 'http';
+  const hasCode = Number.isFinite(error.code) && error.code !== 0;
+  return {
+    kind,
+    errorCode: hasCode ? error.code : undefined,
+    errorDescription: error.description || '',
+    title: isHttp && hasCode ? `Page returned error ${error.code}` : '',
+    message: isHttp
+      ? error.description
+        ? `The server responded with ${error.description}.`
+        : 'The server returned an error response while loading this page.'
+      : '',
+    failedUrl: error.url || fallbackUrl || '',
+    occurredAt: error.occurredAt,
+    canGoBack: Boolean(error.canGoBack),
+  };
 }
