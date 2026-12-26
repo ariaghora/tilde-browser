@@ -1298,6 +1298,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       matchCase: isSamePane ? this.findState!.matchCase : false,
       focusRequestId: this.findFocusCounter,
     };
+    this.paneViews.clearPendingFocus();
     this.refresh(false);
     this.findBar.focus();
   }
@@ -3167,13 +3168,17 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       payload.altKey === true ||
       Boolean(activeDrag.altPressed) ||
       this.altKeyHeldFromKeyboard === true;
-    this.controller.endLinkDrag(true, {
+    const changed = this.controller.endLinkDrag(true, {
       uriList: asOptionalString(payload.uriList),
       plainText: asOptionalString(payload.plainText),
       pointerX: pointer.x,
       pointerY: pointer.y,
       altPressed,
     });
+    if (changed) {
+      const activePaneId = this.controller.getSnapshot().activePaneId;
+      if (activePaneId) this.paneViews.focusPaneView(activePaneId);
+    }
   }
 
   handlePaneLinkDragEnd(
@@ -3838,6 +3843,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.stopLayoutAnimation();
     this.trafficLightMode = null;
     this.overlay.syncSpaceBehavior(this.isFullScreen);
+    this.passiveHud.syncSpaceBehavior(this.isFullScreen);
     this.extensionPopup.syncSpaceBehavior(this.isFullScreen);
     if (!this.isFullScreen) {
       this.syncTrafficLightPosition(this.controller.getSnapshot().tabBarMode);
@@ -4080,6 +4086,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.topPopoverState = { kind: 'none' };
     }
     this.extensionsManagerState = { open: true, anchorRect, placement };
+    this.paneViews.clearPendingFocus();
+    this.setHoveredLinkUrl(null);
     this.refresh(false);
     this.extensionsManagerOverlay.focus();
   }
