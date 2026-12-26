@@ -9,11 +9,13 @@ import { createPortal } from 'react-dom';
 import type {
   DevToolsMode,
   PaneSnapshot,
+  Rect,
+  SiteSecurityState,
   TildeShellBridge,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../bridge-types';
-import { invoke } from '../bridge';
+import { hasInjectedShellBridge, invoke } from '../bridge';
 import { compactDomain, displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
@@ -23,12 +25,16 @@ import {
   Code2Icon,
   Columns2Icon,
   ExternalLinkIcon,
-  LockIcon,
+  InfoIcon,
+  Minimize2Icon,
+  MoonIcon,
   PictureInPicture2Icon,
   PinIcon,
   PinOffIcon,
   ReloadIcon,
   Rows2Icon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
@@ -39,6 +45,7 @@ import {
   UrlAutocompletePopover,
   useUrlSuggestions,
 } from './UrlAutocompletePopover';
+import './pane-header-milestone.css';
 
 export interface PaneHeaderProps {
   pane: PaneSnapshot;
@@ -52,6 +59,151 @@ export interface PaneHeaderProps {
   autoHide: boolean;
   /** True while main reports an active pane drag session. */
   dragActive?: boolean;
+  /** Optional mock-mode override (defaults to `!hasInjectedShellBridge()`). */
+  mockMode?: boolean;
+}
+
+interface ProgressBarState {
+  visible: boolean;
+  fading: boolean;
+  /** Determinate progress in `[0, 1]`, or `null` for indeterminate shimmer. */
+  progress: number | null;
+}
+
+function resolveSecurityState(pane: PaneSnapshot): SiteSecurityState {
+  if (pane.securityState) {
+    return pane.securityState;
+  }
+  const url = (pane.url ?? '').trim().toLowerCase();
+  if (
+    !url ||
+    url.startsWith('about:') ||
+    url.startsWith('tilde:') ||
+    url.startsWith('chrome:') ||
+    url.startsWith('chrome-extension:') ||
+    url.startsWith('file:')
+  ) {
+    return 'internal';
+  }
+  if (url.startsWith('http://')) {
+    return 'insecure';
+  }
+  return 'secure';
+}
+
+function securityTooltip(state: SiteSecurityState): string {
+  switch (state) {
+    case 'cert-error':
+      return 'Certificate error — view site info';
+    case 'insecure':
+      return 'Connection is not secure — view site info';
+    case 'internal':
+      return 'Internal page — view site info';
+    case 'secure':
+    default:
+      return 'Connection is secure — view site info';
+  }
+}
+
+function renderSecurityIcon(state: SiteSecurityState, size: number) {
+  switch (state) {
+    case 'cert-error':
+    case 'insecure':
+      return <ShieldAlertIcon size={size} />;
+    case 'internal':
+      return <InfoIcon size={size} />;
+    case 'secure':
+    default:
+      return <ShieldCheckIcon size={size} />;
+  }
+}
+
+function useLoadingProgressBar(
+  paneId: string,
+  isLoading: boolean,
+  loadingProgress?: number,
+): ProgressBarState {
+  const hasDeterminate =
+    typeof loadingProgress === 'number' && Number.isFinite(loadingProgress) && loadingProgress > 0;
+  const isActivelyLoading = Boolean(isLoading) || (hasDeterminate && loadingProgress < 1);
+
+  const [bar, setBar] = useState<ProgressBarState>(() => ({
+    visible: isActivelyLoading,
+    fading: false,
+    progress: isActivelyLoading
+      ? hasDeterminate
+        ? Math.max(0.06, Math.min(0.98, loadingProgress))
+        : null
+      : null,
+  }));
+  const wasLoadingRef = useRef(isActivelyLoading);
+  const lastPaneIdRef = useRef(paneId);
+  const fadeTimerRef = useRef<number | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+
+  const clearTimers = (): void => {
+    if (fadeTimerRef.current !== null) {
+      window.clearTimeout(fadeTimerRef.current);
+      fadeTimerRef.current = null;
+    }
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const paneChanged = lastPaneIdRef.current !== paneId;
+    lastPaneIdRef.current = paneId;
+
+    if (paneChanged) {
+      clearTimers();
+      wasLoadingRef.current = isActivelyLoading;
+      setBar({
+        visible: isActivelyLoading,
+        fading: false,
+        progress: isActivelyLoading
+          ? hasDeterminate
+            ? Math.max(0.06, Math.min(0.98, loadingProgress))
+            : null
+          : null,
+      });
+      return;
+    }
+
+    if (isActivelyLoading) {
+      clearTimers();
+      wasLoadingRef.current = true;
+      setBar({
+        visible: true,
+        fading: false,
+        progress: hasDeterminate ? Math.max(0.06, Math.min(0.98, loadingProgress)) : null,
+      });
+      return;
+    }
+
+    if (wasLoadingRef.current) {
+      wasLoadingRef.current = false;
+      clearTimers();
+      setBar({ visible: true, fading: false, progress: 1 });
+      fadeTimerRef.current = window.setTimeout(() => {
+        fadeTimerRef.current = null;
+        setBar((prev) => (prev.visible ? { ...prev, fading: true } : prev));
+      }, 120);
+      hideTimerRef.current = window.setTimeout(() => {
+        hideTimerRef.current = null;
+        setBar({ visible: false, fading: false, progress: null });
+      }, 400);
+    }
+  }, [paneId, isActivelyLoading, hasDeterminate, loadingProgress]);
+
+  useEffect(() => {
+    return () => {
+      clearTimers();
+    };
+  }, []);
+
+  return bar;
 }
 
 interface DragSession {
@@ -74,6 +226,7 @@ export function PaneHeader({
   headerHeight,
   autoHide,
   dragActive,
+  mockMode,
 }: PaneHeaderProps) {
   const headerRef = useRef<HTMLDivElement | null>(null);
   const urlFieldRef = useRef<HTMLDivElement | null>(null);
@@ -89,6 +242,10 @@ export function PaneHeader({
   const [devToolsMenuOpen, setDevToolsMenuOpen] = useState(false);
   const [devToolsMenuStyle, setDevToolsMenuStyle] = useState<CSSProperties | null>(null);
   const [devToolsLensRef, devToolsLens] = useLiquidGlassLens();
+
+  const isMock = mockMode ?? (typeof window === 'undefined' || !hasInjectedShellBridge());
+  const useTopLayerAutocomplete = !isMock && typeof bridge.openTopPopover === 'function';
+  const progressBar = useLoadingProgressBar(pane.id, pane.isLoading, pane.loadingProgress);
 
   const suggestions = useUrlSuggestions({
     open: editingUrl,
@@ -288,11 +445,23 @@ export function PaneHeader({
     };
   }, [bridge]);
 
+  const closeTopAutocompleteImmediately = (): void => {
+    if (!useTopLayerAutocomplete) {
+      return;
+    }
+    const top = workspace?.topPopover;
+    if (top && top.kind !== 'none' && top.kind !== 'url-autocomplete') {
+      return;
+    }
+    invoke(bridge.closeTopPopover?.());
+  };
+
   const commitUrl = (): void => {
     const value = draft.trim();
     if (value) {
       invoke(bridge.navigatePane(pane.id, value));
     }
+    closeTopAutocompleteImmediately();
     onStopUrlEdit();
   };
 
@@ -304,12 +473,16 @@ export function PaneHeader({
     } else if (suggestion.url) {
       invoke(bridge.navigatePane(pane.id, suggestion.url));
     }
+    closeTopAutocompleteImmediately();
     onStopUrlEdit();
   };
 
-  const cancelUrl = (): void => {
+  const cancelUrl = (immediateClose = false): void => {
     setDraft(pane.url);
     setSelectedSuggestionIndex(-1);
+    if (immediateClose) {
+      closeTopAutocompleteImmediately();
+    }
     onStopUrlEdit();
   };
 
@@ -353,7 +526,7 @@ export function PaneHeader({
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      cancelUrl();
+      cancelUrl(true);
     }
   };
 
@@ -508,17 +681,51 @@ export function PaneHeader({
     };
   };
 
+  const handleSiteInfoClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const anchorRect: Rect = {
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+    if (
+      workspace?.topPopover?.kind === 'site-info' &&
+      workspace.topPopover.paneId === pane.id
+    ) {
+      invoke(bridge.closeTopPopover?.());
+      return;
+    }
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'site-info',
+        paneId: pane.id,
+        anchorRect,
+        placement: 'below',
+      }),
+    );
+  };
+
   const title = displayTitle(pane);
   const host = compactDomain(pane.url);
+  const securityState = resolveSecurityState(pane);
+  const securityLabel = securityTooltip(securityState);
+  const isSiteInfoOpen =
+    workspace?.topPopover?.kind === 'site-info' && workspace.topPopover.paneId === pane.id;
   const showDomainPill = !editingUrl && pane.isActive && Boolean(host) && pane.rect.width >= 380;
   const showAudioBadge = !editingUrl && (pane.isAudible || pane.isMuted);
+  const isPaneZoomed =
+    pane.isZoomed !== undefined ? pane.isZoomed : workspace?.zoomedPaneId === pane.id;
+  const showWorkspaceZoomPill = !editingUrl && Boolean(isPaneZoomed);
+  const showSleepBadge = !editingUrl && Boolean(pane.isSleeping);
   const showZoomPill =
     !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
 
   return (
     <div
       ref={headerRef}
-      className={`pane-header${pane.reservesTrafficLights ? ' reserves-traffic-lights' : ''}${isDragging ? ' is-dragging' : ''}`}
+      className={`pane-header${pane.reservesTrafficLights ? ' reserves-traffic-lights' : ''}${isDragging ? ' is-dragging' : ''}${pane.isSleeping ? ' is-sleeping' : ''}`}
       style={{ height: headerHeight }}
       onPointerDown={handleHeaderPointerDown}
     >
@@ -527,7 +734,22 @@ export function PaneHeader({
       {editingUrl ? (
         <>
           <div ref={urlFieldRef} className="pane-url-field" data-no-drag>
-            <LockIcon size={12} className="pane-url-field__icon" />
+            <button
+              type="button"
+              className={`pane-security-btn pane-security-btn--field is-${securityState}${isSiteInfoOpen ? ' is-open' : ''}`}
+              title={securityLabel}
+              aria-label={securityLabel}
+              aria-expanded={isSiteInfoOpen}
+              aria-haspopup="dialog"
+              data-no-drag
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onClick={handleSiteInfoClick}
+            >
+              {renderSecurityIcon(securityState, 12)}
+            </button>
             <input
               ref={inputRef}
               className="pane-url-input"
@@ -545,7 +767,7 @@ export function PaneHeader({
                 setSelectedSuggestionIndex(-1);
               }}
               onKeyDown={handleInputKeyDown}
-              onBlur={cancelUrl}
+              onBlur={() => cancelUrl(false)}
               onPointerDown={(event) => event.stopPropagation()}
             />
             <button
@@ -572,10 +794,26 @@ export function PaneHeader({
             selectedIndex={selectedSuggestionIndex}
             onSelectIndex={setSelectedSuggestionIndex}
             onActivate={activateSuggestion}
+            paneId={pane.id}
+            bridge={bridge}
+            mockMode={mockMode}
+            activeTopPopover={workspace?.topPopover}
           />
         </>
       ) : (
         <>
+          <button
+            type="button"
+            className={`pane-security-btn pane-security-btn--header is-${securityState}${isSiteInfoOpen ? ' is-open' : ''}`}
+            data-no-drag
+            title={securityLabel}
+            aria-label={securityLabel}
+            aria-expanded={isSiteInfoOpen}
+            aria-haspopup="dialog"
+            onClick={handleSiteInfoClick}
+          >
+            {renderSecurityIcon(securityState, 12)}
+          </button>
           <div
             className="pane-title"
             role="button"
@@ -619,6 +857,32 @@ export function PaneHeader({
               onClick={() => invoke(bridge.togglePaneMute?.(pane.id))}
             >
               {pane.isMuted ? <VolumeXIcon size={13} /> : <Volume2Icon size={13} />}
+            </button>
+          ) : null}
+          {showWorkspaceZoomPill ? (
+            <button
+              type="button"
+              className="pane-workspace-zoom-pill"
+              data-no-drag
+              title="Pane zoomed — click to restore splits"
+              aria-label="Pane zoomed — click to restore splits"
+              aria-pressed={true}
+              onClick={() => invoke(bridge.toggleZoomPane?.(pane.id))}
+            >
+              <Minimize2Icon size={11} />
+              <span>Zoomed</span>
+            </button>
+          ) : null}
+          {showSleepBadge ? (
+            <button
+              type="button"
+              className="pane-sleep-badge"
+              data-no-drag
+              title="Pane sleeping to save memory — click to wake"
+              aria-label="Sleeping pane — click to wake"
+              onClick={() => invoke(bridge.wakePane?.(pane.id) ?? bridge.focusPane(pane.id))}
+            >
+              <MoonIcon size={11} />
             </button>
           ) : null}
           {showZoomPill ? (
@@ -743,7 +1007,27 @@ export function PaneHeader({
         </div>
       ) : null}
 
-      {pane.isLoading ? <div className="pane-loading-bar" aria-hidden="true" /> : null}
+      {progressBar.visible ? (
+        <div
+          className={`pane-progress-bar${progressBar.fading ? ' is-fading' : ''}`}
+          role="progressbar"
+          aria-hidden="true"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={
+            progressBar.progress !== null ? Math.round(progressBar.progress * 100) : undefined
+          }
+        >
+          <div
+            className={`pane-progress-bar__fill${progressBar.progress === null ? ' is-indeterminate' : ''}`}
+            style={
+              progressBar.progress !== null
+                ? { transform: `scaleX(${progressBar.progress})` }
+                : undefined
+            }
+          />
+        </div>
+      ) : null}
 
       {devToolsMenuOpen && devToolsMenuStyle && typeof document !== 'undefined'
         ? createPortal(

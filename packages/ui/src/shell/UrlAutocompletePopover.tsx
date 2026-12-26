@@ -2,10 +2,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type {
+  Rect,
   TildeShellBridge,
+  TopPopoverState,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../bridge-types';
+import { hasInjectedShellBridge, invoke } from '../bridge';
 import { fuzzyMatch, looksLikeNavigableUrl, splitHighlightSegments } from '../command/fuzzy';
 import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle, normalizeAddressInput } from '../shared/format';
@@ -226,6 +229,14 @@ export interface UrlAutocompletePopoverProps {
   selectedIndex: number;
   onSelectIndex: (index: number) => void;
   onActivate: (suggestion: UrlSuggestion) => void;
+  /** Pane id used when routing autocomplete through the native `#top-popover` layer. */
+  paneId?: string;
+  /** Shell bridge used to drive `#top-popover` in Electron mode. */
+  bridge?: TildeShellBridge;
+  /** Explicit mock-mode override (defaults to `!hasInjectedShellBridge()`). */
+  mockMode?: boolean;
+  /** Current workspace top-popover state so closing autocomplete never clobbers another popover. */
+  activeTopPopover?: TopPopoverState | null;
 }
 
 function HighlightedText({ text, query }: { text: string; query: string }) {
@@ -262,13 +273,105 @@ export function UrlAutocompletePopover({
   selectedIndex,
   onSelectIndex,
   onActivate,
+  paneId,
+  bridge,
+  mockMode,
+  activeTopPopover,
 }: UrlAutocompletePopoverProps) {
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [popoverRef, lens] = useLiquidGlassLens();
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const openedTopPopoverRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const activeTopPopoverRef = useRef(activeTopPopover);
+  activeTopPopoverRef.current = activeTopPopover;
+  const bridgeRef = useRef(bridge);
+  bridgeRef.current = bridge;
+
+  const isMock = mockMode ?? (typeof window === 'undefined' || !hasInjectedShellBridge());
+  const useTopLayer =
+    !isMock &&
+    Boolean(paneId) &&
+    typeof bridge?.openTopPopover === 'function';
+
+  const clearPendingTopClose = (): void => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const closeTopPopoverIfAutocomplete = (): void => {
+    const current = activeTopPopoverRef.current;
+    if (current && current.kind !== 'none' && current.kind !== 'url-autocomplete') {
+      return;
+    }
+    invoke(bridgeRef.current?.closeTopPopover?.());
+  };
 
   useLayoutEffect(() => {
+    if (!useTopLayer || !paneId || !bridge?.openTopPopover) {
+      return;
+    }
     if (!open) {
+      if (openedTopPopoverRef.current) {
+        openedTopPopoverRef.current = false;
+        clearPendingTopClose();
+        // Defer slightly so a pointer click inside the separate `#top-popover`
+        // WebContentsView (which blurs the URL input first) completes cleanly.
+        closeTimerRef.current = window.setTimeout(() => {
+          closeTimerRef.current = null;
+          closeTopPopoverIfAutocomplete();
+        }, 150);
+      }
+      return;
+    }
+
+    clearPendingTopClose();
+
+    const syncTopPopover = (): void => {
+      const anchor = anchorRef.current;
+      if (!anchor || !bridge.openTopPopover) {
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const anchorRect: Rect = {
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      };
+      openedTopPopoverRef.current = true;
+      invoke(
+        bridge.openTopPopover({
+          kind: 'url-autocomplete',
+          paneId,
+          anchorRect,
+          placement: 'below',
+          query,
+        }),
+      );
+    };
+
+    syncTopPopover();
+    window.addEventListener('resize', syncTopPopover);
+    return () => {
+      window.removeEventListener('resize', syncTopPopover);
+    };
+  }, [useTopLayer, open, paneId, query, anchorRef, bridge]);
+
+  useEffect(() => {
+    return () => {
+      clearPendingTopClose();
+      if (openedTopPopoverRef.current) {
+        openedTopPopoverRef.current = false;
+        closeTopPopoverIfAutocomplete();
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open || useTopLayer) {
       setBoxStyle(null);
       return;
     }
@@ -298,16 +401,22 @@ export function UrlAutocompletePopover({
     return () => {
       window.removeEventListener('resize', updatePosition);
     };
-  }, [open, anchorRef, suggestions.length]);
+  }, [open, useTopLayer, anchorRef, suggestions.length]);
 
   useEffect(() => {
-    if (!open || selectedIndex < 0) {
+    if (!open || useTopLayer || selectedIndex < 0) {
       return;
     }
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: 'nearest' });
-  }, [open, selectedIndex]);
+  }, [open, useTopLayer, selectedIndex]);
 
-  if (!open || suggestions.length === 0 || !boxStyle || typeof document === 'undefined') {
+  if (
+    useTopLayer ||
+    !open ||
+    suggestions.length === 0 ||
+    !boxStyle ||
+    typeof document === 'undefined'
+  ) {
     return null;
   }
 

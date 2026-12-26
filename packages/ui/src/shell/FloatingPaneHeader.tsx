@@ -1,7 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PaneSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
+import type {
+  PaneSnapshot,
+  TildeShellBridge,
+  TopPopoverState,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import { PaneHeader } from './PaneHeader';
+
+export interface FloatingPaneHeaderProps {
+  /** Optional mock-mode override forwarded to `PaneHeader`. */
+  mockMode?: boolean;
+}
 
 /**
  * Document of the floating pane titlebar view (`index.html#pane-header`).
@@ -11,7 +21,7 @@ import { PaneHeader } from './PaneHeader';
  * pane named in `floatingHeader`. The document fills its view with that pane's
  * header.
  */
-export function FloatingPaneHeaderApp() {
+export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}) {
   const bridge = getShellBridge();
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [editing, setEditing] = useState(false);
@@ -47,8 +57,8 @@ export function FloatingPaneHeaderApp() {
     };
   }, [bridge]);
 
-  // Pointer positions in this document are relative to the titlebar view; the
-  // drag protocol speaks window coordinates.
+  // Pointer positions and popover anchor rects in this document are relative to
+  // the titlebar view; the drag protocol and `#top-popover` speak window coordinates.
   const dragBridge = useMemo<TildeShellBridge>(
     () => ({
       ...bridge,
@@ -61,6 +71,22 @@ export function FloatingPaneHeaderApp() {
           shiftPressed,
           altPressed,
         ),
+      ...(typeof bridge.openTopPopover === 'function'
+        ? {
+            openTopPopover: (popoverState: TopPopoverState) =>
+              bridge.openTopPopover!({
+                ...popoverState,
+                anchorRect: popoverState.anchorRect
+                  ? {
+                      x: Math.round(popoverState.anchorRect.x + originRef.current.x),
+                      y: Math.round(popoverState.anchorRect.y + originRef.current.y),
+                      width: Math.round(popoverState.anchorRect.width),
+                      height: Math.round(popoverState.anchorRect.height),
+                    }
+                  : undefined,
+              }),
+          }
+        : {}),
     }),
     [bridge],
   );
@@ -99,10 +125,19 @@ export function FloatingPaneHeaderApp() {
     }
   }, [urlFocusRequestId, floatingPaneId]);
 
-  // Keep the floating titlebar mounted while editing the URL.
+  const topPopoverForPane = Boolean(
+    pane &&
+      state?.topPopover &&
+      (state.topPopover.kind === 'site-info' ||
+        state.topPopover.kind === 'url-autocomplete') &&
+      state.topPopover.paneId === pane.id,
+  );
+
+  // Keep the floating titlebar mounted while editing the URL or while a
+  // top-layer popover (site info or URL autocomplete) is anchored to it.
   useEffect(() => {
-    invoke(bridge.holdPaneHeader(editing));
-  }, [bridge, editing]);
+    invoke(bridge.holdPaneHeader(editing || topPopoverForPane));
+  }, [bridge, editing, topPopoverForPane]);
 
   return (
     <div className="floating-header-stack">
@@ -126,6 +161,7 @@ export function FloatingPaneHeaderApp() {
             headerHeight={floating?.rect.height ?? pane.headerRect.height}
             autoHide
             dragActive={dragging}
+            mockMode={mockMode}
           />
         ) : null}
       </div>
