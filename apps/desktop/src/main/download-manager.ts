@@ -6,17 +6,32 @@
  * Reveal in Finder (`shell.showItemInFolder`), Open (`shell.openPath`),
  * Pause/Resume, Cancel, Remove, and Clear Completed actions.
  *
+ * Also honors persisted Tilde download settings (`downloadDir` and
+ * `askWhereToSave`), resolving sanitized collision-safe save paths inside
+ * `downloadDir` or configuring native Save dialog defaults, and provides
+ * time-ranged download list cleanup for Clear Browsing Data.
+ *
  * Purely injectable session/shell interfaces keep all tracking and speed/state
  * logic testable in plain Node without launching Electron.
  */
 
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import type { DownloadItem as ElectronDownloadItem } from 'electron';
 import type { DownloadItemSnapshot, DownloadState } from '../shared/contract';
+import type { SettingsStore } from './storage/settings-store';
+
+export interface DownloadSaveDialogOptionsLike {
+  defaultPath?: string;
+}
 
 export interface DownloadItemLike {
   getFilename(): string;
   getURL(): string;
   getSavePath(): string;
+  setSavePath?(filePath: string): void;
+  setSaveDialogOptions?(options: DownloadSaveDialogOptionsLike): void;
   getReceivedBytes(): number;
   getTotalBytes(): number;
   isPaused(): boolean;
@@ -48,11 +63,47 @@ export interface DownloadShellLike {
   showItemInFolder(filePath: string): void;
 }
 
+export interface DownloadSettings {
+  downloadDir: string;
+  askWhereToSave: boolean;
+}
+
+export interface DownloadSettingsPatch {
+  downloadDir?: string;
+  /** Alias matching `SettingsStore` (`general.downloadDirectory`). */
+  downloadDirectory?: string;
+  askWhereToSave?: boolean;
+}
+
+export interface DownloadSettingsSourceSnapshot {
+  downloadDir?: string;
+  downloadDirectory?: string;
+  askWhereToSave?: boolean;
+  general?: {
+    downloadDir?: string;
+    downloadDirectory?: string;
+    askWhereToSave?: boolean;
+  };
+}
+
+export interface DownloadSettingsStoreLike {
+  get(): DownloadSettingsSourceSnapshot;
+  onChange?(listener: (next: DownloadSettingsSourceSnapshot) => void): () => void;
+}
+
 export interface DownloadManagerOptions {
   /** Session to hook (`session.defaultSession` in Electron). */
   session?: DownloadSessionLike | null;
   /** Shell helper (`electron.shell` in Electron). */
   shell?: DownloadShellLike | null;
+  /** Optional `SettingsStore` for initial download settings and live updates. */
+  settingsStore?: DownloadSettingsStoreLike | null;
+  /** Optional initial download settings object. */
+  settings?: DownloadSettingsPatch;
+  /** Initial default download directory override (empty defers to Chromium). */
+  downloadDir?: string;
+  /** When true, let Chromium show the native Save dialog instead of auto-saving. */
+  askWhereToSave?: boolean;
   /** Called whenever the download snapshot list changes. */
   onChange?: (downloads: DownloadItemSnapshot[]) => void;
   /** Minimum interval in ms between progress-only emissions (default: 100ms). */
@@ -61,8 +112,23 @@ export interface DownloadManagerOptions {
   maxItems?: number;
   /** Clock provider for deterministic testing. */
   now?: () => number;
+  /** Optional filesystem existence check override for deterministic testing. */
+  pathExists?: (filePath: string) => boolean;
+  /** Optional directory creation override (defaults to `fs.mkdirSync(..., { recursive: true })`). */
+  ensureDir?: (dirPath: string) => void;
   log?: (message: string) => void;
 }
+
+// Compile-time checks: real Electron `DownloadItem` and `SettingsStore` remain directly assignable.
+type AssertAssignable<To, _From extends To> = true;
+type _VerifyElectronDownloadItemAssignable = AssertAssignable<
+  DownloadItemLike,
+  ElectronDownloadItem
+>;
+type _VerifySettingsStoreAssignable = AssertAssignable<
+  DownloadSettingsStoreLike,
+  SettingsStore
+>;
 
 interface TrackedDownload {
   id: string;
@@ -74,6 +140,8 @@ interface TrackedDownload {
 
 const DEFAULT_THROTTLE_MS = 100;
 const DEFAULT_MAX_ITEMS = 50;
+const MAX_FILENAME_LENGTH = 200;
+const MAX_COLLISION_ATTEMPTS = 10_000;
 
 function loadElectronDefaults(): {
   session: DownloadSessionLike | null;
@@ -95,6 +163,109 @@ function loadElectronDefaults(): {
   }
 }
 
+/**
+ * Expands a configured download directory path (`~` / `~/...` -> `os.homedir()`)
+ * and resolves it to an absolute path, returning `''` when unset/blank.
+ */
+export function expandDownloadDir(dir: string): string {
+  if (typeof dir !== 'string') return '';
+  const trimmed = dir.trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') {
+    return os.homedir();
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.resolve(os.homedir(), trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
+function splitFilenameExtension(filename: string): { stem: string; ext: string } {
+  const rawExt = path.extname(filename);
+  // Ignore lone trailing dot or implausibly long pseudo-extensions when splitting.
+  if (!rawExt || rawExt === '.' || rawExt.length > 32 || rawExt.length >= filename.length) {
+    return { stem: filename, ext: '' };
+  }
+  return {
+    stem: filename.slice(0, -rawExt.length),
+    ext: rawExt,
+  };
+}
+
+/**
+ * Sanitizes an untrusted download filename to a single safe basename that cannot
+ * traverse outside the target download directory or contain control/reserved chars.
+ */
+export function sanitizeDownloadFilename(rawFilename: string, fallback = 'download'): string {
+  if (typeof rawFilename !== 'string') return fallback;
+
+  // Strip ASCII control characters (including NUL).
+  const withoutControl = rawFilename.replace(/[\u0000-\u001f\u007f]/g, '');
+  // Split on both POSIX and Windows separators and take only the final segment.
+  const segments = withoutControl.split(/[/\\]/);
+  const lastSegment = segments[segments.length - 1] ?? '';
+
+  // Replace filesystem-reserved characters and trim whitespace / trailing dots.
+  let cleaned = lastSegment
+    .replace(/[<>:"|?*]/g, '_')
+    .trim()
+    .replace(/[. ]+$/, '');
+
+  if (!cleaned || cleaned === '.' || cleaned === '..' || /^\.+$/.test(cleaned)) {
+    return fallback;
+  }
+
+  if (cleaned.length > MAX_FILENAME_LENGTH) {
+    const { stem, ext } = splitFilenameExtension(cleaned);
+    const maxStemLength = Math.max(1, MAX_FILENAME_LENGTH - ext.length);
+    const truncatedStem = stem.slice(0, maxStemLength).replace(/[. ]+$/, '');
+    cleaned = truncatedStem ? `${truncatedStem}${ext}` : fallback;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Resolves a collision-safe absolute path strictly inside `downloadDir`
+ * (e.g. `file.pdf`, `file (1).pdf`, `file (2).pdf`).
+ */
+export function resolveUniqueDownloadPath(
+  downloadDir: string,
+  rawFilename: string,
+  exists: (filePath: string) => boolean = fs.existsSync,
+): string {
+  const resolvedDir = expandDownloadDir(downloadDir);
+  if (!resolvedDir) {
+    throw new Error('downloadDir must be a non-empty path');
+  }
+
+  const safeName = sanitizeDownloadFilename(rawFilename);
+  const { stem, ext } = splitFilenameExtension(safeName);
+
+  const buildContainedPath = (candidateName: string): string => {
+    const candidatePath = path.resolve(resolvedDir, candidateName);
+    const rel = path.relative(resolvedDir, candidatePath);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return path.resolve(resolvedDir, 'download');
+    }
+    return candidatePath;
+  };
+
+  const initialPath = buildContainedPath(safeName);
+  if (!exists(initialPath)) {
+    return initialPath;
+  }
+
+  for (let index = 1; index <= MAX_COLLISION_ATTEMPTS; index += 1) {
+    const candidatePath = buildContainedPath(`${stem} (${index})${ext}`);
+    if (!exists(candidatePath)) {
+      return candidatePath;
+    }
+  }
+
+  return buildContainedPath(`${stem} (${Date.now()})${ext}`);
+}
+
 export class DownloadManager {
   private readonly targetSession: DownloadSessionLike | null;
   private readonly targetShell: DownloadShellLike | null;
@@ -102,10 +273,15 @@ export class DownloadManager {
   private readonly throttleMs: number;
   private readonly maxItems: number;
   private readonly now: () => number;
+  private readonly pathExists: (filePath: string) => boolean;
+  private readonly ensureDir: (dirPath: string) => void;
   private readonly log: (message: string) => void;
 
   private readonly records = new Map<string, TrackedDownload>();
   private readonly subscribers = new Set<(downloads: DownloadItemSnapshot[]) => void>();
+  private downloadDir = '';
+  private askWhereToSave = false;
+  private unsubscribeSettings: (() => void) | null = null;
   private seq = 0;
   private disposed = false;
   private lastEmitAt = 0;
@@ -131,7 +307,40 @@ export class DownloadManager {
     this.throttleMs = Math.max(0, options.throttleMs ?? DEFAULT_THROTTLE_MS);
     this.maxItems = Math.max(1, options.maxItems ?? DEFAULT_MAX_ITEMS);
     this.now = options.now ?? Date.now;
+    this.pathExists = options.pathExists ?? ((filePath) => fs.existsSync(filePath));
+    this.ensureDir =
+      options.ensureDir ?? ((dirPath) => fs.mkdirSync(dirPath, { recursive: true }));
     this.log = options.log ?? ((message) => console.log(`[tilde:downloads] ${message}`));
+
+    if (options.settingsStore) {
+      try {
+        this.updateSettings(extractDownloadSettings(options.settingsStore.get()));
+      } catch (error) {
+        this.log(`failed to read initial download settings: ${String(error)}`);
+      }
+      if (typeof options.settingsStore.onChange === 'function') {
+        try {
+          this.unsubscribeSettings = options.settingsStore.onChange((next) => {
+            if (this.disposed) return;
+            this.updateSettings(extractDownloadSettings(next));
+          });
+        } catch (error) {
+          this.log(`failed to subscribe to settings updates: ${String(error)}`);
+        }
+      }
+    }
+
+    if (options.settings) {
+      this.updateSettings(options.settings);
+    }
+    if (options.downloadDir !== undefined || options.askWhereToSave !== undefined) {
+      this.updateSettings({
+        ...(options.downloadDir !== undefined ? { downloadDir: options.downloadDir } : {}),
+        ...(options.askWhereToSave !== undefined
+          ? { askWhereToSave: options.askWhereToSave }
+          : {}),
+      });
+    }
 
     if (this.targetSession && typeof this.targetSession.on === 'function') {
       try {
@@ -142,13 +351,38 @@ export class DownloadManager {
     }
   }
 
+  /** Returns a defensive copy of the active download settings. */
+  getSettings(): DownloadSettings {
+    return {
+      downloadDir: this.downloadDir,
+      askWhereToSave: this.askWhereToSave,
+    };
+  }
+
+  /** Updates live download destination and Save-dialog behavior for future downloads. */
+  updateSettings(settings: DownloadSettingsPatch): void {
+    if (!settings || typeof settings !== 'object') return;
+    if (typeof settings.downloadDir === 'string') {
+      this.downloadDir = settings.downloadDir.trim();
+    } else if (typeof settings.downloadDirectory === 'string') {
+      this.downloadDir = settings.downloadDirectory.trim();
+    }
+    if (typeof settings.askWhereToSave === 'boolean') {
+      this.askWhereToSave = settings.askWhereToSave;
+    }
+  }
+
   /** Attaches tracking to an Electron `DownloadItem` (also callable directly in tests). */
   trackItem(item: DownloadItemLike): string {
     const id = `dl-${++this.seq}`;
     const startedAt = this.now();
-    const savePath = safeString(() => item.getSavePath());
     const rawFilename = safeString(() => item.getFilename());
-    const filename = rawFilename || (savePath ? path.basename(savePath) : 'download');
+    const appliedSavePath = this.applyDownloadDestinationSettings(item, rawFilename);
+    const itemSavePath = safeString(() => item.getSavePath());
+    const savePath = appliedSavePath || itemSavePath;
+    const filename = appliedSavePath
+      ? path.basename(appliedSavePath)
+      : rawFilename || (savePath ? path.basename(savePath) : 'download');
     const url = safeString(() => item.getURL());
     const receivedBytes = safeNumber(() => item.getReceivedBytes());
     const totalBytes = safeNumber(() => item.getTotalBytes());
@@ -323,6 +557,7 @@ export class DownloadManager {
       record.snapshot = {
         ...record.snapshot,
         state: 'cancelled',
+        completedAt: record.snapshot.completedAt ?? this.now(),
         speedBytesPerSec: undefined,
         canResume: false,
       };
@@ -376,14 +611,29 @@ export class DownloadManager {
     return true;
   }
 
-  clearCompleted(): number {
+  /**
+   * Removes finished (`completed`, `cancelled`, `interrupted`) download records
+   * whose timestamp is at or after `sinceTimestampMs`, without deleting files on disk.
+   *
+   * Passing `sinceTimestampMs <= 0` removes all finished download records.
+   * Active (`in_progress` and `paused`) downloads are preserved.
+   */
+  clearEntriesInRange(sinceTimestampMs: number): number {
+    if (typeof sinceTimestampMs !== 'number' || Number.isNaN(sinceTimestampMs)) {
+      return 0;
+    }
+
+    const clearAll = sinceTimestampMs <= 0;
     let removed = 0;
     for (const [id, record] of this.records.entries()) {
-      if (
-        record.snapshot.state === 'completed' ||
-        record.snapshot.state === 'cancelled' ||
-        record.snapshot.state === 'interrupted'
-      ) {
+      if (!isFinishedDownloadState(record.snapshot.state)) {
+        continue;
+      }
+      const entryTimestamp = Math.max(
+        record.snapshot.startedAt,
+        record.snapshot.completedAt ?? record.snapshot.startedAt,
+      );
+      if (clearAll || entryTimestamp >= sinceTimestampMs) {
         this.records.delete(id);
         removed += 1;
       }
@@ -394,12 +644,32 @@ export class DownloadManager {
     return removed;
   }
 
+  /**
+   * Removes all finished download records from the in-memory list without
+   * deleting any files on disk. Active downloads are preserved.
+   */
+  clearAllEntries(): number {
+    return this.clearEntriesInRange(0);
+  }
+
+  clearCompleted(): number {
+    return this.clearAllEntries();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     if (this.emitTimer !== null) {
       clearTimeout(this.emitTimer);
       this.emitTimer = null;
+    }
+    if (this.unsubscribeSettings) {
+      try {
+        this.unsubscribeSettings();
+      } catch {
+        // ignore
+      }
+      this.unsubscribeSettings = null;
     }
     this.subscribers.clear();
     if (this.targetSession) {
@@ -416,6 +686,63 @@ export class DownloadManager {
   }
 
   // ---------------------------------------------------------------- internals
+
+  private applyDownloadDestinationSettings(item: DownloadItemLike, rawFilename: string): string {
+    const resolvedDir = expandDownloadDir(this.downloadDir);
+
+    if (this.askWhereToSave) {
+      // Let Chromium show the native macOS Save panel without forcing `setSavePath`.
+      if (resolvedDir && typeof item.setSaveDialogOptions === 'function') {
+        const safeName = sanitizeDownloadFilename(rawFilename);
+        const defaultPath = path.join(resolvedDir, safeName);
+        try {
+          item.setSaveDialogOptions({ defaultPath });
+        } catch (error) {
+          this.log(`setSaveDialogOptions failed for ${defaultPath}: ${String(error)}`);
+        }
+      }
+      return '';
+    }
+
+    if (!resolvedDir) {
+      return '';
+    }
+
+    if (typeof item.setSavePath !== 'function') {
+      return '';
+    }
+
+    try {
+      this.ensureDir(resolvedDir);
+    } catch (error) {
+      this.log(`failed to ensure download directory ${resolvedDir}: ${String(error)}`);
+      return '';
+    }
+
+    const reservedActivePaths = new Set<string>();
+    for (const existing of this.records.values()) {
+      if (
+        (existing.snapshot.state === 'in_progress' || existing.snapshot.state === 'paused') &&
+        existing.snapshot.savePath
+      ) {
+        reservedActivePaths.add(path.resolve(existing.snapshot.savePath));
+      }
+    }
+
+    const targetPath = resolveUniqueDownloadPath(
+      resolvedDir,
+      rawFilename,
+      (candidate) => reservedActivePaths.has(path.resolve(candidate)) || this.pathExists(candidate),
+    );
+
+    try {
+      item.setSavePath(targetPath);
+      return targetPath;
+    } catch (error) {
+      this.log(`setSavePath failed for ${targetPath}: ${String(error)}`);
+      return '';
+    }
+  }
 
   private pruneToLimit(): void {
     if (this.records.size <= this.maxItems) return;
@@ -454,6 +781,38 @@ export class DownloadManager {
     }, this.throttleMs - elapsed);
     this.emitTimer.unref?.();
   }
+}
+
+function isFinishedDownloadState(state: DownloadState): boolean {
+  return state === 'completed' || state === 'cancelled' || state === 'interrupted';
+}
+
+function extractDownloadSettings(raw: unknown): DownloadSettingsPatch {
+  if (!raw || typeof raw !== 'object') return {};
+  const obj = raw as Record<string, unknown>;
+  const general =
+    obj.general && typeof obj.general === 'object'
+      ? (obj.general as Record<string, unknown>)
+      : null;
+
+  const patch: DownloadSettingsPatch = {};
+  if (typeof obj.downloadDir === 'string') {
+    patch.downloadDir = obj.downloadDir;
+  } else if (typeof obj.downloadDirectory === 'string') {
+    patch.downloadDir = obj.downloadDirectory;
+  } else if (general && typeof general.downloadDir === 'string') {
+    patch.downloadDir = general.downloadDir;
+  } else if (general && typeof general.downloadDirectory === 'string') {
+    patch.downloadDir = general.downloadDirectory;
+  }
+
+  if (typeof obj.askWhereToSave === 'boolean') {
+    patch.askWhereToSave = obj.askWhereToSave;
+  } else if (general && typeof general.askWhereToSave === 'boolean') {
+    patch.askWhereToSave = general.askWhereToSave;
+  }
+
+  return patch;
 }
 
 function safeString(fn: () => string): string {
