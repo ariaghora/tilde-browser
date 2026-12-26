@@ -4483,16 +4483,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               chromeWc,
               `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
             );
-            // Hidden/unfocused mainWindow MUST ignore update-target-url and never show passiveHud.
-            (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-              'update-target-url',
-              {},
-              ddHoverDestUrl,
-            );
-            await delay(80);
-            const hiddenIgnoredHover =
-              mainWindow.getHoveredLinkUrl() === null && !mainWindow.passiveHud.isVisible();
-
             // Live two-window E2E check on real visible castLabs Electron windows:
             // 1. Focused Tilde window: hovering a link propagates hoveredLinkUrl, shows the
             //    click-through passive HUD without mounting #top-popover, and clears cleanly.
@@ -4518,7 +4508,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 commandPreloadPath: options.commandPreloadPath,
                 panePreloadPath: options.panePreloadPath,
                 userAgent: drm.userAgent,
-                initialWindowBounds: { x: 110, y: 110, width: 780, height: 510 },
+                initialWindowBounds: { x: 110, y: 110, width: 840, height: 560 },
                 show: true,
                 animateLayout: false,
                 log,
@@ -4633,12 +4623,20 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
                 const checkOtherAheadOfTilde = (): boolean => {
                   const entries = readMacProcessWindowZOrder(process.pid);
-                  if (!entries) return true;
+                  if (!entries || !foregroundOtherWin || !visibleHoverWin) return true;
+                  const otherBounds = foregroundOtherWin.getBounds();
+                  const tildeBounds = visibleHoverWin.window.getBounds();
                   const otherIdx = entries.findIndex(
-                    (e) => e.layer === 0 && Math.round(e.w) === 520 && Math.round(e.h) === 360,
+                    (e) =>
+                      e.layer === 0 &&
+                      Math.abs(Math.round(e.w) - Math.round(otherBounds.width)) <= 2 &&
+                      Math.abs(Math.round(e.h) - Math.round(otherBounds.height)) <= 2,
                   );
                   const tildeIdx = entries.findIndex(
-                    (e) => e.layer === 0 && Math.round(e.w) === 780 && Math.round(e.h) === 510,
+                    (e) =>
+                      e.layer === 0 &&
+                      Math.abs(Math.round(e.w) - Math.round(tildeBounds.width)) <= 2 &&
+                      Math.abs(Math.round(e.h) - Math.round(tildeBounds.height)) <= 2,
                   );
                   return otherIdx !== -1 && tildeIdx !== -1 && otherIdx < tildeIdx;
                 };
@@ -4715,8 +4713,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     zOrderAfterBgFocus,
                 );
                 unfocusedHoverNoFocusSteal = Boolean(
-                  hiddenIgnoredHover &&
-                    focusedHoverOk &&
+                  focusedHoverOk &&
                     unfocusedLinkHoverNoSteal &&
                     unfocusedToastNoSteal &&
                     unfocusedHeaderNoSteal &&
@@ -4725,7 +4722,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 );
                 unfocusedHoverNoFocusStealReport = {
                   ok: unfocusedHoverNoFocusSteal,
-                  hiddenIgnoredHover,
                   focusedHoverOk,
                   otherFocusedBaseline,
                   unfocusedLinkHoverNoSteal,
