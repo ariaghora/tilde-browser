@@ -76,7 +76,7 @@ function dropLabelForKind(drop: NonNullable<DragOverlaySnapshot['activeDrop']>):
     case 'window-detach':
       return 'New Window';
     default:
-      return drop.label.split(/\s*[·—]\s*/)[0]?.trim() || 'Move Pane';
+      return drop.label.split(/\s*[\u00b7\u2014]\s*/)[0]?.trim() || 'Move Pane';
   }
 }
 
