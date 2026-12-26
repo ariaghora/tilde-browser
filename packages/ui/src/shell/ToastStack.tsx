@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import type { CSSProperties } from 'react';
-import { XIcon } from '../shared/icons';
+import { AlertTriangleIcon, CheckIcon, XIcon } from '../shared/icons';
 import './hud-overlays.css';
 
 export type ToastTone = 'info' | 'success' | 'warning';
@@ -22,9 +22,27 @@ export interface ToastStackProps {
 
 const MAX_VISIBLE_TOASTS = 3;
 
+function renderToastGlyph(tone: ToastTone) {
+  if (tone === 'success') {
+    return (
+      <span className="tilde-toast-icon" aria-hidden="true">
+        <CheckIcon size={13} strokeWidth={2} />
+      </span>
+    );
+  }
+  if (tone === 'warning') {
+    return (
+      <span className="tilde-toast-icon" aria-hidden="true">
+        <AlertTriangleIcon size={13} strokeWidth={1.85} />
+      </span>
+    );
+  }
+  return null;
+}
+
 /**
- * Ephemeral Liquid Glass notification stack anchored bottom-right.
- * Displays up to 3 stacked compact pills with a non-blocking wrapper container
+ * Quiet native macOS transient HUD notification stack anchored bottom-right.
+ * Displays up to 3 stacked pills with monochrome iconography where meaningful
  * and optional click-to-dismiss + duration auto-dismiss.
  */
 export function ToastStack({
@@ -84,6 +102,7 @@ export function ToastStack({
         const pillClassName = `tilde-toast-pill tilde-toast-pill--${tone}${
           onDismiss ? ' is-dismissible' : ''
         }`;
+        const glyph = renderToastGlyph(tone);
 
         if (onDismiss) {
           return (
@@ -98,10 +117,10 @@ export function ToastStack({
               onClick={() => onDismiss(toast.id)}
               onPointerDown={(event) => event.stopPropagation()}
             >
-              <span className="tilde-toast-indicator" aria-hidden="true" />
+              {glyph}
               <span className="tilde-toast-message">{toast.message}</span>
               <span className="tilde-toast-dismiss" aria-hidden="true">
-                <XIcon size={12} />
+                <XIcon size={11} strokeWidth={1.85} />
               </span>
             </button>
           );
@@ -115,7 +134,7 @@ export function ToastStack({
             data-no-drag
             onPointerDown={(event) => event.stopPropagation()}
           >
-            <span className="tilde-toast-indicator" aria-hidden="true" />
+            {glyph}
             <span className="tilde-toast-message">{toast.message}</span>
           </div>
         );

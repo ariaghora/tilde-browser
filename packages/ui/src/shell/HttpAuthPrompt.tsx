@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { CSSProperties, FormEvent } from 'react';
+import type { FormEvent } from 'react';
 import { LockIcon, XIcon } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import './hud-overlays.css';
 
 export interface HttpAuthPromptSnapshot {
@@ -79,7 +78,7 @@ function formatHostPort(host: string, port: number): string {
 }
 
 /**
- * Centered Liquid Glass modal for HTTP Basic/Digest/Proxy authentication.
+ * Native macOS sheet for HTTP Basic/Digest/Proxy authentication.
  * Auto-focuses the username input on each new request, supports Enter to submit,
  * and Escape / Cancel to dismiss cleanly.
  */
@@ -93,7 +92,6 @@ export function HttpAuthPrompt({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const usernameRef = useRef<HTMLInputElement | null>(null);
-  const [cardRef, lens] = useLiquidGlassLens();
 
   const titleId = useId();
   const descriptionId = useId();
@@ -141,6 +139,13 @@ export function HttpAuthPrompt({
   const hostPort = formatHostPort(prompt.host, prompt.port);
   const realm = prompt.realm.trim();
   const scheme = prompt.scheme.trim();
+  const metaLine = [
+    hostPort,
+    prompt.isProxy ? 'Proxy' : '',
+    scheme,
+  ]
+    .filter(Boolean)
+    .join(', ');
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
@@ -154,36 +159,23 @@ export function HttpAuthPrompt({
       onPointerDown={(event) => event.stopPropagation()}
     >
       <div
-        ref={cardRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
-        className={`tilde-http-auth-card${lens ? ' has-lens' : ''}${className ? ` ${className}` : ''}`}
-        style={lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined}
-        onPointerMove={trackGlassPointer}
+        className={`tilde-http-auth-card${className ? ` ${className}` : ''}`}
       >
-        {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
         <div className="tilde-http-auth-header">
-          <div className="tilde-http-auth-icon" aria-hidden="true">
-            <LockIcon size={16} />
-          </div>
           <div className="tilde-http-auth-heading">
             <div className="tilde-http-auth-title-row">
+              <span className="tilde-http-auth-icon" aria-hidden="true">
+                <LockIcon size={15} strokeWidth={1.7} />
+              </span>
               <h2 id={titleId} className="tilde-http-auth-title">
                 {prompt.isProxy ? 'Proxy authentication' : 'Sign in'}
               </h2>
-              <span className="tilde-http-auth-badges">
-                {prompt.isProxy ? (
-                  <span className="tilde-http-auth-badge tilde-http-auth-badge--proxy">
-                    Proxy
-                  </span>
-                ) : null}
-                {scheme ? <span className="tilde-http-auth-badge">{scheme}</span> : null}
-              </span>
             </div>
-            <p className="tilde-http-auth-origin">{hostPort}</p>
+            <p className="tilde-http-auth-origin">{metaLine}</p>
           </div>
           <button
             type="button"
@@ -192,7 +184,7 @@ export function HttpAuthPrompt({
             aria-label="Cancel authentication"
             onClick={onCancel}
           >
-            <XIcon size={15} />
+            <XIcon size={14} />
           </button>
         </div>
 
@@ -205,8 +197,8 @@ export function HttpAuthPrompt({
           ) : (
             <span>
               {prompt.isProxy
-                ? 'This proxy server requires credentials to continue.'
-                : 'This site requires a username and password to continue.'}
+                ? 'This proxy server requires a username and password.'
+                : 'This site requires a username and password.'}
             </span>
           )}
         </p>
