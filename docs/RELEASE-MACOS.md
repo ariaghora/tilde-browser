@@ -100,6 +100,7 @@ Optional environment variables:
 
 ### Apple Developer ID Codesigning & Notarization
 
+<!-- dowel:claim key=doc-credentials-loader kind=derived_fact supports=entity-59869e07506869c4,entity-7cc9d8b056baab9a -->
 `release-mac.sh` (and `install-mac.sh --signed`) supports loading Apple signing and notarization settings from a `0600`/`0400` credentials file passed via `--credentials <file>` or `TILDE_APPLE_CREDENTIALS`, and automatically checks `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials` when present. Explicit environment variables override file values.
 
 Example `~/.config/tilde/apple-credentials` (`chmod 600`):
