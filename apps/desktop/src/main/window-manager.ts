@@ -5218,6 +5218,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         return;
       }
 
+      // ⌘R: reload active pane (handled in before-input-event so web pages
+      // cannot swallow it and real Meta+R input matches macOS Cmd+R).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.code === 'KeyR' || input.key.toLowerCase() === 'r')
+      ) {
+        event.preventDefault();
+        this.reloadActivePane();
+        return;
+      }
+
       // ⌥⌘R: rotate split orientation of active pane.
       if (
         input.type === 'keyDown' &&

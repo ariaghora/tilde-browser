@@ -203,9 +203,27 @@ function startSmokeHttpServer(): Promise<{
   server: http.Server;
   baseUrl: string;
   redirectHits: { a: number; b: number; final: number; spaReload: number };
+  e2eNavHits: {
+    start: number;
+    pageB: number;
+    pageC: number;
+    pageD: number;
+    redirectHop1: number;
+    redirectHop2: number;
+    redirectFinal: number;
+  };
 }> {
   return new Promise((resolve, reject) => {
     const redirectHits = { a: 0, b: 0, final: 0, spaReload: 0 };
+    const e2eNavHits = {
+      start: 0,
+      pageB: 0,
+      pageC: 0,
+      pageD: 0,
+      redirectHop1: 0,
+      redirectHop2: 0,
+      redirectFinal: 0,
+    };
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
       if (urlPath === '/identity-fetch') {
@@ -265,6 +283,78 @@ function startSmokeHttpServer(): Promise<{
         );
         return;
       }
+      if (urlPath === '/e2e-nav-start') {
+        e2eNavHits.start += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>E2E Nav Start</title></head>` +
+            `<body style="margin:0;padding:24px;font-family:system-ui;">` +
+            `<a id="nav-link-b" href="/e2e-nav-b" style="display:inline-block;padding:18px 28px;background:#0a84ff;color:#fff;font-size:18px;">Go Page B</a>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/e2e-nav-b') {
+        e2eNavHits.pageB += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>E2E Nav Page B</title></head>` +
+            `<body style="margin:0;padding:24px;font-family:system-ui;">` +
+            `<a id="spa-link-c" href="/e2e-nav-c" style="display:inline-block;padding:16px 24px;margin-right:12px;background:#0a84ff;color:#fff;">SPA Page C</a>` +
+            `<a id="spa-link-d" href="/e2e-nav-d" style="display:inline-block;padding:16px 24px;margin-right:12px;background:#30d158;color:#fff;">SPA Page D</a>` +
+            `<a id="redirect-link" href="/e2e-redirect-1" style="display:inline-block;padding:16px 24px;background:#ff9f0a;color:#000;">Redirect Link</a>` +
+            `<script>` +
+            `document.getElementById('spa-link-c').addEventListener('click', function(e) {` +
+            `  e.preventDefault(); history.pushState({ step: 'c' }, '', '/e2e-nav-c');` +
+            `  setTimeout(function() { document.title = 'E2E SPA Page C'; }, 35);` +
+            `});` +
+            `document.getElementById('spa-link-d').addEventListener('click', function(e) {` +
+            `  e.preventDefault(); history.pushState({ step: 'd' }, '', '/e2e-nav-d');` +
+            `  setTimeout(function() { document.title = 'E2E SPA Page D'; }, 35);` +
+            `});` +
+            `</script></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/e2e-nav-c') {
+        e2eNavHits.pageC += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>E2E SPA Page C</title></head><body><h1>E2E SPA Page C</h1></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/e2e-nav-d') {
+        e2eNavHits.pageD += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>E2E SPA Page D</title></head>` +
+            `<body style="margin:0;padding:24px;font-family:system-ui;">` +
+            `<a id="redirect-link" href="/e2e-redirect-1" style="display:inline-block;padding:18px 28px;background:#ff9f0a;color:#000;font-size:18px;">Multi-Hop Redirect Link</a>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/e2e-redirect-1') {
+        e2eNavHits.redirectHop1 += 1;
+        res.writeHead(302, { Location: '/e2e-redirect-2', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/e2e-redirect-2') {
+        e2eNavHits.redirectHop2 += 1;
+        res.writeHead(302, { Location: '/e2e-redirect-final', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/e2e-redirect-final') {
+        e2eNavHits.redirectFinal += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>E2E Redirect Final</title></head><body><h1>E2E Redirect Final</h1></body></html>`,
+        );
+        return;
+      }
       let title = 'Tilde Smoke Page';
       let body = '<h1>Tilde Smoke</h1>';
       if (urlPath === '/alpha') {
@@ -318,7 +408,7 @@ function startSmokeHttpServer(): Promise<{
         reject(new Error('Failed to bind local smoke HTTP server'));
         return;
       }
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, redirectHits });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, redirectHits, e2eNavHits });
     });
   });
 }
@@ -444,6 +534,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let browserIdentityPopupConsistent = false;
   let multiHopRedirectNoLoop = false;
   let multiHopRedirectReport: Record<string, unknown> = {};
+  let realClickE2eNavigationStable = false;
+  let realClickE2eNavigationReport: Record<string, unknown> = {};
   let browserIdentityReport: Record<string, unknown> = {};
   let track3ExtensionLoadAndMetadata = false;
   let track3ContentScriptAndIsolation = false;
@@ -2107,7 +2199,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     // -------------------------------------------------------------------------
     const startedServer = await startSmokeHttpServer();
     localServer = startedServer.server;
-    const { baseUrl, redirectHits } = startedServer;
+    const { baseUrl, redirectHits, e2eNavHits } = startedServer;
     const alphaUrl = `${baseUrl}/alpha`;
     const betaUrl = `${baseUrl}/beta`;
     const alphaNoteUrl = `${baseUrl}/alpha-note`;
@@ -2766,6 +2858,291 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               spaSnapshotUrl: afterSpaPane?.url ?? null,
               hits: { ...redirectHits },
             };
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Permanent real-click E2E navigation stability gate (real built UI, real
+      // sendInputEvent clicks & Meta+R keyboard reload):
+      //   1. Regular <a href="/e2e-nav-b"> click (full document nav)
+      //   2. SPA history.pushState('/e2e-nav-c') click + async title update
+      //   3. Second SPA history.pushState('/e2e-nav-d') click + async title update
+      //   4. Real Meta+R keyboard reload -> must reload /e2e-nav-d (never revert)
+      //   5. Real click on multi-hop 302 redirect link -> settles on /e2e-redirect-final
+      // Verifies 0 unexpected loadUrl calls, 0 URL reversions/ping-pong, 0 pane
+      // WebContentsView unmount/remount flicker cycles, and PaneHeader URL sync.
+      // -----------------------------------------------------------------------
+      {
+        const e2eSnapBefore = await getShellState();
+        const e2ePane = e2eSnapBefore.panes[0];
+        const wasAutoHide = e2eSnapBefore.paneHeaderAutoHide === true;
+        if (e2ePane) {
+          const e2eStartUrl = `${baseUrl}/e2e-nav-start`;
+          const e2ePageBUrl = `${baseUrl}/e2e-nav-b`;
+          const e2ePageCUrl = `${baseUrl}/e2e-nav-c`;
+          const e2ePageDUrl = `${baseUrl}/e2e-nav-d`;
+          const e2eRedirectFinalUrl = `${baseUrl}/e2e-redirect-final`;
+
+          // Pin pane headers temporarily so rendered PaneHeader URL bar DOM is visible in chromeView.
+          if (wasAutoHide) {
+            await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+            await waitForAsync(
+              async () => (await getShellState()).paneHeaderAutoHide === false,
+              3000,
+              40,
+            );
+          }
+
+          const paneViewsAny = mainWindow!.paneViews as unknown as {
+            loadUrl: (record: { paneId: string }, url: string) => void;
+          };
+          const origLoadUrl = paneViewsAny.loadUrl.bind(mainWindow!.paneViews);
+          const contentView = mainWindow!.window.contentView;
+          const origAddChildView = contentView.addChildView.bind(contentView);
+          const origRemoveChildView = contentView.removeChildView.bind(contentView);
+
+          const unexpectedLoadUrls: Array<{ phase: string; url: string }> = [];
+          const viewChurnOps: Array<{ phase: string; op: string }> = [];
+          const urlReversions: Array<{ phase: string; expected: string; actual: string }> = [];
+          let currentPhase = 'init';
+          let trackingActive = false;
+
+          paneViewsAny.loadUrl = (record: { paneId: string }, url: string) => {
+            if (trackingActive && record.paneId === e2ePane.id) {
+              unexpectedLoadUrls.push({ phase: currentPhase, url });
+            }
+            return origLoadUrl(record, url);
+          };
+          contentView.addChildView = ((view: Parameters<typeof origAddChildView>[0], index?: number) => {
+            if (trackingActive && view === mainWindow!.paneViews.getView(e2ePane.id)) {
+              viewChurnOps.push({ phase: currentPhase, op: 'addChildView' });
+            }
+            return index === undefined ? origAddChildView(view) : origAddChildView(view, index);
+          }) as typeof origAddChildView;
+          contentView.removeChildView = ((view: Parameters<typeof origRemoveChildView>[0]) => {
+            if (trackingActive && view === mainWindow!.paneViews.getView(e2ePane.id)) {
+              viewChurnOps.push({ phase: currentPhase, op: 'removeChildView' });
+            }
+            return origRemoveChildView(view);
+          }) as typeof origRemoveChildView;
+
+          try {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(e2ePane.id)}, ${JSON.stringify(e2eStartUrl)})`,
+            );
+            const e2eWc = await waitForPaneWebContents(mainWindow!, e2ePane.id, 4000);
+            if (e2eWc) {
+              const startSettled = await waitFor(
+                () =>
+                  !e2eWc.isLoading() &&
+                  e2eWc.getURL() === e2eStartUrl &&
+                  e2eWc.getTitle() === 'E2E Nav Start',
+                6000,
+                50,
+              );
+              await delay(150);
+
+              const readRenderedHeaderUrl = async (): Promise<string | null> =>
+                evaluate<string | null>(
+                  chromeWc,
+                  `(() => {
+                    const el = document.querySelector('.pane-island.is-active .pane-title') || document.querySelector('.pane-title');
+                    return el ? el.getAttribute('title') : null;
+                  })()`,
+                );
+
+              const clickElementReal = async (selector: string): Promise<boolean> => {
+                const rect = await evaluate<{ x: number; y: number } | null>(
+                  e2eWc,
+                  `(() => {
+                    const el = document.querySelector(${JSON.stringify(selector)});
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return null;
+                    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+                  })()`,
+                );
+                if (!rect) return false;
+                e2eWc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y });
+                e2eWc.sendInputEvent({
+                  type: 'mouseDown',
+                  x: rect.x,
+                  y: rect.y,
+                  button: 'left',
+                  clickCount: 1,
+                });
+                e2eWc.sendInputEvent({
+                  type: 'mouseUp',
+                  x: rect.x,
+                  y: rect.y,
+                  button: 'left',
+                  clickCount: 1,
+                });
+                return true;
+              };
+
+              const verifyNoReversionFor = async (phase: string, expectedUrl: string): Promise<boolean> => {
+                for (let i = 0; i < 6; i += 1) {
+                  await delay(60);
+                  const live = e2eWc.getURL();
+                  if (live !== expectedUrl) {
+                    urlReversions.push({ phase, expected: expectedUrl, actual: live });
+                    return false;
+                  }
+                }
+                return true;
+              };
+
+              trackingActive = true;
+
+              // Step 1: Regular <a href="/e2e-nav-b"> click (full document nav)
+              currentPhase = 'regular-link-b';
+              const clickedB = await clickElementReal('#nav-link-b');
+              const settledB =
+                clickedB &&
+                (await waitForAsync(async () => {
+                  const s = await getShellState();
+                  const p = s.panes.find((entry) => entry.id === e2ePane.id);
+                  const headerUrl = await readRenderedHeaderUrl();
+                  return (
+                    !e2eWc.isLoading() &&
+                    e2eWc.getURL() === e2ePageBUrl &&
+                    p?.url === e2ePageBUrl &&
+                    headerUrl === e2ePageBUrl
+                  );
+                }, 6000, 50));
+              const stableB = settledB && (await verifyNoReversionFor('regular-link-b', e2ePageBUrl));
+
+              // Step 2: First SPA click (/e2e-nav-c) + async title update
+              currentPhase = 'spa-click-c';
+              const clickedC = stableB && (await clickElementReal('#spa-link-c'));
+              const settledC =
+                clickedC &&
+                (await waitForAsync(async () => {
+                  const s = await getShellState();
+                  const p = s.panes.find((entry) => entry.id === e2ePane.id);
+                  const headerUrl = await readRenderedHeaderUrl();
+                  return (
+                    e2eWc.getURL() === e2ePageCUrl &&
+                    e2eWc.getTitle() === 'E2E SPA Page C' &&
+                    p?.url === e2ePageCUrl &&
+                    headerUrl === e2ePageCUrl
+                  );
+                }, 6000, 50));
+              const stableC = settledC && (await verifyNoReversionFor('spa-click-c', e2ePageCUrl));
+
+              // Step 3: Second SPA click (/e2e-nav-d) + async title update
+              currentPhase = 'spa-click-d';
+              const clickedD = stableC && (await clickElementReal('#spa-link-d'));
+              const settledD =
+                clickedD &&
+                (await waitForAsync(async () => {
+                  const s = await getShellState();
+                  const p = s.panes.find((entry) => entry.id === e2ePane.id);
+                  const headerUrl = await readRenderedHeaderUrl();
+                  return (
+                    e2eWc.getURL() === e2ePageDUrl &&
+                    e2eWc.getTitle() === 'E2E SPA Page D' &&
+                    p?.url === e2ePageDUrl &&
+                    headerUrl === e2ePageDUrl
+                  );
+                }, 6000, 50));
+              const stableD = settledD && (await verifyNoReversionFor('spa-click-d', e2ePageDUrl));
+
+              // Step 4: Real keyboard Meta+R reload -> must reload /e2e-nav-d, NEVER revert
+              currentPhase = 'cmd-r-reload-d';
+              mainWindow!.paneViews.focusPaneView(e2ePane.id);
+              await delay(60);
+              e2eWc.sendInputEvent({ type: 'keyDown', keyCode: 'r', modifiers: ['meta'] });
+              e2eWc.sendInputEvent({ type: 'keyUp', keyCode: 'r', modifiers: ['meta'] });
+              const settledReloadD =
+                stableD &&
+                (await waitForAsync(async () => {
+                  const s = await getShellState();
+                  const p = s.panes.find((entry) => entry.id === e2ePane.id);
+                  const headerUrl = await readRenderedHeaderUrl();
+                  return (
+                    !e2eWc.isLoading() &&
+                    e2eNavHits.pageD === 1 &&
+                    e2eWc.getURL() === e2ePageDUrl &&
+                    p?.url === e2ePageDUrl &&
+                    headerUrl === e2ePageDUrl
+                  );
+                }, 6000, 50));
+              const stableReloadD =
+                settledReloadD && (await verifyNoReversionFor('cmd-r-reload-d', e2ePageDUrl));
+
+              // Step 5: Real click on multi-hop 302 redirect link (/e2e-redirect-1 -> 2 -> final)
+              currentPhase = 'redirect-link-click';
+              const clickedRedirect = stableReloadD && (await clickElementReal('#redirect-link'));
+              const settledRedirect =
+                clickedRedirect &&
+                (await waitForAsync(async () => {
+                  const s = await getShellState();
+                  const p = s.panes.find((entry) => entry.id === e2ePane.id);
+                  const headerUrl = await readRenderedHeaderUrl();
+                  return (
+                    !e2eWc.isLoading() &&
+                    e2eWc.getURL() === e2eRedirectFinalUrl &&
+                    e2eWc.getTitle() === 'E2E Redirect Final' &&
+                    p?.url === e2eRedirectFinalUrl &&
+                    headerUrl === e2eRedirectFinalUrl
+                  );
+                }, 6000, 50));
+              const stableRedirect =
+                settledRedirect &&
+                (await verifyNoReversionFor('redirect-link-click', e2eRedirectFinalUrl));
+
+              realClickE2eNavigationStable = Boolean(
+                startSettled &&
+                  stableB &&
+                  stableC &&
+                  stableD &&
+                  stableReloadD &&
+                  stableRedirect &&
+                  unexpectedLoadUrls.length === 0 &&
+                  viewChurnOps.length === 0 &&
+                  urlReversions.length === 0 &&
+                  e2eNavHits.start === 1 &&
+                  e2eNavHits.pageB === 1 &&
+                  e2eNavHits.pageC === 0 &&
+                  e2eNavHits.pageD === 1 &&
+                  e2eNavHits.redirectHop1 === 1 &&
+                  e2eNavHits.redirectHop2 === 1 &&
+                  e2eNavHits.redirectFinal === 1,
+              );
+              realClickE2eNavigationReport = {
+                ok: realClickE2eNavigationStable,
+                startSettled,
+                stableB,
+                stableC,
+                stableD,
+                stableReloadD,
+                stableRedirect,
+                unexpectedLoadUrls,
+                viewChurnOps,
+                urlReversions,
+                hits: { ...e2eNavHits },
+              };
+            }
+          } finally {
+            trackingActive = false;
+            paneViewsAny.loadUrl = origLoadUrl;
+            contentView.addChildView = origAddChildView;
+            contentView.removeChildView = origRemoveChildView;
+            if (wasAutoHide) {
+              const snapAfter = await getShellState();
+              if (snapAfter.paneHeaderAutoHide === false) {
+                await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+                await waitForAsync(
+                  async () => (await getShellState()).paneHeaderAutoHide === true,
+                  3000,
+                  40,
+                );
+              }
+            }
           }
         }
       }
@@ -5697,6 +6074,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     browserIdentityJsConsistent,
     browserIdentityPopupConsistent,
     multiHopRedirectNoLoop,
+    realClickE2eNavigationStable,
     track3ExtensionLoadAndMetadata,
     track3ContentScriptAndIsolation,
     track3ExtensionPopupLifecycle,
@@ -5814,6 +6192,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track3: track3Report,
     browserIdentity: browserIdentityReport,
     multiHopRedirect: multiHopRedirectReport,
+    realClickE2eNavigation: realClickE2eNavigationReport,
     htmlFullScreen: htmlFullScreenReport,
     dailyDriver: dailyDriverReport,
     paneCornerRadius: (paneCornerRadiusReport = {
