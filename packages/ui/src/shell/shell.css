@@ -69,7 +69,6 @@ button:disabled {
   outline: 2px solid var(--color-accent);
   outline-offset: 1px;
   box-shadow: var(--glass-focus-ring);
-  border-radius: var(--radius-control);
 }
 
 input {
