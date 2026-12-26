@@ -1,0 +1,704 @@
+/*
+ * Tilde HUD & Web-Platform Overlay Components
+ * Scoped styles for LinkHoverPill, HttpAuthPrompt, and ToastStack.
+ * Relies on CSS custom properties declared in packages/ui/src/tokens.css.
+ */
+
+/* ============================================================================
+ * 1. Link Hover URL Pill (.tilde-hover-pill*)
+ * ============================================================================ */
+
+.tilde-hover-pill {
+  position: fixed;
+  left: 10px;
+  bottom: 10px;
+  z-index: 85;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  max-width: min(520px, 60vw);
+  min-width: 0;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  pointer-events: none;
+  user-select: none;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.02) 100%),
+    rgba(20, 21, 26, 0.84);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.08),
+    0 10px 26px -8px rgba(0, 0, 0, 0.72),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+  -webkit-backdrop-filter: blur(22px) saturate(1.7) brightness(1.05);
+  backdrop-filter: blur(22px) saturate(1.7) brightness(1.05);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 450;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  opacity: 0;
+  transform: translate3d(0, 4px, 0);
+  transition:
+    opacity 150ms var(--ease-glass),
+    transform 180ms var(--ease-glass);
+}
+
+.tilde-hover-pill::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 140% at 10% -20%,
+      rgba(246, 250, 255, 0.5) 0%,
+      rgba(212, 230, 255, 0.18) 32%,
+      rgba(212, 230, 255, 0) 64%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.2),
+      rgba(255, 255, 255, 0.04) 55%,
+      rgba(255, 255, 255, 0.08)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.tilde-hover-pill.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.tilde-hover-pill__url {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--color-text);
+}
+
+.tilde-hover-pill__head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tilde-hover-pill__tail {
+  flex: 0 0 auto;
+  white-space: pre;
+  color: var(--color-text-muted);
+}
+
+.tilde-hover-pill__text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ============================================================================
+ * 2. HTTP Basic Auth Modal (.tilde-http-auth-*)
+ * ============================================================================ */
+
+.tilde-http-auth-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(8, 9, 11, 0.56);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  animation: tilde-hud-fade-in 140ms var(--ease-glass) both;
+}
+
+.tilde-http-auth-card {
+  --gx: 50%;
+  --gy: 0%;
+  position: relative;
+  isolation: isolate;
+  width: min(400px, calc(100vw - 32px));
+  padding: 20px;
+  border-radius: var(--radius-window);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.095) 0%, rgba(255, 255, 255, 0.025) 100%),
+    rgba(22, 23, 28, 0.9);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.1),
+    var(--overlay-shadow);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  animation: tilde-hud-modal-in 180ms var(--ease-glass) both;
+}
+
+.tilde-http-auth-card.has-lens {
+  backdrop-filter: var(--lens) blur(22px) saturate(1.75) brightness(1.08);
+}
+
+.tilde-http-auth-card .liquid-glass-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tilde-http-auth-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      140px circle at var(--gx) var(--gy),
+      rgba(255, 255, 255, 0.42),
+      rgba(214, 232, 255, 0.14) 45%,
+      rgba(214, 232, 255, 0) 100%
+    ),
+    radial-gradient(
+      110% 130% at 8% -15%,
+      rgba(246, 250, 255, 0.56) 0%,
+      rgba(212, 230, 255, 0.22) 30%,
+      rgba(212, 230, 255, 0) 60%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.22),
+      rgba(255, 255, 255, 0.04) 50%,
+      rgba(255, 255, 255, 0.1)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.tilde-http-auth-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.tilde-http-auth-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--color-accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.34);
+  color: var(--color-accent);
+}
+
+.tilde-http-auth-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-http-auth-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tilde-http-auth-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--color-text);
+}
+
+.tilde-http-auth-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tilde-http-auth-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--radius-tab);
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text-muted);
+  font-size: 10.5px;
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.tilde-http-auth-badge--proxy {
+  background: rgba(245, 185, 81, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(245, 185, 81, 0.36);
+  color: #f5c26b;
+}
+
+.tilde-http-auth-origin {
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tilde-http-auth-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  margin: -2px -4px 0 0;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.tilde-http-auth-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--color-text);
+}
+
+.tilde-http-auth-close:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tilde-http-auth-realm {
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tilde-http-auth-realm-label {
+  color: var(--color-text-faint);
+  font-weight: 500;
+}
+
+.tilde-http-auth-realm-value {
+  color: var(--color-text);
+}
+
+.tilde-http-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tilde-http-auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tilde-http-auth-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+
+.tilde-http-auth-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.tilde-http-auth-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-control);
+  outline: none;
+  background: rgba(12, 13, 17, 0.68);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim),
+    inset 0 1px 2px rgba(0, 0, 0, 0.32);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.3;
+  transition:
+    box-shadow 140ms var(--ease-glass),
+    background-color 140ms ease;
+}
+
+.tilde-http-auth-input--password {
+  padding-right: 38px;
+}
+
+.tilde-http-auth-input::placeholder {
+  color: var(--color-text-faint);
+}
+
+.tilde-http-auth-input:hover {
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+.tilde-http-auth-input:focus {
+  background: rgba(12, 13, 17, 0.84);
+  box-shadow:
+    inset 0 0 0 1px var(--color-accent),
+    0 0 0 3px var(--color-accent-wash);
+}
+
+.tilde-http-auth-toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.tilde-http-auth-toggle:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text);
+}
+
+.tilde-http-auth-toggle:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tilde-http-auth-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tilde-http-auth-btn {
+  appearance: none;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    box-shadow 180ms var(--ease-glass),
+    color 140ms ease,
+    transform 120ms var(--ease-glass);
+}
+
+.tilde-http-auth-btn:active {
+  transform: scale(0.97);
+}
+
+.tilde-http-auth-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-http-auth-btn--secondary {
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text-muted);
+}
+
+.tilde-http-auth-btn--secondary:hover {
+  background: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  color: var(--color-text);
+}
+
+.tilde-http-auth-btn--primary {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0) 100%),
+    var(--color-accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 6px 18px -6px rgba(122, 162, 255, 0.65);
+  color: #08090b;
+}
+
+.tilde-http-auth-btn--primary:hover {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.04) 100%),
+    #8eb0ff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 8px 20px -6px rgba(122, 162, 255, 0.78);
+}
+
+/* ============================================================================
+ * 3. Ephemeral Toast Stack (.tilde-toast-*)
+ * ============================================================================ */
+
+.tilde-toast-stack {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 28px));
+  pointer-events: none;
+}
+
+.tilde-toast-pill {
+  appearance: none;
+  border: 0;
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: var(--radius-island);
+  pointer-events: auto;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.025) 100%),
+    rgba(22, 23, 28, 0.88);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.08),
+    var(--overlay-shadow);
+  -webkit-backdrop-filter: blur(24px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(24px) saturate(1.75) brightness(1.06);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 450;
+  line-height: 1.35;
+  text-align: left;
+  animation: tilde-toast-in 180ms var(--ease-glass) both;
+  transition:
+    background-color 140ms ease,
+    box-shadow 180ms var(--ease-glass),
+    transform 160ms var(--ease-glass);
+}
+
+.tilde-toast-pill::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 130% at 8% -15%,
+      rgba(246, 250, 255, 0.5) 0%,
+      rgba(212, 230, 255, 0.18) 30%,
+      rgba(212, 230, 255, 0) 60%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.2),
+      rgba(255, 255, 255, 0.04) 50%,
+      rgba(255, 255, 255, 0.09)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.tilde-toast-pill.is-dismissible {
+  cursor: pointer;
+}
+
+.tilde-toast-pill.is-dismissible:hover {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.035) 100%),
+    rgba(26, 28, 34, 0.92);
+  transform: translate3d(0, -1px, 0);
+}
+
+.tilde-toast-pill.is-dismissible:active {
+  transform: scale(0.985);
+}
+
+.tilde-toast-pill.is-dismissible:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-toast-indicator {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-tab);
+  background: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(122, 162, 255, 0.2);
+}
+
+.tilde-toast-pill--info .tilde-toast-indicator {
+  background: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(122, 162, 255, 0.22);
+}
+
+.tilde-toast-pill--success .tilde-toast-indicator {
+  background: var(--color-positive);
+  box-shadow: 0 0 0 3px rgba(76, 195, 138, 0.22);
+}
+
+.tilde-toast-pill--warning .tilde-toast-indicator {
+  background: #f5b951;
+  box-shadow: 0 0 0 3px rgba(245, 185, 81, 0.22);
+}
+
+.tilde-toast-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.tilde-toast-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-right: -3px;
+  border-radius: 5px;
+  color: var(--color-text-faint);
+  opacity: 0.72;
+  transition:
+    opacity 120ms ease,
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.tilde-toast-pill.is-dismissible:hover .tilde-toast-dismiss {
+  opacity: 1;
+  color: var(--color-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* ============================================================================
+ * 4. Keyframes & Reduced Motion Guards
+ * ============================================================================ */
+
+@keyframes tilde-hud-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tilde-hud-modal-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes tilde-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tilde-hover-pill,
+  .tilde-http-auth-backdrop,
+  .tilde-http-auth-card,
+  .tilde-http-auth-close,
+  .tilde-http-auth-input,
+  .tilde-http-auth-toggle,
+  .tilde-http-auth-btn,
+  .tilde-toast-pill,
+  .tilde-toast-dismiss {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+
+  .tilde-hover-pill,
+  .tilde-toast-pill.is-dismissible:hover,
+  .tilde-toast-pill.is-dismissible:active,
+  .tilde-http-auth-btn:active {
+    transform: none !important;
+  }
+}

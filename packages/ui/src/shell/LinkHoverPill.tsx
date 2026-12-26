@@ -1,0 +1,73 @@
+import { useEffect, useState } from 'react';
+import type { CSSProperties } from 'react';
+import './hud-overlays.css';
+
+export interface LinkHoverPillProps {
+  url: string | null;
+  className?: string;
+  style?: CSSProperties;
+}
+
+const FADE_OUT_MS = 180;
+const MIDDLE_ELLIPSIS_THRESHOLD = 64;
+const MIDDLE_ELLIPSIS_TAIL_CHARS = 18;
+
+/**
+ * Compact, non-interactive Liquid Glass URL preview pill anchored bottom-left.
+ * Preserves the last hovered URL during its fade-out transition when `url`
+ * becomes empty or null.
+ */
+export function LinkHoverPill({ url, className, style }: LinkHoverPillProps) {
+  const normalized = url?.trim() ?? '';
+  const isVisible = normalized.length > 0;
+  const [renderedUrl, setRenderedUrl] = useState(normalized);
+
+  useEffect(() => {
+    if (normalized.length > 0) {
+      setRenderedUrl(normalized);
+      return undefined;
+    }
+    if (!renderedUrl) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setRenderedUrl('');
+    }, FADE_OUT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [normalized, renderedUrl]);
+
+  if (!renderedUrl) {
+    return null;
+  }
+
+  const useMiddleEllipsis = renderedUrl.length > MIDDLE_ELLIPSIS_THRESHOLD;
+  const head = useMiddleEllipsis
+    ? renderedUrl.slice(0, renderedUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
+    : renderedUrl;
+  const tail = useMiddleEllipsis
+    ? renderedUrl.slice(renderedUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
+    : '';
+
+  return (
+    <div
+      role="status"
+      aria-live="off"
+      aria-hidden={!isVisible}
+      className={`tilde-hover-pill${isVisible ? ' is-visible' : ''}${className ? ` ${className}` : ''}`}
+      style={style}
+    >
+      <span className="tilde-hover-pill__url">
+        {useMiddleEllipsis ? (
+          <>
+            <span className="tilde-hover-pill__head">{head}</span>
+            <span className="tilde-hover-pill__tail">{tail}</span>
+          </>
+        ) : (
+          <span className="tilde-hover-pill__text">{renderedUrl}</span>
+        )}
+      </span>
+    </div>
+  );
+}
