@@ -304,7 +304,12 @@ function sanitizePermissionDecision(value: unknown): PermissionDecision {
 }
 
 function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
-  return value === 'downloads' || value === 'url-autocomplete' || value === 'site-info'
+  return value === 'downloads' ||
+    value === 'url-autocomplete' ||
+    value === 'site-info' ||
+    value === 'tab-context-menu' ||
+    value === 'tab-group-menu' ||
+    value === 'pane-devtools-menu'
     ? value
     : 'none';
 }
@@ -574,6 +579,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private findFocusCounter = 0;
   private tabRenameRequestSeq = 0;
   private tabRenameRequestId: number | undefined;
+  private tabRenameTargetId: string | undefined;
+  private groupRenameRequestSeq = 0;
+  private groupRenameRequestId: number | undefined;
+  private groupRenameTargetId: string | undefined;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
@@ -1737,6 +1746,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.topPopoverState = { ...state };
     this.refresh(false);
 
+    if (
+      state.kind === 'tab-context-menu' ||
+      state.kind === 'tab-group-menu' ||
+      state.kind === 'pane-devtools-menu'
+    ) {
+      this.topPopoverOverlay.focus();
+    }
+
     if (state.kind === 'site-info' && !state.siteInfo) {
       const reqId = ++this.siteInfoRequestSeq;
       const targetPaneId = state.paneId || this.controller.getSnapshot().activePaneId;
@@ -2269,14 +2286,46 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   beginRenameActiveTab(): void {
+    this.requestTabRename();
+  }
+
+  requestTabRename(tabId?: string): void {
     if (this.disposed) return;
     const snapshot = this.controller.getSnapshot();
-    if (!snapshot.activeTabId) return;
+    const targetTabId = tabId?.trim() || snapshot.activeTabId;
+    if (!targetTabId) return;
+    if (!snapshot.tabs.some((tab) => tab.id === targetTabId)) return;
+    if (this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
     if (snapshot.tabBarMode === 'hidden') {
       this.controller.toggleTabBar();
     }
     this.tabRenameRequestSeq += 1;
     this.tabRenameRequestId = this.tabRenameRequestSeq;
+    this.tabRenameTargetId = targetTabId;
+    this.refresh(false);
+    try {
+      this.chromeView.webContents.focus();
+    } catch {
+      // ignore
+    }
+  }
+
+  requestGroupRename(groupId: string): void {
+    if (this.disposed) return;
+    const trimmed = groupId.trim();
+    if (!trimmed) return;
+    if (this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
+    const snapshot = this.controller.getSnapshot();
+    if (snapshot.tabBarMode !== 'side') {
+      this.controller.setTabBarMode('side');
+    }
+    this.groupRenameRequestSeq += 1;
+    this.groupRenameRequestId = this.groupRenameRequestSeq;
+    this.groupRenameTargetId = trimmed;
     this.refresh(false);
     try {
       this.chromeView.webContents.focus();
@@ -4410,7 +4459,16 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ...target,
       windowId: this.windowId,
       ...(this.tabRenameRequestId !== undefined
-        ? { tabRenameRequestId: this.tabRenameRequestId }
+        ? {
+            tabRenameRequestId: this.tabRenameRequestId,
+            ...(this.tabRenameTargetId ? { tabRenameTargetId: this.tabRenameTargetId } : {}),
+          }
+        : {}),
+      ...(this.groupRenameRequestId !== undefined
+        ? {
+            groupRenameRequestId: this.groupRenameRequestId,
+            ...(this.groupRenameTargetId ? { groupRenameTargetId: this.groupRenameTargetId } : {}),
+          }
         : {}),
       isFullScreen: this.isFullScreen,
       ...(this.htmlFullScreenPaneId ? { htmlFullScreenPaneId: this.htmlFullScreenPaneId } : {}),
@@ -6050,6 +6108,20 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    S.requestTabRename,
+    shellHandler((win, tabId?: unknown) => {
+      win.requestTabRename(asOptionalString(tabId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.requestGroupRename,
+    shellHandler((win, groupId: unknown) => {
+      win.requestGroupRename(asString(groupId));
+    }),
+  );
+
+  ipcMain.handle(
     S.duplicateTab,
     shellHandler((win, tabId?: unknown) => {
       win.duplicateTab(asOptionalString(tabId));
@@ -6097,6 +6169,8 @@ export function registerShellIpcHandlers(): void {
       win.openTopPopover({
         kind,
         ...(asOptionalString(record.paneId) ? { paneId: asOptionalString(record.paneId) } : {}),
+        ...(asOptionalString(record.tabId) ? { tabId: asOptionalString(record.tabId) } : {}),
+        ...(asOptionalString(record.groupId) ? { groupId: asOptionalString(record.groupId) } : {}),
         ...(sanitizeOptionalRect(record.anchorRect)
           ? { anchorRect: sanitizeOptionalRect(record.anchorRect) }
           : {}),

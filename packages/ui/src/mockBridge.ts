@@ -120,7 +120,11 @@ interface MockStore {
   urlFocusRequestId: number | undefined;
   urlFocusCounter: number;
   tabRenameRequestId: number | undefined;
+  tabRenameTargetId: string | undefined;
   tabRenameCounter: number;
+  groupRenameRequestId: number | undefined;
+  groupRenameTargetId: string | undefined;
+  groupRenameCounter: number;
   paneHeaderAutoHide: boolean;
   commandBarOpen: boolean;
   commandBarInitialQuery: string;
@@ -723,7 +727,11 @@ function createInitialStore(): MockStore {
     paneHeaderAutoHide: settings.paneHeaderAutoHide,
     urlFocusCounter: 0,
     tabRenameRequestId: undefined,
+    tabRenameTargetId: undefined,
     tabRenameCounter: 0,
+    groupRenameRequestId: undefined,
+    groupRenameTargetId: undefined,
+    groupRenameCounter: 0,
     commandBarOpen: false,
     commandBarInitialQuery: '',
     commandBarCommandsOnly: false,
@@ -1218,6 +1226,9 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     activePaneId: store.activePaneId,
     urlFocusRequestId: store.urlFocusRequestId,
     tabRenameRequestId: store.tabRenameRequestId,
+    tabRenameTargetId: store.tabRenameTargetId,
+    groupRenameRequestId: store.groupRenameRequestId,
+    groupRenameTargetId: store.groupRenameTargetId,
     paneHeaderAutoHide: store.paneHeaderAutoHide,
     commandBarOpen: store.commandBarOpen,
     findInPage: store.findInPage ? { ...store.findInPage } : null,
@@ -4053,6 +4064,40 @@ export function createMockShellBridge(): TildeShellBridge {
         emit();
       }
     },
+
+    async requestTabRename(tabId?: string) {
+      const targetTabId = tabId?.trim() || store.activeTabId;
+      if (!targetTabId || !store.tabs.some((tab) => tab.id === targetTabId)) {
+        return;
+      }
+      if (store.topPopover.kind !== 'none') {
+        store.topPopover = { kind: 'none' };
+      }
+      if (store.tabBarMode === 'hidden') {
+        store.tabBarMode = 'top';
+      }
+      store.tabRenameCounter += 1;
+      store.tabRenameRequestId = store.tabRenameCounter;
+      store.tabRenameTargetId = targetTabId;
+      emit();
+    },
+
+    async requestGroupRename(groupId: string) {
+      const trimmed = groupId.trim();
+      if (!trimmed) {
+        return;
+      }
+      if (store.topPopover.kind !== 'none') {
+        store.topPopover = { kind: 'none' };
+      }
+      if (store.tabBarMode !== 'side') {
+        store.tabBarMode = 'side';
+      }
+      store.groupRenameCounter += 1;
+      store.groupRenameRequestId = store.groupRenameCounter;
+      store.groupRenameTargetId = trimmed;
+      emit();
+    },
   };
 
   runtime.shellBridge = bridge;
@@ -4242,12 +4287,7 @@ export function createMockCommandBridge(): TildeCommandBridge {
           await shell.duplicateTab?.(store.activeTabId);
           break;
         case 'rename-tab': {
-          if (store.tabBarMode === 'hidden') {
-            store.tabBarMode = 'top';
-          }
-          store.tabRenameCounter += 1;
-          store.tabRenameRequestId = store.tabRenameCounter;
-          emit();
+          await shell.requestTabRename?.(store.activeTabId);
           break;
         }
         case 'toggle-pin-tab': {

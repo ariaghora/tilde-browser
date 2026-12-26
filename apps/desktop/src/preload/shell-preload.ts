@@ -139,6 +139,8 @@ const CH: typeof IPC_CHANNELS.shell = {
   swapPane: 'tilde:swap-pane',
   setTabPinned: 'tilde:set-tab-pinned',
   renameTab: 'tilde:rename-tab',
+  requestTabRename: 'tilde:request-tab-rename',
+  requestGroupRename: 'tilde:request-group-rename',
   duplicateTab: 'tilde:duplicate-tab',
   duplicatePane: 'tilde:duplicate-pane',
   sleepPane: 'tilde:sleep-pane',
@@ -653,6 +655,14 @@ const bridge: Required<TildeShellBridge> = {
 
   renameTab(tabId: string, title: string): Promise<void> {
     return invokeVoid(CH.renameTab, tabId, title);
+  },
+
+  requestTabRename(tabId?: string): Promise<void> {
+    return invokeVoid(CH.requestTabRename, tabId);
+  },
+
+  requestGroupRename(groupId: string): Promise<void> {
+    return invokeVoid(CH.requestGroupRename, groupId);
   },
 
   duplicateTab(tabId?: string): Promise<void> {

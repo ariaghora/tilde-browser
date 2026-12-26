@@ -375,11 +375,20 @@ export interface ToastSnapshot {
 
 export type SwapDirection = 'left' | 'right' | 'up' | 'down';
 
-export type TopPopoverKind = 'none' | 'downloads' | 'url-autocomplete' | 'site-info';
+export type TopPopoverKind =
+  | 'none'
+  | 'downloads'
+  | 'url-autocomplete'
+  | 'site-info'
+  | 'tab-context-menu'
+  | 'tab-group-menu'
+  | 'pane-devtools-menu';
 
 export interface TopPopoverState {
   kind: TopPopoverKind;
   paneId?: string;
+  tabId?: string;
+  groupId?: string;
   anchorRect?: Rect;
   placement?: 'top' | 'side' | 'below';
   query?: string;
@@ -420,6 +429,12 @@ export interface WorkspaceSnapshot {
    * on the active tab once.
    */
   tabRenameRequestId?: string | number;
+  /** Target tab id for `tabRenameRequestId` (defaults to `activeTabId` when omitted). */
+  tabRenameTargetId?: string;
+  /** Opaque token bumped by the main process to start inline group renaming in SideTabBar. */
+  groupRenameRequestId?: string | number;
+  /** Target group name or id for `groupRenameRequestId`. */
+  groupRenameTargetId?: string;
   /** True when pane titlebars hide and float over the page, which fills the pane. */
   paneHeaderAutoHide: boolean;
   /** Electron only: the floating titlebar view currently above the page views. */
@@ -716,6 +731,10 @@ export interface TildeShellBridge {
   swapPane?(direction: SwapDirection, paneId?: string): Promise<void>;
   setTabPinned?(tabId: string, pinned: boolean): Promise<void>;
   renameTab?(tabId: string, title: string): Promise<void>;
+  /** Requests inline rename mode in chromeView for a tab (defaults to active tab). */
+  requestTabRename?(tabId?: string): Promise<void>;
+  /** Requests inline rename mode in SideTabBar for a tab group. */
+  requestGroupRename?(groupId: string): Promise<void>;
   duplicateTab?(tabId?: string): Promise<void>;
   duplicatePane?(paneId?: string): Promise<void>;
   sleepPane?(paneId: string): Promise<void>;
