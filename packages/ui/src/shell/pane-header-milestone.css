@@ -1,26 +1,25 @@
-/* Scoped styles for Daily-Driver & Polish Milestone pane header features:
+/* Scoped styles for pane header features:
    - Interactive security / site info button
-   - Thin 2px periwinkle accent loading progress bar with completion fade-out
-   - Zoomed-pane restore pill & sleeping-pane Moon badge */
+   - Flat 2px accent loading progress bar with completion fade-out
+   - Zoomed-pane restore button & sleeping-pane Moon badge */
 
 .pane-security-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  border-radius: 5px;
-  color: var(--color-text-muted);
+  border-radius: var(--radius-control);
+  color: var(--color-text-secondary);
   background: transparent;
   -webkit-app-region: no-drag;
   transition:
     background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out);
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-security-btn--header {
-  width: 20px;
-  height: 20px;
+  width: var(--size-btn);
+  height: var(--size-btn);
   margin-left: -4px;
 }
 
@@ -28,50 +27,50 @@
   width: 18px;
   height: 18px;
   margin-left: -1px;
-  border-radius: 4px;
+  border-radius: var(--radius-keycap);
 }
 
 .pane-security-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--color-hover);
   color: var(--color-text);
 }
 
 .pane-security-btn.is-open {
-  background: var(--color-accent-wash, rgba(122, 162, 255, 0.16));
-  color: var(--accent, var(--color-accent, #7aa2ff));
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.34);
+  background: var(--color-pressed);
+  color: var(--color-text);
 }
 
 .pane-security-btn.is-insecure {
-  color: #f5b951;
-  background: rgba(245, 185, 81, 0.14);
+  color: var(--color-warning);
+  background: transparent;
 }
 
 .pane-security-btn.is-insecure:hover {
-  color: #ffd17d;
-  background: rgba(245, 185, 81, 0.24);
+  color: var(--color-warning);
+  background: var(--color-hover);
 }
 
 .pane-security-btn.is-cert-error {
-  color: var(--color-danger, #ff6b6b);
-  background: rgba(255, 107, 107, 0.16);
+  color: var(--color-danger);
+  background: transparent;
 }
 
 .pane-security-btn.is-cert-error:hover {
-  color: #ff9494;
-  background: rgba(255, 107, 107, 0.26);
+  color: var(--color-danger);
+  background: var(--color-hover);
 }
 
 .pane-security-btn.is-internal {
-  color: var(--color-text-faint);
+  color: var(--color-text-muted);
+  background: transparent;
 }
 
 .pane-security-btn.is-internal:hover {
   color: var(--color-text);
-  background: rgba(255, 255, 255, 0.09);
+  background: var(--color-hover);
 }
 
-/* Thin 2px periwinkle accent loading progress bar along the header bottom edge */
+/* Flat 2px accent loading progress bar along the header bottom edge */
 .pane-progress-bar {
   position: absolute;
   left: 0;
@@ -80,7 +79,7 @@
   z-index: 4;
   height: 2px;
   overflow: hidden;
-  background: rgba(122, 162, 255, 0.12);
+  background: transparent;
   pointer-events: none;
   opacity: 1;
   transition: opacity var(--dur-exit) var(--ease-fast-in);
@@ -94,25 +93,14 @@
   position: absolute;
   inset: 0;
   transform-origin: left center;
-  background: linear-gradient(
-    90deg,
-    rgba(122, 162, 255, 0.68) 0%,
-    var(--accent, var(--color-accent, #7aa2ff)) 100%
-  );
-  box-shadow: 0 0 8px rgba(122, 162, 255, 0.55);
+  background: var(--color-accent);
   transition: transform var(--dur-control) var(--ease-fast-out);
   will-change: transform;
 }
 
 .pane-progress-bar__fill.is-indeterminate {
   width: 44%;
-  background: linear-gradient(
-    90deg,
-    rgba(122, 162, 255, 0) 0%,
-    var(--accent, var(--color-accent, #7aa2ff)) 50%,
-    rgba(122, 162, 255, 0) 100%
-  );
-  box-shadow: none;
+  background: var(--color-accent);
   animation: pane-progress-indeterminate 1.05s ease-in-out infinite;
 }
 
@@ -125,34 +113,30 @@
   }
 }
 
-/* Zoomed-pane restore pill (tiling zoom, distinct from page zoomLevel) */
+/* Zoomed-pane restore button (tiling zoom, distinct from page zoomLevel) */
 .pane-workspace-zoom-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   flex: 0 0 auto;
-  height: 18px;
-  padding: 0 7px 0 5px;
-  border-radius: 999px;
-  background: var(--color-accent-wash, rgba(122, 162, 255, 0.15));
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.36);
-  color: var(--accent, var(--color-accent, #7aa2ff));
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
   line-height: 1;
   -webkit-app-region: no-drag;
   transition:
     background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out);
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-workspace-zoom-pill:hover {
-  background: rgba(122, 162, 255, 0.28);
-  color: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.56);
+  background: var(--color-hover);
+  color: var(--color-text);
 }
 
 /* Memory Saver sleeping-pane badge */
@@ -162,22 +146,19 @@
   justify-content: center;
   flex: 0 0 auto;
   width: 20px;
-  height: 18px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  height: 20px;
+  border-radius: var(--radius-control);
+  background: transparent;
   color: var(--color-text-muted);
   -webkit-app-region: no-drag;
   transition:
     background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out);
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-sleep-badge:hover {
-  background: rgba(122, 162, 255, 0.16);
+  background: var(--color-hover);
   color: var(--color-text);
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.32);
 }
 
 .pane-header.is-sleeping .pane-title {
@@ -194,7 +175,7 @@
     animation: none !important;
     width: 100%;
     transform: none;
-    background: var(--accent, var(--color-accent, #7aa2ff));
+    background: var(--color-accent);
     opacity: 0.55;
   }
 }
