@@ -30,7 +30,11 @@ import {
   type MemorySaverConfig,
   type SleepCandidatePane,
 } from './memory-saver';
-import { resolveDockIconPath } from './paths';
+import {
+  checkDevWorkspaceBundleFreshness,
+  formatStaleBundleWarning,
+  resolveDockIconPath,
+} from './paths';
 import { createPermissionManager, type PermissionManager } from './permission-manager';
 import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
 import { runSmokeCheck } from './smoke-check';
@@ -610,6 +614,12 @@ async function bootstrap(): Promise<void> {
   // Tilde is a dark shell: keep the window glass smoked in system Light mode too.
   nativeTheme.themeSource = 'dark';
 
+  const staleWorkspaceBundles =
+    !app.isPackaged && !VERIFY_DRM ? checkDevWorkspaceBundleFreshness() : [];
+  if (staleWorkspaceBundles.length > 0) {
+    console.error(formatStaleBundleWarning(staleWorkspaceBundles));
+  }
+
   const drmStatus = await initDrm({ log: (message) => console.log(`[tilde:drm] ${message}`) });
 
   if (SMOKE_CHECK) {
@@ -697,6 +707,13 @@ async function bootstrap(): Promise<void> {
   installApplicationMenu();
 
   const initialWindow = mainWindowRegistry.getFocusedWindow();
+  if (staleWorkspaceBundles.length > 0 && initialWindow && !initialWindow.isDestroyed()) {
+    initialWindow.pushToast(
+      'Stale UI/core build detected — run "pnpm build" and relaunch',
+      'warning',
+      8000,
+    );
+  }
   if (pendingExternalUrls.length > 0 && initialWindow) {
     const urls = pendingExternalUrls.splice(0, pendingExternalUrls.length);
     for (const url of urls) {

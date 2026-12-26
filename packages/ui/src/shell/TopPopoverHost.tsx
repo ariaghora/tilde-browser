@@ -275,6 +275,19 @@ function formatSearchEngineLabel(preset?: SearchEnginePreset): string {
   }
 }
 
+function formatAutocompleteDisplayUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const parsed = safeParseUrl(trimmed);
+  if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+    const host = parsed.host.replace(/^www\./i, '');
+    const hasPath = parsed.pathname && parsed.pathname !== '/';
+    const suffix = `${hasPath ? parsed.pathname : ''}${parsed.search}${parsed.hash}`;
+    return suffix ? `${host}${suffix}` : host;
+  }
+  return compactDomain(trimmed) || trimmed;
+}
+
 interface DownloadMetaParts {
   status?: string;
   detail?: string;
@@ -945,7 +958,7 @@ function TopUrlAutocompletePopover({
           const displayUrl =
             item.kind === 'search'
               ? searchEngineLabel
-              : compactDomain(item.url) || item.url;
+              : formatAutocompleteDisplayUrl(item.url);
           const showDisplayUrl =
             Boolean(displayUrl) &&
             displayUrl.toLowerCase() !== item.title.trim().toLowerCase();

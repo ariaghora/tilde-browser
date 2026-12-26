@@ -1474,11 +1474,29 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const results: UrlSuggestion[] = [];
     const seenUrls = new Set<string>();
     const seenIds = new Set<string>();
+    const seenTitleHosts = new Set<string>();
     const searchOpts = this.getSearchUrlOptions();
+
+    const canonicalUrlKey = (rawUrl: string): string => {
+      const normalized = normalizeUrlKey(rawUrl) || rawUrl.trim().toLowerCase();
+      return normalized.replace(/^(https?:\/\/)www\./, '$1');
+    };
+    const titleHostKey = (title: string, rawUrl: string): string => {
+      const normTitle = title.trim().toLowerCase();
+      if (!normTitle) return '';
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        const bareHost = parsed.hostname.toLowerCase().replace(/^www\./, '');
+        return bareHost ? `${normTitle}\0${bareHost}` : '';
+      } catch {
+        return '';
+      }
+    };
 
     if (trimmed && looksLikeNavigableInput(trimmed)) {
       const normalized = normalizeAddressInput(trimmed, searchOpts);
-      const urlKey = normalizeUrlKey(normalized) || normalized.toLowerCase();
+      const urlKey = canonicalUrlKey(normalized);
       const id = `url:${normalized}`;
       seenUrls.add(urlKey);
       seenIds.add(id);
@@ -1508,12 +1526,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           isActive: target.isActive,
         }));
 
-      const ranked = this.browsingStore.querySuggestions(trimmed, openTargets, 8);
+      const ranked = this.browsingStore.querySuggestions(trimmed, openTargets, 16);
       for (const item of ranked) {
-        const urlKey = normalizeUrlKey(item.url) || item.url.toLowerCase();
+        const urlKey = canonicalUrlKey(item.url);
         if (seenUrls.has(urlKey) || seenIds.has(item.id)) continue;
+        const thKey = titleHostKey(item.title, item.url);
+        if (item.kind === 'history' && thKey && seenTitleHosts.has(thKey)) {
+          continue;
+        }
         seenUrls.add(urlKey);
         seenIds.add(item.id);
+        if (thKey) {
+          seenTitleHosts.add(thKey);
+        }
         if (item.kind === 'open-pane') {
           results.push({
             id: item.id,

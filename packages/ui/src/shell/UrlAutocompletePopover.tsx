@@ -29,12 +29,24 @@ function normalizeSuggestionUrlKey(rawUrl: string): string {
   try {
     const parsed = new URL(trimmed);
     const protocol = parsed.protocol.toLowerCase();
-    const host = parsed.host.toLowerCase();
+    const rawHost = parsed.host.toLowerCase();
+    const host =
+      protocol === 'http:' || protocol === 'https:'
+        ? rawHost.replace(/^www\./, '')
+        : rawHost;
     const pathname =
       parsed.pathname === '/' && !parsed.search && !parsed.hash ? '' : parsed.pathname;
     return `${protocol}//${host}${pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return trimmed.toLowerCase();
+  }
+}
+
+function suggestionBareHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
   }
 }
 
@@ -96,6 +108,7 @@ export function buildLocalUrlSuggestions(
   const results: UrlSuggestion[] = [];
   const seenUrls = new Set<string>();
   const seenIds = new Set<string>();
+  const seenTitleHosts = new Set<string>();
 
   const scoreField = (needle: string, field: string, isUrl: boolean): number | null => {
     if (!field) return null;
@@ -168,6 +181,11 @@ export function buildLocalUrlSuggestions(
       }
       seenUrls.add(key);
       seenIds.add(id);
+      const host = suggestionBareHost(pane.url);
+      const normTitle = title.trim().toLowerCase();
+      if (host && normTitle) {
+        seenTitleHosts.add(`${normTitle}\0${host}`);
+      }
       results.push({
         id,
         kind: 'pane',
@@ -217,6 +235,11 @@ export function buildLocalUrlSuggestions(
       }
       seenUrls.add(key);
       seenIds.add(id);
+      const host = suggestionBareHost(bookmark.url);
+      const normTitle = bookmark.title.trim().toLowerCase();
+      if (host && normTitle) {
+        seenTitleHosts.add(`${normTitle}\0${host}`);
+      }
       results.push({
         id,
         kind: 'bookmark',
@@ -231,7 +254,10 @@ export function buildLocalUrlSuggestions(
     for (const entry of workspace.history ?? []) {
       const key = normalizeSuggestionUrlKey(entry.url);
       const id = `hist:${key || entry.url}`;
-      if (seenUrls.has(key) || seenIds.has(id)) {
+      const host = suggestionBareHost(entry.url);
+      const normTitle = entry.title.trim().toLowerCase();
+      const titleHostKey = host && normTitle ? `${normTitle}\0${host}` : '';
+      if (seenUrls.has(key) || seenIds.has(id) || (titleHostKey && seenTitleHosts.has(titleHostKey))) {
         continue;
       }
       const score = scoreItem(entry.title, entry.url, 18);
@@ -240,6 +266,9 @@ export function buildLocalUrlSuggestions(
       }
       seenUrls.add(key);
       seenIds.add(id);
+      if (titleHostKey) {
+        seenTitleHosts.add(titleHostKey);
+      }
       results.push({
         id,
         kind: 'history',
@@ -409,6 +438,7 @@ export function UrlAutocompletePopover({
   const suggestionSig = useMemo(() => suggestionListSignature(suggestions), [suggestions]);
   const activeTopPopoverKind = activeTopPopover?.kind;
   const activeTopPopoverPaneId = activeTopPopover?.paneId;
+  const activeTopPopoverQuery = activeTopPopover?.query;
   const activeTopPopoverSelectedIndex = activeTopPopover?.selectedIndex;
 
   const clearPendingTopClose = (): void => {
@@ -441,7 +471,8 @@ export function UrlAutocompletePopover({
     }
     if (
       activeTopPopoverKind === 'url-autocomplete' &&
-      activeTopPopoverPaneId === paneId
+      activeTopPopoverPaneId === paneId &&
+      (activeTopPopoverQuery ?? '') === query
     ) {
       observedOpenRef.current = true;
       const remoteIdx = activeTopPopoverSelectedIndex;
@@ -466,8 +497,10 @@ export function UrlAutocompletePopover({
     useTopLayer,
     open,
     paneId,
+    query,
     activeTopPopoverKind,
     activeTopPopoverPaneId,
+    activeTopPopoverQuery,
     activeTopPopoverSelectedIndex,
   ]);
 
@@ -550,7 +583,7 @@ export function UrlAutocompletePopover({
           placement: 'below',
           query,
           selectedIndex,
-          suggestions,
+          suggestions: currentSuggestions,
         }),
       );
     };
