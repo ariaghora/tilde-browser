@@ -87,12 +87,7 @@ const CH: typeof IPC_CHANNELS.shell = {
   revealDownload: 'tilde:reveal-download',
   clearCompletedDownloads: 'tilde:clear-completed-downloads',
   removeDownload: 'tilde:remove-download',
-  createTabGroup: 'tilde:create-tab-group',
-  renameTabGroup: 'tilde:rename-tab-group',
-  toggleTabGroupCollapsed: 'tilde:toggle-tab-group-collapsed',
-  deleteTabGroup: 'tilde:delete-tab-group',
-  moveTabToGroup: 'tilde:move-tab-to-group',
-  reorderTabGroups: 'tilde:reorder-tab-groups',
+  reorderTab: 'tilde:reorder-tab',
   listExtensions: 'tilde:list-extensions',
   pickAndLoadExtension: 'tilde:pick-and-load-extension',
   loadExtension: 'tilde:load-extension',
@@ -146,7 +141,6 @@ const CH: typeof IPC_CHANNELS.shell = {
   setTabPinned: 'tilde:set-tab-pinned',
   renameTab: 'tilde:rename-tab',
   requestTabRename: 'tilde:request-tab-rename',
-  requestGroupRename: 'tilde:request-group-rename',
   duplicateTab: 'tilde:duplicate-tab',
   duplicatePane: 'tilde:duplicate-pane',
   sleepPane: 'tilde:sleep-pane',
@@ -185,7 +179,7 @@ const bridge: Required<TildeShellBridge> = {
     };
   },
 
-  createTab(options?: { url?: string; group?: string }): Promise<void> {
+  createTab(options?: { url?: string }): Promise<void> {
     return invokeVoid(CH.createTab, options);
   },
 
@@ -390,28 +384,8 @@ const bridge: Required<TildeShellBridge> = {
     return invokeVoid(CH.removeDownload, downloadId);
   },
 
-  createTabGroup(name: string): Promise<void> {
-    return invokeVoid(CH.createTabGroup, name);
-  },
-
-  renameTabGroup(oldName: string, newName: string): Promise<void> {
-    return invokeVoid(CH.renameTabGroup, oldName, newName);
-  },
-
-  toggleTabGroupCollapsed(groupName: string, collapsed?: boolean): Promise<void> {
-    return invokeVoid(CH.toggleTabGroupCollapsed, groupName, collapsed);
-  },
-
-  deleteTabGroup(groupName: string): Promise<void> {
-    return invokeVoid(CH.deleteTabGroup, groupName);
-  },
-
-  moveTabToGroup(tabId: string, groupName: string, beforeTabId?: string): Promise<void> {
-    return invokeVoid(CH.moveTabToGroup, tabId, groupName, beforeTabId);
-  },
-
-  reorderTabGroups(orderedIds: string[]): Promise<void> {
-    return invokeVoid(CH.reorderTabGroups, orderedIds);
+  reorderTab(tabId: string, beforeTabId?: string): Promise<void> {
+    return invokeVoid(CH.reorderTab, tabId, beforeTabId);
   },
 
   listExtensions(): Promise<ExtensionSnapshot[]> {
@@ -524,10 +498,9 @@ const bridge: Required<TildeShellBridge> = {
   acceptCrossWindowTabDrop(
     sourceWindowId: number,
     tabId: string,
-    groupName?: string,
     beforeTabId?: string,
   ): Promise<void> {
-    return invokeVoid(CH.acceptCrossWindowTabDrop, sourceWindowId, tabId, groupName, beforeTabId);
+    return invokeVoid(CH.acceptCrossWindowTabDrop, sourceWindowId, tabId, beforeTabId);
   },
 
   detachTabToNewWindow(tabId: string, screenX?: number, screenY?: number): Promise<void> {
@@ -683,10 +656,6 @@ const bridge: Required<TildeShellBridge> = {
 
   requestTabRename(tabId?: string): Promise<void> {
     return invokeVoid(CH.requestTabRename, tabId);
-  },
-
-  requestGroupRename(groupId: string): Promise<void> {
-    return invokeVoid(CH.requestGroupRename, groupId);
   },
 
   duplicateTab(tabId?: string): Promise<void> {

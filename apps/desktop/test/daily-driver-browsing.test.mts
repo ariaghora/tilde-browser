@@ -22,7 +22,7 @@ function makeTempDir(prefix = 'tilde-dd-test-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('TilingCoreWorkspaceController hydrates persisted workspace with dynamic groups, floating panes, auto-hide, and reopen stack', () => {
+test('TilingCoreWorkspaceController hydrates persisted workspace with flat tabs, reordering, floating panes, auto-hide, and reopen stack', () => {
   const dir = makeTempDir();
   try {
     const store = storageMod.createWorkspaceStore({
@@ -37,12 +37,8 @@ test('TilingCoreWorkspaceController hydrates persisted workspace with dynamic gr
       },
     });
 
-    // Mutate workspace: create custom group, rename, collapse, add tab, split, float, toggle auto-hide.
-    controller.createTabGroup('Research');
-    controller.renameTabGroup('Research', 'Deep Research');
-    controller.toggleTabGroupCollapsed('Deep Research', true);
-
-    const newTabId = controller.createTab({ url: 'https://example.org/docs', group: 'Deep Research' });
+    // Mutate workspace: add tabs, split, reorder, toggle auto-hide, and mute audio.
+    const newTabId = controller.createTab({ url: 'https://example.org/docs' });
     const snap1 = controller.getSnapshot();
     const activePane1 = snap1.activePaneId;
     const splitPaneId = controller.splitPane(activePane1, 'right', 'https://example.org/api');
@@ -52,9 +48,14 @@ test('TilingCoreWorkspaceController hydrates persisted workspace with dynamic gr
     controller.setTabBarMode('side');
     controller.resizeSidebar(264);
 
-    // Move tab and verify ungrouping + reordering works.
-    const tab3Id = controller.createTab({ url: 'https://example.net', group: 'WORK' });
-    controller.moveTabToGroup(tab3Id, 'Deep Research', newTabId);
+    // Create another tab and verify flat reordering via reorderTab.
+    const tab3Id = controller.createTab({ url: 'https://example.net' });
+    controller.reorderTab(tab3Id, newTabId);
+    const orderedIds = controller.getSnapshot().tabs.map((t) => t.id);
+    assert.ok(
+      orderedIds.indexOf(tab3Id) < orderedIds.indexOf(newTabId),
+      'reorderTab should move tab3 before newTabId',
+    );
 
     // Verify mute aggregation on TabSummary.
     controller.updatePaneMetadata(splitPaneId, { isAudible: true, isMuted: true });
@@ -79,7 +80,7 @@ test('TilingCoreWorkspaceController hydrates persisted workspace with dynamic gr
     assert.equal(restored.state.paneHeaderAutoHide, false);
     assert.equal(restored.state.tabBarMode, 'side');
     assert.equal(restored.state.sidebarWidth, 264);
-    assert.ok(restored.state.groups?.some((g) => g.name === 'Deep Research' && g.collapsed === true));
+    assert.equal(restored.state.groups, undefined);
 
     const hydrated = controllerMod.createTilingCoreWorkspaceController({
       initialState: restored.state,
@@ -88,8 +89,10 @@ test('TilingCoreWorkspaceController hydrates persisted workspace with dynamic gr
     const hydratedSnap = hydrated.getSnapshot();
     assert.equal(hydratedSnap.tabBarMode, 'side');
     assert.equal(hydratedSnap.sidebarWidth, 264);
-    assert.ok(hydratedSnap.tabGroups?.some((g) => g.name === 'Deep Research' && g.collapsed === true));
-    assert.ok(hydratedSnap.tabs.some((t) => t.group === 'Deep Research'));
+    assert.equal('tabGroups' in hydratedSnap, false);
+    assert.equal(hydratedSnap.tabs.every((t) => !('group' in t)), true);
+    assert.ok(hydratedSnap.tabs.some((t) => t.id === newTabId));
+    assert.ok(hydratedSnap.tabs.some((t) => t.id === tab3Id));
 
     store.dispose();
   } finally {

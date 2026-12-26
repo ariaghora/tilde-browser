@@ -29,6 +29,12 @@ function makeTempDir(prefix = 'tilde-ws-test-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function makeCompatTab(
+  tab: Omit<WorkspaceState['tabs'][number], 'group'>,
+): WorkspaceState['tabs'][number] {
+  return Object.assign({ group: '' }, tab) as WorkspaceState['tabs'][number];
+}
+
 function makeSampleWorkspaceState(): WorkspaceState {
   return {
     tabBarMode: 'side',
@@ -41,10 +47,9 @@ function makeSampleWorkspaceState(): WorkspaceState {
     urlFocusRequestId: 7,
     commandBarOpen: true,
     tabs: [
-      {
+      makeCompatTab({
         id: 'tab-1',
         title: 'Engineering',
-        group: 'WORK',
         faviconUrl: 'https://github.com/favicon.ico',
         activePaneId: 'pane-2',
         root: {
@@ -64,14 +69,13 @@ function makeSampleWorkspaceState(): WorkspaceState {
             },
           ],
         },
-      },
-      {
+      }),
+      makeCompatTab({
         id: 'tab-2',
         title: 'Media',
-        group: 'MEDIA',
         activePaneId: 'pane-4',
         root: null,
-      },
+      }),
     ],
     panes: {
       'pane-1': {
@@ -198,6 +202,10 @@ test('WorkspaceStore performs atomic write/read round-trip via TILDE_DATA_DIR wi
     assert.equal(raw.savedAt, clock);
     assert.equal(raw.workspace.urlFocusRequestId, undefined);
     assert.equal(raw.workspace.commandBarOpen, undefined);
+    assert.equal(raw.workspace.groups, undefined);
+    assert.equal(raw.workspace.nextGroupSeq, undefined);
+    assert.equal(raw.workspace.tabs[0].group, undefined);
+    assert.equal(raw.workspace.tabs[1].group, undefined);
     assert.equal(raw.workspace.panes['pane-1'].isLoading, undefined);
     assert.equal(raw.workspace.panes['pane-4'].isAudible, undefined);
     assert.equal(raw.workspace.panes['pane-4'].isMuted, true);
@@ -847,6 +855,106 @@ test('WorkspaceStore migrates legacy binary workspace.json (first/second/ratio) 
     assert.ok(Math.abs(root.weights[0]! - 0.4) < 1e-12);
     assert.ok(Math.abs(root.weights[1]! - 0.3) < 1e-12);
     assert.ok(Math.abs(root.weights[2]! - 0.3) < 1e-12);
+
+    store.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkspaceStore loads legacy workspace.json containing groups, nextGroupSeq, and tab.group into a flat tab list', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new WorkspaceStore({
+      dataDir: dir,
+      autoBindBeforeQuit: false,
+    });
+
+    const legacyGroupedPayload = {
+      tabBarMode: 'side',
+      lastVisibleTabBarMode: 'side',
+      sidebarWidth: 244,
+      groups: [
+        { id: 'WORK', name: 'Work', collapsed: false },
+        { id: 'group-4', name: 'Deep Research', collapsed: true },
+      ],
+      nextGroupSeq: 5,
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'Work Docs',
+          group: 'WORK',
+          activePaneId: 'pane-1',
+          root: { type: 'leaf', paneId: 'pane-1' },
+        },
+        {
+          id: 'tab-2',
+          title: 'Pinned Spec',
+          group: 'Deep Research',
+          isPinned: true,
+          activePaneId: 'pane-2',
+          root: { type: 'leaf', paneId: 'pane-2' },
+        },
+        {
+          id: 'tab-3',
+          title: 'Reading Notes',
+          group: 'Deep Research',
+          activePaneId: 'pane-3',
+          root: { type: 'leaf', paneId: 'pane-3' },
+        },
+      ],
+      activeTabId: 'tab-3',
+      panes: {
+        'pane-1': { id: 'pane-1', url: 'https://docs.example.com', title: 'Work Docs' },
+        'pane-2': { id: 'pane-2', url: 'https://spec.example.com', title: 'Pinned Spec' },
+        'pane-3': { id: 'pane-3', url: 'https://notes.example.com', title: 'Reading Notes' },
+      },
+      floatingPanes: [],
+      activePaneId: 'pane-3',
+      nextTabSeq: 4,
+      nextPaneSeq: 4,
+    };
+
+    writeJsonAtomicSync(store.filePath, {
+      version: WORKSPACE_SCHEMA_VERSION,
+      savedAt: 1_700_000_000_000,
+      workspace: legacyGroupedPayload,
+    });
+
+    const restored = store.load();
+    assert.ok(restored, 'legacy workspace.json with groups/tab.group must load cleanly');
+    assert.equal(restored.state.groups, undefined);
+    assert.equal(restored.state.nextGroupSeq, undefined);
+    assert.equal(restored.state.tabs.length, 3, 'no tabs should be dropped');
+    // Pinned tab-2 stays first, followed by tab-1 and tab-3 in flat order.
+    assert.deepEqual(
+      restored.state.tabs.map((t) => t.id),
+      ['tab-2', 'tab-1', 'tab-3'],
+    );
+    assert.equal(restored.state.activeTabId, 'tab-3');
+    assert.equal(restored.state.activePaneId, 'pane-3');
+
+    // Hydrating into TilingCoreWorkspaceController exposes a flat snapshot with no tabGroups or tab.group.
+    const controller = controllerMod.createTilingCoreWorkspaceController({
+      initialState: restored.state,
+    });
+    const snap = controller.getSnapshot();
+    assert.equal('tabGroups' in snap, false);
+    assert.deepEqual(
+      snap.tabs.map((t) => t.id),
+      ['tab-2', 'tab-1', 'tab-3'],
+    );
+    assert.equal(snap.tabs.every((t) => !('group' in t)), true);
+
+    // Re-saving strips legacy group fields from disk.
+    assert.equal(store.saveNow(restored.state), true);
+    const rewritten = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+    assert.equal(rewritten.workspace.groups, undefined);
+    assert.equal(rewritten.workspace.nextGroupSeq, undefined);
+    assert.equal(
+      rewritten.workspace.tabs.every((t: Record<string, unknown>) => !('group' in t)),
+      true,
+    );
 
     store.dispose();
   } finally {

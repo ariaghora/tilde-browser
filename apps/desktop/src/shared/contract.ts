@@ -135,7 +135,6 @@ export interface TabSummary {
   title: string;
   /** True when the tab has an explicit user-assigned custom title. */
   hasCustomTitle?: boolean;
-  group: string;
   faviconUrl?: string;
   paneCount: number;
   isActive: boolean;
@@ -146,14 +145,6 @@ export interface TabSummary {
   pinned?: boolean;
   /** Number of sleeping (discarded) panes currently inside this tab. */
   sleepingPaneCount?: number;
-}
-
-export interface TabGroupSummary {
-  id: string;
-  name: string;
-  collapsed?: boolean;
-  color?: string;
-  tabCount?: number;
 }
 
 export interface FindInPageSnapshot {
@@ -430,7 +421,6 @@ export type TopPopoverKind =
   | 'url-autocomplete'
   | 'site-info'
   | 'tab-context-menu'
-  | 'tab-group-menu'
   | 'pane-devtools-menu'
   | 'pane-overflow-menu'
   | 'tabbar-overflow-menu'
@@ -440,7 +430,6 @@ export interface TopPopoverState {
   kind: TopPopoverKind;
   paneId?: string;
   tabId?: string;
-  groupId?: string;
   anchorRect?: Rect;
   placement?: 'top' | 'side' | 'below';
   query?: string;
@@ -479,10 +468,6 @@ export interface WorkspaceSnapshot {
   tabRenameRequestId?: string | number;
   /** Target tab id for `tabRenameRequestId` (defaults to `activeTabId` when omitted). */
   tabRenameTargetId?: string;
-  /** Monotonic request id that asks the sidebar UI to start inline group renaming. */
-  groupRenameRequestId?: string | number;
-  /** Target group name or id for `groupRenameRequestId`. */
-  groupRenameTargetId?: string;
   /**
    * True when pane titlebars hide and float over the page, which then fills
    * the whole pane. Set by the window layer; absent means pinned.
@@ -502,8 +487,6 @@ export interface WorkspaceSnapshot {
   bookmarks?: BookmarkEntry[];
   /** Recent navigation history used for inline URL autocomplete. */
   history?: CommandHistoryEntry[];
-  /** Explicit sidebar tab group metadata (order, collapse state, empty groups). */
-  tabGroups?: TabGroupSummary[];
   /** True when at least one closed tab or pane can be reopened with ⇧⌘T. */
   canReopenClosed?: boolean;
   /** Registered Chrome extensions (enabled and disabled) in Tilde's registry. */
@@ -634,7 +617,7 @@ export interface CommandExecutionRequest {
 export interface TildeShellBridge {
   getState(): Promise<WorkspaceSnapshot>;
   onStateChange(listener: (state: WorkspaceSnapshot) => void): () => void;
-  createTab(options?: { url?: string; group?: string }): Promise<void>;
+  createTab(options?: { url?: string }): Promise<void>;
   selectTab(tabId: string): Promise<void>;
   closeTab(tabId: string): Promise<void>;
   toggleTabBar(): Promise<void>;
@@ -697,13 +680,8 @@ export interface TildeShellBridge {
   revealDownload?(downloadId: string): Promise<void>;
   clearCompletedDownloads?(): Promise<void>;
   removeDownload?(downloadId: string): Promise<void>;
-  /** Sidebar tab group management actions. */
-  createTabGroup?(name: string): Promise<void>;
-  renameTabGroup?(oldName: string, newName: string): Promise<void>;
-  toggleTabGroupCollapsed?(groupName: string, collapsed?: boolean): Promise<void>;
-  deleteTabGroup?(groupName: string): Promise<void>;
-  moveTabToGroup?(tabId: string, groupName: string, beforeTabId?: string): Promise<void>;
-  reorderTabGroups?(orderedIds: string[]): Promise<void>;
+  /** Reorders a tab within the flat tab list (before `beforeTabId`, or to the end of its section). */
+  reorderTab?(tabId: string, beforeTabId?: string): Promise<void>;
   /** Chrome extension registry and lifecycle actions. */
   listExtensions?(): Promise<ExtensionSnapshot[]>;
   pickAndLoadExtension?(): Promise<ExtensionLoadResult>;
@@ -734,12 +712,7 @@ export interface TildeShellBridge {
     screenY: number,
     droppedOutside?: boolean,
   ): Promise<void>;
-  acceptCrossWindowTabDrop?(
-    sourceWindowId: number,
-    tabId: string,
-    groupName?: string,
-    beforeTabId?: string,
-  ): Promise<void>;
+  acceptCrossWindowTabDrop?(sourceWindowId: number, tabId: string, beforeTabId?: string): Promise<void>;
   detachTabToNewWindow?(tabId: string, screenX?: number, screenY?: number): Promise<void>;
   detachPaneToNewWindow?(paneId: string, screenX?: number, screenY?: number): Promise<void>;
   /** Two-finger trackpad back/forward swipe indicator state (used by the edge-chevron overlay view). */
@@ -793,8 +766,6 @@ export interface TildeShellBridge {
   renameTab?(tabId: string, title: string): Promise<void>;
   /** Requests inline rename mode in chromeView for a tab (defaults to active tab). */
   requestTabRename?(tabId?: string): Promise<void>;
-  /** Requests inline rename mode in SideTabBar for a tab group. */
-  requestGroupRename?(groupId: string): Promise<void>;
   duplicateTab?(tabId?: string): Promise<void>;
   duplicatePane?(paneId?: string): Promise<void>;
   sleepPane?(paneId: string): Promise<void>;
@@ -889,12 +860,7 @@ export const IPC_CHANNELS = {
     revealDownload: 'tilde:reveal-download',
     clearCompletedDownloads: 'tilde:clear-completed-downloads',
     removeDownload: 'tilde:remove-download',
-    createTabGroup: 'tilde:create-tab-group',
-    renameTabGroup: 'tilde:rename-tab-group',
-    toggleTabGroupCollapsed: 'tilde:toggle-tab-group-collapsed',
-    deleteTabGroup: 'tilde:delete-tab-group',
-    moveTabToGroup: 'tilde:move-tab-to-group',
-    reorderTabGroups: 'tilde:reorder-tab-groups',
+    reorderTab: 'tilde:reorder-tab',
     listExtensions: 'tilde:list-extensions',
     pickAndLoadExtension: 'tilde:pick-and-load-extension',
     loadExtension: 'tilde:load-extension',
@@ -948,7 +914,6 @@ export const IPC_CHANNELS = {
     setTabPinned: 'tilde:set-tab-pinned',
     renameTab: 'tilde:rename-tab',
     requestTabRename: 'tilde:request-tab-rename',
-    requestGroupRename: 'tilde:request-group-rename',
     duplicateTab: 'tilde:duplicate-tab',
     duplicatePane: 'tilde:duplicate-pane',
     sleepPane: 'tilde:sleep-pane',

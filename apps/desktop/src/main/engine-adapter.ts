@@ -89,7 +89,6 @@ export interface OpenWorkspaceTarget {
   url: string;
   title: string;
   faviconUrl?: string;
-  group?: string;
   isFloating?: boolean;
   isActive?: boolean;
 }
@@ -113,7 +112,6 @@ export interface TransferredFloatingPaneEntry {
 export interface TransferredTabPayload {
   title: string;
   customTitle?: string;
-  group: string;
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
@@ -167,7 +165,7 @@ export interface WorkspaceController {
   setWindowSize(size: { width: number; height: number }): void;
   setWindowFocused(focused: boolean): void;
 
-  createTab(options?: { url?: string; group?: string }): string;
+  createTab(options?: { url?: string }): string;
   selectTab(tabId: string): void;
   cycleTab(delta: 1 | -1): void;
   selectTabByIndex(index: number): void;
@@ -183,12 +181,7 @@ export interface WorkspaceController {
   setPaneHeaderAutoHide(enabled: boolean): void;
   togglePaneHeaderAutoHide(): void;
   isPaneHeaderAutoHide(): boolean;
-  createTabGroup(name: string): void;
-  renameTabGroup(oldNameOrId: string, newName: string): void;
-  deleteTabGroup(groupNameOrId: string): void;
-  toggleTabGroupCollapsed(groupNameOrId: string, collapsed?: boolean): void;
-  moveTabToGroup(tabId: string, groupNameOrId: string, beforeTabId?: string): void;
-  reorderTabGroups(orderedIds: string[]): void;
+  reorderTab(tabId: string, beforeTabId?: string): void;
 
   focusPane(paneId: string): void;
   focusPaneInDirection(direction: SwapDirection | DockDirection): void;
@@ -244,7 +237,7 @@ export interface WorkspaceController {
   exportTabTransfer?(tabId: string): TransferredTabPayload | null;
   importTabTransfer?(
     payload: TransferredTabPayload,
-    options?: { groupName?: string; beforeTabId?: string },
+    options?: { beforeTabId?: string },
   ): string | null;
   removeTabForTransfer?(tabId: string): { removed: boolean; emptyWindow: boolean };
   exportPaneTransfer?(paneId: string): TransferredPanePayload | null;
@@ -294,7 +287,6 @@ type LayoutNode =
 interface TabState {
   id: string;
   customTitle?: string;
-  group: string;
   layout: LayoutNode;
   activePaneId: string;
   paneFocusOrder: string[];
@@ -944,7 +936,6 @@ class FallbackWorkspaceController implements WorkspaceController {
     const pane = this.makePane(payload);
     const tab: TabState = {
       id: this.nextTabId(),
-      group: 'default',
       layout: leaf(pane.id),
       activePaneId: pane.id,
       paneFocusOrder: [pane.id],
@@ -1051,7 +1042,6 @@ class FallbackWorkspaceController implements WorkspaceController {
         id: tab.id,
         title,
         ...(customTitle ? { hasCustomTitle: true } : {}),
-        group: tab.group,
         paneCount: ids.length,
         isActive: tab.id === this.activeTabId,
         isAudible,
@@ -1173,24 +1163,31 @@ class FallbackWorkspaceController implements WorkspaceController {
   isPaneHeaderAutoHide(): boolean {
       return true;
     }
-  createTabGroup(_name: string): void {
-      // Handled by TilingCoreWorkspaceController.
+  reorderTab(tabId: string, beforeTabId?: string): void {
+    const fromIndex = this.tabs.findIndex((tab) => tab.id === tabId);
+    if (fromIndex === -1) return;
+    const moved = this.tabs[fromIndex]!;
+    if (beforeTabId && beforeTabId !== tabId) {
+      const target = this.tabs.find((tab) => tab.id === beforeTabId);
+      if (!target || target.pinned !== moved.pinned) return;
     }
-  renameTabGroup(_oldNameOrId: string, _newName: string): void {
-      // Handled by TilingCoreWorkspaceController.
+    this.tabs.splice(fromIndex, 1);
+    if (beforeTabId) {
+      const targetIndex = this.tabs.findIndex((tab) => tab.id === beforeTabId);
+      if (targetIndex !== -1) {
+        this.tabs.splice(targetIndex, 0, moved);
+        this.emit();
+        return;
+      }
+    } else if (moved.pinned) {
+      const pinnedCount = this.tabs.filter((tab) => tab.pinned).length;
+      this.tabs.splice(pinnedCount, 0, moved);
+      this.emit();
+      return;
     }
-  deleteTabGroup(_groupNameOrId: string): void {
-      // Handled by TilingCoreWorkspaceController.
-    }
-  toggleTabGroupCollapsed(_groupNameOrId: string, _collapsed?: boolean): void {
-      // Handled by TilingCoreWorkspaceController.
-    }
-  moveTabToGroup(_tabId: string, _groupNameOrId: string, _beforeTabId?: string): void {
-      // Handled by TilingCoreWorkspaceController.
-    }
-  reorderTabGroups(_orderedIds: string[]): void {
-      // Handled by TilingCoreWorkspaceController.
-    }
+    this.tabs.push(moved);
+    this.emit();
+  }
 
   private contentAreaFor(workspaceRect: Rect, sidebarWidth: number): Rect {
     if (this.tabBarMode === 'top') {
@@ -1232,7 +1229,7 @@ class FallbackWorkspaceController implements WorkspaceController {
 
   // --------------------------------------------------------------------- tabs
 
-  createTab(options: { url?: string; group?: string } = {}): string {
+  createTab(options: { url?: string } = {}): string {
     const tab = this.createTabInternal(options.url ?? this.defaultNewPaneUrl());
     this.emit();
     return tab.id;
@@ -1247,33 +1244,7 @@ class FallbackWorkspaceController implements WorkspaceController {
   }
 
   private getVisibleTabOrderIds(): string[] {
-    const orientation =
-      this.tabBarMode === 'hidden' ? this.lastVisibleTabBarMode : this.tabBarMode;
-    if (orientation !== 'side') {
-      return this.tabs.map((tab) => tab.id);
-    }
-    const preferredOrder = ['work', 'reading', 'media'];
-    const buckets = new Map<string, string[]>();
-    const ungrouped: string[] = [];
-    for (const tab of this.tabs) {
-      const key = tab.group.trim().toLowerCase();
-      if (!key) {
-        ungrouped.push(tab.id);
-        continue;
-      }
-      const list = buckets.get(key) ?? [];
-      list.push(tab.id);
-      buckets.set(key, list);
-    }
-    const keys = [...buckets.keys()].sort((a, b) => {
-      const ia = preferredOrder.indexOf(a);
-      const ib = preferredOrder.indexOf(b);
-      if (ia !== -1 || ib !== -1) {
-        return (ia === -1 ? Number.MAX_SAFE_INTEGER : ia) - (ib === -1 ? Number.MAX_SAFE_INTEGER : ib);
-      }
-      return a.localeCompare(b);
-    });
-    return [...keys.flatMap((key) => buckets.get(key) ?? []), ...ungrouped];
+    return this.tabs.map((tab) => tab.id);
   }
 
   cycleTab(delta: 1 | -1): void {
@@ -1368,7 +1339,6 @@ class FallbackWorkspaceController implements WorkspaceController {
     const newTab: TabState = {
       id: this.nextTabId(),
       ...(sourceTab.customTitle ? { customTitle: sourceTab.customTitle } : {}),
-      group: sourceTab.group,
       layout: clonedLayout,
       activePaneId: clonedActive,
       paneFocusOrder: [clonedActive, ...clonedOrder.filter((id) => id !== clonedActive)],

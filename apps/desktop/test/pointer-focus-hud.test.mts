@@ -285,7 +285,6 @@ function makeBaseSnapshot(
       {
         id: 'tab-1',
         title: 'Example',
-        group: 'WORK',
         paneCount: 1,
         isActive: true,
         isAudible: false,
@@ -382,7 +381,6 @@ test('hasActiveTopLayerSurface & requiresFullWindowTopLayerSurface return true f
     'downloads',
     'url-autocomplete',
     'tab-context-menu',
-    'tab-group-menu',
     'pane-devtools-menu',
   ];
 

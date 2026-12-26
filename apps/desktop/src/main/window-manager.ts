@@ -259,15 +259,13 @@ function sanitizePoint(value: unknown): Point {
   return { x: asFiniteNumber(record.x, 0), y: asFiniteNumber(record.y, 0) };
 }
 
-function sanitizeCreateTabOptions(value: unknown): { url?: string; group?: string } | undefined {
+function sanitizeCreateTabOptions(value: unknown): { url?: string } | undefined {
   if (typeof value === 'string') return value ? { url: value } : undefined;
   if (!value || typeof value !== 'object') return undefined;
-  const record = value as { url?: unknown; group?: unknown };
-  const options: { url?: string; group?: string } = {};
+  const record = value as { url?: unknown };
+  const options: { url?: string } = {};
   const url = asOptionalString(record.url);
-  const group = asOptionalString(record.group);
   if (url !== undefined) options.url = url;
-  if (group !== undefined) options.group = group;
   return options;
 }
 
@@ -317,7 +315,6 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'url-autocomplete' ||
     value === 'site-info' ||
     value === 'tab-context-menu' ||
-    value === 'tab-group-menu' ||
     value === 'pane-devtools-menu' ||
     value === 'pane-overflow-menu' ||
     value === 'tabbar-overflow-menu'
@@ -594,9 +591,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private tabRenameRequestSeq = 0;
   private tabRenameRequestId: number | undefined;
   private tabRenameTargetId: string | undefined;
-  private groupRenameRequestSeq = 0;
-  private groupRenameRequestId: number | undefined;
-  private groupRenameTargetId: string | undefined;
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
@@ -1141,10 +1135,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   // ----------------------------------------------------------- public actions
 
-  createTab(url?: string, options?: { group?: string }): void {
-    this.controller.createTab(
-      url !== undefined || options?.group ? { ...(url !== undefined ? { url } : {}), ...(options?.group ? { group: options.group } : {}) } : undefined,
-    );
+  createTab(url?: string): void {
+    this.controller.createTab(url !== undefined ? { url } : undefined);
     const activePaneId = this.controller.getSnapshot().activePaneId;
     if (activePaneId) this.paneViews.focusPaneView(activePaneId);
   }
@@ -1569,7 +1561,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           url: target.url,
           title: target.title,
           faviconUrl: target.faviconUrl,
-          group: target.group,
           isFloating: target.isFloating,
           isActive: target.isActive,
         }));
@@ -1916,7 +1907,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       rectsMatch &&
       a.paneId === b.paneId &&
       a.tabId === b.tabId &&
-      a.groupId === b.groupId &&
       a.placement === b.placement &&
       a.query === b.query &&
       a.selectedIndex === b.selectedIndex &&
@@ -1975,7 +1965,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   if (
     state.kind === 'tab-context-menu' ||
-    state.kind === 'tab-group-menu' ||
     state.kind === 'pane-devtools-menu' ||
     state.kind === 'pane-overflow-menu' ||
     state.kind === 'tabbar-overflow-menu'
@@ -2556,29 +2545,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
-  requestGroupRename(groupId: string): void {
-    if (this.disposed) return;
-    const trimmed = groupId.trim();
-    if (!trimmed) return;
-    if (this.topPopoverState.kind !== 'none') {
-      this.topPopoverState = { kind: 'none' };
-    }
-    this.paneViews.clearPendingFocus();
-    const snapshot = this.controller.getSnapshot();
-    if (snapshot.tabBarMode !== 'side') {
-      this.controller.setTabBarMode('side');
-    }
-    this.groupRenameRequestSeq += 1;
-    this.groupRenameRequestId = this.groupRenameRequestSeq;
-    this.groupRenameTargetId = trimmed;
-    this.refresh(false);
-    try {
-      this.chromeView.webContents.focus();
-    } catch {
-      // ignore
-    }
-  }
-
   togglePinActiveTab(): void {
     const snapshot = this.controller.getSnapshot();
     const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
@@ -2936,7 +2902,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   acceptCrossWindowTabDrop(
     sourceWindowId: number,
     tabId: string,
-    groupName?: string,
     beforeTabId?: string,
   ): boolean {
     if (this.disposed || sourceWindowId === this.windowId || !tabId) return false;
@@ -2945,7 +2910,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const payload = sourceWin.controller.exportTabTransfer?.(tabId);
     if (!payload) return false;
     const importedId = this.controller.importTabTransfer?.(payload, {
-      ...(groupName !== undefined ? { groupName } : {}),
       ...(beforeTabId !== undefined ? { beforeTabId } : {}),
     });
     if (!importedId) return false;
@@ -4774,12 +4738,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
             ...(this.tabRenameTargetId ? { tabRenameTargetId: this.tabRenameTargetId } : {}),
           }
         : {}),
-      ...(this.groupRenameRequestId !== undefined
-        ? {
-            groupRenameRequestId: this.groupRenameRequestId,
-            ...(this.groupRenameTargetId ? { groupRenameTargetId: this.groupRenameTargetId } : {}),
-          }
-        : {}),
       isFullScreen: this.isFullScreen,
       ...(this.htmlFullScreenPaneId ? { htmlFullScreenPaneId: this.htmlFullScreenPaneId } : {}),
       panes,
@@ -6232,54 +6190,9 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
-    S.createTabGroup,
-    shellHandler((win, name: unknown) => {
-      win.controller.createTabGroup(asString(name));
-    }),
-  );
-
-  ipcMain.handle(
-    S.renameTabGroup,
-    shellHandler((win, oldName: unknown, newName: unknown) => {
-      win.controller.renameTabGroup(asString(oldName), asString(newName));
-    }),
-  );
-
-  ipcMain.handle(
-    S.toggleTabGroupCollapsed,
-    shellHandler((win, groupName: unknown, collapsed?: unknown) => {
-      win.controller.toggleTabGroupCollapsed(
-        asString(groupName),
-        typeof collapsed === 'boolean' ? collapsed : undefined,
-      );
-    }),
-  );
-
-  ipcMain.handle(
-    S.deleteTabGroup,
-    shellHandler((win, groupName: unknown) => {
-      win.controller.deleteTabGroup(asString(groupName));
-    }),
-  );
-
-  ipcMain.handle(
-    S.moveTabToGroup,
-    shellHandler((win, tabId: unknown, groupName: unknown, beforeTabId?: unknown) => {
-      win.controller.moveTabToGroup(
-        asString(tabId),
-        asString(groupName),
-        asOptionalString(beforeTabId),
-      );
-    }),
-  );
-
-  ipcMain.handle(
-    S.reorderTabGroups,
-    shellHandler((win, orderedIds: unknown) => {
-      if (!Array.isArray(orderedIds)) return;
-      win.controller.reorderTabGroups(
-        orderedIds.filter((item): item is string => typeof item === 'string'),
-      );
+    S.reorderTab,
+    shellHandler((win, tabId: unknown, beforeTabId?: unknown) => {
+      win.controller.reorderTab(asString(tabId), asOptionalString(beforeTabId));
     }),
   );
 
@@ -6430,11 +6343,10 @@ export function registerShellIpcHandlers(): void {
   ipcMain.handle(
     S.acceptCrossWindowTabDrop,
     shellHandler(
-      (win, sourceWindowId: unknown, tabId: unknown, groupName?: unknown, beforeTabId?: unknown) => {
+      (win, sourceWindowId: unknown, tabId: unknown, beforeTabId?: unknown) => {
         win.acceptCrossWindowTabDrop(
           asFiniteNumber(sourceWindowId, -1),
           asString(tabId),
-          asOptionalString(groupName),
           asOptionalString(beforeTabId),
         );
       },
@@ -6676,13 +6588,6 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
-    S.requestGroupRename,
-    shellHandler((win, groupId: unknown) => {
-      win.requestGroupRename(asString(groupId));
-    }),
-  );
-
-  ipcMain.handle(
     S.duplicateTab,
     shellHandler((win, tabId?: unknown) => {
       win.duplicateTab(asOptionalString(tabId));
@@ -6725,7 +6630,6 @@ export function registerShellIpcHandlers(): void {
       const kind = sanitizeTopPopoverKind(record.kind);
       const paneId = asOptionalString(record.paneId);
       const tabId = asOptionalString(record.tabId);
-      const groupId = asOptionalString(record.groupId);
       const anchorRect = sanitizeOptionalRect(record.anchorRect);
       const placement =
         record.placement === 'top' || record.placement === 'side' || record.placement === 'below'
@@ -6741,7 +6645,6 @@ export function registerShellIpcHandlers(): void {
         kind,
         ...(paneId ? { paneId } : {}),
         ...(tabId ? { tabId } : {}),
-        ...(groupId ? { groupId } : {}),
         ...(anchorRect ? { anchorRect } : {}),
         ...(placement ? { placement } : {}),
         ...(query !== undefined ? { query } : {}),

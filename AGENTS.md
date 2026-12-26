@@ -33,7 +33,7 @@ From bottom to top inside `window.contentView`:
 <!-- dowel:claim key=top-popover-pattern kind=derived_fact supports=entity-e4a8a8eb84b7dbc8,entity-3d08a8670673df22,entity-a902171fc5191057,entity-660942dc30caa1a3 relies=signature -->
 1. Add a `TopPopoverKind` member (and any target IDs) identically in `apps/desktop/src/shared/contract.ts` and `packages/ui/src/bridge-types.ts`, and allowlist it in `sanitizeTopPopoverKind` + `openTopPopover` IPC handling in `apps/desktop/src/main/window-manager.ts`.
 2. From the base shell trigger, call `bridge.openTopPopover({ kind, anchorRect, placement, ... })` with window-space coordinates (translate view-local rects when invoked from `#pane-header` or `#floating-pane`).
-3. Render the Liquid Glass menu/popover inside `packages/ui/src/shell/TopPopoverHost.tsx` (which mounts in `#top-popover` above all tiled and floating panes in Electron, and mounts inline in `App.tsx` for browser mock preview). For cross-view actions back into `chromeView` (such as inline rename), emit an explicit main-process IPC request (`requestTabRename`, `requestGroupRename`, etc.).
+3. Render the Liquid Glass menu/popover inside `packages/ui/src/shell/TopPopoverHost.tsx` (which mounts in `#top-popover` above all tiled and floating panes in Electron, and mounts inline in `App.tsx` for browser mock preview). For cross-view actions back into `chromeView` (such as inline rename), emit an explicit main-process IPC request (`requestTabRename`, etc.).
 4. Alternatively, use a dedicated top-layer `WebContentsView` stacked above panes in `reconcileViewStack`, or a native Electron `Menu.popup`.
 
 ### Automated Guardrails & Verification

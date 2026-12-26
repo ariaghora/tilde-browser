@@ -78,11 +78,11 @@ export function TopTabBar({
       typeof state.windowId === 'number' &&
       sourceWindowId !== state.windowId
     ) {
-      invoke(bridge.acceptCrossWindowTabDrop?.(sourceWindowId, tabId, undefined, beforeTabId));
+      invoke(bridge.acceptCrossWindowTabDrop?.(sourceWindowId, tabId, beforeTabId));
       return;
     }
     if (tabId === beforeTabId) return;
-    invoke(bridge.moveTabToGroup?.(tabId, '', beforeTabId));
+    invoke(bridge.reorderTab?.(tabId, beforeTabId));
   };
 
   const handleTabDragEnd = (tabId: string, event: ReactDragEvent<HTMLDivElement>): void => {

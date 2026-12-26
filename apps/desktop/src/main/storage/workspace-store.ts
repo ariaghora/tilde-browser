@@ -20,8 +20,6 @@ import {
   type Rect,
   type SplitTreeNode,
   type TabBarMode,
-  type TabGroup,
-  type TabGroupState,
   type TabState,
   type VisibleTabBarMode,
   type WorkspaceState,
@@ -59,7 +57,6 @@ export interface PersistedTabState {
   id: string;
   title: string;
   customTitle?: string;
-  group: TabGroup;
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
@@ -72,12 +69,6 @@ export interface PersistedFloatingPaneState {
   rect: Rect;
   zIndex: number;
   alwaysOnTop: boolean;
-}
-
-export interface PersistedTabGroupState {
-  id: string;
-  name: string;
-  collapsed?: boolean;
 }
 
 export interface PersistedWorkspaceExtras {
@@ -95,10 +86,8 @@ export interface PersistedWorkspacePayload extends PersistedWorkspaceExtras {
   floatingPanes: PersistedFloatingPaneState[];
   activePaneId: string;
   zoomedPaneId?: string | null;
-  groups?: PersistedTabGroupState[];
   nextTabSeq: number;
   nextPaneSeq: number;
-  nextGroupSeq?: number;
 }
 
 export interface PersistedWindowStateInput {
@@ -308,7 +297,6 @@ export function serializeWorkspaceState(
     const persisted: PersistedTabState = {
       id: tab.id,
       title: tab.title,
-      group: tab.group,
       root: cloneSplitTree(tab.root),
       activePaneId: tab.activePaneId,
     };
@@ -347,17 +335,6 @@ export function serializeWorkspaceState(
 
   if (typeof state.zoomedPaneId === 'string' && state.zoomedPaneId.trim().length > 0) {
     payload.zoomedPaneId = state.zoomedPaneId;
-  }
-
-  if (Array.isArray(state.groups) && state.groups.length > 0) {
-    payload.groups = state.groups.map((group) => ({
-      id: group.id,
-      name: group.name,
-      collapsed: Boolean(group.collapsed),
-    }));
-  }
-  if (typeof state.nextGroupSeq === 'number' && Number.isFinite(state.nextGroupSeq)) {
-    payload.nextGroupSeq = Math.max(1, Math.floor(state.nextGroupSeq));
   }
 
   const autoHide =
@@ -455,7 +432,7 @@ export function deserializeWorkspacePayload(
     if (!isNonEmptyString(entry.id) || validTabIds.has(entry.id)) return null;
     if (typeof entry.title !== 'string') return null;
     if (entry.customTitle !== undefined && typeof entry.customTitle !== 'string') return null;
-    if (typeof entry.group !== 'string') return null;
+    // Legacy workspace.json files may carry a `group` string on tabs; ignore it cleanly.
     if (entry.faviconUrl !== undefined && typeof entry.faviconUrl !== 'string') return null;
     if (entry.isPinned !== undefined && typeof entry.isPinned !== 'boolean') return null;
     if (entry.pinned !== undefined && typeof entry.pinned !== 'boolean') return null;
@@ -473,15 +450,16 @@ export function deserializeWorkspacePayload(
       typeof entry.customTitle === 'string' && entry.customTitle.trim().length > 0
         ? entry.customTitle.trim()
         : undefined;
-    const tab: TabState = {
+    const tab = {
       id: entry.id,
       title: customTitle ?? entry.title,
       ...(customTitle !== undefined ? { customTitle } : {}),
-      group: entry.group as TabGroup,
       root,
       activePaneId: entry.activePaneId,
       isPinned,
-    };
+    } as TabState;
+    // Runtime compatibility until @tilde/tiling-core removes TabState.group.
+    (tab as unknown as Record<string, unknown>).group = '';
     if (entry.faviconUrl) {
       tab.faviconUrl = entry.faviconUrl;
     }
@@ -582,37 +560,7 @@ export function deserializeWorkspacePayload(
   const rawNextPaneSeq =
     isFiniteNumber(raw.nextPaneSeq) && raw.nextPaneSeq >= 1 ? Math.floor(raw.nextPaneSeq) : 1;
 
-  // Restore dynamic sidebar tab groups when present and valid.
-  let groups: TabGroupState[] | undefined;
-  let maxGroupSeq = 0;
-  if (Array.isArray(raw.groups)) {
-    const seenGroupIds = new Set<string>();
-    const parsedGroups: TabGroupState[] = [];
-    for (const entry of raw.groups) {
-      if (!isRecord(entry)) return null;
-      if (!isNonEmptyString(entry.id) || !isNonEmptyString(entry.name)) return null;
-      if (entry.collapsed !== undefined && typeof entry.collapsed !== 'boolean') return null;
-      if (seenGroupIds.has(entry.id)) continue;
-      seenGroupIds.add(entry.id);
-      parsedGroups.push({
-        id: entry.id.trim(),
-        name: entry.name.trim(),
-        collapsed: Boolean(entry.collapsed),
-      });
-      maxGroupSeq = Math.max(maxGroupSeq, trailingNumericSuffix(entry.id, 'group-'));
-    }
-    if (parsedGroups.length > 0) {
-      groups = parsedGroups;
-    }
-  }
-  const rawNextGroupSeq =
-    isFiniteNumber(raw.nextGroupSeq) && raw.nextGroupSeq >= 1
-      ? Math.floor(raw.nextGroupSeq)
-      : undefined;
-  const nextGroupSeq =
-    rawNextGroupSeq !== undefined || maxGroupSeq > 0
-      ? Math.max(rawNextGroupSeq ?? 1, maxGroupSeq + 1)
-      : undefined;
+  // Legacy workspace.json files may contain `groups` / `nextGroupSeq`; ignore them cleanly.
 
   const state: WorkspaceState = {
     tabBarMode: raw.tabBarMode as TabBarMode,
@@ -627,12 +575,6 @@ export function deserializeWorkspacePayload(
     nextTabSeq: Math.max(rawNextTabSeq, maxTabSeq + 1),
     nextPaneSeq: Math.max(rawNextPaneSeq, maxPaneSeq + 1),
   };
-  if (groups) {
-    state.groups = groups;
-  }
-  if (nextGroupSeq !== undefined) {
-    state.nextGroupSeq = nextGroupSeq;
-  }
   if (typeof raw.paneHeaderAutoHide === 'boolean') {
     state.paneHeaderAutoHide = raw.paneHeaderAutoHide;
   }

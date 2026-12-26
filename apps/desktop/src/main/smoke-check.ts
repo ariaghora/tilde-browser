@@ -2617,7 +2617,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const tabsBeforeReopenTab = (await getShellState()).tabs.length;
       await evaluate<void>(
         chromeWc,
-        `window.tilde.createTab(${JSON.stringify({ url: reopenTabUrl, group: 'WORK' })})`,
+        `window.tilde.createTab(${JSON.stringify({ url: reopenTabUrl })})`,
       );
       const afterCreateReopenTab = await getShellState();
       const reopenTabId = afterCreateReopenTab.activeTabId;
@@ -3340,7 +3340,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       }
 
       // 9. Workspace save + fresh controller/window reload restores full state
-      // Switch back to the primary split tab, adjust split ratio, configure custom collapsed group,
+      // Switch back to the primary split tab, adjust split ratio,
       // add a floating pane, set tab-bar mode to 'side' + custom sidebar width, and pin headers.
       const snapForPersistPrep = await getShellState();
       const primaryTab =
@@ -5375,7 +5375,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (!topPopoverView || !win.contentView.children.includes(topPopoverView)),
           );
 
-          // Verify migrated shell menus (tab-context-menu, tab-group-menu, pane-devtools-menu, pane-overflow-menu, tabbar-overflow-menu)
+          // Verify migrated shell menus (tab-context-menu, pane-devtools-menu, pane-overflow-menu, tabbar-overflow-menu)
           // mount strictly ABOVE all tiled and floating pane WebContentsViews and detach cleanly.
           const verifyTopMenuPopover = async (
             payload: Record<string, unknown>,
@@ -5420,15 +5420,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               placement: 'top',
             },
             'tab-context-menu',
-          );
-          const topTabGroupMenuOk = await verifyTopMenuPopover(
-            {
-              kind: 'tab-group-menu',
-              groupId: 'Work',
-              anchorRect: { x: 140, y: 120, width: 20, height: 20 },
-              placement: 'side',
-            },
-            'tab-group-menu',
           );
           const topPaneDevToolsMenuOk = await verifyTopMenuPopover(
             {
@@ -5943,7 +5934,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topPopoverRendered &&
               topPopoverDetachedOnClose &&
               topTabContextMenuOk &&
-              topTabGroupMenuOk &&
               topPaneDevToolsMenuOk &&
               topPaneOverflowMenuOk &&
               topTabBarOverflowMenuOk &&
@@ -6125,7 +6115,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topPopoverRendered,
               topPopoverDetachedOnClose,
               topTabContextMenuOk,
-              topTabGroupMenuOk,
               topPaneDevToolsMenuOk,
               topPaneOverflowMenuOk,
               topTabBarOverflowMenuOk,
@@ -6147,23 +6136,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             },
           };
         }
-      }
-
-      await evaluate<void>(chromeWc, "window.tilde.createTabGroup('Research')");
-      await evaluate<void>(chromeWc, "window.tilde.renameTabGroup('Research', 'Track2 Group')");
-      await evaluate<void>(
-        chromeWc,
-        "window.tilde.toggleTabGroupCollapsed('Track2 Group', true)",
-      );
-      const snapBeforeGroupMove = await getShellState();
-      const secondTabForGroup = snapBeforeGroupMove.tabs.find(
-        (t) => t.id !== snapBeforeGroupMove.activeTabId,
-      );
-      if (secondTabForGroup) {
-        await evaluate<void>(
-          chromeWc,
-          `window.tilde.moveTabToGroup(${JSON.stringify(secondTabForGroup.id)}, 'Track2 Group')`,
-        );
       }
 
       // Create a floating pane with deterministic URL and geometry
@@ -6327,7 +6299,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           savedSnap.tabs.every((savedTab) =>
             reloadedSnap.tabs.some(
               (candidate) =>
-                candidate.id === savedTab.id && candidate.group === savedTab.group,
+                candidate.id === savedTab.id && candidate.title === savedTab.title,
             ),
           );
         const ratiosRestored =
@@ -6339,15 +6311,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             return match !== undefined && Math.abs(match.ratio - savedGutter.ratio) < 0.001;
           });
-        const groupsRestored = Boolean(
-          reloadedSnap.tabGroups?.some(
-            (g) => g.name === 'Track2 Group' && g.collapsed === true,
-          ) &&
-            (!secondTabForGroup ||
-              reloadedSnap.tabs.some(
-                (t) => t.id === secondTabForGroup.id && t.group === 'Track2 Group',
-              )),
-        );
         const savedFp = savedSnap.floatingPanes[0];
         const reloadedFp = savedFp
           ? reloadedSnap.floatingPanes.find((fp) => fp.id === savedFp.id)
@@ -6395,7 +6358,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         track2WorkspaceSaveAndReload =
           tabsRestored &&
           ratiosRestored &&
-          groupsRestored &&
           floatingRestored &&
           tabBarRestored &&
           headerAutoHideRestored &&
@@ -6415,7 +6377,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             ok: track2WorkspaceSaveAndReload,
             tabsRestored,
             ratiosRestored,
-            groupsRestored,
             floatingRestored,
             tabBarRestored,
             headerAutoHideRestored,

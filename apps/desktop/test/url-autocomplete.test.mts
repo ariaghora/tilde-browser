@@ -102,7 +102,6 @@ function makeBaseSnapshot(
       {
         id: 'tab-1',
         title: 'Home',
-        group: 'Default',
         paneCount: 1,
         isActive: true,
       },
@@ -367,7 +366,6 @@ test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive ta
         url: 'https://github.com/resarytrew/bookworm',
         title:
           'GitHub - resarytrew/bookworm: Bookworm is a 3D PDF reader with realistic page turning effect',
-        group: 'Bebacaan',
       },
       {
         kind: 'open-tab',
@@ -375,7 +373,6 @@ test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive ta
         paneId: 'pane-hn',
         url: 'https://news.ycombinator.com/',
         title: 'Hacker News',
-        group: 'Bebacaan',
       },
       {
         kind: 'open-tab',
@@ -383,7 +380,6 @@ test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive ta
         paneId: 'pane-hn-dup',
         url: 'https://news.ycombinator.com',
         title: 'Hacker News Duplicate',
-        group: 'Bebacaan',
       },
       {
         kind: 'open-tab',
@@ -391,7 +387,6 @@ test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive ta
         paneId: 'pane-nyt',
         url: 'https://www.nytimes.com/',
         title: 'New York Times',
-        group: 'Bebacaan',
       },
     ];
 

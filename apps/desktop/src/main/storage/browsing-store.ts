@@ -83,7 +83,6 @@ export interface OpenSuggestionTarget {
   isFloating?: boolean;
   isActive?: boolean;
   tabTitle?: string;
-  group?: string;
 }
 
 export interface SuggestionItem {
@@ -1093,10 +1092,10 @@ export class BrowsingStore {
       const url = target.url?.trim() ?? '';
       if (!url) continue;
       const title = target.title?.trim() || formatDisplayUrl(url) || url;
-      const index = buildSearchIndex(url, title, target.group ?? '');
+      const index = buildSearchIndex(url, title, '');
       if (seenOpenUrlKeys.has(index.urlKey)) continue;
 
-      const match = scoreCandidateQuery(tokens, lowerQuery, title, target.group ?? '', index);
+      const match = scoreCandidateQuery(tokens, lowerQuery, title, '', index);
       if (!match) continue;
 
       const kind: SuggestionKind =

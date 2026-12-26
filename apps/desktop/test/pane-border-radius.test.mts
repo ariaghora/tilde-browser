@@ -250,7 +250,6 @@ function makeSnapshot(options: {
       {
         id: options.activeTabId ?? 'tab-1',
         title: 'Work',
-        group: 'WORK',
         paneCount: panes.length + floatingPanes.length,
         isActive: true,
         isAudible: false,

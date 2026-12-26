@@ -18,7 +18,6 @@ import {
   type PaneState,
   type SplitTreeNode,
   type PaneMetaPatch,
-  type TabGroup,
   type WorkspaceSnapshot as CoreWorkspaceSnapshot,
   type WorkspaceState,
 } from '@tilde/tiling-core';
@@ -76,17 +75,22 @@ type DragSessionState =
     };
 
 function toContractSnapshot(snapshot: CoreWorkspaceSnapshot): WorkspaceSnapshot {
-  return snapshot as WorkspaceSnapshot;
+  const {
+    tabGroups: _ignoredTabGroups,
+    tabs,
+    ...rest
+  } = snapshot as CoreWorkspaceSnapshot & { tabGroups?: unknown };
+  return {
+    ...rest,
+    tabs: tabs.map((tab) => {
+      const { group: _ignoredGroup, ...tabRest } = tab as typeof tab & { group?: unknown };
+      return tabRest;
+    }),
+  } as WorkspaceSnapshot;
 }
 
 function toContractDragSnapshot(snapshot: CoreDragOverlaySnapshot | null): DragOverlaySnapshot | null {
   return snapshot as DragOverlaySnapshot | null;
-}
-
-function normalizeGroup(group: string | undefined, fallback: TabGroup): TabGroup {
-  if (group === undefined) return fallback;
-  const trimmed = group.trim();
-  return trimmed;
 }
 
 function paneTitleForUrl(url: string): string {
@@ -201,12 +205,13 @@ export function createWorkspaceStateFromTabTransfer(
     id: tabId,
     title: customTitle || payload.title || panes[mappedActivePaneId]?.title || 'New Tab',
     ...(customTitle ? { customTitle } : {}),
-    group: (payload.group || 'WORK') as TabGroup,
     ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
     root: mappedRoot,
     activePaneId: mappedActivePaneId,
     paneFocusOrder: recordPaneFocus(mappedFocusOrder, mappedActivePaneId),
-  };
+  } as WorkspaceState['tabs'][number];
+  // Runtime compatibility until @tilde/tiling-core removes TabState.group.
+  (tabBase as unknown as Record<string, unknown>).group = '';
   const tab = {
     ...tabBase,
     title: deriveTabTitle(tabBase, panes, floatingPanes),
@@ -238,7 +243,6 @@ export function createWorkspaceStateFromPaneTransfer(
   return createWorkspaceStateFromTabTransfer(
     {
       title: payload.title || paneTitleForUrl(payload.url),
-      group: 'WORK',
       ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
       root: { type: 'leaf', paneId: payload.id },
       activePaneId: payload.id,
@@ -387,7 +391,6 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
           url: pane.url,
           title: pane.title || tab.title,
           ...(pane.faviconUrl ? { faviconUrl: pane.faviconUrl } : {}),
-          group: tab.group,
           isFloating: floatingIds.has(pane.id),
           isActive: pane.id === activePaneId,
         });
@@ -488,9 +491,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   // -------------------------------------------------------------------- tabs
 
-  createTab(options: { url?: string; group?: string } = {}): string {
-    const activeTab = this.state.tabs.find((tab) => tab.id === this.state.activeTabId);
-    const group = normalizeGroup(options.group, activeTab?.group ?? 'WORK');
+  createTab(options: { url?: string } = {}): string {
     const normalizedUrl = options.url?.trim()
       ? this.normalizeAddress(options.url)
       : this.resolveConfiguredNewPaneUrl();
@@ -499,7 +500,6 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     const next = WorkspaceEngine.createTab(this.state, {
       ...(normalizedUrl ? { url: normalizedUrl } : {}),
       title,
-      group,
     });
     this.apply(next);
     const created = next.tabs.find((tab) => !beforeIds.has(tab.id));
@@ -556,94 +556,31 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     return this.state.paneHeaderAutoHide !== false;
   }
 
-  // ------------------------------------------------------------------ groups
-
-  createTabGroup(name: string): void {
-    this.apply(WorkspaceEngine.createGroup(this.state, name));
-  }
-
-  renameTabGroup(oldNameOrId: string, newName: string): void {
-    this.apply(WorkspaceEngine.renameGroup(this.state, oldNameOrId, newName));
-  }
-
-  deleteTabGroup(groupNameOrId: string): void {
-    this.apply(WorkspaceEngine.deleteGroup(this.state, groupNameOrId));
-  }
-
-  toggleTabGroupCollapsed(groupNameOrId: string, collapsed?: boolean): void {
-    this.apply(WorkspaceEngine.toggleGroupCollapsed(this.state, groupNameOrId, collapsed));
-  }
-
-  reorderTabGroups(orderedIds: string[]): void {
-    this.apply(WorkspaceEngine.reorderGroups(this.state, orderedIds));
-  }
-
-  moveTabToGroup(tabId: string, groupNameOrId: string, beforeTabId?: string): void {
+  reorderTab(tabId: string, beforeTabId?: string): void {
     const tabIndex = this.state.tabs.findIndex((tab) => tab.id === tabId);
     if (tabIndex === -1) return;
-
-    const trimmedGroup = groupNameOrId.trim();
-    let nextState = this.state;
-
-    if (trimmedGroup) {
-      // Match an existing group case-insensitively or create it if new.
-      const snapshot = WorkspaceEngine.computeWorkspaceSnapshot(
-        nextState,
-        this.windowSize,
-        this.windowFocused,
-      );
-      const existingGroup = snapshot.tabGroups?.find(
-        (g) =>
-          g.id === trimmedGroup ||
-          g.name === trimmedGroup ||
-          g.id.toLowerCase() === trimmedGroup.toLowerCase() ||
-          g.name.toLowerCase() === trimmedGroup.toLowerCase(),
-      );
-      if (!existingGroup) {
-        nextState = WorkspaceEngine.createGroup(nextState, trimmedGroup);
-      }
-      const resolvedGroupId = existingGroup ? existingGroup.id : trimmedGroup;
-      nextState = WorkspaceEngine.setTabGroup(nextState, tabId, resolvedGroupId);
-    } else {
-      // Allow ungrouping a tab by moving it to the ungrouped section (`""`).
-      const tabs = nextState.tabs.map((tab) =>
-        tab.id === tabId ? { ...tab, group: '' } : tab,
-      );
-      nextState = { ...nextState, tabs };
-    }
-
-    // Optional tab reordering relative to `beforeTabId`.
+    const moved = this.state.tabs[tabIndex]!;
     if (beforeTabId && beforeTabId !== tabId) {
-      const moved = nextState.tabs.find((tab) => tab.id === tabId);
-      if (moved) {
-        const withoutMoved = nextState.tabs.filter((tab) => tab.id !== tabId);
-        const targetIdx = withoutMoved.findIndex((tab) => tab.id === beforeTabId);
-        if (targetIdx !== -1) {
-          withoutMoved.splice(targetIdx, 0, moved);
-          nextState = { ...nextState, tabs: withoutMoved };
-        }
-      }
-    } else if (beforeTabId === undefined) {
-      // When dropped onto a group header/footer without a specific beforeTabId, move to end of that group.
-      const moved = nextState.tabs.find((tab) => tab.id === tabId);
-      if (moved) {
-        const withoutMoved = nextState.tabs.filter((tab) => tab.id !== tabId);
-        let lastInGroup = -1;
-        for (let i = 0; i < withoutMoved.length; i += 1) {
-          if (withoutMoved[i]!.group.toLowerCase() === moved.group.toLowerCase()) {
-            lastInGroup = i;
-          }
-        }
-        if (lastInGroup !== -1) {
-          withoutMoved.splice(lastInGroup + 1, 0, moved);
-        } else {
-          withoutMoved.push(moved);
-        }
-        nextState = { ...nextState, tabs: withoutMoved };
-      }
+      const target = this.state.tabs.find((tab) => tab.id === beforeTabId);
+      if (!target || Boolean(target.isPinned) !== Boolean(moved.isPinned)) return;
     }
 
-    this.apply(nextState);
+    const withoutMoved = this.state.tabs.filter((tab) => tab.id !== tabId);
+    if (beforeTabId && beforeTabId !== tabId) {
+      const targetIdx = withoutMoved.findIndex((tab) => tab.id === beforeTabId);
+      if (targetIdx !== -1) {
+        withoutMoved.splice(targetIdx, 0, moved);
+      } else {
+        withoutMoved.push(moved);
+      }
+    } else if (moved.isPinned === true) {
+      const pinnedCount = withoutMoved.filter((tab) => tab.isPinned === true).length;
+      withoutMoved.splice(pinnedCount, 0, moved);
+    } else {
+      withoutMoved.push(moved);
+    }
+
+    this.apply({ ...this.state, tabs: withoutMoved });
   }
 
   toggleTabBar(): void {
@@ -1145,7 +1082,6 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     return {
       title: tab.title,
       ...(tab.customTitle ? { customTitle: tab.customTitle } : {}),
-      group: tab.group,
       ...(tab.faviconUrl ? { faviconUrl: tab.faviconUrl } : {}),
       root: cloneSplitTree(tab.root),
       activePaneId: tab.activePaneId,
@@ -1164,7 +1100,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   importTabTransfer(
     payload: TransferredTabPayload,
-    options: { groupName?: string; beforeTabId?: string } = {},
+    options: { beforeTabId?: string } = {},
   ): string | null {
     const entries = Object.entries(payload.panes);
     if (entries.length === 0) return null;
@@ -1201,10 +1137,6 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     const mappedRoot = remapSplitTree(payload.root, idMap);
     const mappedActivePaneId =
       idMap.get(payload.activePaneId) ?? [...idMap.values()][0]!;
-    const resolvedGroup = (
-      options.groupName !== undefined ? options.groupName.trim() : payload.group || 'WORK'
-    ) as TabGroup;
-
     let maxZ = this.state.floatingPanes.reduce((acc, fp) => Math.max(acc, fp.zIndex), 0);
     const importedFloating: FloatingPaneState[] = payload.floatingPanes
       .map((fp) => {
@@ -1237,12 +1169,13 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       id: newTabId,
       title: customTitle || payload.title || nextPanes[mappedActivePaneId]?.title || 'New Tab',
       ...(customTitle ? { customTitle } : {}),
-      group: resolvedGroup,
       ...(payload.faviconUrl ? { faviconUrl: payload.faviconUrl } : {}),
       root: mappedRoot,
       activePaneId: mappedActivePaneId,
       paneFocusOrder: recordPaneFocus(mappedFocusOrder, mappedActivePaneId),
-    };
+    } as WorkspaceState['tabs'][number];
+    // Runtime compatibility until @tilde/tiling-core removes TabState.group.
+    (newTabBase as unknown as Record<string, unknown>).group = '';
     const newTab = {
       ...newTabBase,
       title: deriveTabTitle(newTabBase, nextPanes, nextFloatingPanes),

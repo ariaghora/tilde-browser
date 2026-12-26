@@ -31,7 +31,6 @@ import type {
   SplitDirection,
   SwapDirection,
   TabBarMode,
-  TabGroupSummary,
   TabSummary,
   TildeCommandBridge,
   TildeOverlayBridge,
@@ -107,7 +106,6 @@ interface MockTabState {
   id: string;
   title: string;
   customTitle?: string;
-  group: string;
   pinned?: boolean;
   root: MockNode | null;
   paneFocusOrder?: string[];
@@ -127,9 +125,6 @@ interface MockStore {
   tabRenameRequestId: number | undefined;
   tabRenameTargetId: string | undefined;
   tabRenameCounter: number;
-  groupRenameRequestId: number | undefined;
-  groupRenameTargetId: string | undefined;
-  groupRenameCounter: number;
   paneHeaderAutoHide: boolean;
   commandBarOpen: boolean;
   commandBarInitialQuery: string;
@@ -137,7 +132,6 @@ interface MockStore {
   history: CommandHistoryEntry[];
   bookmarks: BookmarkEntry[];
   downloads: DownloadItemSnapshot[];
-  tabGroups: TabGroupSummary[];
   findInPage: FindInPageSnapshot | null;
   findFocusCounter: number;
   extensions: ExtensionItemSnapshot[];
@@ -405,13 +399,12 @@ function makePane(
   };
 }
 
-function createTabState(group: string, url?: string, zoomLevel = 1): MockTabState {
+function createTabState(url?: string, zoomLevel = 1): MockTabState {
   const normalized = url ? normalizeAddressInput(url) : { url: 'about:blank', title: 'New Tab' };
   const pane = makePane(nextId('pane'), normalized.url, normalized.title, { zoomLevel });
   return {
     id: nextId('tab'),
     title: url ? normalized.title : 'New Tab',
-    group,
     pinned: false,
     root: { kind: 'pane', pane },
     paneFocusOrder: [pane.id],
@@ -501,14 +494,12 @@ function createInitialStore(): MockStore {
       id: 'tab-work',
       title: 'Split tree work',
       customTitle: 'Split tree work',
-      group: 'Work',
       root: workRoot,
     },
     {
       id: 'tab-pr',
       title: 'PR review',
       customTitle: 'PR review',
-      group: 'Work',
       root: {
         kind: 'split',
         path: 'root-pr',
@@ -520,26 +511,22 @@ function createInitialStore(): MockStore {
     {
       id: 'tab-cef',
       title: 'CEF build notes',
-      group: 'Work',
       root: { kind: 'pane', pane: cefNotes },
     },
     {
       id: 'tab-tiling',
       title: 'Return of Tiling',
       customTitle: 'Return of Tiling',
-      group: 'Reading',
       root: { kind: 'pane', pane: tiling },
     },
     {
       id: 'tab-docking',
       title: 'Docking notes',
-      group: 'Reading',
       root: { kind: 'pane', pane: dockingNotes },
     },
     {
       id: 'tab-radio',
       title: 'Lo-fi radio',
-      group: 'Media',
       root: { kind: 'pane', pane: radio },
     },
   ];
@@ -611,12 +598,6 @@ function createInitialStore(): MockStore {
       startedAt: Date.now() - 320_000,
       completedAt: Date.now() - 285_000,
     },
-  ];
-
-  const tabGroups: TabGroupSummary[] = [
-    { id: 'group-work', name: 'Work', collapsed: false },
-    { id: 'group-reading', name: 'Reading', collapsed: false },
-    { id: 'group-media', name: 'Media', collapsed: false },
   ];
 
   const extensions: ExtensionItemSnapshot[] = [
@@ -736,16 +717,12 @@ function createInitialStore(): MockStore {
     tabRenameRequestId: undefined,
     tabRenameTargetId: undefined,
     tabRenameCounter: 0,
-    groupRenameRequestId: undefined,
-    groupRenameTargetId: undefined,
-    groupRenameCounter: 0,
     commandBarOpen: false,
     commandBarInitialQuery: '',
     commandBarCommandsOnly: false,
     history,
     bookmarks,
     downloads,
-    tabGroups,
     findInPage: null,
     findFocusCounter: 0,
     extensions,
@@ -1249,7 +1226,6 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
       id: tab.id,
       title: effectiveTitle,
       ...(hasCustomTitle ? { hasCustomTitle: true } : {}),
-      group: tab.group,
       paneCount: panes.length + tabFloating.length,
       isActive: tab.id === activeTab.id,
       isAudible: audiblePanes.length > 0,
@@ -1341,15 +1317,12 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     urlFocusRequestId: store.urlFocusRequestId,
     tabRenameRequestId: store.tabRenameRequestId,
     tabRenameTargetId: store.tabRenameTargetId,
-    groupRenameRequestId: store.groupRenameRequestId,
-    groupRenameTargetId: store.groupRenameTargetId,
     paneHeaderAutoHide: store.paneHeaderAutoHide,
     commandBarOpen: store.commandBarOpen,
     findInPage: store.findInPage ? { ...store.findInPage } : null,
     downloads: store.downloads.map((item) => ({ ...item })),
     bookmarks: store.bookmarks.map((entry) => ({ ...entry })),
     history: store.history.map((entry) => ({ ...entry })),
-    tabGroups: store.tabGroups.map((group) => ({ ...group })),
     extensions: store.extensions.map((ext) => ({
       ...ext,
       badge: ext.badge ? { ...ext.badge } : undefined,
@@ -2857,7 +2830,6 @@ export function createMockShellBridge(): TildeShellBridge {
 
     async createTab(options) {
       const tab = createTabState(
-        options?.group ?? '',
         options?.url ?? (store.settings.newPaneUrl !== 'about:blank' ? store.settings.newPaneUrl : undefined),
         store.settings.defaultZoomLevel,
       );
@@ -3443,84 +3415,19 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
     },
 
-    async createTabGroup(name) {
-      const trimmed = name.trim();
-      if (!trimmed) {
-        return;
-      }
-      const exists = store.tabGroups.some(
-        (group) => group.name.toLowerCase() === trimmed.toLowerCase(),
-      );
-      if (!exists) {
-        store.tabGroups.push({
-          id: nextId('group'),
-          name: trimmed,
-          collapsed: false,
-        });
-        emit();
-      }
-    },
-
-    async renameTabGroup(oldName, newName) {
-      const from = oldName.trim();
-      const to = newName.trim();
-      if (!from || !to || from === to) {
-        return;
-      }
-      const group = store.tabGroups.find(
-        (candidate) => candidate.name.toLowerCase() === from.toLowerCase(),
-      );
-      if (group) {
-        group.name = to;
-      } else {
-        store.tabGroups.push({ id: nextId('group'), name: to, collapsed: false });
-      }
-      for (const tab of store.tabs) {
-        if (tab.group.toLowerCase() === from.toLowerCase()) {
-          tab.group = to;
-        }
-      }
-      emit();
-    },
-
-    async toggleTabGroupCollapsed(groupName, collapsed) {
-      const key = groupName.trim().toLowerCase();
-      let group = store.tabGroups.find((candidate) => candidate.name.toLowerCase() === key);
-      if (!group) {
-        group = { id: nextId('group'), name: groupName.trim(), collapsed: false };
-        store.tabGroups.push(group);
-      }
-      group.collapsed = collapsed ?? !group.collapsed;
-      emit();
-    },
-
-    async deleteTabGroup(groupName) {
-      const key = groupName.trim().toLowerCase();
-      store.tabGroups = store.tabGroups.filter(
-        (candidate) => candidate.name.toLowerCase() !== key,
-      );
-      for (const tab of store.tabs) {
-        if (tab.group.toLowerCase() === key) {
-          tab.group = '';
-        }
-      }
-      emit();
-    },
-
-    async moveTabToGroup(tabId, groupName, beforeTabId) {
+    async reorderTab(tabId, beforeTabId) {
       const fromIndex = store.tabs.findIndex((tab) => tab.id === tabId);
       if (fromIndex === -1) {
         return;
       }
-      const [moved] = store.tabs.splice(fromIndex, 1);
-      const trimmedGroup = groupName.trim();
-      moved.group = trimmedGroup;
-      if (
-        trimmedGroup &&
-        !store.tabGroups.some((g) => g.name.toLowerCase() === trimmedGroup.toLowerCase())
-      ) {
-        store.tabGroups.push({ id: nextId('group'), name: trimmedGroup, collapsed: false });
+      const moved = store.tabs[fromIndex];
+      if (beforeTabId && beforeTabId !== tabId) {
+        const target = store.tabs.find((tab) => tab.id === beforeTabId);
+        if (!target || Boolean(target.pinned) !== Boolean(moved.pinned)) {
+          return;
+        }
       }
+      store.tabs.splice(fromIndex, 1);
       if (beforeTabId) {
         const targetIndex = store.tabs.findIndex((tab) => tab.id === beforeTabId);
         if (targetIndex !== -1) {
@@ -3528,6 +3435,11 @@ export function createMockShellBridge(): TildeShellBridge {
           emit();
           return;
         }
+      } else if (moved.pinned) {
+        const pinnedCount = store.tabs.filter((tab) => tab.pinned).length;
+        store.tabs.splice(pinnedCount, 0, moved);
+        emit();
+        return;
       }
       store.tabs.push(moved);
       emit();
@@ -4065,7 +3977,6 @@ export function createMockShellBridge(): TildeShellBridge {
         const newTab: MockTabState = {
           id: nextId('tab'),
           title: sourcePane.title,
-          group: tab.group,
           pinned: false,
           root: { kind: 'pane', pane: sourcePane },
           paneFocusOrder: [sourcePane.id],
@@ -4228,24 +4139,7 @@ export function createMockShellBridge(): TildeShellBridge {
     },
 
     async cycleTab(delta: 1 | -1) {
-      const order = (() => {
-        if (store.tabBarMode !== 'side') return store.tabs.map((tab) => tab.id);
-        const groupOrder = store.tabGroups.map((group) => group.name.trim().toLowerCase());
-        const buckets = new Map<string, string[]>();
-        const ungrouped: string[] = [];
-        for (const key of groupOrder) buckets.set(key, []);
-        for (const tab of store.tabs) {
-          const key = tab.group.trim().toLowerCase();
-          if (!key) {
-            ungrouped.push(tab.id);
-            continue;
-          }
-          const bucket = buckets.get(key) ?? [];
-          bucket.push(tab.id);
-          buckets.set(key, bucket);
-        }
-        return [...buckets.values()].flat().concat(ungrouped);
-      })();
+      const order = store.tabs.map((tab) => tab.id);
       if (order.length <= 1) return;
       const idx = order.indexOf(store.activeTabId);
       const step = delta >= 0 ? 1 : -1;
@@ -4256,9 +4150,7 @@ export function createMockShellBridge(): TildeShellBridge {
 
     async selectTabByIndex(index: number) {
       if (!Number.isInteger(index) || index < 1 || index > 9) return;
-      const order = store.tabBarMode === 'side'
-        ? [...store.tabGroups.flatMap((group) => store.tabs.filter((tab) => tab.group.trim().toLowerCase() === group.name.trim().toLowerCase()).map((tab) => tab.id)), ...store.tabs.filter((tab) => !tab.group.trim()).map((tab) => tab.id)]
-        : store.tabs.map((tab) => tab.id);
+      const order = store.tabs.map((tab) => tab.id);
       if (order.length === 0) return;
       const targetId = index === 9 ? order[order.length - 1] : order[index - 1];
       if (targetId) await bridge.selectTab(targetId);
@@ -4304,7 +4196,6 @@ export function createMockShellBridge(): TildeShellBridge {
         id: nextId('tab'),
         title: source.title,
         ...(source.customTitle ? { customTitle: source.customTitle } : {}),
-        group: source.group,
         pinned: false,
         root: clonedRoot,
       };
@@ -4512,23 +4403,6 @@ export function createMockShellBridge(): TildeShellBridge {
       store.tabRenameCounter += 1;
       store.tabRenameRequestId = store.tabRenameCounter;
       store.tabRenameTargetId = targetTabId;
-      emit();
-    },
-
-    async requestGroupRename(groupId: string) {
-      const trimmed = groupId.trim();
-      if (!trimmed) {
-        return;
-      }
-      if (store.topPopover.kind !== 'none') {
-        store.topPopover = { kind: 'none' };
-      }
-      if (store.tabBarMode !== 'side') {
-        store.tabBarMode = 'side';
-      }
-      store.groupRenameCounter += 1;
-      store.groupRenameRequestId = store.groupRenameCounter;
-      store.groupRenameTargetId = trimmed;
       emit();
     },
 
