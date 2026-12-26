@@ -92,6 +92,18 @@ export interface PaneSnapshot {
   devToolsMode?: DevToolsMode | null;
   /** True when this pane hosts a docked companion DevTools view for another pane. */
   isDevToolsPane?: boolean;
+  /** Page load progress (0..1) while `isLoading` is true. */
+  loadingProgress?: number;
+  /** Transport security classification of the pane's current URL. */
+  securityState?: SiteSecurityState;
+  /** Latest load, TLS, or renderer crash error for this pane, if any. */
+  error?: PaneErrorSnapshot | null;
+  /** True when the pane's backing view has been discarded by Memory Saver. */
+  isSleeping?: boolean;
+  /** Epoch timestamp (ms) when the pane was put to sleep by Memory Saver. */
+  sleptAt?: number;
+  /** True when this pane is currently zoomed to fill the workspace. */
+  isZoomed?: boolean;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -128,6 +140,10 @@ export interface TabSummary {
   isAudible: boolean;
   /** True when the tab's audio output is muted. */
   isMuted?: boolean;
+  /** True when the tab is pinned to the start of the tab bar. */
+  pinned?: boolean;
+  /** Number of sleeping (discarded) panes currently inside this tab. */
+  sleepingPaneCount?: number;
 }
 
 export interface TabGroupSummary {
@@ -260,6 +276,140 @@ export interface ExtensionLoadResult {
   error?: string;
 }
 
+export type SearchEnginePreset =
+  | 'google'
+  | 'duckduckgo'
+  | 'kagi'
+  | 'brave'
+  | 'perplexity'
+  | 'custom';
+
+export type BlankLinkTarget = 'split' | 'tab';
+
+export interface TildeSettings {
+  searchEngine: SearchEnginePreset;
+  customSearchUrl: string;
+  restoreSessionOnStartup: boolean;
+  newPaneUrl: string;
+  blankLinkTarget: BlankLinkTarget;
+  downloadDir: string;
+  askWhereToSave: boolean;
+  defaultTabBarMode: TabBarMode;
+  paneHeaderAutoHide: boolean;
+  defaultZoomLevel: number;
+  reducedMotion: boolean;
+  memorySaverEnabled: boolean;
+  memorySaverIdleMinutes: number;
+  memorySaverNeverSleepHosts: string[];
+}
+
+export type TildeSettingsPatch = Partial<TildeSettings>;
+
+export type ClearDataTimeRange = 'hour' | 'day' | 'week' | 'fourWeeks' | 'all';
+
+export interface ClearDataCategories {
+  history?: boolean;
+  cookiesAndSiteData?: boolean;
+  cache?: boolean;
+  downloads?: boolean;
+  permissions?: boolean;
+}
+
+export interface ClearBrowsingDataRequest {
+  range: ClearDataTimeRange;
+  categories: ClearDataCategories;
+  host?: string;
+}
+
+export interface ClearBrowsingDataResult {
+  ok: boolean;
+  clearedHistoryCount: number;
+  clearedDownloadsCount: number;
+  clearedOrigins: string[];
+  error?: string;
+}
+
+export type SiteSecurityState = 'secure' | 'insecure' | 'internal' | 'cert-error';
+
+export type SitePermissionKind =
+  | 'camera'
+  | 'microphone'
+  | 'notifications'
+  | 'geolocation'
+  | 'clipboard'
+  | 'media';
+
+export type PermissionDecision = 'allow' | 'deny' | 'ask';
+
+export interface SitePermissionEntry {
+  origin: string;
+  permission: SitePermissionKind;
+  decision: PermissionDecision;
+  updatedAt: number;
+}
+
+export interface PendingPermissionPrompt {
+  id: string;
+  paneId: string;
+  origin: string;
+  host: string;
+  permission: SitePermissionKind;
+  createdAt: number;
+}
+
+export interface SiteInfoSnapshot {
+  origin: string;
+  host: string;
+  url: string;
+  securityState: SiteSecurityState;
+  certificateIssuer?: string;
+  certificateSubject?: string;
+  certificateValidTo?: number;
+  certificateError?: string;
+  cookieCount: number;
+  permissions: SitePermissionEntry[];
+}
+
+export type PaneErrorKind = 'network' | 'dns' | 'tls' | 'crash' | 'http' | 'unknown';
+
+export interface PaneErrorSnapshot {
+  kind: PaneErrorKind;
+  code: number;
+  description: string;
+  url: string;
+  canGoBack: boolean;
+  occurredAt: number;
+}
+
+export interface HttpAuthPromptSnapshot {
+  id: string;
+  paneId: string;
+  url: string;
+  host: string;
+  realm: string;
+  isProxy: boolean;
+}
+
+export interface ToastSnapshot {
+  id: string;
+  message: string;
+  tone?: 'neutral' | 'success' | 'warning' | 'error';
+  createdAt: number;
+}
+
+export type SwapDirection = 'left' | 'right' | 'up' | 'down';
+
+export type TopPopoverKind = 'none' | 'downloads' | 'url-autocomplete' | 'site-info';
+
+export interface TopPopoverState {
+  kind: TopPopoverKind;
+  paneId?: string;
+  anchorRect?: Rect;
+  placement?: 'top' | 'side' | 'below';
+  query?: string;
+  siteInfo?: SiteInfoSnapshot | null;
+}
+
 export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
@@ -311,6 +461,24 @@ export interface WorkspaceSnapshot {
   extensions?: ExtensionSnapshot[];
   /** Top-layer Extensions Manager popover state (mounted above native pane views). */
   extensionsManager?: ExtensionsManagerSnapshot | null;
+  /** Current persisted user settings for Tilde. */
+  settings?: TildeSettings;
+  /** Identifier of the currently zoomed pane, or `null` when no pane is zoomed. */
+  zoomedPaneId?: string | null;
+  /** True while the Settings view / overlay is open. */
+  settingsOpen?: boolean;
+  /** Currently selected section within Settings. */
+  settingsSection?: string;
+  /** Active top-layer popover mounted above native pane views, if any. */
+  topPopover?: TopPopoverState;
+  /** Currently hovered link URL in the active pane for the status bubble, or `null`. */
+  hoveredLinkUrl?: string | null;
+  /** Pending site permission prompt awaiting user decision, if any. */
+  pendingPermission?: PendingPermissionPrompt | null;
+  /** Pending HTTP Basic/Digest/Proxy authentication prompt, if any. */
+  pendingHttpAuth?: HttpAuthPromptSnapshot | null;
+  /** Active transient toast notifications. */
+  toasts?: ToastSnapshot[];
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -524,6 +692,56 @@ export interface TildeShellBridge {
   /** Two-finger trackpad back/forward swipe indicator state (used by the edge-chevron overlay view). */
   getSwipeGestureState?(): Promise<SwipeGestureSnapshot | null>;
   onSwipeGestureChange?(listener: (state: SwipeGestureSnapshot | null) => void): () => void;
+  /** Persisted settings management and Settings overlay navigation. */
+  getSettings?(): Promise<TildeSettings>;
+  updateSettings?(patch: TildeSettingsPatch): Promise<TildeSettings>;
+  resetSettings?(): Promise<TildeSettings>;
+  openSettings?(section?: string): Promise<void>;
+  closeSettings?(): Promise<void>;
+  pickDownloadDirectory?(): Promise<string | null>;
+  /** Browsing data clean-up and per-site security/data inspection. */
+  clearBrowsingData?(req: ClearBrowsingDataRequest): Promise<ClearBrowsingDataResult>;
+  clearSiteData?(originOrUrl: string, reloadPaneId?: string): Promise<ClearBrowsingDataResult>;
+  getSiteInfo?(paneId: string): Promise<SiteInfoSnapshot | null>;
+  /** Per-origin site permission policies and live permission prompts. */
+  listSitePermissions?(): Promise<SitePermissionEntry[]>;
+  setSitePermission?(
+    origin: string,
+    permission: SitePermissionKind,
+    decision: PermissionDecision,
+  ): Promise<void>;
+  clearSitePermissions?(origin?: string): Promise<void>;
+  respondPermissionPrompt?(
+    promptId: string,
+    decision: PermissionDecision,
+    remember: boolean,
+  ): Promise<void>;
+  /** Web-platform resilience, printing, source view, HTTP auth, and toast feedback. */
+  retryPane?(paneId: string): Promise<void>;
+  printPane?(paneId: string): Promise<void>;
+  viewPaneSource?(paneId: string): Promise<void>;
+  copyPaneUrl?(paneId: string): Promise<void>;
+  respondHttpAuth?(
+    promptId: string,
+    username: string,
+    password: string,
+    cancelled?: boolean,
+  ): Promise<void>;
+  dismissToast?(toastId: string): Promise<void>;
+  /** Tiling ergonomics, tab pinning/duplication, and Memory Saver controls. */
+  toggleZoomPane?(paneId?: string): Promise<void>;
+  equalizeSplits?(): Promise<void>;
+  rotateSplit?(paneId?: string): Promise<void>;
+  swapPane?(direction: SwapDirection, paneId?: string): Promise<void>;
+  setTabPinned?(tabId: string, pinned: boolean): Promise<void>;
+  duplicateTab?(tabId?: string): Promise<void>;
+  duplicatePane?(paneId?: string): Promise<void>;
+  sleepPane?(paneId: string): Promise<void>;
+  wakePane?(paneId: string): Promise<void>;
+  sleepInactivePanesNow?(): Promise<void>;
+  /** Top-layer popovers rendered above native pane views. */
+  openTopPopover?(state: TopPopoverState): Promise<void>;
+  closeTopPopover?(): Promise<void>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -633,6 +851,37 @@ export const IPC_CHANNELS = {
     detachPaneToNewWindow: 'tilde:detach-pane-to-new-window',
     getSwipeGestureState: 'tilde:get-swipe-gesture-state',
     swipeGestureChanged: 'tilde:swipe-gesture-changed',
+    getSettings: 'tilde:get-settings',
+    updateSettings: 'tilde:update-settings',
+    resetSettings: 'tilde:reset-settings',
+    openSettings: 'tilde:open-settings',
+    closeSettings: 'tilde:close-settings',
+    pickDownloadDirectory: 'tilde:pick-download-directory',
+    clearBrowsingData: 'tilde:clear-browsing-data',
+    clearSiteData: 'tilde:clear-site-data',
+    getSiteInfo: 'tilde:get-site-info',
+    listSitePermissions: 'tilde:list-site-permissions',
+    setSitePermission: 'tilde:set-site-permission',
+    clearSitePermissions: 'tilde:clear-site-permissions',
+    respondPermissionPrompt: 'tilde:respond-permission-prompt',
+    retryPane: 'tilde:retry-pane',
+    printPane: 'tilde:print-pane',
+    viewPaneSource: 'tilde:view-pane-source',
+    copyPaneUrl: 'tilde:copy-pane-url',
+    respondHttpAuth: 'tilde:respond-http-auth',
+    dismissToast: 'tilde:dismiss-toast',
+    toggleZoomPane: 'tilde:toggle-zoom-pane',
+    equalizeSplits: 'tilde:equalize-splits',
+    rotateSplit: 'tilde:rotate-split',
+    swapPane: 'tilde:swap-pane',
+    setTabPinned: 'tilde:set-tab-pinned',
+    duplicateTab: 'tilde:duplicate-tab',
+    duplicatePane: 'tilde:duplicate-pane',
+    sleepPane: 'tilde:sleep-pane',
+    wakePane: 'tilde:wake-pane',
+    sleepInactivePanesNow: 'tilde:sleep-inactive-panes-now',
+    openTopPopover: 'tilde:open-top-popover',
+    closeTopPopover: 'tilde:close-top-popover',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
