@@ -1,62 +1,75 @@
 :root {
+  /* 1. Surface hierarchy (3 levels: Window/Chrome -> Popover/HUD -> Sheet) */
   --color-backdrop: #08090b;
   --color-island: #16171a;
-  --color-overlay: #1c1d21;
-  --color-raised: #24262c;
-  --color-accent: #7aa2ff;
-  --color-accent-soft: #7aa2ff40;
-  --color-accent-wash: #7aa2ff26;
-  --color-rim: #ffffff1a;
-  --color-rim-strong: #ffffff33;
-  --color-glass-top: #ffffff29;
-  --color-glass-bottom: #ffffff14;
-  --color-glass-edge: #ffffff3d;
+  --color-surface-group: rgba(255, 255, 255, 0.04);
+  --color-surface-popover: rgba(28, 29, 33, 0.96);
+  --color-surface-sheet: rgba(28, 29, 33, 0.96);
+  --color-scrim: rgba(8, 9, 11, 0.50);
+
+  /* 2. Hairlines (exact 3-step scale) */
+  --hairline-divider: rgba(255, 255, 255, 0.08);
+  --hairline-surface: rgba(255, 255, 255, 0.12);
+  --hairline-pane: rgba(255, 255, 255, 0.14);
+
+  /* 3. Canonical macOS system blue accent (3 strengths only) */
+  --color-accent: #0a84ff;
+  --color-on-accent: #ffffff;
+  --color-accent-fill: rgba(10, 132, 255, 0.18);
+  --color-accent-ring: rgba(10, 132, 255, 0.40);
+
+  /* 4. Interaction & semantic colors (single token per meaning) */
+  --color-hover: rgba(255, 255, 255, 0.06);
+  --color-pressed: rgba(255, 255, 255, 0.10);
+  --color-warning: #f5b951;
+  --color-danger: #ff453a;
+  --color-danger-fill: rgba(255, 69, 58, 0.14);
+  --color-success: #30d158;
+
+  /* 5. Neutral text ramp */
   --color-text: #ededf0;
-  --color-text-muted: #a0a2ab;
-  --color-text-faint: #858790;
-  --color-positive: #4cc38a;
-  --color-danger: #ff6b6b;
-  --color-content-backdrop: #16171a;
+  --color-text-secondary: #a0a2ab;
+  --color-text-muted: #858790;
 
-  /* Standardized native macOS dark-mode surfaces, hairlines, controls & muted semantics */
-  --color-surface-window: #1c1d21;
-  --color-surface-sidebar: #16171a;
-  --color-surface-grouped: rgba(255, 255, 255, 0.035);
-  --color-surface-grouped-hover: rgba(255, 255, 255, 0.055);
-  --color-hairline: rgba(255, 255, 255, 0.08);
-  --color-hairline-strong: rgba(255, 255, 255, 0.12);
-  --color-control-bg: rgba(255, 255, 255, 0.07);
-  --color-control-hover: rgba(255, 255, 255, 0.11);
-  --color-control-active: rgba(255, 255, 255, 0.15);
-  --color-control-border: rgba(255, 255, 255, 0.11);
-  --color-control-well: rgba(8, 9, 11, 0.44);
-  --color-accent-hover: #8eb0ff;
-  --color-warning: #e5b567;
-  --color-warning-soft: rgba(229, 181, 103, 0.14);
-  --color-positive-soft: rgba(76, 195, 138, 0.14);
-  --color-danger-soft: rgba(255, 107, 107, 0.14);
-  --color-danger-border: rgba(255, 107, 107, 0.3);
+  /* 6. Elevation shadows */
   --shadow-hud: 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34);
-  --shadow-sheet: 0 22px 60px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.4);
+  --shadow-sheet: 0 22px 60px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.40);
 
+  /* 7. Typography scale */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --font-size-lg: 15px;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  /* 8. Radii scale */
+  --radius-keycap: 4px;
+  --radius-control: 6px;
+  --radius-group: 8px;
+  --radius-popover: 10px;
+  --radius-sheet: 12px;
+  --radius-pane: 12px;
+  --radius-pill: 999px;
+
+  /* 9. Row, control, and layout sizes */
+  --size-btn: 24px;
+  --size-menu-row: 26px;
+  --size-tab: 28px;
+  --size-pane-header: 28px;
+  --size-control: 28px;
+  --size-list-row: 32px;
+  --size-settings-row: 40px;
+  --size-settings-row-desc: 52px;
   --space-window-inset: 8px;
   --space-gutter: 8px;
-  --size-header: 28px;
   --size-tab-bar: 36px;
-  --size-tab: 34px;
   --size-sidebar: 216px;
-  --radius-island: 12px;
-  --radius-control: 8px;
-  --radius-window: 16px;
 
-  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-
-  --color-rim-pane: #ffffff24;
-  --radius-tab: 999px;
-  --radius-tab-side: 10px;
-
-  /* Canonical native macOS fast motion scale */
+  /* 10. Canonical native macOS fast motion scale */
   --dur-hover: 60ms;
   --dur-press: 35ms;
   --dur-exit: 70ms;
@@ -65,13 +78,46 @@
   --dur-layout: 130ms;
   --ease-fast-out: cubic-bezier(0.2, 0, 0, 1);
   --ease-fast-in: cubic-bezier(0.4, 0, 1, 1);
-  --ease-glass: var(--ease-fast-out);
 
-  --glass-shadow-rest: inset 0 1px 0.5px rgba(255, 255, 255, 0), inset 0 2px 5px -2px rgba(255, 255, 255, 0), inset 0 -1px 0.5px rgba(205, 225, 255, 0), inset 0 -6px 8px -7px rgba(190, 215, 255, 0), inset 0 0 6px rgba(0, 0, 0, 0), 0 1px 2px rgba(0, 0, 0, 0), 0 5px 14px -5px rgba(0, 0, 0, 0);
-  --glass-shadow-hover: inset 0 1px 0.5px rgba(255, 255, 255, 0.18), inset 0 2px 5px -2px rgba(255, 255, 255, 0.12), inset 0 -1px 0.5px rgba(205, 225, 255, 0.1), inset 0 -6px 8px -7px rgba(190, 215, 255, 0.2), inset 0 0 6px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.3), 0 5px 14px -5px rgba(0, 0, 0, 0.26);
-  --glass-shadow-active: inset 0 1px 0.5px rgba(255, 255, 255, 0.32), inset 0 2px 5px -2px rgba(255, 255, 255, 0.22), inset 0 -1px 0.5px rgba(205, 225, 255, 0.18), inset 0 -6px 8px -7px rgba(190, 215, 255, 0.34), inset 0 0 6px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.45), 0 5px 14px -5px rgba(0, 0, 0, 0.42);
-  --glass-shadow-pressed: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), inset 0 2px 4px -2px rgba(255, 255, 255, 0.12), inset 0 -1px 0.5px rgba(205, 225, 255, 0.12), inset 0 -4px 6px -6px rgba(190, 215, 255, 0.22), inset 0 0 8px rgba(0, 0, 0, 0.26), 0 1px 1px rgba(0, 0, 0, 0.5), 0 2px 6px -3px rgba(0, 0, 0, 0.4);
-  --overlay-shadow: 0 24px 64px #000000b3, 0 2px 8px #00000080;
+  /* Backwards-compatible aliases (retained while downstream stylesheets migrate) */
+  --font-ui: var(--font-sans);
+  --color-content-backdrop: var(--color-island);
+  --color-overlay: #1c1d21;
+  --color-raised: #24262c;
+  --color-surface-window: var(--color-surface-sheet);
+  --color-surface-sidebar: var(--color-island);
+  --color-surface-grouped: var(--color-surface-group);
+  --color-surface-grouped-hover: var(--color-hover);
+  --color-hairline: var(--hairline-divider);
+  --color-hairline-strong: var(--hairline-surface);
+  --color-rim: var(--hairline-surface);
+  --color-rim-strong: var(--hairline-pane);
+  --color-rim-pane: var(--hairline-pane);
+  --color-accent-soft: var(--color-accent-ring);
+  --color-accent-wash: var(--color-accent-fill);
+  --color-accent-hover: var(--color-accent);
+  --color-text-faint: var(--color-text-muted);
+  --color-positive: var(--color-success);
+  --color-positive-soft: rgba(48, 209, 88, 0.14);
+  --color-warning-soft: rgba(245, 185, 81, 0.14);
+  --color-danger-soft: var(--color-danger-fill);
+  --color-danger-border: rgba(255, 69, 58, 0.30);
+  --color-control-bg: var(--color-hover);
+  --color-control-hover: var(--color-pressed);
+  --color-control-active: rgba(255, 255, 255, 0.14);
+  --color-control-border: var(--hairline-surface);
+  --color-control-well: rgba(8, 9, 11, 0.44);
+  --size-header: var(--size-pane-header);
+  --radius-island: var(--radius-pane);
+  --radius-window: 16px;
+  --radius-tab: var(--radius-control);
+  --radius-tab-side: var(--radius-group);
+  --overlay-shadow: var(--shadow-sheet);
+  --ease-glass: var(--ease-fast-out);
+  --glass-shadow-rest: inset 0 0 0 1px transparent;
+  --glass-shadow-hover: inset 0 0 0 1px transparent;
+  --glass-shadow-active: inset 0 0 0 1px var(--hairline-surface);
+  --glass-shadow-pressed: inset 0 0 0 1px var(--hairline-surface);
 }
 
 :root[data-reduced-motion='true'],
@@ -99,4 +145,21 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+/* Canonical flat native macOS material surfaces */
+.tilde-popover-surface {
+  border-radius: var(--radius-popover);
+  background: var(--color-surface-popover);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-hud);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
+}
+
+.tilde-sheet-surface {
+  border-radius: var(--radius-sheet);
+  background: var(--color-surface-sheet);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface), var(--shadow-sheet);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+  backdrop-filter: blur(24px) saturate(1.3);
 }

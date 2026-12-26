@@ -46,5 +46,5 @@ From bottom to top inside `window.contentView`:
 
 <!-- dowel:claim key=macos-castlabs-runtime kind=derived_fact supports=entity-c96738c227bf55c1 -->
 - **Platform & Runtime:** macOS-only Electron app built on castLabs Electron (`github:castlabs/electron-releases`) for Widevine DRM support.
-- **Visual System:** Use Tilde's Liquid Glass design tokens (`packages/ui/src/tokens.css`, `LiquidGlass.tsx`) consistently across shell chrome and `#top-popover` menus.
+- **Visual System:** Follow `DESIGN.md` using canonical tokens (`packages/ui/src/tokens.css`) and shared controls (`packages/ui/src/primitives/`). Use one flat native macOS material (`.tilde-popover-surface`, `.tilde-sheet-surface`) with macOS system blue (`#0A84FF`) everywhere—never add SVG displacement lens filters, specular rims, gradient fills, or pointer-tracking glare—and keep the visual guardrail suite (`pnpm --dir apps/desktop test`) green.
 - **Process Hygiene:** Always verify no stray Electron test/smoke-check processes remain running after local verification.
