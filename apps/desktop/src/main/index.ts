@@ -6,9 +6,10 @@
  * deterministic headless verification.
  */
 
-import { app, nativeImage, nativeTheme, screen } from 'electron';
+import { app, nativeImage, nativeTheme, screen, session, type WebContents } from 'electron';
 import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
+import { installAppMenu } from './app-menu';
 import { applyEarlyBrowserIdentity } from './browser-identity';
 import { DownloadManager } from './download-manager';
 import { getDrmStatus, initDrm } from './drm';
@@ -17,17 +18,33 @@ import type {
   TransferredPanePayload,
   TransferredTabPayload,
 } from './engine-adapter';
-import { createExtensionManager, type ExtensionManager } from './extensions';
+import {
+  createExtensionManager,
+  SHELL_SESSION_PARTITION,
+  type ExtensionManager,
+} from './extensions';
+import {
+  MemorySaverScheduler,
+  type MemorySaverConfig,
+  type SleepCandidatePane,
+} from './memory-saver';
 import { resolveDockIconPath } from './paths';
+import { createPermissionManager, type PermissionManager } from './permission-manager';
+import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
 import { runSmokeCheck } from './smoke-check';
 import type { Rect } from '../shared/contract';
 import {
   createBrowsingStore,
+  createPermissionsStore,
+  createSettingsStore,
   createWorkspaceStore,
   type BrowsingStore,
+  type PermissionsStore,
   type PersistedWindowStateInput,
   type PersistedWorkspaceExtras,
   type RestoredWorkspaceResult,
+  type SettingsStore,
+  type TildeSettings,
   type WorkspaceStore,
 } from './storage';
 import {
@@ -36,7 +53,6 @@ import {
   createWorkspaceStateFromTabTransfer,
 } from './tiling-core-controller';
 import {
-  buildApplicationMenu,
   MainWindow,
   mainWindowRegistry,
   registerShellIpcHandlers,
@@ -53,6 +69,13 @@ applyEarlyBrowserIdentity({ log: (message) => console.log(`[tilde:identity] ${me
 
 let workspaceStore: WorkspaceStore | null = null;
 let browsingStore: BrowsingStore | null = null;
+let settingsStore: SettingsStore | null = null;
+let permissionsStore: PermissionsStore | null = null;
+let permissionManager: PermissionManager | null = null;
+let detachPermissionSession: (() => void) | null = null;
+let siteDataManager: SiteDataManager | null = null;
+let memorySaver: MemorySaverScheduler | null = null;
+let unsubscribeSettingsSync: (() => void) | null = null;
 let extensionManager: ExtensionManager | null = null;
 let downloadManager: DownloadManager | null = null;
 let restoredWindows: RestoredWorkspaceResult[] = [];
@@ -118,24 +141,161 @@ function applyDockIcon(): void {
   }
 }
 
-function ensureStores(): { workspace: WorkspaceStore; browsing: BrowsingStore } {
+function toMemorySaverConfig(settings: TildeSettings): MemorySaverConfig {
+  return {
+    enabled: settings.memorySaver.enabled,
+    idleTimeoutMinutes: settings.memorySaver.idleTimeoutMinutes,
+    excludedDomains: [...settings.memorySaver.excludedDomains],
+    neverSleepPinned: settings.memorySaver.neverSleepPinned,
+    neverSleepAudible: settings.memorySaver.neverSleepAudible,
+  };
+}
+
+function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettings): void {
+  downloadManager?.updateSettings({
+    downloadDir: next.general.downloadDirectory,
+    askWhereToSave: next.general.askWhereToSave,
+  });
+
+  if (memorySaver) {
+    const memoryConfig = toMemorySaverConfig(next);
+    memorySaver.updateConfig(memoryConfig);
+    if (memoryConfig.enabled && !memorySaver.isStarted()) {
+      memorySaver.start();
+    } else if (!memoryConfig.enabled && memorySaver.isRunning()) {
+      memorySaver.stop();
+    }
+  }
+
+  for (const win of mainWindowRegistry.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    win.controller.setSearchSettings({
+      searchEngine: next.general.searchEngine,
+      customSearchUrl: next.general.customSearchUrl,
+      newPaneUrl: next.general.homepageUrl,
+      blankLinkTarget: next.general.newLinkBehavior,
+    });
+    if (
+      previous &&
+      previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide &&
+      win.isPaneHeaderAutoHide() !== next.appearance.paneHeaderAutoHide
+    ) {
+      win.setPaneHeaderAutoHide(next.appearance.paneHeaderAutoHide);
+    }
+  }
+}
+
+interface SharedServices {
+  workspace: WorkspaceStore;
+  browsing: BrowsingStore;
+  settings: SettingsStore;
+  permissions: PermissionsStore;
+  permissionManager: PermissionManager;
+  siteData: SiteDataManager;
+  memorySaver: MemorySaverScheduler;
+}
+
+function ensureStores(): SharedServices {
+  const dataDir = process.env.TILDE_DATA_DIR?.trim() || undefined;
+  const dataDirOptions = dataDir ? { dataDir } : {};
+
   if (!workspaceStore) {
     workspaceStore = createWorkspaceStore({
+      ...dataDirOptions,
       log: (message) => console.log(message),
     });
     restoredWindows = workspaceStore.loadWindows();
   }
   if (!browsingStore) {
     browsingStore = createBrowsingStore({
+      ...dataDirOptions,
+      log: (message) => console.log(message),
+    });
+  }
+  if (!settingsStore) {
+    settingsStore = createSettingsStore({
+      ...dataDirOptions,
+      log: (message) => console.log(message),
+    });
+  }
+  if (!permissionsStore) {
+    permissionsStore = createPermissionsStore({
+      ...dataDirOptions,
       log: (message) => console.log(message),
     });
   }
   if (!downloadManager) {
     downloadManager = new DownloadManager({
+      settingsStore,
       log: (message) => console.log(`[tilde:downloads] ${message}`),
     });
   }
-  return { workspace: workspaceStore, browsing: browsingStore };
+  if (!permissionManager) {
+    permissionManager = createPermissionManager({
+      store: permissionsStore,
+      log: (message) => console.log(`[tilde:permissions] ${message}`),
+    });
+    detachPermissionSession = permissionManager.attachToSession(
+      session.defaultSession,
+      (webContents) => {
+        if (!webContents) return null;
+        const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+        return match?.paneId ?? null;
+      },
+    );
+  }
+  if (!siteDataManager) {
+    const browsingSession = session.defaultSession;
+    const shellSession = session.fromPartition(SHELL_SESSION_PARTITION);
+    siteDataManager = createSiteDataManager({
+      session: browsingSession,
+      forbiddenSessions: [shellSession],
+      browsingStore,
+      clearCompletedDownloads: () => downloadManager?.clearCompleted() ?? 0,
+      log: (message) => console.log(`[tilde:site-data] ${message}`),
+    });
+  }
+  if (!memorySaver) {
+    memorySaver = new MemorySaverScheduler({
+      config: toMemorySaverConfig(settingsStore.get()),
+      getCandidatePanes: () => {
+        const candidates: SleepCandidatePane[] = [];
+        for (const win of mainWindowRegistry.getAllWindows()) {
+          if (win.isDestroyed()) continue;
+          candidates.push(...win.getMemorySaverCandidates());
+        }
+        return candidates;
+      },
+      onSleepPanes: (paneIds) => {
+        const pending = new Set(paneIds);
+        for (const win of mainWindowRegistry.getAllWindows()) {
+          if (win.isDestroyed()) continue;
+          const windowPaneIds = new Set(win.controller.getAllPaneIds());
+          for (const paneId of paneIds) {
+            if (!pending.has(paneId) || !windowPaneIds.has(paneId)) continue;
+            win.paneViews.discardPaneView(paneId);
+            pending.delete(paneId);
+          }
+        }
+      },
+    });
+    memorySaver.start();
+  }
+  if (!unsubscribeSettingsSync) {
+    unsubscribeSettingsSync = settingsStore.onChange((next, previous) => {
+      propagateSettingsToServices(next, previous);
+    });
+  }
+
+  return {
+    workspace: workspaceStore,
+    browsing: browsingStore,
+    settings: settingsStore,
+    permissions: permissionsStore,
+    permissionManager,
+    siteData: siteDataManager,
+    memorySaver,
+  };
 }
 
 function collectWindowPersistenceEntries(): PersistedWindowStateInput[] {
@@ -166,6 +326,11 @@ function flushPersistenceOnQuit(): void {
   if (quitFlushed) return;
   quitFlushed = true;
   try {
+    memorySaver?.stop();
+  } catch (error) {
+    console.error('[tilde] failed stopping memory saver on quit:', error);
+  }
+  try {
     const entries = collectWindowPersistenceEntries();
     if (workspaceStore && entries.length > 0) {
       workspaceStore.saveWindowsNow(entries);
@@ -182,6 +347,18 @@ function flushPersistenceOnQuit(): void {
   } catch (error) {
     console.error('[tilde] failed flushing browsing store on quit:', error);
   }
+  // SettingsStore and PermissionsStore write atomically on every mutation;
+  // invoke optional flush hooks if present to keep quit teardown symmetric.
+  try {
+    (settingsStore as { flush?: () => void } | null)?.flush?.();
+  } catch (error) {
+    console.error('[tilde] failed flushing settings store on quit:', error);
+  }
+  try {
+    (permissionsStore as { flush?: () => void } | null)?.flush?.();
+  } catch (error) {
+    console.error('[tilde] failed flushing permissions store on quit:', error);
+  }
 }
 
 interface CreateMainWindowOptions {
@@ -193,7 +370,14 @@ interface CreateMainWindowOptions {
 }
 
 function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
-  const { browsing } = ensureStores();
+  const {
+    browsing,
+    settings,
+    permissionManager: sharedPermissionManager,
+    siteData,
+    memorySaver: sharedMemorySaver,
+  } = ensureStores();
+  const activeSettings = settings.get();
   let initialBounds = options.initialWindowBounds;
   if (!initialBounds && options.cascadeFrom && !options.cascadeFrom.isDestroyed()) {
     const sourceBounds = options.cascadeFrom.getWindowBounds();
@@ -216,13 +400,24 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     initialState: options.initialState,
     initialUrl:
       options.initialState ? undefined : options.initialUrl ?? (process.env.TILDE_HOME_URL || undefined),
+    searchSettings: {
+      searchEngine: activeSettings.general.searchEngine,
+      customSearchUrl: activeSettings.general.customSearchUrl,
+      newPaneUrl: activeSettings.general.homepageUrl,
+      blankLinkTarget: activeSettings.general.newLinkBehavior,
+    },
     onStatePersist: () => {
       scheduleWorkspaceSave();
     },
   });
-  if (typeof options.paneHeaderAutoHide === 'boolean') {
-    controller.setPaneHeaderAutoHide(options.paneHeaderAutoHide);
+  if (!options.initialState) {
+    controller.setTabBarMode(activeSettings.appearance.defaultTabBarMode);
   }
+  const initialPaneHeaderAutoHide =
+    typeof options.paneHeaderAutoHide === 'boolean'
+      ? options.paneHeaderAutoHide
+      : activeSettings.appearance.paneHeaderAutoHide;
+  controller.setPaneHeaderAutoHide(initialPaneHeaderAutoHide);
 
   const win = new MainWindow({
     controller,
@@ -234,6 +429,10 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     browsingStore: browsing,
     extensionManager: extensionManager ?? undefined,
     downloadManager: downloadManager ?? undefined,
+    settingsStore: settings,
+    siteDataManager: siteData,
+    permissionManager: sharedPermissionManager,
+    memorySaver: sharedMemorySaver,
     initialWindowBounds: initialBounds,
     onWindowBoundsChange: (bounds) => {
       const prev = windowExtrasById.get(win.windowId) ?? {};
@@ -277,9 +476,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
   });
 
   windowExtrasById.set(win.windowId, {
-    ...(typeof options.paneHeaderAutoHide === 'boolean'
-      ? { paneHeaderAutoHide: options.paneHeaderAutoHide }
-      : {}),
+    paneHeaderAutoHide: initialPaneHeaderAutoHide,
     ...(initialBounds ? { windowBounds: initialBounds } : {}),
   });
 
@@ -306,6 +503,81 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
 
   scheduleWorkspaceSave();
   return win;
+}
+
+function installApplicationMenu(): void {
+  const withFocusedWindow = (action: (win: MainWindow) => void) => (): void => {
+    const win = mainWindowRegistry.getFocusedWindow();
+    if (win && !win.isDestroyed()) {
+      action(win);
+    }
+  };
+
+  installAppMenu(
+    {
+      openSettings: (section) => withFocusedWindow((win) => win.openSettings(section))(),
+      newWindow: () => {
+        const focused = mainWindowRegistry.getFocusedWindow();
+        createMainWindow({
+          cascadeFrom: focused,
+          ...(focused ? { paneHeaderAutoHide: focused.isPaneHeaderAutoHide() } : {}),
+        });
+      },
+      newTab: withFocusedWindow((win) => win.createTab()),
+      duplicateTab: withFocusedWindow((win) => {
+        win.duplicateTab();
+      }),
+      duplicatePane: withFocusedWindow((win) => {
+        win.duplicatePane();
+      }),
+      toggleCommandBar: withFocusedWindow((win) => win.toggleCommandBar()),
+      printPane: withFocusedWindow((win) => {
+        void win.printPane();
+      }),
+      closeActivePaneOrTab: withFocusedWindow((win) => win.closeActivePaneOrTab()),
+      closeWindow: withFocusedWindow((win) => win.closeWindow()),
+      copyCurrentUrl: withFocusedWindow((win) => {
+        win.copyPaneUrl();
+      }),
+      openFindInPage: withFocusedWindow((win) => win.openFindInPage()),
+      stepFindInPage: (forward) => withFocusedWindow((win) => win.stepFindInPage(forward))(),
+      focusUrlBar: withFocusedWindow((win) => win.focusActiveUrlBar()),
+      reloadPane: withFocusedWindow((win) => win.reloadActivePane()),
+      zoomIn: withFocusedWindow((win) => win.zoomInActivePane()),
+      zoomOut: withFocusedWindow((win) => win.zoomOutActivePane()),
+      resetZoom: withFocusedWindow((win) => win.resetZoomActivePane()),
+      togglePaneMute: withFocusedWindow((win) => win.toggleActivePaneMute()),
+      splitPane: (direction) => withFocusedWindow((win) => win.splitActivePane(direction))(),
+      toggleFloatPane: withFocusedWindow((win) => win.toggleFloatActivePane()),
+      toggleZoomPane: withFocusedWindow((win) => win.toggleZoomPane()),
+      equalizeSplits: withFocusedWindow((win) => win.equalizeSplits()),
+      rotateSplit: withFocusedWindow((win) => win.rotateSplit()),
+      swapPane: (direction) => withFocusedWindow((win) => win.swapPane(direction))(),
+      toggleTabBar: withFocusedWindow((win) => win.toggleTabBar()),
+      toggleTabBarOrientation: withFocusedWindow((win) => win.toggleTabBarOrientation()),
+      togglePaneHeaderAutoHide: withFocusedWindow((win) => win.togglePaneHeaderAutoHide()),
+      sleepInactivePanesNow: withFocusedWindow((win) => {
+        win.sleepInactivePanesNow();
+      }),
+      viewPageSource: withFocusedWindow((win) => {
+        win.viewPaneSource();
+      }),
+      toggleDevTools: (mode) => withFocusedWindow((win) => win.toggleDevToolsActivePane(mode))(),
+      goBack: withFocusedWindow((win) => win.goBackActivePane()),
+      goForward: withFocusedWindow((win) => win.goForwardActivePane()),
+      toggleBookmark: withFocusedWindow((win) => win.toggleBookmark()),
+      reopenLastClosed: withFocusedWindow((win) => win.reopenLastClosed()),
+      clearCurrentSiteData: withFocusedWindow((win) => {
+        void win.clearCurrentSiteData();
+      }),
+      clearBrowsingData: withFocusedWindow((win) => win.openSettings('privacy')),
+      clearCache: withFocusedWindow((win) => {
+        void win.clearCacheNow();
+      }),
+      togglePinActiveTab: withFocusedWindow((win) => win.togglePinActiveTab()),
+    },
+    { appName: app.name },
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -350,10 +622,11 @@ async function bootstrap(): Promise<void> {
   }
 
   applyDockIcon();
+  const services = ensureStores();
   registerShellIpcHandlers();
-  ensureStores();
 
-  if (restoredWindows.length > 0) {
+  const initialSettings = services.settings.get();
+  if (initialSettings.general.startupBehavior === 'restore' && restoredWindows.length > 0) {
     for (const restored of restoredWindows) {
       createMainWindow({
         initialState: restored.state,
@@ -362,18 +635,16 @@ async function bootstrap(): Promise<void> {
       });
     }
   } else {
-    createMainWindow();
+    const startupUrl =
+      initialSettings.general.startupBehavior === 'homepage'
+        ? initialSettings.general.homepageUrl.trim() || undefined
+        : undefined;
+    createMainWindow({
+      ...(startupUrl ? { initialUrl: startupUrl } : {}),
+    });
   }
 
-  buildApplicationMenu(() => mainWindowRegistry.getFocusedWindow(), {
-    onNewWindow: () => {
-      const focused = mainWindowRegistry.getFocusedWindow();
-      createMainWindow({
-        cascadeFrom: focused,
-        ...(focused ? { paneHeaderAutoHide: focused.isPaneHeaderAutoHide() } : {}),
-      });
-    },
-  });
+  installApplicationMenu();
 
   const initialWindow = mainWindowRegistry.getFocusedWindow();
   if (pendingExternalUrls.length > 0 && initialWindow) {
@@ -415,6 +686,14 @@ async function bootstrap(): Promise<void> {
   app.on('will-quit', () => {
     appQuitting = true;
     flushPersistenceOnQuit();
+    unsubscribeSettingsSync?.();
+    unsubscribeSettingsSync = null;
+    memorySaver?.dispose();
+    detachPermissionSession?.();
+    detachPermissionSession = null;
+    permissionManager?.dispose();
+    permissionsStore?.dispose();
+    settingsStore?.dispose();
     downloadManager?.dispose();
     extensionManager?.dispose();
   });
