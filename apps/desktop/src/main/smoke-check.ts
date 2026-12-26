@@ -4079,6 +4079,208 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             'pane-devtools-menu',
           );
 
+          // Live URL autocomplete verification:
+          // 1. Opening URL edit via focusActiveUrlBar keeps keyboard focus on .pane-url-input
+          //    while #top-popover mounts strictly above all tiled & floating pane views.
+          // 2. ArrowDown / ArrowUp keys in the URL input sync aria-selected rows in #top-popover.
+          // 3. Escape closes #top-popover AND exits URL editing mode cleanly.
+          // 4. Clicking a suggestion (while URL input blurs!) navigates the pane, exits edit mode,
+          //    and detaches #top-popover cleanly.
+          let topUrlAutocompleteOk = false;
+          try {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+            );
+            await delay(40);
+            mainWindow.focusActiveUrlBar();
+
+            const urlInputReady = await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  chromeWc,
+                  "Boolean(document.querySelector('.pane-url-input') && document.activeElement?.classList.contains('pane-url-input'))",
+                ),
+              4000,
+              50,
+            );
+            const acView = mainWindow.topPopoverOverlay.getView();
+            const acWc = mainWindow.topPopoverOverlay.getWebContents();
+            const acIdx = acView ? win.contentView.children.indexOf(acView) : -1;
+            const acAboveAllPanes = acIdx > maxPaneViewChildIndex() && maxPaneViewChildIndex() > 0;
+            const acListRendered = acWc
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      acWc,
+                      "Boolean(document.querySelectorAll('.tilde-top-popover-host[data-popover-kind=\"url-autocomplete\"] [role=\"option\"]').length >= 2)",
+                    ),
+                  4000,
+                  50,
+                )
+              : false;
+            const acNoSlopChrome = acWc
+              ? await evaluate<boolean>(
+                  acWc,
+                  "document.querySelectorAll('.url-ac__footer, .url-ac__badge').length === 0",
+                )
+              : false;
+
+            // ArrowDown -> index 0, ArrowDown -> index 1, ArrowUp -> index 0
+            const readSelectedIdx = async (): Promise<number> => {
+              if (!acWc) return -2;
+              return evaluate<number>(
+                acWc,
+                "Array.from(document.querySelectorAll('.url-ac__item')).findIndex((el) => el.getAttribute('aria-selected') === 'true')",
+              );
+            };
+            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+            const acArrowDown0 = await waitForAsync(
+              async () => (await readSelectedIdx()) === 0,
+              3000,
+              40,
+            );
+            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+            const acArrowDown1 = await waitForAsync(
+              async () => (await readSelectedIdx()) === 1,
+              3000,
+              40,
+            );
+            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
+            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
+            const acArrowUp0 = await waitForAsync(
+              async () => (await readSelectedIdx()) === 0,
+              3000,
+              40,
+            );
+
+            // Escape closes #top-popover AND exits URL editing in chromeWc.
+            chromeWc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+            chromeWc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+            const acEscClosed = await waitForAsync(
+              async () => {
+                if (mainWindow?.topPopoverOverlay.isMounted()) return false;
+                const stillEditing = await evaluate<boolean>(
+                  chromeWc,
+                  "Boolean(document.querySelector('.pane-url-input'))",
+                );
+                return !stillEditing;
+              },
+              3000,
+              40,
+            );
+
+            // Re-open URL edit, filter for Alpha Plain Note (history entry), then simulate
+            // real cross-view blur + pointerdown click in #top-popover and verify navigation.
+            mainWindow.focusActiveUrlBar();
+            const acReopened = await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  chromeWc,
+                  "Boolean(document.querySelector('.pane-url-input'))",
+                ),
+              3000,
+              40,
+            );
+            if (acReopened) {
+              await evaluate<void>(
+                chromeWc,
+                `(() => {
+                  const input = document.querySelector('.pane-url-input');
+                  if (!input) return;
+                  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                  setter?.call(input, 'Alpha Plain Note');
+                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                })()`,
+              );
+            }
+            const acNoteOptionReady = acWc
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      acWc,
+                      "Array.from(document.querySelectorAll('.url-ac__item')).some((el) => (el.textContent || '').includes('Alpha Plain Note'))",
+                    ),
+                  4000,
+                  50,
+                )
+              : false;
+
+            let acClickNavigated = false;
+            if (acNoteOptionReady && acWc) {
+              // Blur the URL input first (mirroring macOS AppKit focus shift on mousedown),
+              // then immediately dispatch pointerdown on the history row in #top-popover.
+              await evaluate<void>(
+                chromeWc,
+                "document.querySelector('.pane-url-input')?.blur()",
+              );
+              await evaluate<void>(
+                acWc,
+                `(() => {
+                  const btn = Array.from(document.querySelectorAll('.url-ac__item'))
+                    .find((el) => (el.textContent || '').includes('Alpha Plain Note'));
+                  if (!btn) return;
+                  btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+                })()`,
+              );
+              acClickNavigated = await waitForAsync(
+                async () => {
+                  const snap = await getShellState();
+                  const pane = snap.panes.find((p) => p.id === ddPaneA.id);
+                  const editing = await evaluate<boolean>(
+                    chromeWc,
+                    "Boolean(document.querySelector('.pane-url-input'))",
+                  );
+                  return Boolean(
+                    pane?.url === alphaNoteUrl &&
+                      !mainWindow?.topPopoverOverlay.isMounted() &&
+                      !editing,
+                  );
+                },
+                4000,
+                50,
+              );
+            }
+
+            topUrlAutocompleteOk = Boolean(
+              urlInputReady &&
+                acAboveAllPanes &&
+                acListRendered &&
+                acNoSlopChrome &&
+                acArrowDown0 &&
+                acArrowDown1 &&
+                acArrowUp0 &&
+                acEscClosed &&
+                acClickNavigated,
+            );
+            if (!topUrlAutocompleteOk) {
+              notes.push(
+                `url-autocomplete smoke details: ${JSON.stringify({
+                  urlInputReady,
+                  acAboveAllPanes,
+                  acListRendered,
+                  acNoSlopChrome,
+                  acArrowDown0,
+                  acArrowDown1,
+                  acArrowUp0,
+                  acEscClosed,
+                  acNoteOptionReady,
+                  acClickNavigated,
+                })}`,
+              );
+            }
+            // Restore ddPaneA back to alphaUrl for subsequent checks.
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(ddPaneA.id)}, ${JSON.stringify(alphaUrl)})`,
+            );
+            await delay(60);
+          } catch (error) {
+            notes.push(`url-autocomplete smoke failed: ${String(error)}`);
+          }
+
           const settingsIdleDetached =
             !mainWindow.settingsOverlay.isOpen() && !mainWindow.settingsOverlay.isMounted();
           await evaluate<void>(chromeWc, "window.tilde.openSettings('privacy')");
@@ -4131,6 +4333,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topTabContextMenuOk &&
               topTabGroupMenuOk &&
               topPaneDevToolsMenuOk &&
+              topUrlAutocompleteOk &&
               settingsIdleDetached &&
               settingsOpenSnap.settingsOpen === true &&
               settingsOpenSnap.settingsSection === 'privacy' &&
