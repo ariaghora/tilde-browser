@@ -310,7 +310,9 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'site-info' ||
     value === 'tab-context-menu' ||
     value === 'tab-group-menu' ||
-    value === 'pane-devtools-menu'
+    value === 'pane-devtools-menu' ||
+    value === 'pane-overflow-menu' ||
+    value === 'tabbar-overflow-menu'
     ? value
     : 'none';
 }
@@ -1782,60 +1784,62 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   openTopPopover(state: TopPopoverState): void {
-    if (this.disposed || this.htmlFullScreenPaneId) return;
-    if (!state || state.kind === 'none') {
-      this.closeTopPopover();
-      return;
-    }
-    this.paneViews.clearPendingFocus();
-    this.setHoveredLinkUrl(null);
-    if (this.extensionPopup.isOpen()) {
-      this.extensionPopup.close({ restoreFocus: false });
-    }
-    if (this.extensionsManagerState?.open) {
-      this.extensionsManagerState = null;
-    }
-    if (
-      state.kind === 'url-autocomplete' &&
-      state.paneId &&
-      this.controller.getSnapshot().activePaneId !== state.paneId
-    ) {
-      // Keep active pane metadata aligned without stealing native focus from the URL input.
-      this.controller.focusPane(state.paneId);
-    }
-    this.topPopoverState = { ...state };
-    this.refresh(false);
+  if (this.disposed || this.htmlFullScreenPaneId) return;
+  if (!state || state.kind === 'none') {
+    this.closeTopPopover();
+    return;
+  }
+  this.paneViews.clearPendingFocus();
+  this.setHoveredLinkUrl(null);
+  if (this.extensionPopup.isOpen()) {
+    this.extensionPopup.close({ restoreFocus: false });
+  }
+  if (this.extensionsManagerState?.open) {
+    this.extensionsManagerState = null;
+  }
+  if (
+    state.kind === 'url-autocomplete' &&
+    state.paneId &&
+    this.controller.getSnapshot().activePaneId !== state.paneId
+  ) {
+    // Keep active pane metadata aligned without stealing native focus from the URL input.
+    this.controller.focusPane(state.paneId);
+  }
+  this.topPopoverState = { ...state };
+  this.refresh(false);
 
-    if (
-      state.kind === 'tab-context-menu' ||
-      state.kind === 'tab-group-menu' ||
-      state.kind === 'pane-devtools-menu'
-    ) {
-      this.topPopoverOverlay.focus();
-    }
+  if (
+    state.kind === 'tab-context-menu' ||
+    state.kind === 'tab-group-menu' ||
+    state.kind === 'pane-devtools-menu' ||
+    state.kind === 'pane-overflow-menu' ||
+    state.kind === 'tabbar-overflow-menu'
+  ) {
+    this.topPopoverOverlay.focus();
+  }
 
-    if (state.kind === 'site-info' && !state.siteInfo) {
-      const reqId = ++this.siteInfoRequestSeq;
-      const targetPaneId = state.paneId || this.controller.getSnapshot().activePaneId;
-      if (targetPaneId) {
-        void this.getSiteInfo(targetPaneId).then((siteInfo) => {
-          if (
-            this.disposed ||
-            reqId !== this.siteInfoRequestSeq ||
-            this.topPopoverState.kind !== 'site-info'
-          ) {
-            return;
-          }
-          this.topPopoverState = {
-            ...this.topPopoverState,
-            paneId: targetPaneId,
-            siteInfo,
-          };
-          this.refresh(false);
-        });
-      }
+  if (state.kind === 'site-info' && !state.siteInfo) {
+    const reqId = ++this.siteInfoRequestSeq;
+    const targetPaneId = state.paneId || this.controller.getSnapshot().activePaneId;
+    if (targetPaneId) {
+      void this.getSiteInfo(targetPaneId).then((siteInfo) => {
+        if (
+          this.disposed ||
+          reqId !== this.siteInfoRequestSeq ||
+          this.topPopoverState.kind !== 'site-info'
+        ) {
+          return;
+        }
+        this.topPopoverState = {
+          ...this.topPopoverState,
+          paneId: targetPaneId,
+          siteInfo,
+        };
+        this.refresh(false);
+      });
     }
   }
+}
 
   closeTopPopover(): void {
     if (this.disposed || this.topPopoverState.kind === 'none') return;
@@ -6456,10 +6460,15 @@ export function registerShellIpcHandlers(): void {
       const record =
         rawState && typeof rawState === 'object' ? (rawState as Record<string, unknown>) : {};
       const kind = sanitizeTopPopoverKind(record.kind);
+      const paneId = asOptionalString(record.paneId);
+      const tabId = asOptionalString(record.tabId);
+      const groupId = asOptionalString(record.groupId);
+      const anchorRect = sanitizeOptionalRect(record.anchorRect);
       const placement =
         record.placement === 'top' || record.placement === 'side' || record.placement === 'below'
           ? record.placement
           : undefined;
+      const query = asOptionalString(record.query);
       const selectedIndex =
         typeof record.selectedIndex === 'number' && Number.isFinite(record.selectedIndex)
           ? Math.trunc(record.selectedIndex)
@@ -6467,16 +6476,12 @@ export function registerShellIpcHandlers(): void {
       const suggestions = sanitizeOptionalUrlSuggestions(record.suggestions);
       win.openTopPopover({
         kind,
-        ...(asOptionalString(record.paneId) ? { paneId: asOptionalString(record.paneId) } : {}),
-        ...(asOptionalString(record.tabId) ? { tabId: asOptionalString(record.tabId) } : {}),
-        ...(asOptionalString(record.groupId) ? { groupId: asOptionalString(record.groupId) } : {}),
-        ...(sanitizeOptionalRect(record.anchorRect)
-          ? { anchorRect: sanitizeOptionalRect(record.anchorRect) }
-          : {}),
+        ...(paneId ? { paneId } : {}),
+        ...(tabId ? { tabId } : {}),
+        ...(groupId ? { groupId } : {}),
+        ...(anchorRect ? { anchorRect } : {}),
         ...(placement ? { placement } : {}),
-        ...(asOptionalString(record.query) !== undefined
-          ? { query: asOptionalString(record.query) }
-          : {}),
+        ...(query !== undefined ? { query } : {}),
         ...(selectedIndex !== undefined ? { selectedIndex } : {}),
         ...(suggestions !== undefined ? { suggestions } : {}),
       });

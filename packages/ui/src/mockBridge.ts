@@ -4249,16 +4249,37 @@ export function createMockShellBridge(): TildeShellBridge {
         emit();
         return;
       }
+      const anchorRect = state.anchorRect ? { ...state.anchorRect } : undefined;
       if (state.kind === 'site-info') {
         const targetPaneId = state.paneId ?? store.activePaneId;
         const loc = targetPaneId ? findPaneLocation(store, targetPaneId) : null;
         store.topPopover = {
           ...state,
           paneId: targetPaneId || undefined,
+          ...(anchorRect ? { anchorRect } : {}),
           siteInfo: state.siteInfo ?? (loc ? buildSiteInfoForPane(store, loc.pane) : null),
         };
+      } else if (state.kind === 'pane-overflow-menu') {
+        const targetPaneId = state.paneId ?? store.activePaneId;
+        store.topPopover = {
+          ...state,
+          kind: 'pane-overflow-menu',
+          paneId: targetPaneId || undefined,
+          ...(anchorRect ? { anchorRect } : {}),
+          placement: state.placement ?? 'below',
+        };
+      } else if (state.kind === 'tabbar-overflow-menu') {
+        store.topPopover = {
+          ...state,
+          kind: 'tabbar-overflow-menu',
+          ...(anchorRect ? { anchorRect } : {}),
+          placement: state.placement ?? (store.tabBarMode === 'side' ? 'side' : 'top'),
+        };
       } else {
-        store.topPopover = { ...state };
+        store.topPopover = {
+          ...state,
+          ...(anchorRect ? { anchorRect } : {}),
+        };
       }
       emit();
     },

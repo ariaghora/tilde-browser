@@ -408,7 +408,9 @@ export type TopPopoverKind =
   | 'site-info'
   | 'tab-context-menu'
   | 'tab-group-menu'
-  | 'pane-devtools-menu';
+  | 'pane-devtools-menu'
+  | 'pane-overflow-menu'
+  | 'tabbar-overflow-menu';
 
 export interface TopPopoverState {
   kind: TopPopoverKind;
