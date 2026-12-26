@@ -122,6 +122,16 @@ test('package.json scripts expose packaging, release, and DRM verification comma
 
   assert.equal(existsSync(path.join(repoRoot, 'assets/icons/Tilde.icns')), true, 'Tilde.icns asset must exist');
   assert.equal(existsSync(path.join(repoRoot, 'docs/RELEASE-MACOS.md')), true, 'RELEASE-MACOS.md doc must exist');
+  assert.ok(
+    desktopPkg.scripts.start?.includes('tsc -p tsconfig.json') &&
+      desktopPkg.scripts.start?.includes('electron'),
+    'apps/desktop start script must compile TypeScript before launching Electron so stale dist/ JS is never run',
+  );
+  assert.ok(
+    desktopPkg.scripts.smoke?.includes('tsc -p tsconfig.json') &&
+      desktopPkg.scripts.smoke?.includes('--smoke-check'),
+    'apps/desktop smoke script must compile TypeScript before launching Electron so stale dist/ JS is never run',
+  );
 });
 
 test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments with exit code 2', () => {

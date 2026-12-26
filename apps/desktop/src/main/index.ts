@@ -751,6 +751,9 @@ async function bootstrap(): Promise<void> {
 
 const gotLock = SMOKE_CHECK || VERIFY_DRM || app.requestSingleInstanceLock();
 if (!gotLock) {
+  console.error(
+    '[tilde] another Tilde instance is already running; focusing existing instance and exiting. Quit the running Tilde process (⌘Q) before relaunching to run a new build.',
+  );
   app.quit();
 } else {
   bootstrap().catch((error: unknown) => {

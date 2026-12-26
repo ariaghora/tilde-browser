@@ -1033,6 +1033,41 @@ test('PaneViewManager does not loop loadURL on multi-hop redirects or SPA naviga
     syncFromMainWindow();
     assert.equal(activeUrl, urlWatch);
     assert.equal(view.webContents.loadCalls.length, callsBeforeStaleFinish);
+
+    // A -> B -> A?done=1 redirect loop-edge + rapid SPA replaceState/title storm while loading
+    const abaA = 'https://www.netflix.com/browse';
+    const abaB = 'https://www.netflix.com/login?nextpage=https%3A%2F%2Fwww.netflix.com%2Fbrowse';
+    const abaADone = 'https://www.netflix.com/browse?done=1';
+    const callsBeforeAba = view.webContents.loadCalls.length;
+    activeUrl = abaA;
+    syncFromMainWindow();
+    assert.equal(view.webContents.loadCalls.length, callsBeforeAba + 1);
+    view.webContents.loading = true;
+    view.webContents.emit('did-start-navigation', {}, abaA, false, true);
+    view.webContents.emit('did-redirect-navigation', {}, abaB, false, true);
+    syncFromMainWindow();
+    view.webContents.emit('did-redirect-navigation', {}, abaADone, false, true);
+    syncFromMainWindow();
+    view.webContents.lastUrl = abaADone;
+    view.webContents.emit('did-navigate', {}, abaADone);
+    // Rapid SPA replaceState + title updates while subresources are still loading
+    const spa1 = `${abaADone}&serverState=S1`;
+    const spa2 = `${abaADone}&serverState=S2`;
+    view.webContents.lastUrl = spa1;
+    view.webContents.emit('did-navigate-in-page', {}, spa1, true);
+    view.webContents.emit('page-title-updated', {}, 'Netflix — Loading');
+    view.webContents.lastUrl = spa2;
+    view.webContents.emit('did-navigate-in-page', {}, spa2, true);
+    view.webContents.lastTitle = 'Netflix';
+    view.webContents.loading = false;
+    view.webContents.emit('did-finish-load');
+    syncFromMainWindow();
+    assert.equal(activeUrl, spa2);
+    assert.equal(
+      view.webContents.loadCalls.length,
+      callsBeforeAba + 1,
+      'A->B->A?done=1 redirect + mid-load SPA replaceState storm must call loadURL strictly once',
+    );
   } finally {
     manager.disposeAll();
   }
