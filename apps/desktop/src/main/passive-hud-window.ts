@@ -620,8 +620,15 @@ export class PassiveHudController {
   }
 
   private isHostFocused(): boolean {
-    if (!this.hostFocused) return false;
-    return this.readHostWindowFocused();
+    if (this.hostWindow.isDestroyed()) return false;
+    if (typeof this.hostWindow.isFocused === 'function') {
+      try {
+        return Boolean(this.hostWindow.isFocused());
+      } catch {
+        return false;
+      }
+    }
+    return this.hostFocused;
   }
 
   private hasVisibleContent(): boolean {

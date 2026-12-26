@@ -4489,6 +4489,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             // 2. Unfocused Tilde window behind another focused window: hovering a link,
             //    receiving a toast, floating-header hover/focus, and background focusPaneView
             //    MUST NEVER steal focus, show the passive HUD, or pull Tilde ahead in z-order.
+            const mainWasVisibleBeforeHoverCheck = mainWindow.window.isVisible();
+            const mainWasFocusedBeforeHoverCheck = mainWindow.window.isFocused();
             let visibleHoverWin: MainWindow | null = null;
             let foregroundOtherWin: BrowserWindow | null = null;
             let focusedHoverOk = false;
@@ -4509,7 +4511,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 panePreloadPath: options.panePreloadPath,
                 userAgent: drm.userAgent,
                 initialWindowBounds: { x: 110, y: 110, width: 840, height: 560 },
-                show: true,
+                // Manage show/focus deterministically below so MainWindow's async
+                // revealWindow fallback timer cannot fire mid-check.
+                show: false,
                 animateLayout: false,
                 log,
               });
@@ -4519,7 +4523,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 y: 160,
                 width: 520,
                 height: 360,
-                show: true,
+                show: false,
                 title: 'SmokeOtherFocusedWindow',
               });
               await foregroundOtherWin.loadURL(
@@ -4723,6 +4727,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 unfocusedHoverNoFocusStealReport = {
                   ok: unfocusedHoverNoFocusSteal,
                   focusedHoverOk,
+                  hoverPropagated,
+                  hoverNoTopPopoverMount,
+                  hoverPassiveHudClickThrough,
+                  hoverCleared,
+                  hoverPassiveHudCleared,
                   otherFocusedBaseline,
                   unfocusedLinkHoverNoSteal,
                   unfocusedToastNoSteal,
@@ -4749,6 +4758,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 }
               }
               setActiveMainWindow(mainWindow);
+              if (mainWasVisibleBeforeHoverCheck && mainWasFocusedBeforeHoverCheck && !mainWindow.isDestroyed()) {
+                try {
+                  mainWindow.window.focus();
+                } catch {
+                  // ignore
+                }
+              }
             }
             await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
           }
