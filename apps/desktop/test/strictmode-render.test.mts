@@ -265,7 +265,7 @@ async function runAll(): Promise<void> {
         <SettingsHarness />
       </StrictMode>,
     );
-    const dialog = await waitFor(() => document.querySelector('.tilde-settings-modal[role="dialog"]'), 3000);
+    const dialog = await waitFor(() => document.querySelector('.tilde-settings-dialog[role="dialog"]'), 3000);
     if (dialog) {
       for (const sec of sections) {
         setSectionExternal?.(sec);
