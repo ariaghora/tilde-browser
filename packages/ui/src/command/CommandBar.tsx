@@ -16,13 +16,19 @@ import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
 import {
   ArrowUpRightIcon,
+  ClipboardIcon,
   Code2Icon,
   Columns2Icon,
   CommandIcon,
+  CopyIcon,
   ExternalLinkIcon,
   GlobeIcon,
   HistoryIcon,
   LayersIcon,
+  LayoutGridIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  MoonIcon,
   PanelBottomCloseIcon,
   PanelLeftCloseIcon,
   PanelLeftIcon,
@@ -31,10 +37,15 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  PrinterIcon,
   ReloadIcon,
+  RotateCwIcon,
   Rows2Icon,
   SearchIcon,
+  SettingsIcon,
   StarIcon,
+  Trash2Icon,
+  TrashIcon,
   XIcon,
 } from '../shared/icons';
 import {
@@ -219,6 +230,13 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
       workspace.panes.find((pane) => pane.id === workspace.activePaneId) ??
       floatingPanes.find((pane) => pane.id === workspace.activePaneId) ??
       null;
+    const activeTab =
+      workspace.tabs.find((tab) => tab.id === workspace.activeTabId || tab.isActive) ?? null;
+    const activeIsZoomed = Boolean(
+      activePane?.isZoomed ||
+        (workspace.zoomedPaneId && workspace.zoomedPaneId === workspace.activePaneId),
+    );
+    const activeTabPinned = Boolean(activeTab?.pinned);
 
     // 1. Open Panes & Tabs
     const openItems: CommandResultItem[] = [];
@@ -424,6 +442,103 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         keywords: 'remove dismiss close',
         shortcut: '⌘W',
         icon: <XIcon size={16} />,
+      },
+      {
+        actionId: 'open-settings',
+        title: 'Open Settings',
+        keywords:
+          'settings preferences options configuration privacy search engine memory saver appearance',
+        shortcut: '⌘,',
+        icon: <SettingsIcon size={16} />,
+      },
+      {
+        actionId: 'clear-current-site-data',
+        title: 'Clear Data for Current Site',
+        keywords:
+          'clear site data cookies storage cache reset origin privacy clean current page',
+        icon: <TrashIcon size={16} />,
+      },
+      {
+        actionId: 'clear-browsing-data',
+        title: 'Clear Browsing Data…',
+        keywords:
+          'clear browsing data history cookies cache downloads permissions privacy wipe clean delete',
+        shortcut: '⇧⌘⌫',
+        icon: <Trash2Icon size={16} />,
+      },
+      {
+        actionId: 'toggle-zoom-pane',
+        title: 'Toggle Zoom Pane',
+        keywords: 'zoom maximize focus expand fullscreen unzoom restore pane layout',
+        shortcut: '⇧⌘↵',
+        icon: activeIsZoomed ? <Minimize2Icon size={16} /> : <Maximize2Icon size={16} />,
+      },
+      {
+        actionId: 'equalize-splits',
+        title: 'Equalize Split Sizes',
+        keywords: 'equalize balance reset even splits panes grid layout sizes ratio',
+        shortcut: '⇧⌘=',
+        icon: <LayoutGridIcon size={16} />,
+      },
+      {
+        actionId: 'rotate-split',
+        title: 'Rotate Split Orientation',
+        keywords:
+          'rotate flip transpose split orientation horizontal vertical columns rows layout',
+        shortcut: '⌥⌘R',
+        icon: <RotateCwIcon size={16} />,
+      },
+      {
+        actionId: 'duplicate-pane',
+        title: 'Duplicate Active Pane',
+        keywords: 'duplicate clone copy pane split current page',
+        icon: <CopyIcon size={16} />,
+      },
+      {
+        actionId: 'duplicate-tab',
+        title: 'Duplicate Active Tab',
+        keywords: 'duplicate clone copy tab workspace layout',
+        icon: <LayersIcon size={16} />,
+      },
+      {
+        actionId: 'toggle-pin-tab',
+        title: 'Pin / Unpin Active Tab',
+        keywords: 'pin unpin tab sticky lock sidebar top bar',
+        icon: activeTabPinned ? <PinOffIcon size={16} /> : <PinIcon size={16} />,
+      },
+      {
+        actionId: 'print-pane',
+        title: 'Print Page…',
+        keywords: 'print pdf export page paper active pane',
+        shortcut: '⌘P',
+        icon: <PrinterIcon size={16} />,
+      },
+      {
+        actionId: 'view-source',
+        title: 'View Page Source',
+        keywords: 'view source html code inspect markup page',
+        shortcut: '⌥⌘U',
+        icon: <Code2Icon size={16} />,
+      },
+      {
+        actionId: 'copy-url',
+        title: 'Copy Current URL',
+        keywords: 'copy url link address clipboard share current page',
+        shortcut: '⇧⌘C',
+        icon: <ClipboardIcon size={16} />,
+      },
+      {
+        actionId: 'sleep-pane',
+        title: 'Sleep Active Pane',
+        keywords: 'sleep discard suspend hibernate freeze memory saver active pane ram',
+        icon: <MoonIcon size={16} />,
+      },
+      {
+        actionId: 'sleep-inactive-panes',
+        title: 'Sleep Inactive Panes Now',
+        keywords:
+          'sleep discard suspend hibernate freeze memory saver inactive background panes ram',
+        icon: <MoonIcon size={16} />,
       },
     ];
 
