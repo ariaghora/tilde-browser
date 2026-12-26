@@ -161,6 +161,8 @@ export function classifyWindowOpenAction(
 export interface PaneContextMenuActions {
   canGoBack: boolean;
   canGoForward: boolean;
+  /** True when the pane is currently zoomed to fill the workspace. */
+  isZoomed?: boolean;
   openLinkInSplitRight(url: string): void;
   openLinkInSplitBelow(url: string): void;
   openLinkInNewTab(url: string): void;
@@ -171,6 +173,13 @@ export interface PaneContextMenuActions {
   goForward(): void;
   reload(): void;
   inspectElement(x: number, y: number): void;
+  openSiteInfo?(): void;
+  copyPageUrl?(): void;
+  printPage?(): void;
+  viewPageSource?(): void;
+  toggleZoomPane?(): void;
+  duplicatePane?(): void;
+  sleepPane?(): void;
 }
 
 export function buildPaneContextMenuTemplate(
@@ -244,6 +253,63 @@ export function buildPaneContextMenuTemplate(
     { label: 'Back', enabled: actions.canGoBack, click: () => actions.goBack() },
     { label: 'Forward', enabled: actions.canGoForward, click: () => actions.goForward() },
     { label: 'Reload', click: () => actions.reload() },
+  );
+
+  const pageItems: MenuItemConstructorOptions[] = [];
+  if (actions.openSiteInfo) {
+    pageItems.push({
+      label: 'Site Info & Clear Site Data',
+      click: () => actions.openSiteInfo?.(),
+    });
+  }
+  if (actions.copyPageUrl) {
+    pageItems.push({
+      label: 'Copy URL',
+      click: () => actions.copyPageUrl?.(),
+    });
+  }
+  if (actions.printPage) {
+    pageItems.push({
+      label: 'Print…',
+      click: () => actions.printPage?.(),
+    });
+  }
+  if (actions.viewPageSource) {
+    pageItems.push({
+      label: 'View Page Source',
+      click: () => actions.viewPageSource?.(),
+    });
+  }
+  if (pageItems.length > 0) {
+    items.push({ type: 'separator' }, ...pageItems);
+  }
+
+  const paneItems: MenuItemConstructorOptions[] = [];
+  if (actions.toggleZoomPane) {
+    paneItems.push({
+      label: 'Zoom Pane',
+      type: 'checkbox',
+      checked: Boolean(actions.isZoomed),
+      click: () => actions.toggleZoomPane?.(),
+    });
+  }
+  if (actions.duplicatePane) {
+    paneItems.push({
+      label: 'Duplicate Pane',
+      click: () => actions.duplicatePane?.(),
+    });
+  }
+  if (actions.sleepPane) {
+    paneItems.push({
+      label: 'Sleep Pane',
+      click: () => actions.sleepPane?.(),
+    });
+  }
+  if (paneItems.length > 0) {
+    items.push({ type: 'separator' }, ...paneItems);
+  }
+
+  items.push(
     { type: 'separator' },
     {
       label: 'Inspect Element',

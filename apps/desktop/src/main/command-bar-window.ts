@@ -20,8 +20,10 @@ import {
   IPC_CHANNELS,
   type BookmarkEntry,
   type CommandBarSnapshot,
+  type CommandExecutionRequest,
   type CommandHistoryEntry,
   type Rect,
+  type SwapDirection,
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import { SHELL_SESSION_PARTITION } from './extensions';
@@ -31,6 +33,247 @@ import {
   createRendererDiagnostics,
   type RendererDiagnostics,
 } from './renderer-diagnostics';
+
+export type CommandBarActionId =
+  | 'toggle-tab-bar'
+  | 'toggle-tab-bar-orientation'
+  | 'toggle-pane-header-autohide'
+  | 'float-active-pane'
+  | 'dock-active-pane'
+  | 'split-right'
+  | 'split-down'
+  | 'new-tab'
+  | 'new-window'
+  | 'close-window'
+  | 'focus-url'
+  | 'reload-pane'
+  | 'devtools-companion-split'
+  | 'devtools-detached'
+  | 'toggle-bookmark'
+  | 'reopen-closed'
+  | 'close-pane'
+  | 'open-settings'
+  | 'clear-current-site-data'
+  | 'clear-browsing-data'
+  | 'toggle-zoom-pane'
+  | 'equalize-splits'
+  | 'rotate-split'
+  | 'swap-pane-left'
+  | 'swap-pane-right'
+  | 'swap-pane-up'
+  | 'swap-pane-down'
+  | 'duplicate-pane'
+  | 'duplicate-tab'
+  | 'toggle-pin-tab'
+  | 'print-pane'
+  | 'view-source'
+  | 'copy-url'
+  | 'sleep-pane'
+  | 'wake-pane'
+  | 'sleep-inactive-panes';
+
+export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.freeze([
+  'toggle-tab-bar',
+  'toggle-tab-bar-orientation',
+  'toggle-pane-header-autohide',
+  'float-active-pane',
+  'dock-active-pane',
+  'split-right',
+  'split-down',
+  'new-tab',
+  'new-window',
+  'close-window',
+  'focus-url',
+  'reload-pane',
+  'devtools-companion-split',
+  'devtools-detached',
+  'toggle-bookmark',
+  'reopen-closed',
+  'close-pane',
+  'open-settings',
+  'clear-current-site-data',
+  'clear-browsing-data',
+  'toggle-zoom-pane',
+  'equalize-splits',
+  'rotate-split',
+  'swap-pane-left',
+  'swap-pane-right',
+  'swap-pane-up',
+  'swap-pane-down',
+  'duplicate-pane',
+  'duplicate-tab',
+  'toggle-pin-tab',
+  'print-pane',
+  'view-source',
+  'copy-url',
+  'sleep-pane',
+  'wake-pane',
+  'sleep-inactive-panes',
+]);
+
+export interface CommandBarActionHandlers {
+  toggleTabBar?: () => void;
+  toggleTabBarOrientation?: () => void;
+  togglePaneHeaderAutoHide?: () => void;
+  floatActivePane?: () => void;
+  dockActivePane?: () => void;
+  splitRight?: () => void;
+  splitDown?: () => void;
+  newTab?: () => void;
+  newWindow?: () => void;
+  closeWindow?: () => void;
+  focusUrl?: () => void;
+  reloadPane?: () => void;
+  devToolsCompanionSplit?: () => void;
+  devToolsDetached?: () => void;
+  toggleBookmark?: () => void;
+  reopenClosed?: () => void;
+  closePane?: () => void;
+  openSettings?: (section?: string) => void;
+  clearCurrentSiteData?: () => void;
+  clearBrowsingData?: () => void;
+  toggleZoomPane?: () => void;
+  equalizeSplits?: () => void;
+  rotateSplit?: () => void;
+  swapPane?: (direction: SwapDirection) => void;
+  duplicatePane?: () => void;
+  duplicateTab?: () => void;
+  togglePinTab?: () => void;
+  printPane?: () => void;
+  viewSource?: () => void;
+  copyUrl?: () => void;
+  sleepPane?: () => void;
+  wakePane?: () => void;
+  sleepInactivePanes?: () => void;
+}
+
+export interface CommandBarActionResult {
+  handled: boolean;
+  /** False when the action intentionally moves focus away from the active pane. */
+  restoreFocus: boolean;
+}
+
+/**
+ * Dispatches a Command Bar `actionId` against `handlers`, returning whether
+ * the action was recognized and whether focus should return to the active pane.
+ */
+export function executeCommandBarAction(
+  actionId: string,
+  handlers: CommandBarActionHandlers,
+): CommandBarActionResult {
+  switch (actionId) {
+    case 'toggle-tab-bar':
+      handlers.toggleTabBar?.();
+      return { handled: true, restoreFocus: true };
+    case 'toggle-tab-bar-orientation':
+      handlers.toggleTabBarOrientation?.();
+      return { handled: true, restoreFocus: true };
+    case 'toggle-pane-header-autohide':
+      handlers.togglePaneHeaderAutoHide?.();
+      return { handled: true, restoreFocus: true };
+    case 'float-active-pane':
+      handlers.floatActivePane?.();
+      return { handled: true, restoreFocus: true };
+    case 'dock-active-pane':
+      handlers.dockActivePane?.();
+      return { handled: true, restoreFocus: true };
+    case 'split-right':
+      handlers.splitRight?.();
+      return { handled: true, restoreFocus: false };
+    case 'split-down':
+      handlers.splitDown?.();
+      return { handled: true, restoreFocus: false };
+    case 'new-tab':
+      handlers.newTab?.();
+      return { handled: true, restoreFocus: true };
+    case 'new-window':
+      handlers.newWindow?.();
+      return { handled: true, restoreFocus: false };
+    case 'close-window':
+      handlers.closeWindow?.();
+      return { handled: true, restoreFocus: false };
+    case 'focus-url':
+      handlers.focusUrl?.();
+      return { handled: true, restoreFocus: false };
+    case 'reload-pane':
+      handlers.reloadPane?.();
+      return { handled: true, restoreFocus: true };
+    case 'devtools-companion-split':
+      handlers.devToolsCompanionSplit?.();
+      return { handled: true, restoreFocus: false };
+    case 'devtools-detached':
+      handlers.devToolsDetached?.();
+      return { handled: true, restoreFocus: false };
+    case 'toggle-bookmark':
+      handlers.toggleBookmark?.();
+      return { handled: true, restoreFocus: true };
+    case 'reopen-closed':
+      handlers.reopenClosed?.();
+      return { handled: true, restoreFocus: false };
+    case 'close-pane':
+      handlers.closePane?.();
+      return { handled: true, restoreFocus: true };
+    case 'open-settings':
+      handlers.openSettings?.('general');
+      return { handled: true, restoreFocus: false };
+    case 'clear-current-site-data':
+      handlers.clearCurrentSiteData?.();
+      return { handled: true, restoreFocus: true };
+    case 'clear-browsing-data':
+      handlers.clearBrowsingData?.();
+      return { handled: true, restoreFocus: false };
+    case 'toggle-zoom-pane':
+      handlers.toggleZoomPane?.();
+      return { handled: true, restoreFocus: true };
+    case 'equalize-splits':
+      handlers.equalizeSplits?.();
+      return { handled: true, restoreFocus: true };
+    case 'rotate-split':
+      handlers.rotateSplit?.();
+      return { handled: true, restoreFocus: true };
+    case 'swap-pane-left':
+      handlers.swapPane?.('left');
+      return { handled: true, restoreFocus: true };
+    case 'swap-pane-right':
+      handlers.swapPane?.('right');
+      return { handled: true, restoreFocus: true };
+    case 'swap-pane-up':
+      handlers.swapPane?.('up');
+      return { handled: true, restoreFocus: true };
+    case 'swap-pane-down':
+      handlers.swapPane?.('down');
+      return { handled: true, restoreFocus: true };
+    case 'duplicate-pane':
+      handlers.duplicatePane?.();
+      return { handled: true, restoreFocus: false };
+    case 'duplicate-tab':
+      handlers.duplicateTab?.();
+      return { handled: true, restoreFocus: false };
+    case 'toggle-pin-tab':
+      handlers.togglePinTab?.();
+      return { handled: true, restoreFocus: true };
+    case 'print-pane':
+      handlers.printPane?.();
+      return { handled: true, restoreFocus: false };
+    case 'view-source':
+      handlers.viewSource?.();
+      return { handled: true, restoreFocus: false };
+    case 'copy-url':
+      handlers.copyUrl?.();
+      return { handled: true, restoreFocus: true };
+    case 'sleep-pane':
+      handlers.sleepPane?.();
+      return { handled: true, restoreFocus: false };
+    case 'wake-pane':
+      handlers.wakePane?.();
+      return { handled: true, restoreFocus: true };
+    case 'sleep-inactive-panes':
+      handlers.sleepInactivePanes?.();
+      return { handled: true, restoreFocus: true };
+    default:
+      return { handled: false, restoreFocus: true };
+  }
+}
 
 export interface CommandBarControllerOptions {
   window: BaseWindow;
@@ -342,6 +585,17 @@ export class CommandBarController {
   syncBounds(): void {
     if (this.disposed || !this.mounted) return;
     this.syncBoundsToWindow();
+  }
+
+  /** Executes an action-kind `CommandExecutionRequest` via `executeCommandBarAction`. */
+  executeAction(
+    request: CommandExecutionRequest,
+    handlers: CommandBarActionHandlers,
+  ): CommandBarActionResult {
+    if (request.kind !== 'action' || !request.actionId) {
+      return { handled: false, restoreFocus: true };
+    }
+    return executeCommandBarAction(request.actionId, handlers);
   }
 
   raise(): void {

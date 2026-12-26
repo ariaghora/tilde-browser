@@ -20,8 +20,8 @@
  * between hidden / top / side.
  */
 
-import { app, BaseWindow, ipcMain, Menu, screen, WebContentsView } from 'electron';
-import type { IpcMainInvokeEvent, MenuItemConstructorOptions, WebContents } from 'electron';
+import { app, BaseWindow, clipboard, dialog, ipcMain, screen, WebContentsView } from 'electron';
+import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import {
   getTrafficLightPosition,
   linkTitleFallback,
@@ -32,6 +32,8 @@ import {
 import {
   IPC_CHANNELS,
   type BookmarkEntry,
+  type ClearBrowsingDataRequest,
+  type ClearBrowsingDataResult,
   type CommandBarSnapshot,
   type CommandExecutionRequest,
   type CommandHistoryEntry,
@@ -45,14 +47,26 @@ import {
   type ExtensionsManagerSnapshot,
   type FindInPageSnapshot,
   type FloatingPaneSnapshot,
+  type HttpAuthPromptSnapshot,
   type LinkDragStartPayload,
   type LinkDropPayload,
   type PaneSnapshot,
+  type PendingPermissionPrompt,
+  type PermissionDecision,
   type Point,
   type Rect,
+  type SiteInfoSnapshot,
+  type SitePermissionEntry,
+  type SitePermissionKind,
+  type SwapDirection,
   type SwipeGestureDirection,
   type SwipeGestureSnapshot,
   type TabBarMode,
+  type TildeSettings as ContractTildeSettings,
+  type TildeSettingsPatch as ContractTildeSettingsPatch,
+  type ToastSnapshot,
+  type TopPopoverKind,
+  type TopPopoverState,
   type UrlSuggestion,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -67,21 +81,28 @@ import { OverlayWindowController } from './overlay-window';
 import { FloatingHeaderController } from './floating-header';
 import * as path from 'node:path';
 import { FloatingPaneChromeManager } from './floating-pane-chrome';
-import { CommandBarController } from './command-bar-window';
+import { CommandBarController, executeCommandBarAction } from './command-bar-window';
 import { FindBarController } from './find-bar-window';
 import { ExtensionsManagerController } from './extensions-manager-window';
+import { SettingsOverlayController } from './settings-window';
+import { TopPopoverController } from './top-popover-window';
 import { DownloadManager } from './download-manager';
 import { SwipeIndicatorController } from './swipe-indicator-window';
+import { installAppMenu } from './app-menu';
+import type { ClearDataRange, SiteDataManager } from './site-data-manager';
+import type { PermissionManager } from './permission-manager';
+import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from './memory-saver';
 import {
   ExtensionPopupHost,
   SHELL_SESSION_PARTITION,
   type ActiveTabTarget,
   type ExtensionManager,
 } from './extensions';
-import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl } from './url';
+import { hostnameOf, isWebUrl, normalizeAddressInput, searchUrl, type SearchUrlOptions } from './url';
 import {
   isDevToolsPaneUrl,
   makeDevToolsPaneUrl,
+  mapHttpAuthPromptToContract,
   PaneViewManager,
 } from './pane-view-manager';
 import {
@@ -96,7 +117,16 @@ import {
 } from './html-fullscreen';
 import { resolveUiEntryPath } from './paths';
 import { applyWindowGlass, planWindowGlass, type GlassBackend } from './window-glass';
-import type { BrowsingStore, OpenSuggestionTarget } from './storage';
+import {
+  DEFAULT_TILDE_SETTINGS,
+  normalizeOrigin,
+  type BrowsingStore,
+  type OpenSuggestionTarget,
+  type SettingsStore,
+  type SitePermissionType,
+  type TildeSettings as StoreTildeSettings,
+  type TildeSettingsPatch as StoreTildeSettingsPatch,
+} from './storage';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -127,6 +157,14 @@ export interface MainWindowOptions {
   extensionManager?: ExtensionManager;
   /** Optional shared download manager (when omitted, window creates its own). */
   downloadManager?: DownloadManager;
+  /** Optional shared persistent settings store. */
+  settingsStore?: SettingsStore;
+  /** Optional shared browsing-session site data cleaner. */
+  siteDataManager?: SiteDataManager;
+  /** Optional shared per-origin site permission manager. */
+  permissionManager?: PermissionManager;
+  /** Optional shared Memory Saver scheduler across windows. */
+  memorySaver?: MemorySaverScheduler;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
   /** Called whenever window bounds change (drives debounced workspace persistence). */
@@ -234,6 +272,240 @@ function sanitizeDevToolsMode(value: unknown): DevToolsMode {
   return value === 'detached' ? 'detached' : 'companion-split';
 }
 
+function sanitizeSwapDirection(value: unknown): SwapDirection {
+  return value === 'left' || value === 'right' || value === 'up' || value === 'down'
+    ? value
+    : 'right';
+}
+
+const CONTRACT_PERMISSION_KINDS = new Set<SitePermissionKind>([
+  'camera',
+  'microphone',
+  'notifications',
+  'geolocation',
+  'clipboard',
+  'media',
+]);
+
+function toContractPermissionKind(
+  permission: SitePermissionType | string,
+): SitePermissionKind | null {
+  return CONTRACT_PERMISSION_KINDS.has(permission as SitePermissionKind)
+    ? (permission as SitePermissionKind)
+    : null;
+}
+
+function sanitizePermissionKind(value: unknown): SitePermissionKind | null {
+  return typeof value === 'string' ? toContractPermissionKind(value) : null;
+}
+
+function sanitizePermissionDecision(value: unknown): PermissionDecision {
+  return value === 'allow' || value === 'deny' || value === 'ask' ? value : 'ask';
+}
+
+function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
+  return value === 'downloads' || value === 'url-autocomplete' || value === 'site-info'
+    ? value
+    : 'none';
+}
+
+export function storeSettingsToContract(stored: StoreTildeSettings): ContractTildeSettings {
+  return {
+    searchEngine: stored.general.searchEngine,
+    customSearchUrl: stored.general.customSearchUrl,
+    restoreSessionOnStartup: stored.general.startupBehavior === 'restore',
+    newPaneUrl: stored.general.homepageUrl,
+    blankLinkTarget: stored.general.newLinkBehavior,
+    downloadDir: stored.general.downloadDirectory,
+    askWhereToSave: stored.general.askWhereToSave,
+    defaultTabBarMode: stored.appearance.defaultTabBarMode,
+    paneHeaderAutoHide: stored.appearance.paneHeaderAutoHide,
+    defaultZoomLevel: stored.appearance.defaultZoomFactor,
+    reducedMotion: stored.appearance.reducedMotion,
+    memorySaverEnabled: stored.memorySaver.enabled,
+    memorySaverIdleMinutes: stored.memorySaver.idleTimeoutMinutes,
+    memorySaverNeverSleepHosts: [...stored.memorySaver.excludedDomains],
+  };
+}
+
+export function contractSettingsPatchToStore(
+  patch: ContractTildeSettingsPatch,
+): StoreTildeSettingsPatch {
+  const result: StoreTildeSettingsPatch = {};
+
+  const general: NonNullable<StoreTildeSettingsPatch['general']> = {};
+  if (patch.searchEngine !== undefined) general.searchEngine = patch.searchEngine;
+  if (patch.customSearchUrl !== undefined) general.customSearchUrl = patch.customSearchUrl;
+  if (patch.restoreSessionOnStartup !== undefined) {
+    general.startupBehavior = patch.restoreSessionOnStartup ? 'restore' : 'blank';
+  }
+  if (patch.newPaneUrl !== undefined) general.homepageUrl = patch.newPaneUrl;
+  if (patch.blankLinkTarget !== undefined) general.newLinkBehavior = patch.blankLinkTarget;
+  if (patch.downloadDir !== undefined) general.downloadDirectory = patch.downloadDir;
+  if (patch.askWhereToSave !== undefined) general.askWhereToSave = patch.askWhereToSave;
+  if (Object.keys(general).length > 0) result.general = general;
+
+  const appearance: NonNullable<StoreTildeSettingsPatch['appearance']> = {};
+  if (patch.defaultTabBarMode !== undefined) {
+    appearance.defaultTabBarMode = patch.defaultTabBarMode;
+  }
+  if (patch.paneHeaderAutoHide !== undefined) {
+    appearance.paneHeaderAutoHide = patch.paneHeaderAutoHide;
+  }
+  if (patch.defaultZoomLevel !== undefined) {
+    appearance.defaultZoomFactor = patch.defaultZoomLevel;
+  }
+  if (patch.reducedMotion !== undefined) {
+    appearance.reducedMotion = patch.reducedMotion;
+  }
+  if (Object.keys(appearance).length > 0) result.appearance = appearance;
+
+  const memorySaver: NonNullable<StoreTildeSettingsPatch['memorySaver']> = {};
+  if (patch.memorySaverEnabled !== undefined) {
+    memorySaver.enabled = patch.memorySaverEnabled;
+  }
+  if (patch.memorySaverIdleMinutes !== undefined) {
+    memorySaver.idleTimeoutMinutes = patch.memorySaverIdleMinutes;
+  }
+  if (patch.memorySaverNeverSleepHosts !== undefined) {
+    memorySaver.excludedDomains = [...patch.memorySaverNeverSleepHosts];
+  }
+  if (Object.keys(memorySaver).length > 0) result.memorySaver = memorySaver;
+
+  return result;
+}
+
+function storeSettingsToMemorySaverConfig(stored: StoreTildeSettings): MemorySaverConfig {
+  return {
+    enabled: stored.memorySaver.enabled,
+    idleTimeoutMinutes: stored.memorySaver.idleTimeoutMinutes,
+    excludedDomains: [...stored.memorySaver.excludedDomains],
+    neverSleepPinned: stored.memorySaver.neverSleepPinned,
+    neverSleepAudible: stored.memorySaver.neverSleepAudible,
+  };
+}
+
+function mapContractRangeToSiteDataRange(range: ClearBrowsingDataRequest['range']): ClearDataRange {
+  switch (range) {
+    case 'hour':
+      return '1h';
+    case 'day':
+      return '24h';
+    case 'week':
+      return '7d';
+    case 'fourWeeks':
+    case 'all':
+    default:
+      return 'all';
+  }
+}
+
+function contractRangeToSinceMs(
+  range: ClearBrowsingDataRequest['range'],
+  nowMs: number = Date.now(),
+): number {
+  const hourMs = 60 * 60 * 1000;
+  const dayMs = 24 * hourMs;
+  switch (range) {
+    case 'hour':
+      return Math.max(0, nowMs - hourMs);
+    case 'day':
+      return Math.max(0, nowMs - dayMs);
+    case 'week':
+      return Math.max(0, nowMs - 7 * dayMs);
+    case 'fourWeeks':
+      return Math.max(0, nowMs - 28 * dayMs);
+    case 'all':
+    default:
+      return 0;
+  }
+}
+
+function sanitizeSettingsPatch(raw: unknown): ContractTildeSettingsPatch {
+  if (!raw || typeof raw !== 'object') return {};
+  const record = raw as Record<string, unknown>;
+  const patch: ContractTildeSettingsPatch = {};
+  if (
+    record.searchEngine === 'google' ||
+    record.searchEngine === 'duckduckgo' ||
+    record.searchEngine === 'kagi' ||
+    record.searchEngine === 'brave' ||
+    record.searchEngine === 'perplexity' ||
+    record.searchEngine === 'custom'
+  ) {
+    patch.searchEngine = record.searchEngine;
+  }
+  if (typeof record.customSearchUrl === 'string') patch.customSearchUrl = record.customSearchUrl;
+  if (typeof record.restoreSessionOnStartup === 'boolean') {
+    patch.restoreSessionOnStartup = record.restoreSessionOnStartup;
+  }
+  if (typeof record.newPaneUrl === 'string') patch.newPaneUrl = record.newPaneUrl;
+  if (record.blankLinkTarget === 'split' || record.blankLinkTarget === 'tab') {
+    patch.blankLinkTarget = record.blankLinkTarget;
+  }
+  if (typeof record.downloadDir === 'string') patch.downloadDir = record.downloadDir;
+  if (typeof record.askWhereToSave === 'boolean') patch.askWhereToSave = record.askWhereToSave;
+  if (
+    record.defaultTabBarMode === 'hidden' ||
+    record.defaultTabBarMode === 'top' ||
+    record.defaultTabBarMode === 'side'
+  ) {
+    patch.defaultTabBarMode = record.defaultTabBarMode;
+  }
+  if (typeof record.paneHeaderAutoHide === 'boolean') {
+    patch.paneHeaderAutoHide = record.paneHeaderAutoHide;
+  }
+  if (typeof record.defaultZoomLevel === 'number' && Number.isFinite(record.defaultZoomLevel)) {
+    patch.defaultZoomLevel = record.defaultZoomLevel;
+  }
+  if (typeof record.reducedMotion === 'boolean') patch.reducedMotion = record.reducedMotion;
+  if (typeof record.memorySaverEnabled === 'boolean') {
+    patch.memorySaverEnabled = record.memorySaverEnabled;
+  }
+  if (
+    typeof record.memorySaverIdleMinutes === 'number' &&
+    Number.isFinite(record.memorySaverIdleMinutes)
+  ) {
+    patch.memorySaverIdleMinutes = record.memorySaverIdleMinutes;
+  }
+  if (Array.isArray(record.memorySaverNeverSleepHosts)) {
+    patch.memorySaverNeverSleepHosts = record.memorySaverNeverSleepHosts.filter(
+      (item): item is string => typeof item === 'string',
+    );
+  }
+  return patch;
+}
+
+function sanitizeClearBrowsingDataRequest(raw: unknown): ClearBrowsingDataRequest {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawRange = record.range;
+  const range: ClearBrowsingDataRequest['range'] =
+    rawRange === 'hour' ||
+    rawRange === 'day' ||
+    rawRange === 'week' ||
+    rawRange === 'fourWeeks' ||
+    rawRange === 'all'
+      ? rawRange
+      : 'all';
+  const rawCats =
+    record.categories && typeof record.categories === 'object'
+      ? (record.categories as Record<string, unknown>)
+      : {};
+  return {
+    range,
+    categories: {
+      ...(typeof rawCats.history === 'boolean' ? { history: rawCats.history } : {}),
+      ...(typeof rawCats.cookiesAndSiteData === 'boolean'
+        ? { cookiesAndSiteData: rawCats.cookiesAndSiteData }
+        : {}),
+      ...(typeof rawCats.cache === 'boolean' ? { cache: rawCats.cache } : {}),
+      ...(typeof rawCats.downloads === 'boolean' ? { downloads: rawCats.downloads } : {}),
+      ...(typeof rawCats.permissions === 'boolean' ? { permissions: rawCats.permissions } : {}),
+    },
+    ...(typeof record.host === 'string' && record.host.trim() ? { host: record.host.trim() } : {}),
+  };
+}
+
 export class MainWindow implements RegistrableWindow<WebContents> {
   private static readonly MAX_COMMAND_HISTORY = 50;
 
@@ -246,6 +518,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   readonly commandBar: CommandBarController;
   readonly findBar: FindBarController;
   readonly extensionsManagerOverlay: ExtensionsManagerController;
+  readonly settingsOverlay: SettingsOverlayController;
+  readonly topPopoverOverlay: TopPopoverController;
   readonly downloads: DownloadManager;
   readonly swipeIndicator: SwipeIndicatorController;
   readonly overlay: OverlayWindowController;
@@ -267,6 +541,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeDrag: () => void = () => undefined;
   private unsubscribeExtensions: () => void = () => undefined;
   private unsubscribeDownloads: () => void = () => undefined;
+  private unsubscribeSettings: () => void = () => undefined;
+  private unsubscribePermissions: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
   private dragActive = false;
   private fullScreenState: HtmlFullScreenState = createHtmlFullScreenState(false);
@@ -277,6 +553,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private history: CommandHistoryEntry[] = [];
   private readonly browsingStore?: BrowsingStore;
   private readonly extensionManager?: ExtensionManager;
+  private readonly settingsStore?: SettingsStore;
+  private readonly siteDataManager?: SiteDataManager;
+  private readonly permissionManager?: PermissionManager;
+  private readonly memorySaver?: MemorySaverScheduler;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
   private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
   private readonly onRequestNewWindow?: (sourceWindow: MainWindow) => void;
@@ -295,6 +575,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
+  private fallbackSettings: ContractTildeSettings = storeSettingsToContract(DEFAULT_TILDE_SETTINGS);
+  private reducedMotion = false;
+  private topPopoverState: TopPopoverState = { kind: 'none' };
+  private hoveredLinkUrl: string | null = null;
+  private toasts: ToastSnapshot[] = [];
+  private toastSeq = 0;
+  private readonly toastTimers = new Map<string, NodeJS.Timeout>();
+  private readonly syncingSleepPaneIds = new Set<string>();
+  private siteInfoRequestSeq = 0;
   private lastFocusedBrowsingPaneId: string | null = null;
   private armedLinkDrag: {
     sourcePaneId: string;
@@ -317,12 +606,25 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.animateLayout = options.animateLayout !== false;
     this.browsingStore = options.browsingStore;
     this.extensionManager = options.extensionManager;
+    this.settingsStore = options.settingsStore;
+    this.siteDataManager = options.siteDataManager;
+    this.permissionManager = options.permissionManager;
+    this.memorySaver = options.memorySaver;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
     this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
     this.onRequestNewWindow = options.onRequestNewWindow;
     this.onDetachTabToNewWindow = options.onDetachTabToNewWindow;
     this.onDetachPaneToNewWindow = options.onDetachPaneToNewWindow;
     this.paneHeaderAutoHide = this.controller.isPaneHeaderAutoHide();
+
+    const initialStoredSettings = this.settingsStore?.get() ?? DEFAULT_TILDE_SETTINGS;
+    this.reducedMotion = initialStoredSettings.appearance.reducedMotion;
+    this.controller.setSearchSettings({
+      searchEngine: initialStoredSettings.general.searchEngine,
+      customSearchUrl: initialStoredSettings.general.customSearchUrl,
+      newPaneUrl: initialStoredSettings.general.homepageUrl,
+      blankLinkTarget: initialStoredSettings.general.newLinkBehavior,
+    });
 
     const glass = planWindowGlass(this.log);
     const initialRect = options.initialWindowBounds;
@@ -397,6 +699,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       window: this.window,
       userAgent: options.userAgent,
       panePreloadPath,
+      memorySaver: this.memorySaver,
+      memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
       callbacks: {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
@@ -454,6 +758,54 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         },
         onHtmlFullScreenChange: (paneId, entering) => {
           this.handlePaneHtmlFullScreenChange(paneId, entering);
+        },
+        onHoverUrlChange: (_paneId, url) => {
+          this.setHoveredLinkUrl(url);
+        },
+        onLoadProgress: () => {
+          this.refresh(false);
+        },
+        onLoadError: () => {
+          this.refresh(false);
+        },
+        onRenderProcessGone: () => {
+          this.refresh(false);
+        },
+        onSecurityStateChange: () => {
+          this.refresh(false);
+        },
+        onHttpAuthRequest: () => {
+          this.refresh(false);
+        },
+        onResilienceChange: (event) => {
+          if (
+            event.reason === 'auth-enqueued' ||
+            event.reason === 'auth-responded' ||
+            event.reason === 'auth-cancelled'
+          ) {
+            this.refresh(false);
+          }
+        },
+        onPaneSleepChange: (paneId, isSleeping) => {
+          this.handlePaneSleepChange(paneId, isSleeping);
+        },
+        onOpenSiteInfo: (paneId) => {
+          void this.openSiteInfoPopover(paneId);
+        },
+        onCopyPaneUrl: (paneId) => {
+          this.copyPaneUrl(paneId);
+        },
+        onPrintPane: (paneId) => {
+          void this.printPane(paneId);
+        },
+        onToggleZoomPane: (paneId) => {
+          this.toggleZoomPane(paneId);
+        },
+        onDuplicatePane: (paneId) => {
+          this.duplicatePane(paneId);
+        },
+        onSleepPane: (paneId) => {
+          this.sleepPane(paneId);
         },
       },
       log: options.log ? options.log : undefined,
@@ -533,6 +885,27 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
     });
 
+    // 7b2. Dedicated top-layer popover & HUD overlay host (#top-popover), stacked above pane views & find bar.
+    this.topPopoverOverlay = new TopPopoverController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
+    });
+
+    // 7b3. Dedicated top-layer Settings overlay host (#settings), stacked above popovers & extensions manager.
+    this.settingsOverlay = new SettingsOverlayController({
+      window: this.window,
+      preloadPath: options.preloadPath,
+      userAgent: options.userAgent,
+      log: options.log,
+      onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
+      onOpenChange: () => {
+        this.refresh(false);
+      },
+    });
+
     // 7c. Top-layer GPU-composited edge-chevron overlay for two-finger trackpad back/forward swipes.
     this.swipeIndicator = new SwipeIndicatorController({
       window: this.window,
@@ -591,6 +964,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       });
     }
 
+    if (this.settingsStore) {
+      this.unsubscribeSettings = this.settingsStore.onChange((next, previous) => {
+        this.applySettingsChange(next, previous);
+      });
+    }
+
+    if (this.permissionManager) {
+      this.unsubscribePermissions = this.permissionManager.onPromptsChange(() => {
+        if (this.disposed) return;
+        this.refresh(false);
+      });
+    }
+
     attachRendererDiagnostics(this.chromeView.webContents, 'shell', this.diagnostics);
     this.attachGlobalKeyboardHandler(this.chromeView.webContents);
 
@@ -631,11 +1017,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.window.on('blur', () => {
       this.controller.setWindowFocused(false);
       this.header.setWindowActive(false);
+      this.paneViews.handleWindowBlur();
       if (this.commandBar.isOpen()) {
         this.commandBar.close({ immediate: true, restoreFocus: false });
       }
       if (this.extensionsManagerState?.open) {
         this.closeExtensionsManager();
+      }
+      if (this.topPopoverState.kind !== 'none') {
+        this.closeTopPopover();
       }
       this.clearArmedLinkDrag();
       const crossDrag = mainWindowRegistry.getCrossWindowPaneDrag();
@@ -1009,9 +1399,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const trimmed = query.trim();
     const results: UrlSuggestion[] = [];
     const seenUrls = new Set<string>();
+    const searchOpts = this.getSearchUrlOptions();
 
     if (trimmed && looksLikeNavigableInput(trimmed)) {
-      const normalized = normalizeAddressInput(trimmed);
+      const normalized = normalizeAddressInput(trimmed, searchOpts);
       seenUrls.add(normalized.toLowerCase());
       results.push({
         id: `url:${normalized}`,
@@ -1096,7 +1487,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         id: `search:${trimmed}`,
         kind: 'search',
         title: `Search the web for “${trimmed}”`,
-        url: searchUrl(trimmed),
+        url: searchUrl(trimmed, searchOpts),
         badge: 'Search',
         score: -10,
       });
@@ -1142,8 +1533,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.isFloatingChromeSender(sender) ||
       this.isFindBarSender(sender) ||
       this.isExtensionsManagerSender(sender) ||
+      this.isTopPopoverSender(sender) ||
+      this.isSettingsOverlaySender(sender) ||
       this.isSwipeIndicatorSender(sender)
     );
+  }
+
+  isSettingsOverlaySender(sender: WebContents): boolean {
+    return this.settingsOverlay.isSender(sender);
+  }
+
+  isTopPopoverSender(sender: WebContents): boolean {
+    return this.topPopoverOverlay.isSender(sender);
   }
 
   isOverlaySender(sender: WebContents): boolean {
@@ -1164,6 +1565,826 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.clearPendingLinkDragEnd();
     this.clearCrossWindowPaneDragPreview();
     this.controller.cancelPaneDrag();
+  }
+
+  // ------------------ settings, top popover, site data, permissions, ergonomics
+
+  private getSearchUrlOptions(): SearchUrlOptions {
+    const current = this.getSettings();
+    return {
+      searchEngine: current.searchEngine,
+      customSearchUrl: current.customSearchUrl,
+    };
+  }
+
+  private applySettingsChange(next: StoreTildeSettings, previous?: StoreTildeSettings): void {
+    if (this.disposed) return;
+    this.reducedMotion = next.appearance.reducedMotion;
+    this.controller.setSearchSettings({
+      searchEngine: next.general.searchEngine,
+      customSearchUrl: next.general.customSearchUrl,
+      newPaneUrl: next.general.homepageUrl,
+      blankLinkTarget: next.general.newLinkBehavior,
+    });
+    this.paneViews.updateMemorySaverConfig(storeSettingsToMemorySaverConfig(next));
+    if (!next.memorySaver.enabled) {
+      this.paneViews.stopMemorySaver();
+    }
+    this.downloads.updateSettings({
+      downloadDir: next.general.downloadDirectory,
+      askWhereToSave: next.general.askWhereToSave,
+    });
+    if (
+      previous &&
+      previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide &&
+      this.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide
+    ) {
+      this.setPaneHeaderAutoHide(next.appearance.paneHeaderAutoHide);
+      return;
+    }
+    this.refresh(false);
+  }
+
+  getSettings(): ContractTildeSettings {
+    if (this.settingsStore) {
+      return storeSettingsToContract(this.settingsStore.get());
+    }
+    return {
+      ...this.fallbackSettings,
+      memorySaverNeverSleepHosts: [...this.fallbackSettings.memorySaverNeverSleepHosts],
+    };
+  }
+
+  updateSettings(patch: ContractTildeSettingsPatch): ContractTildeSettings {
+    if (this.settingsStore) {
+      const updated = this.settingsStore.update(contractSettingsPatchToStore(patch));
+      return storeSettingsToContract(updated);
+    }
+    this.fallbackSettings = {
+      ...this.fallbackSettings,
+      ...patch,
+      memorySaverNeverSleepHosts: patch.memorySaverNeverSleepHosts
+        ? [...patch.memorySaverNeverSleepHosts]
+        : [...this.fallbackSettings.memorySaverNeverSleepHosts],
+    };
+    this.reducedMotion = this.fallbackSettings.reducedMotion;
+    this.controller.setSearchSettings({
+      searchEngine: this.fallbackSettings.searchEngine,
+      customSearchUrl: this.fallbackSettings.customSearchUrl,
+      newPaneUrl: this.fallbackSettings.newPaneUrl,
+      blankLinkTarget: this.fallbackSettings.blankLinkTarget,
+    });
+    this.paneViews.updateMemorySaverConfig({
+      enabled: this.fallbackSettings.memorySaverEnabled,
+      idleTimeoutMinutes: this.fallbackSettings.memorySaverIdleMinutes,
+      excludedDomains: [...this.fallbackSettings.memorySaverNeverSleepHosts],
+      neverSleepPinned: true,
+      neverSleepAudible: true,
+    });
+    this.downloads.updateSettings({
+      downloadDir: this.fallbackSettings.downloadDir,
+      askWhereToSave: this.fallbackSettings.askWhereToSave,
+    });
+    this.refresh(false);
+    return this.getSettings();
+  }
+
+  resetSettings(): ContractTildeSettings {
+    if (this.settingsStore) {
+      const reset = this.settingsStore.reset();
+      return storeSettingsToContract(reset);
+    }
+    this.fallbackSettings = storeSettingsToContract(DEFAULT_TILDE_SETTINGS);
+    this.applySettingsChange(DEFAULT_TILDE_SETTINGS);
+    return this.getSettings();
+  }
+
+  openSettings(section?: string): void {
+    if (this.disposed || this.htmlFullScreenPaneId) return;
+    if (this.commandBar.isOpen()) {
+      this.commandBar.close({ immediate: true, restoreFocus: false });
+    }
+    if (this.extensionPopup.isOpen()) {
+      this.extensionPopup.close({ restoreFocus: false });
+    }
+    if (this.extensionsManagerState?.open) {
+      this.extensionsManagerState = null;
+    }
+    if (this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
+    this.settingsOverlay.open(section);
+    this.refresh(false);
+  }
+
+  closeSettings(): void {
+    if (this.disposed || !this.settingsOverlay.isOpen()) return;
+    this.settingsOverlay.close();
+    this.refresh(false);
+    const activePaneId = this.controller.getSnapshot().activePaneId;
+    if (activePaneId) {
+      this.paneViews.focusPaneView(activePaneId);
+    }
+  }
+
+  isSettingsOpen(): boolean {
+    return this.settingsOverlay.isOpen();
+  }
+
+  getSettingsSection(): string {
+    return this.settingsOverlay.getSection();
+  }
+
+  async pickDownloadDirectory(): Promise<string | null> {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    try {
+      const currentDir = this.getSettings().downloadDir;
+      const result = await dialog.showOpenDialog(this.window, {
+        title: 'Choose Download Folder',
+        properties: ['openDirectory', 'createDirectory'],
+        ...(currentDir ? { defaultPath: currentDir } : {}),
+      });
+      if (result.canceled || !result.filePaths[0]) {
+        return null;
+      }
+      const selected = result.filePaths[0];
+      this.updateSettings({ downloadDir: selected });
+      return selected;
+    } catch (error) {
+      this.log(`pickDownloadDirectory failed: ${String(error)}`);
+      return null;
+    }
+  }
+
+  getTopPopoverState(): TopPopoverState {
+    return { ...this.topPopoverState };
+  }
+
+  openTopPopover(state: TopPopoverState): void {
+    if (this.disposed || this.htmlFullScreenPaneId) return;
+    if (!state || state.kind === 'none') {
+      this.closeTopPopover();
+      return;
+    }
+    if (this.extensionPopup.isOpen()) {
+      this.extensionPopup.close({ restoreFocus: false });
+    }
+    if (this.extensionsManagerState?.open) {
+      this.extensionsManagerState = null;
+    }
+    this.topPopoverState = { ...state };
+    this.refresh(false);
+
+    if (state.kind === 'site-info' && !state.siteInfo) {
+      const reqId = ++this.siteInfoRequestSeq;
+      const targetPaneId = state.paneId || this.controller.getSnapshot().activePaneId;
+      if (targetPaneId) {
+        void this.getSiteInfo(targetPaneId).then((siteInfo) => {
+          if (
+            this.disposed ||
+            reqId !== this.siteInfoRequestSeq ||
+            this.topPopoverState.kind !== 'site-info'
+          ) {
+            return;
+          }
+          this.topPopoverState = {
+            ...this.topPopoverState,
+            paneId: targetPaneId,
+            siteInfo,
+          };
+          this.refresh(false);
+        });
+      }
+    }
+  }
+
+  closeTopPopover(): void {
+    if (this.disposed || this.topPopoverState.kind === 'none') return;
+    this.siteInfoRequestSeq += 1;
+    this.topPopoverState = { kind: 'none' };
+    this.refresh(false);
+  }
+
+  async openSiteInfoPopover(paneId?: string, anchorRect?: Rect): Promise<void> {
+    if (this.disposed || this.htmlFullScreenPaneId) return;
+    const snapshot = this.controller.getSnapshot();
+    const targetPaneId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetPaneId) return;
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === targetPaneId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === targetPaneId);
+    const resolvedAnchor: Rect | undefined =
+      anchorRect ??
+      (pane
+        ? {
+            x: pane.headerRect.x + 12,
+            y: pane.headerRect.y + Math.max(24, pane.headerRect.height),
+            width: 24,
+            height: 24,
+          }
+        : undefined);
+    const siteInfo = await this.getSiteInfo(targetPaneId);
+    if (this.disposed) return;
+    this.openTopPopover({
+      kind: 'site-info',
+      paneId: targetPaneId,
+      ...(resolvedAnchor ? { anchorRect: resolvedAnchor } : {}),
+      placement: 'below',
+      siteInfo,
+    });
+  }
+
+  async getSiteInfo(paneId?: string): Promise<SiteInfoSnapshot | null> {
+    if (this.disposed) return null;
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetId) return null;
+
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === targetId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === targetId);
+    const summary = this.paneViews.getPaneSecuritySummary(targetId);
+    const url = summary.url || pane?.url || '';
+    const origin = summary.origin || normalizeOrigin(url) || '';
+    const host = summary.host || hostnameOf(url) || origin;
+
+    let cookieCount = 0;
+    if (this.siteDataManager && origin && isWebUrl(origin)) {
+      try {
+        cookieCount = await this.siteDataManager.getCookieCountForOrigin(origin);
+      } catch {
+        cookieCount = 0;
+      }
+    }
+
+    const permissions: SitePermissionEntry[] = [];
+    if (this.permissionManager && origin) {
+      for (const rule of this.permissionManager.store.listForOrigin(origin)) {
+        const kind = toContractPermissionKind(rule.permission);
+        if (!kind) continue;
+        permissions.push({
+          origin: rule.origin,
+          permission: kind,
+          decision: rule.decision,
+          updatedAt: rule.updatedAt,
+        });
+      }
+    }
+
+    return {
+      origin,
+      host,
+      url,
+      securityState: summary.securityState,
+      ...(summary.certificateIssuer ? { certificateIssuer: summary.certificateIssuer } : {}),
+      ...(summary.certificateSubject ? { certificateSubject: summary.certificateSubject } : {}),
+      ...(summary.certificateValidTo !== undefined
+        ? { certificateValidTo: summary.certificateValidTo }
+        : {}),
+      ...(summary.certificateError ? { certificateError: summary.certificateError } : {}),
+      cookieCount,
+      permissions,
+    };
+  }
+
+  async clearBrowsingData(request: ClearBrowsingDataRequest): Promise<ClearBrowsingDataResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: 'Window is disposed',
+      };
+    }
+
+    try {
+      const cats = request.categories ?? {};
+      const nowMs = Date.now();
+      const sinceMs = contractRangeToSinceMs(request.range, nowMs);
+      const hostOrigin = request.host
+        ? normalizeOrigin(request.host.includes('://') ? request.host : `https://${request.host}`) ??
+          undefined
+        : undefined;
+
+      let clearedHistoryCount = 0;
+      let clearedDownloadsCount = 0;
+      const clearedOrigins: string[] = [];
+
+      const handleFourWeeksHistoryDirectly =
+        request.range === 'fourWeeks' && Boolean(cats.history) && Boolean(this.browsingStore);
+
+      if (this.siteDataManager) {
+        const res = await this.siteDataManager.clearBrowsingData({
+          range: mapContractRangeToSiteDataRange(request.range),
+          ...(hostOrigin ? { origin: hostOrigin } : {}),
+          categories: {
+            cookies: Boolean(cats.cookiesAndSiteData),
+            storage: Boolean(cats.cookiesAndSiteData),
+            cache: Boolean(cats.cache),
+            history: Boolean(cats.history) && !handleFourWeeksHistoryDirectly,
+            downloads: Boolean(cats.downloads),
+          },
+        });
+        clearedHistoryCount += res.counts.historyRemoved;
+        clearedDownloadsCount += res.counts.downloadsCleared;
+        if (res.origin) clearedOrigins.push(res.origin);
+      } else if (cats.history && this.browsingStore) {
+        if (request.host) {
+          clearedHistoryCount +=
+            sinceMs > 0
+              ? this.browsingStore.clearHistoryForHost(request.host, { sinceMs })
+              : this.browsingStore.clearHistoryForHost(request.host);
+        } else {
+          clearedHistoryCount += this.browsingStore.clearHistorySince(sinceMs);
+        }
+      }
+
+      if (handleFourWeeksHistoryDirectly && this.browsingStore) {
+        if (request.host) {
+          clearedHistoryCount += this.browsingStore.clearHistoryForHost(request.host, { sinceMs });
+        } else {
+          clearedHistoryCount += this.browsingStore.clearHistorySince(sinceMs);
+        }
+      }
+
+      if (cats.history) {
+        if (request.host) {
+          const lowerHost = request.host.toLowerCase();
+          this.history = this.history.filter(
+            (entry) => !hostnameOf(entry.url).toLowerCase().endsWith(lowerHost),
+          );
+        } else {
+          this.history = [];
+        }
+      }
+
+      if (cats.downloads && clearedDownloadsCount === 0) {
+        clearedDownloadsCount =
+          sinceMs > 0
+            ? this.downloads.clearEntriesInRange(sinceMs)
+            : this.downloads.clearAllEntries();
+      }
+
+      if (cats.permissions && this.permissionManager) {
+        if (hostOrigin) {
+          this.permissionManager.store.clearOrigin(hostOrigin);
+        } else {
+          this.permissionManager.store.clearAll();
+        }
+      }
+
+      this.pushToast('Browsing data cleared', 'success');
+      this.refresh(false);
+      return {
+        ok: true,
+        clearedHistoryCount,
+        clearedDownloadsCount,
+        clearedOrigins,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.pushToast(`Could not clear browsing data: ${message}`, 'error');
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: message,
+      };
+    }
+  }
+
+  async clearSiteData(
+    originOrUrl: string,
+    reloadPaneId?: string,
+  ): Promise<ClearBrowsingDataResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: 'Window is disposed',
+      };
+    }
+    try {
+      const normalized = normalizeOrigin(originOrUrl) ?? originOrUrl.trim();
+      if (!normalized || !isWebUrl(normalized)) {
+        return {
+          ok: false,
+          clearedHistoryCount: 0,
+          clearedDownloadsCount: 0,
+          clearedOrigins: [],
+          error: 'No valid web origin to clear',
+        };
+      }
+      let clearedHistoryCount = 0;
+      let clearedDownloadsCount = 0;
+      const clearedOrigins: string[] = [normalized];
+      if (this.siteDataManager) {
+        const res = await this.siteDataManager.clearSiteDataForOrigin(normalized, {
+          includeCache: true,
+          includeHistory: false,
+        });
+        clearedHistoryCount = res.counts.historyRemoved;
+        clearedDownloadsCount = res.counts.downloadsCleared;
+      }
+      if (reloadPaneId && this.controller.getAllPaneIds().includes(reloadPaneId)) {
+        this.paneViews.reload(reloadPaneId);
+      }
+      const displayHost = hostnameOf(normalized) || normalized;
+      this.pushToast(`Cleared site data for ${displayHost}`, 'success');
+      if (this.topPopoverState.kind === 'site-info' && this.topPopoverState.paneId) {
+        const updatedInfo = await this.getSiteInfo(this.topPopoverState.paneId);
+        if (!this.disposed && this.topPopoverState.kind === 'site-info') {
+          this.topPopoverState = { ...this.topPopoverState, siteInfo: updatedInfo };
+        }
+      }
+      this.refresh(false);
+      return {
+        ok: true,
+        clearedHistoryCount,
+        clearedDownloadsCount,
+        clearedOrigins,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.pushToast(`Could not clear site data: ${message}`, 'error');
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: message,
+      };
+    }
+  }
+
+  async clearCurrentSiteData(paneId?: string): Promise<ClearBrowsingDataResult> {
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetId) {
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: 'No active pane',
+      };
+    }
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === targetId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === targetId);
+    const url = pane?.url || this.paneViews.getPaneSecuritySummary(targetId).url;
+    if (!url || !isWebUrl(url)) {
+      this.pushToast('No web site data to clear for this pane', 'warning');
+      return {
+        ok: false,
+        clearedHistoryCount: 0,
+        clearedDownloadsCount: 0,
+        clearedOrigins: [],
+        error: 'Pane is not showing a web origin',
+      };
+    }
+    return this.clearSiteData(url, targetId);
+  }
+
+  async clearCacheNow(): Promise<ClearBrowsingDataResult> {
+    return this.clearBrowsingData({
+      range: 'all',
+      categories: { cache: true },
+    });
+  }
+
+  listSitePermissions(): SitePermissionEntry[] {
+    if (!this.permissionManager) return [];
+    const result: SitePermissionEntry[] = [];
+    for (const rule of this.permissionManager.store.listRules()) {
+      const kind = toContractPermissionKind(rule.permission);
+      if (!kind) continue;
+      result.push({
+        origin: rule.origin,
+        permission: kind,
+        decision: rule.decision,
+        updatedAt: rule.updatedAt,
+      });
+    }
+    return result;
+  }
+
+  setSitePermission(
+    origin: string,
+    permission: SitePermissionKind,
+    decision: PermissionDecision,
+  ): void {
+    if (!this.permissionManager || !origin) return;
+    this.permissionManager.store.setDecision(origin, permission, decision);
+    if (this.topPopoverState.kind === 'site-info' && this.topPopoverState.paneId) {
+      const targetPaneId = this.topPopoverState.paneId;
+      void this.getSiteInfo(targetPaneId).then((siteInfo) => {
+        if (!this.disposed && this.topPopoverState.kind === 'site-info') {
+          this.topPopoverState = { ...this.topPopoverState, siteInfo };
+          this.refresh(false);
+        }
+      });
+    }
+    this.refresh(false);
+  }
+
+  clearSitePermissions(origin?: string): void {
+    if (!this.permissionManager) return;
+    if (origin) {
+      this.permissionManager.store.clearOrigin(origin);
+    } else {
+      this.permissionManager.store.clearAll();
+    }
+    if (this.topPopoverState.kind === 'site-info' && this.topPopoverState.paneId) {
+      const targetPaneId = this.topPopoverState.paneId;
+      void this.getSiteInfo(targetPaneId).then((siteInfo) => {
+        if (!this.disposed && this.topPopoverState.kind === 'site-info') {
+          this.topPopoverState = { ...this.topPopoverState, siteInfo };
+          this.refresh(false);
+        }
+      });
+    }
+    this.refresh(false);
+  }
+
+  respondPermissionPrompt(
+    promptId: string,
+    decision: PermissionDecision,
+    remember: boolean,
+  ): boolean {
+    if (!this.permissionManager || !promptId) return false;
+    let handled = false;
+    if (decision === 'allow') {
+      handled = this.permissionManager.respond(promptId, remember ? 'allow' : 'allow-once');
+    } else if (decision === 'deny') {
+      handled = remember
+        ? this.permissionManager.respond(promptId, 'deny')
+        : this.permissionManager.cancelRequest(promptId);
+    } else {
+      handled = this.permissionManager.cancelRequest(promptId);
+    }
+    this.refresh(false);
+    return handled;
+  }
+
+  retryPane(paneId?: string): boolean {
+    const targetId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetId) return false;
+    const ok = this.paneViews.retryPane(targetId);
+    this.refresh(false);
+    return ok;
+  }
+
+  printPane(paneId?: string): Promise<boolean> {
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetId) return Promise.resolve(false);
+    return this.paneViews.printPane(targetId);
+  }
+
+  viewPaneSource(paneId?: string): string | null {
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetId) return null;
+    return this.paneViews.viewPaneSource(targetId);
+  }
+
+  copyPaneUrl(paneId?: string): boolean {
+    const snapshot = this.controller.getSnapshot();
+    const targetId = paneId || this.resolveActiveBrowsingPaneId(snapshot) || snapshot.activePaneId;
+    if (!targetId) return false;
+    const pane =
+      snapshot.panes.find((candidate) => candidate.id === targetId) ??
+      (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === targetId);
+    const url = this.paneViews.getPaneSecuritySummary(targetId).url || pane?.url || '';
+    if (!url) return false;
+    try {
+      clipboard.writeText(url);
+      this.pushToast('URL copied to clipboard', 'success');
+      return true;
+    } catch (error) {
+      this.log(`copyPaneUrl failed: ${String(error)}`);
+      return false;
+    }
+  }
+
+  respondHttpAuth(
+    promptId: string,
+    username: string,
+    password: string,
+    cancelled = false,
+  ): boolean {
+    if (!promptId) return false;
+    const handled = this.paneViews.respondHttpAuth(
+      promptId,
+      cancelled ? null : { username, password },
+    );
+    this.refresh(false);
+    return handled;
+  }
+
+  getHoveredLinkUrl(): string | null {
+    return this.hoveredLinkUrl;
+  }
+
+  setHoveredLinkUrl(url: string | null): void {
+    const normalized = typeof url === 'string' && url.trim().length > 0 ? url.trim() : null;
+    if (normalized === this.hoveredLinkUrl) return;
+    this.hoveredLinkUrl = normalized;
+    this.refresh(false);
+  }
+
+  pushToast(
+    message: string,
+    tone: ToastSnapshot['tone'] = 'neutral',
+    durationMs = 3200,
+  ): string {
+    const id = `toast-${++this.toastSeq}`;
+    const toast: ToastSnapshot = {
+      id,
+      message,
+      tone,
+      createdAt: Date.now(),
+    };
+    this.toasts = [...this.toasts.slice(-3), toast];
+    if (durationMs > 0) {
+      const timer = setTimeout(() => {
+        this.toastTimers.delete(id);
+        this.dismissToast(id);
+      }, durationMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.toastTimers.set(id, timer);
+    }
+    this.refresh(false);
+    return id;
+  }
+
+  dismissToast(toastId: string): void {
+    const timer = this.toastTimers.get(toastId);
+    if (timer) {
+      clearTimeout(timer);
+      this.toastTimers.delete(toastId);
+    }
+    const next = this.toasts.filter((item) => item.id !== toastId);
+    if (next.length === this.toasts.length) return;
+    this.toasts = next;
+    this.refresh(false);
+  }
+
+  toggleZoomPane(paneId?: string): void {
+    this.controller.toggleZoomPane(paneId);
+  }
+
+  equalizeSplits(tabId?: string): void {
+    this.controller.equalizeSplits(tabId);
+  }
+
+  rotateSplit(paneId?: string): void {
+    this.controller.rotateSplit(paneId);
+  }
+
+  swapPane(direction: SwapDirection, paneId?: string): void {
+    this.controller.swapPane(direction, paneId);
+  }
+
+  setTabPinned(tabId: string, pinned: boolean): void {
+    if (!tabId) return;
+    this.controller.setTabPinned(tabId, pinned);
+    this.paneViews.setTabPinned(tabId, pinned);
+  }
+
+  togglePinActiveTab(): void {
+    const snapshot = this.controller.getSnapshot();
+    const activeTab = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+    if (!activeTab) return;
+    this.setTabPinned(activeTab.id, !activeTab.pinned);
+  }
+
+  duplicateTab(tabId?: string): string | null {
+    const created = this.controller.duplicateTab(tabId);
+    const nextActive = this.controller.getSnapshot().activePaneId;
+    if (created && nextActive) {
+      this.paneViews.focusPaneView(nextActive);
+    }
+    return created;
+  }
+
+  duplicatePane(paneId?: string): string | null {
+    const created = this.controller.duplicatePane(paneId);
+    if (created) {
+      this.paneViews.focusPaneView(created);
+    }
+    return created;
+  }
+
+  sleepPane(paneId?: string): boolean {
+    const targetId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetId) return false;
+    this.syncingSleepPaneIds.add(targetId);
+    try {
+      const discarded = this.paneViews.discardPaneView(targetId);
+      this.controller.sleepPane(targetId);
+      if (discarded) {
+        this.pushToast('Pane put to sleep', 'neutral', 2400);
+      }
+      this.refresh(false);
+      return discarded || this.paneViews.isSleeping(targetId);
+    } finally {
+      this.syncingSleepPaneIds.delete(targetId);
+    }
+  }
+
+  wakePane(paneId?: string): boolean {
+    const targetId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetId) return false;
+    this.syncingSleepPaneIds.add(targetId);
+    try {
+      this.controller.wakePane(targetId);
+      const woke = this.paneViews.wakePaneView(targetId);
+      this.refresh(false);
+      return woke;
+    } finally {
+      this.syncingSleepPaneIds.delete(targetId);
+    }
+  }
+
+  sleepInactivePanesNow(): string[] {
+    const sleptIds = this.paneViews.sweepMemorySaverNow({ force: true });
+    for (const id of sleptIds) {
+      if (this.controller.getAllPaneIds().includes(id)) {
+        this.controller.sleepPane(id);
+      }
+    }
+    this.pushToast(
+      sleptIds.length > 0
+        ? `Put ${sleptIds.length} inactive ${sleptIds.length === 1 ? 'pane' : 'panes'} to sleep`
+        : 'No eligible inactive panes to sleep',
+      'neutral',
+      2800,
+    );
+    this.refresh(false);
+    return sleptIds;
+  }
+
+  getMemorySaverCandidates(): SleepCandidatePane[] {
+    return this.paneViews.getMemorySaverCandidates();
+  }
+
+  private handlePaneSleepChange(paneId: string, isSleeping: boolean): void {
+    if (this.disposed || this.syncingSleepPaneIds.has(paneId)) return;
+    if (!this.controller.getAllPaneIds().includes(paneId)) return;
+    this.syncingSleepPaneIds.add(paneId);
+    try {
+      if (isSleeping) {
+        this.controller.sleepPane(paneId);
+      } else {
+        this.controller.wakePane(paneId);
+      }
+    } finally {
+      this.syncingSleepPaneIds.delete(paneId);
+    }
+    this.refresh(false);
+  }
+
+  private getActivePermissionPrompt(snapshot?: WorkspaceSnapshot): PendingPermissionPrompt | null {
+    if (!this.permissionManager) return null;
+    const prompts = this.permissionManager.getPendingPrompts();
+    if (prompts.length === 0) return null;
+    const openIds = new Set(this.controller.getAllPaneIds());
+    const snap = snapshot ?? this.controller.getSnapshot();
+    const isFocusedWin = mainWindowRegistry.getFocusedWindow() === this;
+    const match = prompts.find((prompt) =>
+      prompt.paneId ? openIds.has(prompt.paneId) : isFocusedWin,
+    );
+    if (!match) return null;
+    const kind = toContractPermissionKind(match.permission) ?? 'media';
+    return {
+      id: match.requestId,
+      paneId: match.paneId ?? snap.activePaneId,
+      origin: match.origin,
+      host: hostnameOf(match.origin) || match.origin,
+      permission: kind,
+      createdAt: match.requestedAt,
+    };
+  }
+
+  private getActiveHttpAuthPrompt(snapshot?: WorkspaceSnapshot): HttpAuthPromptSnapshot | null {
+    const activeAuth = this.paneViews.getResilienceManager().getActiveAuthPrompt();
+    if (!activeAuth) return null;
+    const snap = snapshot ?? this.controller.getSnapshot();
+    const openIds = new Set(this.controller.getAllPaneIds());
+    if (activeAuth.paneId && !openIds.has(activeAuth.paneId)) {
+      return null;
+    }
+    const mapped = mapHttpAuthPromptToContract(activeAuth);
+    return {
+      ...mapped,
+      paneId: mapped.paneId || snap.activePaneId,
+    };
   }
 
   // ----------------------------------------- cross-window pane & tab drag flow
@@ -2028,8 +3249,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if ((request.kind === 'navigate' || request.kind === 'search') && request.input) {
       const trimmed = request.input.trim();
       if (!trimmed) return;
+      const searchOpts = this.getSearchUrlOptions();
       const resolvedUrl =
-        request.kind === 'search' ? searchUrl(trimmed) : normalizeAddressInput(trimmed);
+        request.kind === 'search'
+          ? searchUrl(trimmed, searchOpts)
+          : normalizeAddressInput(trimmed, searchOpts);
 
       if (target === 'floating') {
         const newPaneId = this.controller.createFloatingPane(resolvedUrl);
@@ -2059,63 +3283,67 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
 
     if (request.kind === 'action' && request.actionId) {
-      switch (request.actionId) {
-        case 'toggle-tab-bar':
-          this.toggleTabBar();
-          break;
-        case 'toggle-tab-bar-orientation':
-          this.toggleTabBarOrientation();
-          break;
-        case 'toggle-pane-header-autohide':
-          this.togglePaneHeaderAutoHide();
-          break;
-        case 'float-active-pane':
+      const result = executeCommandBarAction(request.actionId, {
+        toggleTabBar: () => this.toggleTabBar(),
+        toggleTabBarOrientation: () => this.toggleTabBarOrientation(),
+        togglePaneHeaderAutoHide: () => this.togglePaneHeaderAutoHide(),
+        floatActivePane: () => {
           if (activeId) this.controller.floatPane(activeId);
-          break;
-        case 'dock-active-pane':
+        },
+        dockActivePane: () => {
           if (activeId) this.controller.dockFloatingPane(activeId);
-          break;
-        case 'split-right':
-          this.splitActivePane('right');
-          return;
-        case 'split-down':
-          this.splitActivePane('bottom');
-          return;
-        case 'new-tab':
-          this.createTab();
-          break;
-        case 'new-window':
-          this.requestNewWindow();
-          return;
-        case 'close-window':
-          this.closeWindow();
-          return;
-        case 'focus-url':
-          this.focusActiveUrlBar();
-          return;
-        case 'reload-pane':
-          this.reloadActivePane();
-          break;
-        case 'devtools-companion-split':
-          this.toggleDevToolsActivePane('companion-split');
-          return;
-        case 'devtools-detached':
-          this.openDevTools(activeId, 'detached');
-          return;
-        case 'toggle-bookmark':
-          this.toggleBookmark();
-          break;
-        case 'reopen-closed':
-          this.reopenLastClosed();
-          return;
-        case 'close-pane':
-          this.closeActivePaneOrTab();
-          break;
-        default:
-          break;
+        },
+        splitRight: () => this.splitActivePane('right'),
+        splitDown: () => this.splitActivePane('bottom'),
+        newTab: () => this.createTab(),
+        newWindow: () => this.requestNewWindow(),
+        closeWindow: () => this.closeWindow(),
+        focusUrl: () => this.focusActiveUrlBar(),
+        reloadPane: () => this.reloadActivePane(),
+        devToolsCompanionSplit: () => this.toggleDevToolsActivePane('companion-split'),
+        devToolsDetached: () => this.openDevTools(activeId, 'detached'),
+        toggleBookmark: () => this.toggleBookmark(),
+        reopenClosed: () => this.reopenLastClosed(),
+        closePane: () => this.closeActivePaneOrTab(),
+        openSettings: (section) => this.openSettings(section ?? 'general'),
+        clearCurrentSiteData: () => {
+          void this.clearCurrentSiteData(activeId || undefined);
+        },
+        clearBrowsingData: () => this.openSettings('privacy'),
+        toggleZoomPane: () => this.toggleZoomPane(activeId || undefined),
+        equalizeSplits: () => this.equalizeSplits(),
+        rotateSplit: () => this.rotateSplit(activeId || undefined),
+        swapPane: (direction) => this.swapPane(direction, activeId || undefined),
+        duplicatePane: () => {
+          this.duplicatePane(activeId || undefined);
+        },
+        duplicateTab: () => {
+          this.duplicateTab(snapshot.activeTabId || undefined);
+        },
+        togglePinTab: () => this.togglePinActiveTab(),
+        printPane: () => {
+          void this.printPane(activeId || undefined);
+        },
+        viewSource: () => {
+          this.viewPaneSource(activeId || undefined);
+        },
+        copyUrl: () => {
+          this.copyPaneUrl(activeId || undefined);
+        },
+        sleepPane: () => {
+          this.sleepPane(activeId || undefined);
+        },
+        wakePane: () => {
+          this.wakePane(activeId || undefined);
+        },
+        sleepInactivePanes: () => {
+          this.sleepInactivePanesNow();
+        },
+      });
+      if (result.restoreFocus) {
+        const nextActive = this.controller.getSnapshot().activePaneId;
+        if (nextActive) this.paneViews.focusPaneView(nextActive);
       }
-      const nextActive = this.controller.getSnapshot().activePaneId;
-      if (nextActive) this.paneViews.focusPaneView(nextActive);
     }
   }
 
@@ -2171,6 +3399,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     faviconUrl?: string;
   }): void {
     if (!event.url || !isWebUrl(event.url)) return;
+    if (event.type === 'navigate' && this.permissionManager) {
+      this.permissionManager.cancelForPane(event.paneId, { keepOrigin: event.url });
+    }
     if (this.browsingStore) {
       if (event.type === 'navigate') {
         this.browsingStore.recordVisit({
@@ -2301,6 +3532,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     this.commandBar.syncBounds();
     this.extensionsManagerOverlay.syncBounds();
+    this.topPopoverOverlay.syncBounds();
+    this.settingsOverlay.syncBounds();
     this.overlay.syncBounds();
     this.notifyWindowBounds();
   }
@@ -2398,6 +3631,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.extensionsManagerState?.open) {
       this.extensionsManagerState = null;
     }
+    if (this.settingsOverlay.isOpen()) {
+      this.settingsOverlay.close();
+    }
+    if (this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
+    }
+    this.hoveredLinkUrl = null;
     if (this.findState?.open) {
       this.paneViews.stopFindInPage(this.findState.paneId, true);
       this.findState = null;
@@ -2492,6 +3732,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private sendState(snapshot: WorkspaceSnapshot): void {
     this.header.send(snapshot);
     this.floatingChrome.send(snapshot);
+    this.settingsOverlay.pushState(snapshot);
+    this.topPopoverOverlay.pushState(snapshot);
     this.commandBar.syncWorkspace(
       snapshot,
       this.getRecentHistory(),
@@ -2649,6 +3891,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     if (this.extensionPopup.isOpen()) {
       this.extensionPopup.close({ restoreFocus: false });
+    }
+    if (this.topPopoverState.kind !== 'none') {
+      this.topPopoverState = { kind: 'none' };
     }
     this.extensionsManagerState = { open: true, anchorRect, placement };
     this.refresh(false);
@@ -2886,7 +4131,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.layoutSignature = signature;
       this.stopLayoutAnimation();
       const instant = this.instantDepth > 0 || Date.now() < this.instantUntil;
-      if (animate && this.animateLayout && !instant && !first) {
+      if (animate && this.animateLayout && !this.reducedMotion && !instant && !first) {
         this.startLayoutAnimation(target);
       }
     }
@@ -3029,6 +4274,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       const devTools = this.paneViews.getDevToolsState(pane.id);
       const isDevToolsPane =
         this.paneViews.isDevToolsCompanionPane(pane.id) || isDevToolsPaneUrl(pane.url);
+      const secSummary = this.paneViews.getPaneSecuritySummary(pane.id);
+      const sleepingSnapshot = this.paneViews.getSleepingPane(pane.id);
+      const isSleeping = pane.isSleeping === true || secSummary.isSleeping;
+      const sleptAt = pane.sleptAt ?? sleepingSnapshot?.sleptAt;
+      const isZoomed = pane.isZoomed === true || (Boolean(target.zoomedPaneId) && target.zoomedPaneId === pane.id);
       const headerHeight = Math.min(pane.headerRect.height, rect.height);
       const next: PaneSnapshot = {
         ...pane,
@@ -3049,6 +4299,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         devToolsOpen: devTools.open,
         devToolsMode: devTools.mode,
         ...(isDevToolsPane ? { isDevToolsPane: true } : {}),
+        ...(pane.isLoading || (secSummary.loadProgress > 0 && secSummary.loadProgress < 1)
+          ? { loadingProgress: secSummary.loadProgress }
+          : {}),
+        securityState: secSummary.securityState,
+        error: secSummary.error,
+        ...(isSleeping ? { isSleeping: true } : { isSleeping: false }),
+        ...(sleptAt !== undefined ? { sleptAt } : {}),
+        ...(isZoomed ? { isZoomed: true } : {}),
       };
       if (!autoHide) {
         const pageBackground = this.paneViews.getPageBackground(pane.id);
@@ -3065,6 +4323,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           start && progress < 1 ? MainWindow.mixRect(start, pane.rect, progress) : pane.rect;
         rects.set(pane.id, rect);
         const devTools = this.paneViews.getDevToolsState(pane.id);
+        const secSummary = this.paneViews.getPaneSecuritySummary(pane.id);
+        const sleepingSnapshot = this.paneViews.getSleepingPane(pane.id);
+        const isSleeping = pane.isSleeping === true || secSummary.isSleeping;
+        const sleptAt = pane.sleptAt ?? sleepingSnapshot?.sleptAt;
         const headerHeight = Math.min(pane.headerRect.height, rect.height);
         const next: FloatingPaneSnapshot = {
           ...pane,
@@ -3080,6 +4342,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           zoomLevel: this.paneViews.getZoomFactor(pane.id),
           devToolsOpen: devTools.open,
           devToolsMode: devTools.mode,
+          ...(pane.isLoading || (secSummary.loadProgress > 0 && secSummary.loadProgress < 1)
+            ? { loadingProgress: secSummary.loadProgress }
+            : {}),
+          securityState: secSummary.securityState,
+          error: secSummary.error,
+          ...(isSleeping ? { isSleeping: true } : { isSleeping: false }),
+          ...(sleptAt !== undefined ? { sleptAt } : {}),
         };
         const pageBackground = this.paneViews.getPageBackground(pane.id);
         if (pageBackground) next.pageBackground = pageBackground;
@@ -3123,12 +4392,23 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       history: this.getRecentHistory(),
       extensions: this.extensionSnapshots,
       extensionsManager: htmlFsActive ? null : this.extensionsManagerState,
+      settings: this.getSettings(),
+      zoomedPaneId: target.zoomedPaneId ?? null,
+      settingsOpen: htmlFsActive ? false : this.settingsOverlay.isOpen(),
+      settingsSection: this.settingsOverlay.getSection(),
+      topPopover: htmlFsActive ? { kind: 'none' } : this.topPopoverState,
+      hoveredLinkUrl: htmlFsActive ? null : this.hoveredLinkUrl,
+      pendingPermission: htmlFsActive ? null : this.getActivePermissionPrompt(target),
+      pendingHttpAuth: htmlFsActive ? null : this.getActiveHttpAuthPrompt(target),
+      toasts: htmlFsActive ? [] : [...this.toasts],
     };
 
     this.floatingChrome.sync(floatingPanes, { suppressed: htmlFsActive });
     this.syncPanes(snapshot);
     this.findBar.sync(snapshot);
+    this.topPopoverOverlay.syncActiveState(snapshot);
     this.extensionsManagerOverlay.sync(snapshot);
+    this.settingsOverlay.pushState(snapshot);
     if (htmlFsActive && this.swipeIndicator.isMounted()) {
       this.swipeIndicator.hideImmediate();
     }
@@ -3145,13 +4425,26 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   /** Applies a presented snapshot to the page views; true when one was newly attached. */
   private syncPanes(snapshot: WorkspaceSnapshot): boolean {
     const contentBounds = this.getContentBounds();
+    const openPaneIds = new Set(this.controller.getAllPaneIds());
+    const pinnedTabIds = new Set(
+      snapshot.tabs.filter((tab) => tab.pinned === true).map((tab) => tab.id),
+    );
+    const paneTabMap = new Map<string, string>();
+    if (this.controller.getTabIdForPane) {
+      for (const paneId of openPaneIds) {
+        const tabId = this.controller.getTabIdForPane(paneId);
+        if (tabId) paneTabMap.set(paneId, tabId);
+      }
+    }
     return this.paneViews.sync(snapshot, {
-      openPaneIds: new Set(this.controller.getAllPaneIds()),
+      openPaneIds,
       htmlFullScreenPaneId: this.htmlFullScreenPaneId,
       windowContentSize: {
         width: Math.max(0, contentBounds.width),
         height: Math.max(0, contentBounds.height),
       },
+      pinnedTabIds,
+      paneTabMap,
     });
   }
 
@@ -3164,7 +4457,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
    *   4. for each floating pane in ascending zIndex order:
    *        a. floating chrome/rim WebContentsView
    *        b. floating pane live WebContentsView
-   *   5. top-layer Command Bar WebContentsView (if mounted)
+   *   5. swipe indicator (if mounted)
+   *   6. find bar (if mounted)
+   *   7. #top-popover (if mounted)
+   *   8. #extensions-manager (if mounted)
+   *   9. #settings (if mounted)
+   *  10. top-layer Command Bar WebContentsView (if mounted)
+   *  (Drag overlay child BrowserWindow floats above all contentView layers.)
    *
    * Only re-raises views from the first mismatched index onward so steady-state
    * frames perform zero native view churn.
@@ -3230,9 +4529,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       if (findView) desired.push(findView);
     }
 
+    if (this.topPopoverOverlay.isMounted()) {
+      const popoverView = this.topPopoverOverlay.getView();
+      if (popoverView) desired.push(popoverView);
+    }
+
     if (this.extensionsManagerOverlay.isMounted()) {
       const extMgrView = this.extensionsManagerOverlay.getView();
       if (extMgrView) desired.push(extMgrView);
+    }
+
+    if (this.settingsOverlay.isMounted()) {
+      const settingsView = this.settingsOverlay.getView();
+      if (settingsView) desired.push(settingsView);
     }
 
     if (this.commandBar.isMounted()) {
@@ -3387,6 +4696,134 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         return;
       }
 
+      // ⌘,: open Settings overlay.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.key === ',' || input.code === 'Comma')
+      ) {
+        event.preventDefault();
+        this.openSettings();
+        return;
+      }
+
+      // ⇧⌘⌫: open Clear Browsing Data (Privacy section in Settings).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        (input.key === 'Backspace' || input.code === 'Backspace')
+      ) {
+        event.preventDefault();
+        this.openSettings('privacy');
+        return;
+      }
+
+      // ⌘P: print active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.code === 'KeyP' || input.key.toLowerCase() === 'p')
+      ) {
+        event.preventDefault();
+        void this.printPane();
+        return;
+      }
+
+      // ⌥⌘U: view page source of active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        input.alt &&
+        !input.shift &&
+        (input.code === 'KeyU' || input.key.toLowerCase() === 'u')
+      ) {
+        event.preventDefault();
+        this.viewPaneSource();
+        return;
+      }
+
+      // ⇧⌘C: copy current pane URL.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        (input.code === 'KeyC' || input.key.toLowerCase() === 'c')
+      ) {
+        event.preventDefault();
+        this.copyPaneUrl();
+        return;
+      }
+
+      // ⇧⌘↵: toggle zoom on active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        (input.key === 'Enter' || input.code === 'Enter' || input.code === 'NumpadEnter')
+      ) {
+        event.preventDefault();
+        this.toggleZoomPane();
+        return;
+      }
+
+      // ⇧⌘=: equalize split sizes in active tab.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        (input.code === 'Equal' || input.key === '=' || input.key === '+')
+      ) {
+        event.preventDefault();
+        this.equalizeSplits();
+        return;
+      }
+
+      // ⌥⌘R: rotate split orientation of active pane.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        input.alt &&
+        !input.shift &&
+        (input.code === 'KeyR' || input.key.toLowerCase() === 'r')
+      ) {
+        event.preventDefault();
+        this.rotateSplit();
+        return;
+      }
+
+      // ⇧⌥⌘←/→/↑/↓: swap active pane with directional neighbor.
+      if (input.type === 'keyDown' && mod && input.alt && input.shift) {
+        if (input.key === 'ArrowLeft') {
+          event.preventDefault();
+          this.swapPane('left');
+          return;
+        }
+        if (input.key === 'ArrowRight') {
+          event.preventDefault();
+          this.swapPane('right');
+          return;
+        }
+        if (input.key === 'ArrowUp') {
+          event.preventDefault();
+          this.swapPane('up');
+          return;
+        }
+        if (input.key === 'ArrowDown') {
+          event.preventDefault();
+          this.swapPane('down');
+          return;
+        }
+      }
+
       // ⌘⇧F: float active tiled pane or dock active floating pane.
       if (
         input.type === 'keyDown' &&
@@ -3438,28 +4875,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         return;
       }
 
-      // Esc dismisses an open extension action popup.
-      if (
-        input.type === 'keyDown' &&
-        (input.key === 'Escape' || input.key === 'Esc') &&
-        this.extensionPopup.isOpen()
-      ) {
-        event.preventDefault();
-        this.closeExtensionPopup(true);
-        return;
-      }
-
-      // Esc dismisses the top-layer Extensions Manager popover if open.
-      if (
-        input.type === 'keyDown' &&
-        (input.key === 'Escape' || input.key === 'Esc') &&
-        this.extensionsManagerState?.open
-      ) {
-        event.preventDefault();
-        this.closeExtensionsManager();
-        return;
-      }
-
       // ⇧⌘T: reopen last closed tab or pane.
       if (
         input.type === 'keyDown' &&
@@ -3487,8 +4902,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       }
 
       // ⌘= / ⌘+ / ⌘- / ⌘0: per-pane zoom.
-      if (input.type === 'keyDown' && mod && !input.alt) {
-        if (input.key === '=' || input.key === '+') {
+      if (input.type === 'keyDown' && mod && !input.alt && !input.shift) {
+        if (input.key === '=' || input.key === '+' || input.code === 'Equal') {
           event.preventDefault();
           this.zoomInActivePane();
           return;
@@ -3498,33 +4913,57 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           this.zoomOutActivePane();
           return;
         }
-        if (input.key === '0' && !input.shift) {
+        if (input.key === '0') {
           event.preventDefault();
           this.resetZoomActivePane();
           return;
         }
       }
 
-      // Esc dismisses the Command Bar if open.
-      if (
-        input.type === 'keyDown' &&
-        (input.key === 'Escape' || input.key === 'Esc') &&
-        this.commandBar.isOpen()
-      ) {
-        event.preventDefault();
-        this.closeCommandBar();
-        return;
-      }
-
-      // Esc dismisses Find in Page if open.
-      if (
-        input.type === 'keyDown' &&
-        (input.key === 'Escape' || input.key === 'Esc') &&
-        this.findState?.open
-      ) {
-        event.preventDefault();
-        this.stopFindInPage(undefined, true);
-        return;
+      // Esc dismisses top-layer overlays in strict top-to-bottom z-order.
+      if (isEscape) {
+        if (this.commandBar.isOpen()) {
+          event.preventDefault();
+          this.closeCommandBar();
+          return;
+        }
+        if (this.settingsOverlay.isOpen()) {
+          event.preventDefault();
+          this.closeSettings();
+          return;
+        }
+        if (this.extensionPopup.isOpen()) {
+          event.preventDefault();
+          this.closeExtensionPopup(true);
+          return;
+        }
+        if (this.extensionsManagerState?.open) {
+          event.preventDefault();
+          this.closeExtensionsManager();
+          return;
+        }
+        const activeHttpAuth = this.getActiveHttpAuthPrompt();
+        if (activeHttpAuth) {
+          event.preventDefault();
+          this.respondHttpAuth(activeHttpAuth.id, '', '', true);
+          return;
+        }
+        const activePermission = this.getActivePermissionPrompt();
+        if (activePermission) {
+          event.preventDefault();
+          this.respondPermissionPrompt(activePermission.id, 'deny', false);
+          return;
+        }
+        if (this.topPopoverState.kind !== 'none') {
+          event.preventDefault();
+          this.closeTopPopover();
+          return;
+        }
+        if (this.findState?.open) {
+          event.preventDefault();
+          this.stopFindInPage(undefined, true);
+          return;
+        }
       }
 
       // Armed in-app link drag: Esc cancels, Alt immediately wakes overlay anywhere.
@@ -3606,6 +5045,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       clearTimeout(this.showFallbackTimer);
       this.showFallbackTimer = null;
     }
+    for (const timer of this.toastTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.toastTimers.clear();
     this.stopLayoutAnimation();
     try {
       this.unsubscribeState();
@@ -3627,10 +5070,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     } catch {
       // ignore
     }
+    try {
+      this.unsubscribeSettings();
+    } catch {
+      // ignore
+    }
+    try {
+      this.unsubscribePermissions();
+    } catch {
+      // ignore
+    }
     this.extensionPopup.dispose();
     this.commandBar.dispose();
     this.findBar.dispose();
     this.extensionsManagerOverlay.dispose();
+    this.settingsOverlay.dispose();
+    this.topPopoverOverlay.dispose();
     this.swipeIndicator.dispose();
     if (this.ownsDownloadManager) {
       this.downloads.dispose();
@@ -4383,6 +5838,242 @@ export function registerShellIpcHandlers(): void {
     shellHandler((win) => win.getSwipeGestureState()),
   );
 
+  // Settings, browsing data cleanup, permissions, resilience, ergonomics & top-layer popovers.
+  ipcMain.handle(
+    S.getSettings,
+    shellHandler((win) => win.getSettings()),
+  );
+
+  ipcMain.handle(
+    S.updateSettings,
+    shellHandler((win, patch: unknown) => win.updateSettings(sanitizeSettingsPatch(patch))),
+  );
+
+  ipcMain.handle(
+    S.resetSettings,
+    shellHandler((win) => win.resetSettings()),
+  );
+
+  ipcMain.handle(
+    S.openSettings,
+    shellHandler((win, section?: unknown) => {
+      win.openSettings(asOptionalString(section));
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeSettings,
+    shellHandler((win) => {
+      win.closeSettings();
+    }),
+  );
+
+  ipcMain.handle(
+    S.pickDownloadDirectory,
+    shellHandler(async (win) => win.pickDownloadDirectory()),
+  );
+
+  ipcMain.handle(
+    S.clearBrowsingData,
+    shellHandler(async (win, request: unknown) =>
+      win.clearBrowsingData(sanitizeClearBrowsingDataRequest(request)),
+    ),
+  );
+
+  ipcMain.handle(
+    S.clearSiteData,
+    shellHandler(async (win, originOrUrl: unknown, reloadPaneId?: unknown) =>
+      win.clearSiteData(asString(originOrUrl), asOptionalString(reloadPaneId)),
+    ),
+  );
+
+  ipcMain.handle(
+    S.getSiteInfo,
+    shellHandler(async (win, paneId?: unknown) => win.getSiteInfo(asOptionalString(paneId))),
+  );
+
+  ipcMain.handle(
+    S.listSitePermissions,
+    shellHandler((win) => win.listSitePermissions()),
+  );
+
+  ipcMain.handle(
+    S.setSitePermission,
+    shellHandler((win, origin: unknown, permission: unknown, decision: unknown) => {
+      const kind = sanitizePermissionKind(permission);
+      if (!kind) return;
+      win.setSitePermission(asString(origin), kind, sanitizePermissionDecision(decision));
+    }),
+  );
+
+  ipcMain.handle(
+    S.clearSitePermissions,
+    shellHandler((win, origin?: unknown) => {
+      win.clearSitePermissions(asOptionalString(origin));
+    }),
+  );
+
+  ipcMain.handle(
+    S.respondPermissionPrompt,
+    shellHandler((win, promptId: unknown, decision: unknown, remember?: unknown) => {
+      win.respondPermissionPrompt(
+        asString(promptId),
+        sanitizePermissionDecision(decision),
+        remember === true,
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    S.retryPane,
+    shellHandler((win, paneId?: unknown) => {
+      win.retryPane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.printPane,
+    shellHandler(async (win, paneId?: unknown) => {
+      await win.printPane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.viewPaneSource,
+    shellHandler((win, paneId?: unknown) => {
+      win.viewPaneSource(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.copyPaneUrl,
+    shellHandler((win, paneId?: unknown) => {
+      win.copyPaneUrl(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.respondHttpAuth,
+    shellHandler(
+      (win, promptId: unknown, username: unknown, password: unknown, cancelled?: unknown) => {
+        win.respondHttpAuth(
+          asString(promptId),
+          asString(username),
+          asString(password),
+          cancelled === true,
+        );
+      },
+    ),
+  );
+
+  ipcMain.handle(
+    S.dismissToast,
+    shellHandler((win, toastId: unknown) => {
+      win.dismissToast(asString(toastId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.toggleZoomPane,
+    shellHandler((win, paneId?: unknown) => {
+      win.toggleZoomPane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.equalizeSplits,
+    shellHandler((win) => {
+      win.equalizeSplits();
+    }),
+  );
+
+  ipcMain.handle(
+    S.rotateSplit,
+    shellHandler((win, paneId?: unknown) => {
+      win.rotateSplit(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.swapPane,
+    shellHandler((win, direction: unknown, paneId?: unknown) => {
+      win.swapPane(sanitizeSwapDirection(direction), asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.setTabPinned,
+    shellHandler((win, tabId: unknown, pinned: unknown) => {
+      win.setTabPinned(asString(tabId), pinned === true);
+    }),
+  );
+
+  ipcMain.handle(
+    S.duplicateTab,
+    shellHandler((win, tabId?: unknown) => {
+      win.duplicateTab(asOptionalString(tabId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.duplicatePane,
+    shellHandler((win, paneId?: unknown) => {
+      win.duplicatePane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.sleepPane,
+    shellHandler((win, paneId?: unknown) => {
+      win.sleepPane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.wakePane,
+    shellHandler((win, paneId?: unknown) => {
+      win.wakePane(asOptionalString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.sleepInactivePanesNow,
+    shellHandler((win) => {
+      win.sleepInactivePanesNow();
+    }),
+  );
+
+  ipcMain.handle(
+    S.openTopPopover,
+    shellHandler((win, rawState: unknown) => {
+      const record =
+        rawState && typeof rawState === 'object' ? (rawState as Record<string, unknown>) : {};
+      const kind = sanitizeTopPopoverKind(record.kind);
+      const placement =
+        record.placement === 'top' || record.placement === 'side' || record.placement === 'below'
+          ? record.placement
+          : undefined;
+      win.openTopPopover({
+        kind,
+        ...(asOptionalString(record.paneId) ? { paneId: asOptionalString(record.paneId) } : {}),
+        ...(sanitizeOptionalRect(record.anchorRect)
+          ? { anchorRect: sanitizeOptionalRect(record.anchorRect) }
+          : {}),
+        ...(placement ? { placement } : {}),
+        ...(asOptionalString(record.query) !== undefined
+          ? { query: asOptionalString(record.query) }
+          : {}),
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    S.closeTopPopover,
+    shellHandler((win) => {
+      win.closeTopPopover();
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     if (mainWindowRegistry.size === 0) return null;
     const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
@@ -4579,218 +6270,77 @@ export function buildApplicationMenu(
   getWindow: () => MainWindow | null,
   options: ApplicationMenuOptions = {},
 ): void {
-  const isMac = process.platform === 'darwin';
   const withWindow = (action: (win: MainWindow) => void) => (): void => {
     const win = getWindow() ?? mainWindowRegistry.getFocusedWindow();
     if (win) action(win);
   };
 
-  const appMenu: MenuItemConstructorOptions[] = isMac
-    ? [
-        {
-          label: app.name,
-          submenu: [
-            { role: 'about' },
-            { type: 'separator' },
-            { role: 'services' },
-            { type: 'separator' },
-            { role: 'hide' },
-            { role: 'hideOthers' },
-            { role: 'unhide' },
-            { type: 'separator' },
-            { role: 'quit' },
-          ],
-        },
-      ]
-    : [];
-
-  const template: MenuItemConstructorOptions[] = [
-    ...appMenu,
+  installAppMenu(
     {
-      label: 'File',
-      submenu: [
-        {
-          label: 'New Window',
-          accelerator: 'CommandOrControl+N',
-          click: () => {
-            if (options.onNewWindow) {
-              options.onNewWindow();
-            } else {
-              const win = getWindow() ?? mainWindowRegistry.getFocusedWindow();
-              win?.requestNewWindow();
-            }
-          },
-        },
-        { label: 'New Tab', accelerator: 'CommandOrControl+T', click: withWindow((win) => win.createTab()) },
-        {
-          label: 'Reopen Closed Tab or Pane',
-          accelerator: 'CommandOrControl+Shift+T',
-          click: withWindow((win) => win.reopenLastClosed()),
-        },
-        {
-          label: 'Command Bar',
-          accelerator: 'CommandOrControl+K',
-          click: withWindow((win) => win.toggleCommandBar()),
-        },
-        { type: 'separator' },
-        {
-          label: 'Close Pane or Tab',
-          accelerator: 'CommandOrControl+W',
-          click: withWindow((win) => win.closeActivePaneOrTab()),
-        },
-        {
-          label: 'Close Window',
-          accelerator: 'CommandOrControl+Shift+W',
-          click: withWindow((win) => win.closeWindow()),
-        },
-        ...(isMac
-          ? []
-          : ([{ type: 'separator' }, { role: 'quit' }] as MenuItemConstructorOptions[])),
-      ],
+      openSettings: (section) => withWindow((win) => win.openSettings(section))(),
+      newWindow: () => {
+        if (options.onNewWindow) {
+          options.onNewWindow();
+        } else {
+          const win = getWindow() ?? mainWindowRegistry.getFocusedWindow();
+          win?.requestNewWindow();
+        }
+      },
+      newTab: withWindow((win) => win.createTab()),
+      duplicateTab: withWindow((win) => {
+        win.duplicateTab();
+      }),
+      duplicatePane: withWindow((win) => {
+        win.duplicatePane();
+      }),
+      toggleCommandBar: withWindow((win) => win.toggleCommandBar()),
+      printPane: withWindow((win) => {
+        void win.printPane();
+      }),
+      closeActivePaneOrTab: withWindow((win) => win.closeActivePaneOrTab()),
+      closeWindow: withWindow((win) => win.closeWindow()),
+      copyCurrentUrl: withWindow((win) => {
+        win.copyPaneUrl();
+      }),
+      openFindInPage: withWindow((win) => win.openFindInPage()),
+      stepFindInPage: (forward) => withWindow((win) => win.stepFindInPage(forward))(),
+      focusUrlBar: withWindow((win) => win.focusActiveUrlBar()),
+      reloadPane: withWindow((win) => win.reloadActivePane()),
+      zoomIn: withWindow((win) => win.zoomInActivePane()),
+      zoomOut: withWindow((win) => win.zoomOutActivePane()),
+      resetZoom: withWindow((win) => win.resetZoomActivePane()),
+      togglePaneMute: withWindow((win) => win.toggleActivePaneMute()),
+      splitPane: (direction) => withWindow((win) => win.splitActivePane(direction))(),
+      toggleFloatPane: withWindow((win) => win.toggleFloatActivePane()),
+      toggleZoomPane: withWindow((win) => win.toggleZoomPane()),
+      equalizeSplits: withWindow((win) => win.equalizeSplits()),
+      rotateSplit: withWindow((win) => win.rotateSplit()),
+      swapPane: (direction) => withWindow((win) => win.swapPane(direction))(),
+      toggleTabBar: withWindow((win) => win.toggleTabBar()),
+      toggleTabBarOrientation: withWindow((win) => win.toggleTabBarOrientation()),
+      togglePaneHeaderAutoHide: withWindow((win) => win.togglePaneHeaderAutoHide()),
+      sleepInactivePanesNow: withWindow((win) => {
+        win.sleepInactivePanesNow();
+      }),
+      viewPageSource: withWindow((win) => {
+        win.viewPaneSource();
+      }),
+      toggleDevTools: (mode) => withWindow((win) => win.toggleDevToolsActivePane(mode))(),
+      goBack: withWindow((win) => win.goBackActivePane()),
+      goForward: withWindow((win) => win.goForwardActivePane()),
+      toggleBookmark: withWindow((win) => win.toggleBookmark()),
+      reopenLastClosed: withWindow((win) => win.reopenLastClosed()),
+      clearCurrentSiteData: withWindow((win) => {
+        void win.clearCurrentSiteData();
+      }),
+      clearBrowsingData: withWindow((win) => win.openSettings('privacy')),
+      clearCache: withWindow((win) => {
+        void win.clearCacheNow();
+      }),
+      togglePinActiveTab: withWindow((win) => win.togglePinActiveTab()),
     },
-    {
-      label: 'Edit',
-      submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
-        { type: 'separator' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' },
-        { role: 'pasteAndMatchStyle' },
-        { role: 'delete' },
-        { role: 'selectAll' },
-        { type: 'separator' },
-        {
-          label: 'Find in Page…',
-          accelerator: 'CommandOrControl+F',
-          click: withWindow((win) => win.openFindInPage()),
-        },
-        {
-          label: 'Find Next',
-          accelerator: 'CommandOrControl+G',
-          click: withWindow((win) => win.stepFindInPage(true)),
-        },
-        {
-          label: 'Find Previous',
-          accelerator: 'CommandOrControl+Shift+G',
-          click: withWindow((win) => win.stepFindInPage(false)),
-        },
-      ],
-    },
-    {
-      label: 'View',
-      submenu: [
-        {
-          label: 'Focus URL Bar',
-          accelerator: 'CommandOrControl+L',
-          click: withWindow((win) => win.focusActiveUrlBar()),
-        },
-        {
-          label: 'Reload Pane',
-          accelerator: 'CommandOrControl+R',
-          click: withWindow((win) => win.reloadActivePane()),
-        },
-        { type: 'separator' },
-        {
-          label: 'Zoom In',
-          accelerator: 'CommandOrControl+=',
-          click: withWindow((win) => win.zoomInActivePane()),
-        },
-        {
-          label: 'Zoom Out',
-          accelerator: 'CommandOrControl+-',
-          click: withWindow((win) => win.zoomOutActivePane()),
-        },
-        {
-          label: 'Actual Size',
-          accelerator: 'CommandOrControl+0',
-          click: withWindow((win) => win.resetZoomActivePane()),
-        },
-        {
-          label: 'Mute / Unmute Active Pane',
-          accelerator: 'CommandOrControl+Alt+M',
-          click: withWindow((win) => win.toggleActivePaneMute()),
-        },
-        { type: 'separator' },
-        {
-          label: 'Split Right',
-          accelerator: 'CommandOrControl+D',
-          click: withWindow((win) => win.splitActivePane('right')),
-        },
-        {
-          label: 'Split Down',
-          accelerator: 'CommandOrControl+Shift+D',
-          click: withWindow((win) => win.splitActivePane('bottom')),
-        },
-        {
-          label: 'Float / Dock Active Pane',
-          accelerator: 'CommandOrControl+Shift+F',
-          click: withWindow((win) => win.toggleFloatActivePane()),
-        },
-        { type: 'separator' },
-        {
-          label: 'Toggle Tab Bar',
-          accelerator: 'CommandOrControl+/',
-          click: withWindow((win) => win.toggleTabBar()),
-        },
-        {
-          label: 'Flip Tab Bar Top/Side',
-          accelerator: 'CommandOrControl+Alt+/',
-          click: withWindow((win) => win.toggleTabBarOrientation()),
-        },
-        {
-          label: 'Auto-hide Pane Titlebars',
-          accelerator: 'CommandOrControl+Shift+H',
-          click: withWindow((win) => win.togglePaneHeaderAutoHide()),
-        },
-        { type: 'separator' },
-        { role: 'togglefullscreen' },
-        {
-          label: 'Toggle Pane DevTools (Companion Split)',
-          accelerator: isMac ? 'Alt+Command+I' : 'Control+Shift+I',
-          click: withWindow((win) => win.toggleDevToolsActivePane('companion-split')),
-        },
-        {
-          label: 'Toggle Pane DevTools (Detached)',
-          accelerator: isMac ? 'Shift+Alt+Command+I' : 'Control+Alt+I',
-          click: withWindow((win) => win.toggleDevToolsActivePane('detached')),
-        },
-      ],
-    },
-    {
-      label: 'History',
-      submenu: [
-        {
-          label: 'Back',
-          accelerator: 'CommandOrControl+[',
-          click: withWindow((win) => win.goBackActivePane()),
-        },
-        {
-          label: 'Forward',
-          accelerator: 'CommandOrControl+]',
-          click: withWindow((win) => win.goForwardActivePane()),
-        },
-        { type: 'separator' },
-        {
-          label: 'Bookmark Active Page',
-          accelerator: 'CommandOrControl+B',
-          click: withWindow((win) => win.toggleBookmark()),
-        },
-      ],
-    },
-    {
-      label: 'Window',
-      submenu: [
-        { role: 'minimize' },
-        { role: 'zoom' },
-        { type: 'separator' },
-        { role: 'front' },
-      ],
-    },
-  ];
-
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    { appName: app.name },
+  );
 }
 
 function looksLikeNavigableInput(input: string): boolean {

@@ -405,6 +405,18 @@ export interface PaneViewCallbacks {
   ): void;
   /** Activity signals (active/audible/focused/fullscreen/pinned) updated for Memory Saver. */
   onPaneActivityChange?(paneId: string, activity: PaneActivityState): void;
+  /** Context-menu "Site Info & Clear Site Data" requested for `paneId`. */
+  onOpenSiteInfo?(paneId: string): void;
+  /** Context-menu "Copy URL" requested for `paneId`. */
+  onCopyPaneUrl?(paneId: string): void;
+  /** Context-menu "Print…" requested for `paneId`. */
+  onPrintPane?(paneId: string): void;
+  /** Context-menu "Zoom Pane" requested for `paneId`. */
+  onToggleZoomPane?(paneId: string): void;
+  /** Context-menu "Duplicate Pane" requested for `paneId`. */
+  onDuplicatePane?(paneId: string): void;
+  /** Context-menu "Sleep Pane" requested for `paneId`. */
+  onSleepPane?(paneId: string): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -2451,9 +2463,11 @@ export class PaneViewManager {
     if (wc.isDestroyed()) return;
     const paneId = record.paneId;
     const nav = this.navigationPatch(record);
+    const isZoomed = this.lastSyncedSnapshot?.zoomedPaneId === paneId;
     const template = buildPaneContextMenuTemplate(params, {
       canGoBack: Boolean(nav.canGoBack),
       canGoForward: Boolean(nav.canGoForward),
+      isZoomed,
       openLinkInSplitRight: (url) => {
         if (this.callbacks.onRequestSplit) {
           this.callbacks.onRequestSplit(paneId, 'right', url);
@@ -2487,6 +2501,42 @@ export class PaneViewManager {
       goBack: () => this.goBack(paneId),
       goForward: () => this.goForward(paneId),
       reload: () => this.reload(paneId),
+      ...(this.callbacks.onOpenSiteInfo
+        ? { openSiteInfo: () => this.callbacks.onOpenSiteInfo?.(paneId) }
+        : {}),
+      copyPageUrl: () => {
+        if (this.callbacks.onCopyPaneUrl) {
+          this.callbacks.onCopyPaneUrl(paneId);
+          return;
+        }
+        const currentUrl = safeWebContentsUrl(wc) || record.requestedUrl;
+        if (currentUrl) {
+          clipboard.writeText(currentUrl);
+        }
+      },
+      printPage: () => {
+        if (this.callbacks.onPrintPane) {
+          this.callbacks.onPrintPane(paneId);
+          return;
+        }
+        void this.printPane(paneId);
+      },
+      viewPageSource: () => {
+        this.viewPaneSource(paneId);
+      },
+      ...(this.callbacks.onToggleZoomPane
+        ? { toggleZoomPane: () => this.callbacks.onToggleZoomPane?.(paneId) }
+        : {}),
+      ...(this.callbacks.onDuplicatePane
+        ? { duplicatePane: () => this.callbacks.onDuplicatePane?.(paneId) }
+        : {}),
+      sleepPane: () => {
+        if (this.callbacks.onSleepPane) {
+          this.callbacks.onSleepPane(paneId);
+          return;
+        }
+        this.discardPaneView(paneId);
+      },
       inspectElement: (x, y) => {
         if (this.callbacks.onInspectElement) {
           this.callbacks.onInspectElement(paneId, x, y);
