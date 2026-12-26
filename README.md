@@ -78,6 +78,12 @@ pnpm release:mac:unsigned
 Additional packaging and verification commands:
 
 ```bash
+# Build Tilde.app and install it directly into /Applications/Tilde.app
+pnpm install:mac
+
+# Install into ~/Applications and launch after installation
+pnpm install:mac -- --dest ~/Applications --open
+
 # Assemble Tilde.app and .dmg for the current host architecture
 pnpm package:mac
 

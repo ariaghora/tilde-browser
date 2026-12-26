@@ -49,6 +49,27 @@ APPLE_APP_PASSWORD="xxxx-xxxx-xxxx-xxxx" \
 bash apps/desktop/scripts/release-mac.sh --arch universal
 ```
 
+### 4. Build & Install to `/Applications/Tilde.app` (1 Command)
+
+Builds a local host-arch `Tilde.app` via `apps/desktop/scripts/package-mac.sh --no-dmg`, gracefully quits any running target instance, stages the bundle with `ditto` (preserving symlinks and code signatures), and atomically installs it into `/Applications/Tilde.app`:
+
+```bash
+pnpm install:mac
+```
+
+Common options (pass via `--` with `pnpm` or call `bash apps/desktop/scripts/install-mac.sh` directly):
+
+```bash
+# Install into ~/Applications and launch after install
+pnpm install:mac -- --dest ~/Applications --open
+
+# Build signed via release-mac.sh (EVS VMP + Developer ID; skips notarization unless --notarize is passed)
+pnpm install:mac -- --signed
+
+# Validate arguments and preview planned steps without modifying files
+pnpm install:mac -- --dry-run
+```
+
 ## Required Prerequisites & Environment Variables
 
 ### castLabs EVS Account (Widevine VMP Signing)
