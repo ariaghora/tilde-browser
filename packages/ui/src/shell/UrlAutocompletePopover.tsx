@@ -575,6 +575,7 @@ export function useOmniboxInput({
   onStopUrlEdit,
 }: UseOmniboxInputOptions): UseOmniboxInputResult {
   const prevEditingRef = useRef(false);
+  const pendingSelectAllRef = useRef(false);
   const allowInlineCompletionRef = useRef(false);
   const isComposingRef = useRef(false);
   const userNavigatedRef = useRef(false);
@@ -597,12 +598,17 @@ export function useOmniboxInput({
     bridge,
   });
 
-  // Entering/exiting URL edit mode.
-  useEffect(() => {
+  const inputValue = inlineCompletion ?? typedQuery;
+
+  // Entering/exiting URL edit mode and keeping draft synced while idle so
+  // `input.select()` never runs against a stale DOM value before React commits.
+  useLayoutEffect(() => {
     const wasEditing = prevEditingRef.current;
     prevEditingRef.current = editingUrl;
     if (!editingUrl) {
       clearBlurTimer();
+      pendingSelectAllRef.current = false;
+      setTypedQuery(initialDraftForUrl(paneUrl));
       setSelectedSuggestionIndex(-1);
       setInlineCompletion(null);
       allowInlineCompletionRef.current = false;
@@ -621,13 +627,28 @@ export function useOmniboxInput({
       userNavigatedRef.current = false;
       wasDeleteKeyRef.current = false;
       lastEffectiveQueryRef.current = '';
+      pendingSelectAllRef.current = true;
       const input = inputRef.current;
-      if (input) {
+      if (input && input.value === initial) {
+        pendingSelectAllRef.current = false;
         input.focus();
         input.select();
       }
     }
   }, [editingUrl, paneUrl, clearBlurTimer, inputRef]);
+
+  useLayoutEffect(() => {
+    if (!editingUrl || !pendingSelectAllRef.current) {
+      return;
+    }
+    const input = inputRef.current;
+    if (!input) {
+      return;
+    }
+    pendingSelectAllRef.current = false;
+    input.focus();
+    input.select();
+  }, [editingUrl, inputValue, inputRef]);
 
   // Default selection to index 0 whenever the user has typed a non-empty effectiveQuery
   // and >= 1 suggestion exists; reset to 0 on every keystroke, or -1 when empty/untouched.
@@ -871,8 +892,6 @@ export function useOmniboxInput({
       cancelUrl,
     ],
   );
-
-  const inputValue = inlineCompletion ?? typedQuery;
 
   return {
     typedQuery,
