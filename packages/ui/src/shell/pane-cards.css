@@ -1,11 +1,12 @@
 /* ==========================================================================
-   Tilde Pane Recovery & Sleeping Cards
-   Restrained native macOS dark-mode surfaces anchored to tokens.css.
+   Tilde Pane Recovery & Sleeping States
+   Restrained native macOS dark-mode content directly on the pane surface.
+   Anchored strictly to packages/ui/src/tokens.css and packages/ui/src/primitives/.
    Scoped strictly to .tilde-pane-error-* and .tilde-pane-sleep-*.
    ========================================================================== */
 
 /* --------------------------------------------------------------------------
-   Error / Crash Recovery Card
+   Error / Crash Recovery State
    -------------------------------------------------------------------------- */
 
 .tilde-pane-error-stage {
@@ -15,296 +16,118 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  padding: 20px;
+  padding: 24px;
   overflow: auto;
   box-sizing: border-box;
-  font-family: var(--font-ui);
+  font-family: var(--font-sans);
   color: var(--color-text);
-  background: var(--color-content-backdrop);
+  background: var(--color-island);
   -webkit-font-smoothing: antialiased;
   user-select: text;
 }
 
 .tilde-pane-error-card {
-  --error-icon-color: var(--color-text-muted);
-
   position: relative;
-  isolation: isolate;
   margin: auto;
   width: 100%;
-  max-width: 432px;
+  max-width: 360px;
   min-width: 0;
-  padding: 22px 22px 20px;
-  border-radius: var(--radius-island);
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  overflow: hidden;
-  background: var(--color-surface-window);
-  box-shadow:
-    inset 0 0 0 1px var(--color-hairline),
-    0 12px 32px rgba(0, 0, 0, 0.34);
-}
-
-.tilde-pane-error-card[data-kind='ssl'],
-.tilde-pane-error-card[data-kind='timeout'] {
-  --error-icon-color: var(--color-warning);
-}
-
-.tilde-pane-error-card[data-kind='crashed'],
-.tilde-pane-error-card[data-kind='oom'] {
-  --error-icon-color: var(--color-danger);
-}
-
-.tilde-pane-error-header {
-  display: flex;
-  align-items: flex-start;
-  gap: 13px;
-  min-width: 0;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
 }
 
 .tilde-pane-error-icon {
   flex: 0 0 auto;
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--error-icon-color);
-  background: var(--color-surface-grouped);
-  box-shadow: inset 0 0 0 1px var(--color-hairline);
+  color: var(--color-text-muted);
 }
 
 .tilde-pane-error-copy {
-  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
 }
 
 .tilde-pane-error-title {
   margin: 0;
-  font-size: 15.5px;
-  font-weight: 600;
-  line-height: 1.28;
-  letter-spacing: -0.015em;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  letter-spacing: -0.01em;
   color: var(--color-text);
   overflow-wrap: anywhere;
 }
 
 .tilde-pane-error-message {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.46;
-  color: var(--color-text-muted);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
   overflow-wrap: anywhere;
-}
-
-.tilde-pane-error-hint {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--color-surface-grouped);
-  box-shadow: inset 0 0 0 1px var(--color-hairline);
-  font-size: 12.5px;
-  line-height: 1.42;
-  color: var(--color-text-muted);
-}
-
-.tilde-pane-error-hint-icon {
-  flex: 0 0 auto;
-  margin-top: 2px;
-  color: var(--color-text-faint);
-}
-
-.tilde-pane-error-url-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 6px 8px 6px 10px;
-  border-radius: 7px;
-  background: var(--color-control-well);
-  box-shadow: inset 0 0 0 1px var(--color-hairline);
-}
-
-.tilde-pane-error-url {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--color-text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tilde-pane-error-copy-btn {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--color-text-faint);
-  font-family: var(--font-ui);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-pane-error-copy-btn:hover {
-  background: var(--color-control-bg);
-  color: var(--color-text);
-}
-
-.tilde-pane-error-copy-btn.is-copied {
-  color: var(--color-text);
-}
-
-.tilde-pane-error-copy-btn:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
 }
 
 .tilde-pane-error-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-}
-
-.tilde-pane-error-btn {
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 6px;
-  font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out),
-    transform var(--dur-press) var(--ease-fast-out);
-}
-
-.tilde-pane-error-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-  pointer-events: none;
-}
-
-.tilde-pane-error-btn:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-.tilde-pane-error-btn:active {
-  transform: scale(0.98);
-}
-
-.tilde-pane-error-btn--primary {
-  background: var(--color-accent);
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
-  color: #08090b;
-  font-weight: 550;
-}
-
-.tilde-pane-error-btn--primary:hover {
-  background: var(--color-accent-hover);
-}
-
-.tilde-pane-error-btn--secondary {
-  color: var(--color-text);
-  background: var(--color-control-bg);
-  box-shadow:
-    inset 0 0 0 1px var(--color-control-border),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
-}
-
-.tilde-pane-error-btn--secondary:hover {
-  background: var(--color-control-hover);
-}
-
-.tilde-pane-error-btn--subtle {
-  color: var(--color-text-muted);
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
-}
-
-.tilde-pane-error-btn--subtle:hover {
-  color: var(--color-text);
-  background: var(--color-control-bg);
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .tilde-pane-error-details {
+  width: 100%;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-hairline);
+  margin-top: 4px;
 }
 
 .tilde-pane-error-details-toggle {
   display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 3px 2px;
+  justify-content: center;
+  gap: 4px;
+  height: var(--size-btn);
+  padding: 0 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-control);
   background: transparent;
-  color: var(--color-text-faint);
-  font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  cursor: default;
   user-select: none;
-  transition: color var(--dur-hover) var(--ease-fast-out);
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-error-details-toggle:hover {
-  color: var(--color-text-muted);
+  background: var(--color-hover);
+  color: var(--color-text-secondary);
 }
 
 .tilde-pane-error-details-toggle:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-.tilde-pane-error-details-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 0 auto;
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
 }
 
 .tilde-pane-error-chevron {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: transform var(--dur-control) var(--ease-fast-out);
 }
 
@@ -312,47 +135,42 @@
   transform: rotate(180deg);
 }
 
-.tilde-pane-error-code-pill {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 65%;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--color-text-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .tilde-pane-error-details-panel {
+  width: 100%;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 5px 12px;
+  gap: 6px 12px;
   margin: 0;
   padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--color-control-well);
-  box-shadow: inset 0 0 0 1px var(--color-hairline);
-  font-size: 12px;
+  border-radius: var(--radius-group);
+  background: var(--color-backdrop);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  font-size: var(--font-size-sm);
   line-height: 1.4;
+  text-align: left;
 }
 
 .tilde-pane-error-detail-key {
-  color: var(--color-text-faint);
-  font-weight: 500;
+  color: var(--color-text-muted);
+  font-weight: var(--font-weight-medium);
   white-space: nowrap;
 }
 
 .tilde-pane-error-detail-value {
   margin: 0;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--font-size-xs);
   overflow-wrap: anywhere;
 }
 
+.tilde-pane-error-detail-value--sans {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+}
+
 /* --------------------------------------------------------------------------
-   Sleeping Pane Placeholder Card
+   Sleeping Pane Placeholder State
    -------------------------------------------------------------------------- */
 
 .tilde-pane-sleep-stage {
@@ -362,103 +180,39 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  padding: 20px;
+  padding: 24px;
   overflow: auto;
   box-sizing: border-box;
-  font-family: var(--font-ui);
+  font-family: var(--font-sans);
   color: var(--color-text);
-  background: var(--color-content-backdrop);
+  background: var(--color-island);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
 
 .tilde-pane-sleep-card {
   position: relative;
-  isolation: isolate;
   margin: auto;
   width: 100%;
-  max-width: 336px;
+  max-width: 340px;
   min-width: 0;
-  padding: 24px 22px 22px;
-  border-radius: var(--radius-island);
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 10px;
-  overflow: hidden;
-  cursor: pointer;
-  background: var(--color-surface-window);
-  box-shadow:
-    inset 0 0 0 1px var(--color-hairline),
-    0 10px 28px rgba(0, 0, 0, 0.32);
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-pane-sleep-card:hover {
-  background: rgba(32, 34, 40, 0.96);
-  box-shadow:
-    inset 0 0 0 1px var(--color-hairline-strong),
-    0 12px 32px rgba(0, 0, 0, 0.38);
+  gap: 12px;
+  cursor: default;
 }
 
 .tilde-pane-sleep-card:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-.tilde-pane-sleep-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 3;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  color: var(--color-text-faint);
-  cursor: pointer;
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-pane-sleep-close:hover {
-  background: var(--color-control-bg);
-  color: var(--color-text);
-}
-
-.tilde-pane-sleep-close:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
-}
-
-.tilde-pane-sleep-emblem {
-  position: relative;
-  width: 44px;
-  height: 44px;
-  border-radius: 11px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--color-surface-grouped);
-  box-shadow: inset 0 0 0 1px var(--color-hairline);
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 6px;
+  border-radius: var(--radius-group);
 }
 
 .tilde-pane-sleep-favicon {
-  border-radius: 5px;
-  opacity: 0.78;
-  transition: opacity var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-pane-sleep-card:hover .tilde-pane-sleep-favicon {
-  opacity: 1;
+  border-radius: var(--radius-keycap);
+  color: var(--color-text-muted);
 }
 
 .tilde-pane-sleep-identity {
@@ -467,15 +221,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 
 .tilde-pane-sleep-title {
   margin: 0;
   max-width: 100%;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.32;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
   letter-spacing: -0.01em;
   color: var(--color-text);
   display: -webkit-box;
@@ -485,71 +239,18 @@
   overflow-wrap: anywhere;
 }
 
-.tilde-pane-sleep-host {
+.tilde-pane-sleep-explanation {
   margin: 0;
   max-width: 100%;
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--color-text-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tilde-pane-sleep-status {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 450;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-faint);
-}
-
-.tilde-pane-sleep-status-icon {
-  flex: 0 0 auto;
-  color: var(--color-text-faint);
+  color: var(--color-text-secondary);
 }
 
 .tilde-pane-sleep-wake-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 30px;
   margin-top: 4px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 6px;
-  font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1;
-  color: var(--color-text);
-  cursor: pointer;
-  background: var(--color-control-bg);
-  box-shadow:
-    inset 0 0 0 1px var(--color-control-border),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    box-shadow var(--dur-hover) var(--ease-fast-out),
-    transform var(--dur-press) var(--ease-fast-out);
-}
-
-.tilde-pane-sleep-card:hover .tilde-pane-sleep-wake-btn,
-.tilde-pane-sleep-wake-btn:hover {
-  background: var(--color-control-hover);
-}
-
-.tilde-pane-sleep-wake-btn:active {
-  transform: scale(0.98);
-}
-
-.tilde-pane-sleep-wake-btn:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
 }
 
 /* --------------------------------------------------------------------------
@@ -560,23 +261,13 @@
 .tilde-pane-error-stage[data-compact='micro'],
 .tilde-pane-sleep-stage[data-compact='narrow'],
 .tilde-pane-sleep-stage[data-compact='micro'] {
-  padding: 12px;
-}
-
-.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-card,
-.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-card {
   padding: 16px;
-  gap: 11px;
 }
 
 .tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-actions,
 .tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-actions {
   flex-direction: column;
   align-items: stretch;
-}
-
-.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-btn,
-.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-btn {
   width: 100%;
 }
 
@@ -584,17 +275,6 @@
 .tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-details-panel {
   grid-template-columns: minmax(0, 1fr);
   gap: 3px;
-}
-
-.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-header {
-  flex-direction: column;
-  align-items: flex-start;
-}
-
-.tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-card,
-.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-card {
-  padding: 18px 16px;
-  gap: 9px;
 }
 
 .tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-wake-btn,
@@ -605,21 +285,15 @@
 @media (max-width: 380px) {
   .tilde-pane-error-stage,
   .tilde-pane-sleep-stage {
-    padding: 12px;
-  }
-
-  .tilde-pane-error-card,
-  .tilde-pane-sleep-card {
     padding: 16px;
-    gap: 10px;
   }
 
   .tilde-pane-error-actions {
     flex-direction: column;
     align-items: stretch;
+    width: 100%;
   }
 
-  .tilde-pane-error-btn,
   .tilde-pane-sleep-wake-btn {
     width: 100%;
   }
@@ -630,20 +304,8 @@
    -------------------------------------------------------------------------- */
 
 @media (prefers-reduced-motion: reduce) {
-  .tilde-pane-error-card,
-  .tilde-pane-error-btn,
-  .tilde-pane-error-copy-btn,
   .tilde-pane-error-details-toggle,
-  .tilde-pane-error-chevron,
-  .tilde-pane-sleep-card,
-  .tilde-pane-sleep-close,
-  .tilde-pane-sleep-favicon,
-  .tilde-pane-sleep-wake-btn {
+  .tilde-pane-error-chevron {
     transition: none;
-  }
-
-  .tilde-pane-error-btn:active,
-  .tilde-pane-sleep-wake-btn:active {
-    transform: none;
   }
 }

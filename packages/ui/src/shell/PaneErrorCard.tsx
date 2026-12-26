@@ -1,11 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { safeParseUrl } from '../shared/format';
-import {
-  CheckIcon,
-  ChevronDownIcon,
-  ChevronLeftIcon,
-  ReloadIcon,
-} from '../shared/icons';
+import { ChevronDownIcon } from '../shared/icons';
+import { Button } from '../primitives';
 import './pane-cards.css';
 
 export type PaneErrorKind =
@@ -89,12 +85,12 @@ function formatOccurredAt(timestamp: number): string {
 
 function ErrorKindIcon({ kind }: { kind: PaneErrorKind }) {
   const shared = {
-    width: 22,
-    height: 22,
+    width: 24,
+    height: 24,
     viewBox: '0 0 24 24',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.75,
+    strokeWidth: 1.5,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
     'aria-hidden': true,
@@ -176,48 +172,6 @@ function ErrorKindIcon({ kind }: { kind: PaneErrorKind }) {
   }
 }
 
-function HintInfoIcon() {
-  return (
-    <svg
-      width={14}
-      height={14}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="tilde-pane-error-hint-icon"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <circle cx="12" cy="12" r="9.5" />
-      <path d="M12 16v-4" />
-      <path d="M12 8h.01" />
-    </svg>
-  );
-}
-
-function CopyIcon() {
-  return (
-    <svg
-      width={12}
-      height={12}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <rect width="13" height="13" x="9" y="9" rx="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
-}
-
 export function PaneErrorCard({
   error,
   onReload,
@@ -230,7 +184,6 @@ export function PaneErrorCard({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [compactMode, setCompactMode] = useState<'default' | 'narrow' | 'micro'>('default');
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState(false);
 
   const httpOrigin = useMemo(() => extractHttpOrigin(error.failedUrl), [error.failedUrl]);
   const occurredTime = useMemo(() => formatOccurredAt(error.occurredAt), [error.occurredAt]);
@@ -259,17 +212,8 @@ export function PaneErrorCard({
   }, []);
 
   useEffect(() => {
-    setCopiedUrl(false);
     setDetailsOpen(false);
   }, [error.failedUrl, error.occurredAt, error.errorDescription]);
-
-  useEffect(() => {
-    if (!copiedUrl) {
-      return undefined;
-    }
-    const timer = window.setTimeout(() => setCopiedUrl(false), 1600);
-    return () => window.clearTimeout(timer);
-  }, [copiedUrl]);
 
   const title = error.title.trim() || DEFAULT_TITLES[error.kind] || DEFAULT_TITLES.unknown;
   const message = error.message.trim() || DEFAULT_MESSAGES[error.kind] || DEFAULT_MESSAGES.unknown;
@@ -283,22 +227,9 @@ export function PaneErrorCard({
       ? `${errorDescription} (${error.errorCode})`
       : errorDescription || (hasErrorCode ? String(error.errorCode) : 'UNKNOWN_ERROR');
 
-  const primaryLabel = error.kind === 'crashed' || error.kind === 'oom' ? 'Reload' : 'Retry';
   const showGoBack = Boolean(error.canGoBack && onGoBack);
-  const showClearSiteData = Boolean(httpOrigin && onClearSiteData);
+  const showClearSiteData = Boolean(!showGoBack && httpOrigin && onClearSiteData);
   const isBusy = busyAction !== null;
-
-  const handleCopyUrl = () => {
-    if (!failedUrl || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-      return;
-    }
-    navigator.clipboard
-      .writeText(failedUrl)
-      .then(() => setCopiedUrl(true))
-      .catch(() => {
-        // Clipboard permission denied or unavailable; silently ignore.
-      });
-  };
 
   return (
     <div
@@ -314,80 +245,47 @@ export function PaneErrorCard({
         data-kind={error.kind}
         role="alert"
       >
-        <div className="tilde-pane-error-header">
-          <div className="tilde-pane-error-icon" aria-hidden="true">
-            <ErrorKindIcon kind={error.kind} />
-          </div>
-          <div className="tilde-pane-error-copy">
-            <h2 className="tilde-pane-error-title">{title}</h2>
-            <p className="tilde-pane-error-message">{message}</p>
-          </div>
+        <span className="tilde-pane-error-icon" aria-hidden="true">
+          <ErrorKindIcon kind={error.kind} />
+        </span>
+
+        <div className="tilde-pane-error-copy">
+          <h2 className="tilde-pane-error-title">{title}</h2>
+          <p className="tilde-pane-error-message">{message}</p>
         </div>
 
-        {hint ? (
-          <div className="tilde-pane-error-hint">
-            <HintInfoIcon />
-            <span>{hint}</span>
-          </div>
-        ) : null}
-
-        {failedUrl ? (
-          <div className="tilde-pane-error-url-row">
-            <code className="tilde-pane-error-url" title={failedUrl}>
-              {failedUrl}
-            </code>
-            <button
-              type="button"
-              className={`tilde-pane-error-copy-btn${copiedUrl ? ' is-copied' : ''}`}
-              onClick={handleCopyUrl}
-              aria-label={copiedUrl ? 'Copied URL' : 'Copy failed URL'}
-              title={copiedUrl ? 'Copied' : 'Copy URL'}
-            >
-              {copiedUrl ? <CheckIcon size={12} /> : <CopyIcon />}
-              <span>{copiedUrl ? 'Copied' : 'Copy'}</span>
-            </button>
-          </div>
-        ) : null}
-
         <div className="tilde-pane-error-actions">
-          <button
-            type="button"
-            className="tilde-pane-error-btn tilde-pane-error-btn--primary"
+          <Button
+            variant="default"
             onClick={() => {
               void onReload();
             }}
             disabled={isBusy}
           >
-            <ReloadIcon size={14} strokeWidth={1.75} />
-            <span>{busyAction === 'reload' ? 'Reloading\u2026' : primaryLabel}</span>
-          </button>
+            {busyAction === 'reload' ? 'Reloading\u2026' : 'Reload'}
+          </Button>
 
           {showGoBack ? (
-            <button
-              type="button"
-              className="tilde-pane-error-btn tilde-pane-error-btn--secondary"
+            <Button
+              variant="secondary"
               onClick={() => {
                 void onGoBack?.();
               }}
               disabled={isBusy}
             >
-              <ChevronLeftIcon size={14} strokeWidth={1.75} />
-              <span>Go Back</span>
-            </button>
-          ) : null}
-
-          {showClearSiteData && httpOrigin ? (
-            <button
-              type="button"
-              className="tilde-pane-error-btn tilde-pane-error-btn--subtle"
+              Go Back
+            </Button>
+          ) : showClearSiteData && httpOrigin ? (
+            <Button
+              variant="secondary"
               onClick={() => {
                 void onClearSiteData?.(httpOrigin);
               }}
               disabled={isBusy}
-              title={`Clear cookies and cached data for ${httpOrigin} and retry`}
+              title={`Clear cookies and cached data for ${httpOrigin}`}
             >
-              {busyAction === 'clear-site-data' ? 'Clearing\u2026' : 'Clear Site Data & Retry'}
-            </button>
+              {busyAction === 'clear-site-data' ? 'Clearing\u2026' : 'Clear Site Data\u2026'}
+            </Button>
           ) : null}
         </div>
 
@@ -399,15 +297,10 @@ export function PaneErrorCard({
             aria-controls={detailsId}
             onClick={() => setDetailsOpen((open) => !open)}
           >
-            <span className="tilde-pane-error-details-label">
-              <span className="tilde-pane-error-chevron">
-                <ChevronDownIcon size={13} strokeWidth={1.75} />
-              </span>
-              <span>Technical details</span>
+            <span className="tilde-pane-error-chevron" aria-hidden="true">
+              <ChevronDownIcon size={14} strokeWidth={1.5} />
             </span>
-            <span className="tilde-pane-error-code-pill" title={formattedTechnicalCode}>
-              {errorDescription || formattedTechnicalCode}
-            </span>
+            <span>Technical details</span>
           </button>
 
           {detailsOpen ? (
@@ -416,10 +309,24 @@ export function PaneErrorCard({
               <dd className="tilde-pane-error-detail-value">{formattedTechnicalCode}</dd>
               <dt className="tilde-pane-error-detail-key">Category</dt>
               <dd className="tilde-pane-error-detail-value">{error.kind}</dd>
+              {failedUrl ? (
+                <>
+                  <dt className="tilde-pane-error-detail-key">Address</dt>
+                  <dd className="tilde-pane-error-detail-value">{failedUrl}</dd>
+                </>
+              ) : null}
               {httpOrigin ? (
                 <>
                   <dt className="tilde-pane-error-detail-key">Origin</dt>
                   <dd className="tilde-pane-error-detail-value">{httpOrigin}</dd>
+                </>
+              ) : null}
+              {hint ? (
+                <>
+                  <dt className="tilde-pane-error-detail-key">Note</dt>
+                  <dd className="tilde-pane-error-detail-value tilde-pane-error-detail-value--sans">
+                    {hint}
+                  </dd>
                 </>
               ) : null}
               {occurredTime ? (

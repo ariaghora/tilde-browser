@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
 import { Favicon } from '../shared/Favicon';
-import { compactDomain, displayTitle } from '../shared/format';
-import { PlayIcon, XIcon } from '../shared/icons';
+import { displayTitle } from '../shared/format';
+import { Button } from '../primitives';
 import './pane-cards.css';
 
 export interface PaneSleepCardProps {
@@ -36,33 +36,12 @@ function formatSleepElapsed(sleptAt: number | undefined, now: number): string | 
   return `${totalDays}d`;
 }
 
-function MoonSleepIcon({ size = 12, className }: { size?: number; className?: string }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.85}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-    </svg>
-  );
-}
-
 export function PaneSleepCard({
   title,
   url,
   faviconUrl,
   sleptAt,
   onWake,
-  onClose,
   className = '',
 }: PaneSleepCardProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -104,10 +83,7 @@ export function PaneSleepCard({
   }, [sleptAt]);
 
   const resolvedTitle = useMemo(() => displayTitle({ title, url }), [title, url]);
-  const hostname = useMemo(() => compactDomain(url), [url]);
   const elapsed = useMemo(() => formatSleepElapsed(sleptAt, now), [sleptAt, now]);
-
-  const showHostname = Boolean(hostname && hostname !== resolvedTitle);
 
   const handleCardKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) {
@@ -124,10 +100,9 @@ export function PaneSleepCard({
     onWake();
   };
 
-  const handleCloseClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    onClose?.();
-  };
+  const explanation = elapsed
+    ? `This pane has been sleeping for ${elapsed} to save memory.`
+    : 'This pane is sleeping to save memory.';
 
   return (
     <div
@@ -143,54 +118,24 @@ export function PaneSleepCard({
         onClick={onWake}
         onKeyDown={handleCardKeyDown}
       >
-        {onClose ? (
-          <button
-            type="button"
-            className="tilde-pane-sleep-close"
-            aria-label={`Close sleeping pane ${resolvedTitle}`}
-            title="Close pane"
-            onClick={handleCloseClick}
-          >
-            <XIcon size={13} strokeWidth={1.75} />
-          </button>
-        ) : null}
-
-        <div className="tilde-pane-sleep-emblem" aria-hidden="true">
-          <Favicon
-            faviconUrl={faviconUrl}
-            title={resolvedTitle}
-            url={url}
-            size={24}
-            className="tilde-pane-sleep-favicon"
-          />
-        </div>
+        <Favicon
+          faviconUrl={faviconUrl}
+          title={resolvedTitle}
+          url={url}
+          size={24}
+          className="tilde-pane-sleep-favicon"
+        />
 
         <div className="tilde-pane-sleep-identity">
           <h2 className="tilde-pane-sleep-title" title={resolvedTitle}>
             {resolvedTitle}
           </h2>
-          {showHostname ? (
-            <p className="tilde-pane-sleep-host" title={url}>
-              {hostname}
-            </p>
-          ) : null}
+          <p className="tilde-pane-sleep-explanation">{explanation}</p>
         </div>
 
-        <div className="tilde-pane-sleep-status">
-          <MoonSleepIcon size={12} className="tilde-pane-sleep-status-icon" />
-          <span>
-            {elapsed ? `Sleeping for ${elapsed}` : 'Sleeping'}
-          </span>
-        </div>
-
-        <button
-          type="button"
-          className="tilde-pane-sleep-wake-btn"
-          onClick={handleWakeClick}
-        >
-          <PlayIcon size={11} strokeWidth={1.9} />
-          <span>Wake</span>
-        </button>
+        <Button variant="default" className="tilde-pane-sleep-wake-btn" onClick={handleWakeClick}>
+          Wake Pane
+        </Button>
       </div>
     </div>
   );
