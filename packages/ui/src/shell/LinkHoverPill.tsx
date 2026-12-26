@@ -38,16 +38,18 @@ export function LinkHoverPill({ url, className, style }: LinkHoverPillProps) {
     };
   }, [normalized, renderedUrl]);
 
-  if (!renderedUrl) {
+  const displayUrl = isVisible ? normalized : renderedUrl;
+
+  if (!displayUrl) {
     return null;
   }
 
-  const useMiddleEllipsis = renderedUrl.length > MIDDLE_ELLIPSIS_THRESHOLD;
+  const useMiddleEllipsis = displayUrl.length > MIDDLE_ELLIPSIS_THRESHOLD;
   const head = useMiddleEllipsis
-    ? renderedUrl.slice(0, renderedUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
-    : renderedUrl;
+    ? displayUrl.slice(0, displayUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
+    : displayUrl;
   const tail = useMiddleEllipsis
-    ? renderedUrl.slice(renderedUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
+    ? displayUrl.slice(displayUrl.length - MIDDLE_ELLIPSIS_TAIL_CHARS)
     : '';
 
   return (
@@ -65,7 +67,7 @@ export function LinkHoverPill({ url, className, style }: LinkHoverPillProps) {
             <span className="tilde-hover-pill__tail">{tail}</span>
           </>
         ) : (
-          <span className="tilde-hover-pill__text">{renderedUrl}</span>
+          <span className="tilde-hover-pill__text">{displayUrl}</span>
         )}
       </span>
     </div>

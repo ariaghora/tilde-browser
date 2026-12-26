@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { CSSProperties } from 'react';
 import { XIcon } from '../shared/icons';
 import './hud-overlays.css';
@@ -33,7 +33,10 @@ export function ToastStack({
   className,
   style,
 }: ToastStackProps) {
-  const visibleToasts = toasts.slice(-MAX_VISIBLE_TOASTS);
+  const visibleToasts = useMemo(
+    () => toasts.slice(-MAX_VISIBLE_TOASTS),
+    [toasts],
+  );
 
   useEffect(() => {
     if (!onDismiss || visibleToasts.length === 0) {
