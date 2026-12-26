@@ -14,6 +14,7 @@
     "evs:sign": "bash scripts/evs-sign.sh",
     "package:mac": "bash scripts/package-mac.sh",
     "package:mac:universal": "bash scripts/package-mac.sh --arch universal",
+    "install:mac": "bash scripts/install-mac.sh",
     "release:mac": "bash scripts/release-mac.sh",
     "release:mac:unsigned": "bash scripts/release-mac.sh --unsigned",
     "release:mac:dry-run": "bash scripts/release-mac.sh --dry-run",

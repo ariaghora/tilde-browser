@@ -12,6 +12,7 @@
     "start": "pnpm build && pnpm --dir apps/desktop start",
     "icons": "/usr/bin/swift assets/icons/generate-icons.swift",
     "package:mac": "pnpm --dir apps/desktop package:mac",
+    "install:mac": "pnpm --dir apps/desktop install:mac",
     "release:mac": "pnpm --dir apps/desktop release:mac",
     "release:mac:unsigned": "pnpm --dir apps/desktop release:mac:unsigned",
     "verify:drm": "pnpm --dir apps/desktop verify:drm"

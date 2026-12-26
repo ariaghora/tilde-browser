@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 
@@ -31,7 +44,13 @@ test('Hardened Runtime entitlements plists are valid XML and include Chromium/Wi
 });
 
 test('macOS packaging, EVS signing, release, and DRM verification scripts pass bash syntax checks', () => {
-  const scripts = ['package-mac.sh', 'evs-sign.sh', 'release-mac.sh', 'verify-drm.sh'];
+  const scripts = [
+    'package-mac.sh',
+    'install-mac.sh',
+    'evs-sign.sh',
+    'release-mac.sh',
+    'verify-drm.sh',
+  ];
   for (const script of scripts) {
     const fullPath = path.join(scriptsDir, script);
     assert.equal(existsSync(fullPath), true, `${script} must exist`);
@@ -81,6 +100,7 @@ test('package.json scripts expose packaging, release, and DRM verification comma
     'evs:sign',
     'package:mac',
     'package:mac:universal',
+    'install:mac',
     'release:mac',
     'release:mac:unsigned',
     'release:mac:dry-run',
@@ -90,10 +110,202 @@ test('package.json scripts expose packaging, release, and DRM verification comma
     assert.ok(desktopPkg.scripts[key], `apps/desktop/package.json missing script "${key}"`);
   }
 
-  for (const key of ['package:mac', 'release:mac', 'release:mac:unsigned', 'verify:drm']) {
+  for (const key of [
+    'package:mac',
+    'install:mac',
+    'release:mac',
+    'release:mac:unsigned',
+    'verify:drm',
+  ]) {
     assert.ok(rootPkg.scripts[key], `root package.json missing script "${key}"`);
   }
 
   assert.equal(existsSync(path.join(repoRoot, 'assets/icons/Tilde.icns')), true, 'Tilde.icns asset must exist');
   assert.equal(existsSync(path.join(repoRoot, 'docs/RELEASE-MACOS.md')), true, 'RELEASE-MACOS.md doc must exist');
+});
+
+test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments with exit code 2', () => {
+  const installScript = path.join(scriptsDir, 'install-mac.sh');
+
+  const helpOutput = execFileSync('bash', [installScript, '--help'], { encoding: 'utf8' });
+  assert.ok(helpOutput.includes('--dest'), 'help should document --dest');
+  assert.ok(helpOutput.includes('--arch'), 'help should document --arch');
+  assert.ok(helpOutput.includes('--signed'), 'help should document --signed');
+  assert.ok(helpOutput.includes('--app'), 'help should document --app');
+  assert.ok(helpOutput.includes('--open'), 'help should document --open');
+  assert.ok(helpOutput.includes('--no-quit'), 'help should document --no-quit');
+  assert.ok(helpOutput.includes('--dry-run'), 'help should document --dry-run');
+
+  assert.throws(
+    () => execFileSync('bash', [installScript, '--not-a-real-flag'], { stdio: 'pipe' }),
+    (err: unknown) => {
+      const e = err as { status?: number; stderr?: Buffer };
+      assert.equal(e.status, 2, 'unknown option must exit with status 2');
+      assert.ok(
+        String(e.stderr ?? '').includes('unknown option'),
+        'stderr should mention unknown option',
+      );
+      return true;
+    },
+  );
+
+  assert.throws(
+    () => execFileSync('bash', [installScript, '--notarize'], { stdio: 'pipe' }),
+    (err: unknown) => {
+      const e = err as { status?: number };
+      assert.equal(e.status, 2, '--notarize without --signed must exit with status 2');
+      return true;
+    },
+  );
+
+  if (process.platform !== 'darwin') return;
+
+  const dryRunFast = execFileSync('bash', [installScript, '--dry-run'], { encoding: 'utf8' });
+  assert.ok(dryRunFast.includes('package-mac.sh'), 'default dry-run should invoke package-mac.sh');
+  assert.ok(dryRunFast.includes('--no-dmg'), 'default dry-run should pass --no-dmg');
+  assert.ok(dryRunFast.includes('ditto'), 'dry-run should show ditto staging step');
+  assert.ok(dryRunFast.includes('com.apple.quarantine'), 'dry-run should show quarantine cleanup');
+  assert.ok(dryRunFast.includes('Dry-run complete'), 'dry-run should complete cleanly');
+
+  const dryRunSigned = execFileSync('bash', [installScript, '--dry-run', '--signed'], {
+    encoding: 'utf8',
+  });
+  assert.ok(dryRunSigned.includes('release-mac.sh'), '--signed dry-run should invoke release-mac.sh');
+  assert.ok(
+    dryRunSigned.includes('--skip-notarize'),
+    '--signed dry-run should default to --skip-notarize',
+  );
+
+  const dryRunNotarized = execFileSync(
+    'bash',
+    [installScript, '--dry-run', '--signed', '--notarize'],
+    { encoding: 'utf8' },
+  );
+  assert.ok(
+    dryRunNotarized.includes('release-mac.sh'),
+    '--signed --notarize dry-run should invoke release-mac.sh',
+  );
+  assert.equal(
+    dryRunNotarized.includes('--skip-notarize'),
+    false,
+    '--signed --notarize should not pass --skip-notarize',
+  );
+});
+
+function createMockTildeApp(
+  appDir: string,
+  options: { version: string; markerText: string; extraFile?: string },
+): void {
+  const macosDir = path.join(appDir, 'Contents', 'MacOS');
+  const resourcesDir = path.join(appDir, 'Contents', 'Resources');
+  const fwVersionA = path.join(appDir, 'Contents', 'Frameworks', 'Mock.framework', 'Versions', 'A');
+  mkdirSync(macosDir, { recursive: true });
+  mkdirSync(resourcesDir, { recursive: true });
+  mkdirSync(fwVersionA, { recursive: true });
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Tilde</string>
+  <key>CFBundleShortVersionString</key><string>${options.version}</string>
+  <key>CFBundleVersion</key><string>${options.version}</string>
+</dict>
+</plist>
+`;
+  writeFileSync(path.join(appDir, 'Contents', 'Info.plist'), plist, 'utf8');
+  writeFileSync(path.join(macosDir, 'Tilde'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(path.join(resourcesDir, 'marker.txt'), options.markerText, 'utf8');
+  if (options.extraFile) {
+    writeFileSync(path.join(resourcesDir, options.extraFile), 'stale\n', 'utf8');
+  }
+
+  writeFileSync(path.join(fwVersionA, 'Mock'), 'mock-framework-binary\n', 'utf8');
+  const fwRoot = path.join(appDir, 'Contents', 'Frameworks', 'Mock.framework');
+  symlinkSync('A', path.join(fwRoot, 'Versions', 'Current'));
+  symlinkSync('Versions/Current/Mock', path.join(fwRoot, 'Mock'));
+}
+
+test('install-mac.sh installs and atomically replaces mock Tilde.app while preserving symlinks', () => {
+  if (process.platform !== 'darwin') return;
+
+  const installScript = path.join(scriptsDir, 'install-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-install-test-'));
+  const readonlyDest = path.join(tempRoot, 'readonly-dest');
+
+  try {
+    const sourceV1 = path.join(tempRoot, 'src-v1', 'Tilde.app');
+    const sourceV2 = path.join(tempRoot, 'src-v2', 'Tilde.app');
+    const destDir = path.join(tempRoot, 'Applications');
+    mkdirSync(destDir, { recursive: true });
+
+    createMockTildeApp(sourceV1, { version: '1.0.0', markerText: 'v1\n', extraFile: 'only-v1.txt' });
+    createMockTildeApp(sourceV2, { version: '2.0.0', markerText: 'v2\n' });
+
+    // 1. Fresh install into isolated temp destination
+    const firstOut = execFileSync(
+      'bash',
+      [installScript, '--app', sourceV1, '--dest', destDir, '--no-quit'],
+      { encoding: 'utf8' },
+    );
+    assert.ok(firstOut.includes('Installed Tilde.app'), 'should print install summary');
+    assert.ok(firstOut.includes('1.0.0'), 'summary should include installed version');
+
+    const installedApp = path.join(destDir, 'Tilde.app');
+    assert.equal(readFileSync(path.join(installedApp, 'Contents/Resources/marker.txt'), 'utf8'), 'v1\n');
+    assert.equal(existsSync(path.join(installedApp, 'Contents/Resources/only-v1.txt')), true);
+
+    const currentLink = path.join(installedApp, 'Contents/Frameworks/Mock.framework/Versions/Current');
+    const topLink = path.join(installedApp, 'Contents/Frameworks/Mock.framework/Mock');
+    assert.equal(lstatSync(currentLink).isSymbolicLink(), true, 'framework Versions/Current symlink must be preserved');
+    assert.equal(readlinkSync(currentLink), 'A');
+    assert.equal(lstatSync(topLink).isSymbolicLink(), true, 'framework top-level symlink must be preserved');
+    assert.equal(readlinkSync(topLink), 'Versions/Current/Mock');
+
+    assert.deepEqual(readdirSync(destDir), ['Tilde.app'], 'fresh install must leave no staging or backup leftovers');
+
+    // 2. Atomic replacement over existing installed bundle
+    const secondOut = execFileSync(
+      'bash',
+      [installScript, '--app', sourceV2, '--dest', destDir, '--no-quit'],
+      { encoding: 'utf8' },
+    );
+    assert.ok(secondOut.includes('2.0.0'), 'summary should include updated version');
+    assert.equal(readFileSync(path.join(installedApp, 'Contents/Resources/marker.txt'), 'utf8'), 'v2\n');
+    assert.equal(
+      existsSync(path.join(installedApp, 'Contents/Resources/only-v1.txt')),
+      false,
+      'files removed in new version must not remain after replacement',
+    );
+    assert.equal(lstatSync(currentLink).isSymbolicLink(), true, 'symlinks must stay preserved after replacement');
+    assert.equal(readlinkSync(currentLink), 'A');
+    assert.deepEqual(readdirSync(destDir), ['Tilde.app'], 'replacement must leave zero staging/backup leftovers');
+
+    // 3. Non-writable destination fails cleanly with actionable hint (skip if running as root)
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      mkdirSync(readonlyDest, { recursive: true });
+      chmodSync(readonlyDest, 0o555);
+      assert.throws(
+        () =>
+          execFileSync(
+            'bash',
+            [installScript, '--app', sourceV2, '--dest', readonlyDest, '--no-quit'],
+            { stdio: 'pipe' },
+          ),
+        (err: unknown) => {
+          const e = err as { status?: number; stderr?: Buffer };
+          assert.notEqual(e.status, 0);
+          const stderr = String(e.stderr ?? '');
+          assert.ok(stderr.includes('--dest ~/Applications'), 'error should suggest --dest ~/Applications');
+          assert.ok(stderr.includes('sudo'), 'error should mention sudo');
+          return true;
+        },
+      );
+    }
+  } finally {
+    if (existsSync(readonlyDest)) {
+      chmodSync(readonlyDest, 0o755);
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
