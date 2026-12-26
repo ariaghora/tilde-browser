@@ -6753,6 +6753,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     const profileE2eAlphaUrl = `${baseUrl}/alpha`;
     const profileE2eBetaUrl = `${baseUrl}/beta`;
     const profileE2eNoteUrl = `${baseUrl}/alpha-note`;
+    const profileE2ePersonalUrl = `${baseUrl}/alpha?profile=personal`;
+    const profileE2eWorkUrl = `${baseUrl}/beta?profile=work`;
     const profileE2eSiteDataUrl = `${baseUrl}/site-data`;
     const profileE2eWindows = new Set<MainWindow>();
     let profileSettingsStore: SettingsStore | null = null;
@@ -7177,15 +7179,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       await evaluate<void>(personalChromeWc, "window.tilde.setTabBarMode('side')");
       await evaluate<void>(
         personalChromeWc,
-        `window.tilde.createTab(${JSON.stringify({ url: profileE2eAlphaUrl })})`,
+        `window.tilde.createTab(${JSON.stringify({ url: `${profileE2eNoteUrl}?flat=1` })})`,
       );
       await evaluate<void>(
         personalChromeWc,
-        `window.tilde.createTab(${JSON.stringify({ url: profileE2eBetaUrl })})`,
+        `window.tilde.createTab(${JSON.stringify({ url: `${profileE2eNoteUrl}?flat=2` })})`,
       );
       await evaluate<void>(
         personalChromeWc,
-        `window.tilde.createTab(${JSON.stringify({ url: profileE2eNoteUrl })})`,
+        `window.tilde.createTab(${JSON.stringify({ url: `${profileE2eNoteUrl}?flat=3` })})`,
       );
       const multiTabSnap = await getPersonalState();
       // Pin the second tab so pinned-first flat order is actively exercised
@@ -7634,26 +7636,26 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           // Distinct history & bookmarks per profile
           await evaluate<void>(
             personalChromeWc,
-            `window.tilde.navigatePane(${JSON.stringify(pPaneId)}, ${JSON.stringify(profileE2eAlphaUrl)})`,
+            `window.tilde.navigatePane(${JSON.stringify(pPaneId)}, ${JSON.stringify(profileE2ePersonalUrl)})`,
           );
           await evaluate<void>(
             workChromeWc,
-            `window.tilde.navigatePane(${JSON.stringify(wPaneId)}, ${JSON.stringify(profileE2eBetaUrl)})`,
+            `window.tilde.navigatePane(${JSON.stringify(wPaneId)}, ${JSON.stringify(profileE2eWorkUrl)})`,
           );
           await waitForAsync(
             async () =>
-              personalRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) !== null &&
-              workRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) !== null,
+              personalRuntime.browsingStore.getHistoryEntry(profileE2ePersonalUrl) !== null &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2eWorkUrl) !== null,
             8000,
             60,
           );
           await evaluate<void>(
             personalChromeWc,
-            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eAlphaUrl)}, 'Alpha Research Hub')`,
+            `window.tilde.toggleBookmark(${JSON.stringify(profileE2ePersonalUrl)}, 'Personal Research Hub')`,
           );
           await evaluate<void>(
             workChromeWc,
-            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eBetaUrl)}, 'Beta Design Spec')`,
+            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eWorkUrl)}, 'Work Design Spec')`,
           );
           personalRuntime.browsingStore.flush();
           workRuntime.browsingStore.flush();
@@ -7662,18 +7664,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const wSnapHist = await getWorkState();
 
           historyAndBookmarksIsolationOk = Boolean(
-            personalRuntime.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
-              !personalRuntime.browsingStore.isBookmarked(profileE2eBetaUrl) &&
-              personalRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) !== null &&
-              personalRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) === null &&
-              workRuntime.browsingStore.isBookmarked(profileE2eBetaUrl) &&
-              !workRuntime.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
-              workRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) !== null &&
-              workRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) === null &&
-              Boolean(pSnapHist.bookmarks?.some((b) => b.url === profileE2eAlphaUrl)) &&
-              !pSnapHist.bookmarks?.some((b) => b.url === profileE2eBetaUrl) &&
-              Boolean(wSnapHist.bookmarks?.some((b) => b.url === profileE2eBetaUrl)) &&
-              !wSnapHist.bookmarks?.some((b) => b.url === profileE2eAlphaUrl),
+            personalRuntime.browsingStore.isBookmarked(profileE2ePersonalUrl) &&
+              !personalRuntime.browsingStore.isBookmarked(profileE2eWorkUrl) &&
+              personalRuntime.browsingStore.getHistoryEntry(profileE2ePersonalUrl) !== null &&
+              personalRuntime.browsingStore.getHistoryEntry(profileE2eWorkUrl) === null &&
+              workRuntime.browsingStore.isBookmarked(profileE2eWorkUrl) &&
+              !workRuntime.browsingStore.isBookmarked(profileE2ePersonalUrl) &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2eWorkUrl) !== null &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2ePersonalUrl) === null &&
+              Boolean(pSnapHist.bookmarks?.some((b) => b.url === profileE2ePersonalUrl)) &&
+              !pSnapHist.bookmarks?.some((b) => b.url === profileE2eWorkUrl) &&
+              Boolean(wSnapHist.bookmarks?.some((b) => b.url === profileE2eWorkUrl)) &&
+              !wSnapHist.bookmarks?.some((b) => b.url === profileE2ePersonalUrl),
           );
 
           // Distinct site permissions per profile on the same origin
@@ -7711,9 +7713,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         );
 
         // 7. Cross-profile drag boundary rejects dropping a 'Personal' tab into 'Work' window
+        const personalDragMarkerTitle = 'Personal-Only-Drag-Marker';
+        const personalPreRename = await getPersonalState();
+        const personalDragTabId = personalPreRename.tabs[0]?.id ?? '';
+        if (personalDragTabId) {
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.renameTab(${JSON.stringify(personalDragTabId)}, ${JSON.stringify(personalDragMarkerTitle)})`,
+          );
+          await delay(30);
+        }
         const personalBeforeDrag = await getPersonalState();
         const workBeforeDrag = await getWorkState();
-        const personalDragTabId = personalBeforeDrag.tabs[0]?.id ?? '';
         const workBounds = workWindow.getWindowBounds();
         const workCenterPoint = {
           x: Math.round(workBounds.x + workBounds.width / 2),
@@ -7744,8 +7755,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             directDropRejected &&
             personalAfterDrag.tabs.length === personalBeforeDrag.tabs.length &&
             workAfterDrag.tabs.length === workBeforeDrag.tabs.length &&
-            personalAfterDrag.tabs.some((t) => t.id === personalDragTabId) &&
-            !workAfterDrag.tabs.some((t) => t.id === personalDragTabId),
+            personalAfterDrag.tabs.some(
+              (t) => t.id === personalDragTabId && t.title === personalDragMarkerTitle,
+            ) &&
+            !workAfterDrag.tabs.some((t) => t.title === personalDragMarkerTitle),
         );
 
         // 8. Persistence reload restores profiles & per-profile workspaces cleanly,
@@ -7824,22 +7837,28 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           name: 'tilde_prof_cookie',
         });
 
-        const reloadRestoredOk = Boolean(
-          reloadedProfiles.some((p) => p.id === DEFAULT_PROFILE_ID && p.name === 'Personal') &&
-            reloadedProfiles.some((p) => p.id === workProfileId && p.name === 'Work') &&
-            reloadedPersonalWs !== null &&
-            reloadedWorkWs !== null &&
-            reloadedPersonalSnap.tabs.length === personalBeforeDrag.tabs.length &&
-            reloadedWorkSnap.tabs.length === workBeforeDrag.tabs.length &&
-            reloadedPersonalRt.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
-            !reloadedPersonalRt.browsingStore.isBookmarked(profileE2eBetaUrl) &&
-            reloadedWorkRt.browsingStore.isBookmarked(profileE2eBetaUrl) &&
-            !reloadedWorkRt.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
+        const reloadSubChecks = {
+          profilesListOk:
+            reloadedProfiles.some((p) => p.id === DEFAULT_PROFILE_ID && p.name === 'Personal') &&
+            reloadedProfiles.some((p) => p.id === workProfileId && p.name === 'Work'),
+          personalWsLoaded: reloadedPersonalWs !== null,
+          workWsLoaded: reloadedWorkWs !== null,
+          personalTabsMatch: reloadedPersonalSnap.tabs.length === personalBeforeDrag.tabs.length,
+          workTabsMatch: reloadedWorkSnap.tabs.length === workBeforeDrag.tabs.length,
+          personalBookmarkRestored:
+            reloadedPersonalRt.browsingStore.isBookmarked(profileE2ePersonalUrl) &&
+            !reloadedPersonalRt.browsingStore.isBookmarked(profileE2eWorkUrl),
+          workBookmarkRestored:
+            reloadedWorkRt.browsingStore.isBookmarked(profileE2eWorkUrl) &&
+            !reloadedWorkRt.browsingStore.isBookmarked(profileE2ePersonalUrl),
+          permissionsRestored:
             reloadedPersonalRt.permissionsStore.getDecision(baseUrl, 'notifications') === 'allow' &&
-            reloadedWorkRt.permissionsStore.getDecision(baseUrl, 'notifications') === 'deny' &&
+            reloadedWorkRt.permissionsStore.getDecision(baseUrl, 'notifications') === 'deny',
+          cookiesRestored:
             reloadedPersonalCookies.some((c) => c.value === 'personal_only') &&
             reloadedWorkCookies.some((c) => c.value === 'work_only'),
-        );
+        };
+        const reloadRestoredOk = Object.values(reloadSubChecks).every(Boolean);
 
         // Refusing deletion of 'default' across store, runtime, and IPC
         let storeRefusedDefaultDelete = false;
@@ -7935,6 +7954,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           multiProfileReloadAndDeleteOk,
           reloadAndDeleteDetails: {
             reloadRestoredOk,
+            reloadSubChecks,
             storeRefusedDefaultDelete,
             runtimeRefusedDefaultDelete,
             ipcRefusedDefaultDelete,
