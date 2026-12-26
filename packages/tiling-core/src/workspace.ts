@@ -21,6 +21,7 @@ import type {
   Size,
   SplitDirection,
   SplitTreeNode,
+  SwapDirection,
   TabBarMode,
   TabGroup,
   TabGroupState,
@@ -42,11 +43,14 @@ import {
   containsPane,
   countLeaves,
   defaultFloatingPaneRect,
+  equalizeSplitTree,
   findSplitAtPath,
   layoutSplitTree,
   minimumExtent,
   removeLeaf,
   replaceLeaf,
+  rotateSplitForPane,
+  swapLeaves,
   updateSplitRatioAtPath,
 } from './layout.ts';
 import {
@@ -77,6 +81,16 @@ export interface CreateTabOptions {
   group?: TabGroup;
   /** Defaults to true. */
   activate?: boolean;
+}
+
+export interface DuplicateTabOptions {
+  /** Defaults to true. */
+  activate?: boolean;
+}
+
+export interface CloseTabOptions {
+  /** Allows closing a pinned tab when `true`. */
+  force?: boolean;
 }
 
 export interface DragInput {
@@ -173,6 +187,10 @@ function makePane(
   title: string,
   overrides: Partial<Omit<PaneState, 'id' | 'url' | 'title'>> = {},
 ): PaneState {
+  const lastActiveAt =
+    overrides.lastActiveAt !== undefined && Number.isFinite(overrides.lastActiveAt)
+      ? overrides.lastActiveAt
+      : Date.now();
   return {
     id,
     url,
@@ -182,8 +200,30 @@ function makePane(
     canGoForward: false,
     isAudible: false,
     isMuted: false,
+    isSleeping: false,
+    lastActiveAt,
     ...overrides,
   };
+}
+
+function wakePaneInMap(
+  panes: Readonly<Record<string, PaneState>>,
+  paneId: string,
+  now: number = Date.now(),
+): Readonly<Record<string, PaneState>> {
+  const pane = panes[paneId];
+  if (!pane) return panes;
+  const timestamp = Number.isFinite(now) ? now : Date.now();
+  if (pane.isSleeping !== true && pane.sleptAt === undefined && pane.lastActiveAt === timestamp) {
+    return panes;
+  }
+  const nextPane: PaneState = {
+    ...pane,
+    isSleeping: false,
+    lastActiveAt: timestamp,
+  };
+  delete nextPane.sleptAt;
+  return { ...panes, [paneId]: nextPane };
 }
 
 function makeSplitLeaf(paneId: string): SplitTreeNode {
@@ -397,6 +437,7 @@ export function createInitialWorkspace(): WorkspaceState {
       group: 'WORK',
       root: tileTree,
       activePaneId: 'pane-docs',
+      isPinned: false,
     },
     {
       id: 'tab-work-pr-review',
@@ -404,6 +445,7 @@ export function createInitialWorkspace(): WorkspaceState {
       group: 'WORK',
       root: makeSplitLeaf('pane-pr'),
       activePaneId: 'pane-pr',
+      isPinned: false,
     },
     {
       id: 'tab-reading-return',
@@ -411,6 +453,7 @@ export function createInitialWorkspace(): WorkspaceState {
       group: 'READING',
       root: makeSplitLeaf('pane-reading'),
       activePaneId: 'pane-reading',
+      isPinned: false,
     },
     {
       id: 'tab-reading-docking',
@@ -418,6 +461,7 @@ export function createInitialWorkspace(): WorkspaceState {
       group: 'READING',
       root: makeSplitLeaf('pane-docking'),
       activePaneId: 'pane-docking',
+      isPinned: false,
     },
     {
       id: 'tab-media-lofi',
@@ -425,6 +469,7 @@ export function createInitialWorkspace(): WorkspaceState {
       group: 'MEDIA',
       root: makeSplitLeaf('pane-radio'),
       activePaneId: 'pane-radio',
+      isPinned: false,
     },
   ];
 
@@ -451,6 +496,7 @@ export function createInitialWorkspace(): WorkspaceState {
     nextPaneSeq: 1,
     nextGroupSeq: 1,
     closedHistory: [],
+    zoomedPaneId: null,
   };
 }
 
@@ -691,6 +737,7 @@ export function createTab(state: WorkspaceState, options: CreateTabOptions = {})
     group,
     root: makeSplitLeaf(paneId),
     activePaneId: paneId,
+    isPinned: false,
   };
   const hasActiveTab = findTab(state, state.activeTabId) !== null;
   const activate = options.activate !== false || !hasActiveTab;
@@ -703,10 +750,15 @@ export function createTab(state: WorkspaceState, options: CreateTabOptions = {})
     nextPaneSeq,
     activeTabId: activate ? tabId : state.activeTabId,
     activePaneId: activate ? paneId : state.activePaneId,
+    zoomedPaneId: activate ? null : (state.zoomedPaneId ?? null),
   };
 }
 
-export function selectTab(state: WorkspaceState, tabId: string): WorkspaceState {
+export function selectTab(
+  state: WorkspaceState,
+  tabId: string,
+  now: number = Date.now(),
+): WorkspaceState {
   const tab = findTab(state, tabId);
   if (!tab) return state;
   const firstLeafId = collectLeafIds(tab.root)[0] ?? '';
@@ -723,10 +775,12 @@ export function selectTab(state: WorkspaceState, tabId: string): WorkspaceState 
       ));
   const activePane =
     storedValid ? tab.activePaneId : firstLeafId || topTabFloating;
+  const activeWasSleeping = Boolean(activePane && state.panes[activePane]?.isSleeping === true);
   if (
     state.activeTabId === tab.id &&
     state.activePaneId === activePane &&
-    tab.activePaneId === activePane
+    tab.activePaneId === activePane &&
+    !activeWasSleeping
   ) {
     return state;
   }
@@ -736,14 +790,29 @@ export function selectTab(state: WorkspaceState, tabId: string): WorkspaceState 
       : state.tabs.map((current) =>
           current.id === tab.id ? { ...current, activePaneId: activePane } : current,
         );
-  return { ...state, tabs, activeTabId: tab.id, activePaneId: activePane };
+  const panes = activePane ? wakePaneInMap(state.panes, activePane, now) : state.panes;
+  const switchedTabs = state.activeTabId !== tab.id;
+  return {
+    ...state,
+    tabs,
+    panes,
+    activeTabId: tab.id,
+    activePaneId: activePane,
+    zoomedPaneId: switchedTabs ? null : (state.zoomedPaneId ?? null),
+  };
 }
 
-export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
+export function closeTab(
+  state: WorkspaceState,
+  tabId: string,
+  options?: CloseTabOptions | boolean,
+): WorkspaceState {
   const index = state.tabs.findIndex((tab) => tab.id === tabId);
   if (index === -1) return state;
   const closed = state.tabs[index];
   if (!closed) return state;
+  const force = typeof options === 'boolean' ? options : options?.force === true;
+  if (closed.isPinned === true && !force) return state;
 
   const closedPanes: Record<string, ClosedPaneSnapshot> = {};
   const closedFloating: ClosedFloatingPaneRecord[] = [];
@@ -778,6 +847,7 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
     tabIndex: index,
     root: cloneSplitTree(closed.root),
     activePaneId: closed.activePaneId,
+    isPinned: closed.isPinned === true,
     panes: closedPanes,
     floatingPanes: closedFloating,
   };
@@ -793,6 +863,7 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
       closedHistory,
       activeTabId: '',
       activePaneId: '',
+      zoomedPaneId: null,
     };
     const created = createTab(base, {
       url: 'about:blank',
@@ -831,14 +902,22 @@ export function closeTab(state: WorkspaceState, tabId: string): WorkspaceState {
       rehomedFloating[rehomedFloating.length - 1]?.paneId ??
       '';
   }
+  const nextPanes =
+    activePaneId && panes[activePaneId]?.isSleeping === true
+      ? wakePaneInMap(panes, activePaneId)
+      : panes;
+  const clearZoom =
+    state.activeTabId === tabId ||
+    (state.zoomedPaneId != null && !nextPanes[state.zoomedPaneId]);
   return {
     ...state,
     tabs,
-    panes,
+    panes: nextPanes,
     floatingPanes: rehomedFloating,
     closedHistory,
     activeTabId,
     activePaneId,
+    zoomedPaneId: clearZoom ? null : (state.zoomedPaneId ?? null),
   };
 }
 
@@ -922,6 +1001,7 @@ export function splitPane(
       panes: { ...state.panes, [newPaneId]: newPane },
       nextPaneSeq,
       activePaneId: isActiveTab ? newPaneId : state.activePaneId,
+      zoomedPaneId: isActiveTab ? null : (state.zoomedPaneId ?? null),
     };
   }
   const { id: newPaneId, nextSeq: nextPaneSeq } = allocatePaneId(state.panes, state.nextPaneSeq);
@@ -944,6 +1024,7 @@ export function splitPane(
     panes: { ...state.panes, [newPaneId]: newPane },
     nextPaneSeq,
     activePaneId: isActiveTab ? newPaneId : state.activePaneId,
+    zoomedPaneId: isActiveTab ? null : (state.zoomedPaneId ?? null),
   };
 }
 
@@ -961,6 +1042,7 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
     const ownerHasTiled = ownerTab ? countLeaves(ownerTab.root) > 0 : false;
     const ownerHasFloating = remainingFloating.some((entry) => entry.tabId === floating.tabId);
     if (ownerTab && !ownerHasTiled && !ownerHasFloating) {
+      if (ownerTab.isPinned === true) return state;
       const ownerIndex = state.tabs.findIndex((tab) => tab.id === ownerTab.id);
       const tabHistoryEntry: ClosedTabEntry = {
         kind: 'tab',
@@ -971,6 +1053,7 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
         tabIndex: ownerIndex >= 0 ? ownerIndex : 0,
         root: null,
         activePaneId: paneId,
+        isPinned: false,
         panes: { [paneId]: snapshotPaneForHistory(closingPane) },
         floatingPanes: [
           {
@@ -992,6 +1075,7 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
           closedHistory,
           activeTabId: '',
           activePaneId: '',
+          zoomedPaneId: null,
         };
         return createTab(base, {
           url: 'about:blank',
@@ -1015,14 +1099,22 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
           remainingFloating[remainingFloating.length - 1]?.paneId ??
           '';
       }
+      const nextPanes =
+        activePaneId && panes[activePaneId]?.isSleeping === true
+          ? wakePaneInMap(panes, activePaneId)
+          : panes;
       return {
         ...state,
         tabs,
-        panes,
+        panes: nextPanes,
         floatingPanes: remainingFloating,
         closedHistory,
         activeTabId,
         activePaneId,
+        zoomedPaneId:
+          state.activeTabId === ownerTab.id || state.zoomedPaneId === paneId
+            ? null
+            : (state.zoomedPaneId ?? null),
       };
     }
     const paneHistoryEntry: ClosedPaneEntry = {
@@ -1059,13 +1151,18 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
           }
         : current,
     );
+    const nextPanes =
+      nextActivePaneId && panes[nextActivePaneId]?.isSleeping === true
+        ? wakePaneInMap(panes, nextActivePaneId)
+        : panes;
     return {
       ...state,
       tabs,
-      panes,
+      panes: nextPanes,
       floatingPanes: remainingFloating,
       closedHistory,
       activePaneId: nextActivePaneId,
+      zoomedPaneId: state.zoomedPaneId === paneId ? null : (state.zoomedPaneId ?? null),
     };
   }
   const tab = findTabByPane(state, paneId);
@@ -1092,12 +1189,18 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
       current.id === tab.id ? { ...current, root: null, activePaneId: nextActive } : current,
     );
     const isActiveTab = tab.id === state.activeTabId;
+    const nextActiveId = isActiveTab ? nextActive : state.activePaneId;
+    const nextPanes =
+      nextActiveId && panes[nextActiveId]?.isSleeping === true
+        ? wakePaneInMap(panes, nextActiveId)
+        : panes;
     return {
       ...state,
       tabs,
-      panes,
+      panes: nextPanes,
       closedHistory: pushClosedHistory(closedHistoryOf(state), paneHistoryEntry),
-      activePaneId: isActiveTab ? nextActive : state.activePaneId,
+      activePaneId: nextActiveId,
+      zoomedPaneId: state.zoomedPaneId === paneId ? null : (state.zoomedPaneId ?? null),
     };
   }
   const paneHistoryEntry: ClosedPaneEntry = {
@@ -1126,12 +1229,18 @@ export function closePane(state: WorkspaceState, paneId: string): WorkspaceState
   const nextTab: TabState = { ...tab, root, activePaneId: replacementActive };
   const tabs = state.tabs.map((current) => (current.id === tab.id ? nextTab : current));
   const isActiveTab = tab.id === state.activeTabId;
+  const nextActiveId = isActiveTab ? replacementActive : state.activePaneId;
+  const nextPanes =
+    nextActiveId && panes[nextActiveId]?.isSleeping === true
+      ? wakePaneInMap(panes, nextActiveId)
+      : panes;
   return {
     ...state,
     tabs,
-    panes,
+    panes: nextPanes,
     closedHistory: pushClosedHistory(closedHistoryOf(state), paneHistoryEntry),
-    activePaneId: isActiveTab ? replacementActive : state.activePaneId,
+    activePaneId: nextActiveId,
+    zoomedPaneId: state.zoomedPaneId === paneId ? null : (state.zoomedPaneId ?? null),
   };
 }
 
@@ -1212,9 +1321,14 @@ export function reopenLastClosed(
       ...(entry.faviconUrl !== undefined ? { faviconUrl: entry.faviconUrl } : {}),
       root: restoredRoot,
       activePaneId: restoredActivePaneId,
+      isPinned: entry.isPinned === true,
     };
 
-    const insertIndex = Math.min(Math.max(0, entry.tabIndex), state.tabs.length);
+    const pinnedCount = state.tabs.filter((current) => current.isPinned === true).length;
+    const rawInsert = Math.min(Math.max(0, entry.tabIndex), state.tabs.length);
+    const insertIndex = restoredTab.isPinned
+      ? Math.min(rawInsert, pinnedCount)
+      : Math.max(rawInsert, pinnedCount);
     const tabs = [
       ...state.tabs.slice(0, insertIndex),
       restoredTab,
@@ -1236,6 +1350,7 @@ export function reopenLastClosed(
       nextTabSeq,
       nextPaneSeq,
       closedHistory: remainingHistory,
+      zoomedPaneId: null,
     };
   }
 
@@ -1258,6 +1373,7 @@ export function reopenLastClosed(
         group: resolveExistingGroup(state, entry.tabGroup),
         root: null,
         activePaneId: newPaneId,
+        isPinned: false,
       };
       const rect = entry.floatingRect
         ? clampFloatingRect(entry.floatingRect, workspaceRect)
@@ -1285,6 +1401,7 @@ export function reopenLastClosed(
         nextTabSeq,
         nextPaneSeq,
         closedHistory: remainingHistory,
+        zoomedPaneId: null,
       };
     }
     const rect = entry.floatingRect
@@ -1315,6 +1432,7 @@ export function reopenLastClosed(
       activePaneId: newPaneId,
       nextPaneSeq,
       closedHistory: remainingHistory,
+      zoomedPaneId: null,
     };
   }
 
@@ -1364,6 +1482,7 @@ export function reopenLastClosed(
       activePaneId: newPaneId,
       nextPaneSeq,
       closedHistory: remainingHistory,
+      zoomedPaneId: null,
     };
   }
 
@@ -1376,6 +1495,7 @@ export function reopenLastClosed(
     ...(entry.pane.faviconUrl !== undefined ? { faviconUrl: entry.pane.faviconUrl } : {}),
     root: makeSplitLeaf(newPaneId),
     activePaneId: newPaneId,
+    isPinned: false,
   };
   return {
     ...state,
@@ -1386,6 +1506,7 @@ export function reopenLastClosed(
     nextTabSeq,
     nextPaneSeq,
     closedHistory: remainingHistory,
+    zoomedPaneId: null,
   };
 }
 
@@ -1393,8 +1514,13 @@ export function reopenLastClosed(
  * Focuses a floating pane and raises it to the top of its stacking layer
  * (regular floating panes stay below `alwaysOnTop` floating panes).
  */
-export function focusFloatingPane(state: WorkspaceState, paneId: string): WorkspaceState {
-  if (!state.panes[paneId]) return state;
+export function focusFloatingPane(
+  state: WorkspaceState,
+  paneId: string,
+  now: number = Date.now(),
+): WorkspaceState {
+  const pane = state.panes[paneId];
+  if (!pane) return state;
   const floating = findFloatingPane(state, paneId);
   if (!floating) return state;
   const targetTabId =
@@ -1410,40 +1536,60 @@ export function focusFloatingPane(state: WorkspaceState, paneId: string): Worksp
     !zChanged &&
     state.activeTabId === targetTabId &&
     state.activePaneId === paneId &&
-    (!targetTab || targetTab.activePaneId === paneId)
+    (!targetTab || targetTab.activePaneId === paneId) &&
+    pane.isSleeping !== true
   ) {
     return state;
   }
   const tabs = state.tabs.map((current) =>
     current.id === targetTabId ? { ...current, activePaneId: paneId } : current,
   );
+  const switchedTabs = state.activeTabId !== targetTabId;
   return {
     ...state,
     tabs,
+    panes: wakePaneInMap(state.panes, paneId, now),
     floatingPanes: nextFloating,
     activeTabId: targetTabId,
     activePaneId: paneId,
+    zoomedPaneId: switchedTabs ? null : (state.zoomedPaneId ?? null),
   };
 }
 
-export function focusPane(state: WorkspaceState, paneId: string): WorkspaceState {
-  if (!state.panes[paneId]) return state;
+export function focusPane(
+  state: WorkspaceState,
+  paneId: string,
+  now: number = Date.now(),
+): WorkspaceState {
+  const pane = state.panes[paneId];
+  if (!pane) return state;
   if (findFloatingPane(state, paneId)) {
-    return focusFloatingPane(state, paneId);
+    return focusFloatingPane(state, paneId, now);
   }
   const tab = findTabByPane(state, paneId);
   if (!tab) return state;
   if (
     state.activeTabId === tab.id &&
     state.activePaneId === paneId &&
-    tab.activePaneId === paneId
+    tab.activePaneId === paneId &&
+    pane.isSleeping !== true
   ) {
     return state;
   }
   const tabs = state.tabs.map((current) =>
     current.id === tab.id ? { ...current, activePaneId: paneId } : current,
   );
-  return { ...state, tabs, activeTabId: tab.id, activePaneId: paneId };
+  const clearZoom =
+    state.activeTabId !== tab.id ||
+    (state.zoomedPaneId != null && state.zoomedPaneId !== paneId);
+  return {
+    ...state,
+    tabs,
+    panes: wakePaneInMap(state.panes, paneId, now),
+    activeTabId: tab.id,
+    activePaneId: paneId,
+    zoomedPaneId: clearZoom ? null : (state.zoomedPaneId ?? null),
+  };
 }
 
 /**
@@ -1507,9 +1653,14 @@ export function floatPane(
   return {
     ...state,
     tabs,
+    panes: wakePaneInMap(state.panes, paneId),
     floatingPanes,
     activeTabId: tab.id,
     activePaneId: paneId,
+    zoomedPaneId:
+      state.activeTabId !== tab.id || state.zoomedPaneId === paneId
+        ? null
+        : (state.zoomedPaneId ?? null),
   };
 }
 
@@ -1570,9 +1721,11 @@ export function dockFloatingPane(
   return {
     ...state,
     tabs,
+    panes: wakePaneInMap(state.panes, paneId),
     floatingPanes: remainingFloating,
     activeTabId: targetTab.id,
     activePaneId: paneId,
+    zoomedPaneId: null,
   };
 }
 
@@ -1689,6 +1842,7 @@ export function applyWorkspaceDrop(
         tabs,
         floatingPanes: swappedFloating,
         activePaneId: draggedPaneId,
+        zoomedPaneId: null,
       };
     }
 
@@ -1707,6 +1861,7 @@ export function applyWorkspaceDrop(
       tabs,
       floatingPanes: remainingFloating,
       activePaneId: draggedPaneId,
+      zoomedPaneId: null,
     };
   }
 
@@ -1717,7 +1872,7 @@ export function applyWorkspaceDrop(
       ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
       : current,
   );
-  return { ...state, tabs, activePaneId: draggedPaneId };
+  return { ...state, tabs, activePaneId: draggedPaneId, zoomedPaneId: null };
 }
 
 /**
@@ -1839,6 +1994,7 @@ export function applyWorkspaceLinkDrop(
       panes: { ...state.panes, [newPaneId]: newPane },
       activePaneId: newPaneId,
       nextPaneSeq,
+      zoomedPaneId: null,
     };
   }
 
@@ -1879,10 +2035,436 @@ export function applyWorkspaceLinkDrop(
       panes: { ...state.panes, [newPaneId]: newPane },
       activePaneId: newPaneId,
       nextPaneSeq,
+      zoomedPaneId: null,
     };
   }
 
   return state;
+}
+
+/**
+ * Toggles temporary full-workspace zoom for a tiled pane in the active tab
+ * without mutating the underlying split tree. Passing `paneId` zooms that
+ * tiled pane (or unzooms if it is already zoomed); omitting `paneId` unzooms
+ * when zoomed or zooms the active tiled pane otherwise.
+ */
+export function toggleZoomPane(
+  state: WorkspaceState,
+  paneId?: string,
+  now: number = Date.now(),
+): WorkspaceState {
+  const activeTab = findTab(state, state.activeTabId);
+  if (!activeTab) return state;
+  const currentZoomed = state.zoomedPaneId ?? null;
+
+  if (paneId === undefined) {
+    if (currentZoomed !== null) {
+      return { ...state, zoomedPaneId: null };
+    }
+    const targetId = containsPane(activeTab.root, state.activePaneId)
+      ? state.activePaneId
+      : containsPane(activeTab.root, activeTab.activePaneId)
+        ? activeTab.activePaneId
+        : null;
+    if (!targetId || !state.panes[targetId]) return state;
+    const tabs =
+      activeTab.activePaneId === targetId
+        ? state.tabs
+        : state.tabs.map((current) =>
+            current.id === activeTab.id ? { ...current, activePaneId: targetId } : current,
+          );
+    return {
+      ...state,
+      tabs,
+      panes: wakePaneInMap(state.panes, targetId, now),
+      activePaneId: targetId,
+      zoomedPaneId: targetId,
+    };
+  }
+
+  if (currentZoomed === paneId) {
+    return { ...state, zoomedPaneId: null };
+  }
+  if (!containsPane(activeTab.root, paneId) || !state.panes[paneId]) {
+    return state;
+  }
+  const tabs =
+    activeTab.activePaneId === paneId
+      ? state.tabs
+      : state.tabs.map((current) =>
+          current.id === activeTab.id ? { ...current, activePaneId: paneId } : current,
+        );
+  return {
+    ...state,
+    tabs,
+    panes: wakePaneInMap(state.panes, paneId, now),
+    activePaneId: paneId,
+    zoomedPaneId: paneId,
+  };
+}
+
+/**
+ * Resets all split ratios in the active (or specified) tab's split tree
+ * proportionally along each split axis so N side-by-side / stacked panes
+ * receive equal width / height.
+ */
+export function equalizeSplits(state: WorkspaceState, tabId?: string): WorkspaceState {
+  const tab = findTab(state, tabId ?? state.activeTabId);
+  if (!tab || !tab.root) return state;
+  const nextRoot = equalizeSplitTree(tab.root);
+  if (nextRoot === tab.root) return state;
+  const tabs = state.tabs.map((current) =>
+    current.id === tab.id ? { ...current, root: nextRoot } : current,
+  );
+  return { ...state, tabs };
+}
+
+/**
+ * Flips the immediate parent split node of `paneId` (defaulting to the active
+ * pane) between `'horizontal'` and `'vertical'`.
+ */
+export function rotateSplit(state: WorkspaceState, paneId?: string): WorkspaceState {
+  const targetPaneId = paneId ?? state.activePaneId;
+  const tab = findTabByPane(state, targetPaneId);
+  if (!tab || !tab.root) return state;
+  const nextRoot = rotateSplitForPane(tab.root, targetPaneId);
+  if (nextRoot === tab.root) return state;
+  const tabs = state.tabs.map((current) =>
+    current.id === tab.id ? { ...current, root: nextRoot } : current,
+  );
+  return { ...state, tabs };
+}
+
+/**
+ * Finds the nearest adjacent tiled pane in `direction` (`left`/`right`/`up`/`down`)
+ * using computed layout geometry and swaps their leaf positions in the split
+ * tree without moving focus away from the moved pane.
+ */
+export function swapPaneDirection(
+  state: WorkspaceState,
+  direction: SwapDirection,
+  paneId?: string,
+  windowSize: Size = DEFAULT_WINDOW_SIZE,
+): WorkspaceState {
+  const targetPaneId = paneId ?? state.activePaneId;
+  const tab = findTabByPane(state, targetPaneId);
+  if (!tab || !tab.root) return state;
+  const windowLayout = computeWindowLayout(windowSize, state.tabBarMode, state.sidebarWidth);
+  const { panes } = layoutSplitTree(tab.root, windowLayout.workspaceRect, {
+    reservesTrafficLights: false,
+  });
+  const current = panes.find((pane) => pane.paneId === targetPaneId);
+  if (!current) return state;
+  const currentRect = current.rect;
+  const currentCx = currentRect.x + currentRect.width / 2;
+  const currentCy = currentRect.y + currentRect.height / 2;
+
+  let bestId: string | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const candidate of panes) {
+    if (candidate.paneId === current.paneId) continue;
+    const rect = candidate.rect;
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+    let primaryGap = -1;
+    let overlap = 0;
+    let orthogonal = 0;
+    switch (direction) {
+      case 'left': {
+        const gap = currentRect.x - (rect.x + rect.width);
+        if (gap < -1) continue;
+        overlap = intervalOverlap(
+          currentRect.y,
+          currentRect.y + currentRect.height,
+          rect.y,
+          rect.y + rect.height,
+        );
+        if (overlap <= 0) continue;
+        primaryGap = Math.max(0, gap);
+        orthogonal = Math.abs(cy - currentCy);
+        break;
+      }
+      case 'right': {
+        const gap = rect.x - (currentRect.x + currentRect.width);
+        if (gap < -1) continue;
+        overlap = intervalOverlap(
+          currentRect.y,
+          currentRect.y + currentRect.height,
+          rect.y,
+          rect.y + rect.height,
+        );
+        if (overlap <= 0) continue;
+        primaryGap = Math.max(0, gap);
+        orthogonal = Math.abs(cy - currentCy);
+        break;
+      }
+      case 'up': {
+        const gap = currentRect.y - (rect.y + rect.height);
+        if (gap < -1) continue;
+        overlap = intervalOverlap(
+          currentRect.x,
+          currentRect.x + currentRect.width,
+          rect.x,
+          rect.x + rect.width,
+        );
+        if (overlap <= 0) continue;
+        primaryGap = Math.max(0, gap);
+        orthogonal = Math.abs(cx - currentCx);
+        break;
+      }
+      case 'down': {
+        const gap = rect.y - (currentRect.y + currentRect.height);
+        if (gap < -1) continue;
+        overlap = intervalOverlap(
+          currentRect.x,
+          currentRect.x + currentRect.width,
+          rect.x,
+          rect.x + rect.width,
+        );
+        if (overlap <= 0) continue;
+        primaryGap = Math.max(0, gap);
+        orthogonal = Math.abs(cx - currentCx);
+        break;
+      }
+    }
+    const score = primaryGap * 1000 + orthogonal - overlap * 0.01;
+    if (score < bestScore) {
+      bestScore = score;
+      bestId = candidate.paneId;
+    }
+  }
+  if (!bestId) return state;
+  const nextRoot = swapLeaves(tab.root, targetPaneId, bestId);
+  if (nextRoot === tab.root) return state;
+  const tabs = state.tabs.map((currentTab) =>
+    currentTab.id === tab.id ? { ...currentTab, root: nextRoot } : currentTab,
+  );
+  return { ...state, tabs };
+}
+
+/**
+ * Pins or unpins a tab, maintaining the invariant that all pinned tabs remain
+ * ordered before all unpinned tabs.
+ */
+export function togglePinTab(
+  state: WorkspaceState,
+  tabId?: string,
+  pinned?: boolean,
+): WorkspaceState {
+  const targetTabId = tabId ?? state.activeTabId;
+  const tab = findTab(state, targetTabId);
+  if (!tab) return state;
+  const currentlyPinned = tab.isPinned === true;
+  const nextPinned = pinned !== undefined ? pinned : !currentlyPinned;
+  const others = state.tabs.filter((current) => current.id !== targetTabId);
+  const pinnedOthers = others.filter((current) => current.isPinned === true);
+  const unpinnedOthers = others.filter((current) => current.isPinned !== true);
+  const updatedTab: TabState =
+    tab.isPinned === nextPinned ? tab : { ...tab, isPinned: nextPinned };
+  const nextTabs: TabState[] = [...pinnedOthers, updatedTab, ...unpinnedOthers];
+  if (
+    currentlyPinned === nextPinned &&
+    tab.isPinned !== undefined &&
+    nextTabs.length === state.tabs.length &&
+    nextTabs.every((entry, idx) => entry === state.tabs[idx])
+  ) {
+    return state;
+  }
+  return { ...state, tabs: nextTabs };
+}
+
+/**
+ * Clones a tab's split tree, pane URLs/metadata, and tab-scoped floating panes
+ * into a new unpinned tab inserted immediately adjacent to the source tab
+ * (while keeping pinned tabs ordered before unpinned tabs).
+ */
+export function duplicateTab(
+  state: WorkspaceState,
+  tabId?: string,
+  options: DuplicateTabOptions = {},
+): WorkspaceState {
+  const targetTabId = tabId ?? state.activeTabId;
+  const sourceIndex = state.tabs.findIndex((current) => current.id === targetTabId);
+  if (sourceIndex === -1) return state;
+  const sourceTab = state.tabs[sourceIndex]!;
+
+  const { id: newTabId, nextSeq: nextTabSeq } = allocateTabId(state.tabs, state.nextTabSeq);
+  const panes: Record<string, PaneState> = { ...state.panes };
+  let nextPaneSeq = state.nextPaneSeq;
+  const idMap = new Map<string, string>();
+
+  const tiledIds = collectLeafIds(sourceTab.root);
+  const ownedFloating = state.floatingPanes.filter(
+    (entry) => entry.tabId === sourceTab.id && !entry.alwaysOnTop,
+  );
+  const neededIds: string[] = [];
+  for (const id of tiledIds) {
+    if (!neededIds.includes(id)) neededIds.push(id);
+  }
+  for (const fp of ownedFloating) {
+    if (!neededIds.includes(fp.paneId)) neededIds.push(fp.paneId);
+  }
+
+  const now = Date.now();
+  for (const oldPaneId of neededIds) {
+    const sourcePane = state.panes[oldPaneId];
+    if (!sourcePane) continue;
+    const allocated = allocatePaneId(panes, nextPaneSeq);
+    nextPaneSeq = allocated.nextSeq;
+    idMap.set(oldPaneId, allocated.id);
+    panes[allocated.id] = makePane(allocated.id, sourcePane.url, sourcePane.title, {
+      ...(sourcePane.faviconUrl !== undefined ? { faviconUrl: sourcePane.faviconUrl } : {}),
+      isMuted: sourcePane.isMuted,
+      isSleeping: false,
+      lastActiveAt: now,
+    });
+  }
+
+  let clonedRoot = remapSplitTree(sourceTab.root, idMap);
+  const clonedFloating: FloatingPaneState[] = [];
+  for (const fp of ownedFloating) {
+    const mappedId = idMap.get(fp.paneId);
+    if (!mappedId) continue;
+    clonedFloating.push({
+      paneId: mappedId,
+      tabId: newTabId,
+      rect: { ...fp.rect },
+      zIndex: fp.zIndex,
+      alwaysOnTop: false,
+    });
+  }
+
+  if (!clonedRoot && clonedFloating.length === 0) {
+    const allocated = allocatePaneId(panes, nextPaneSeq);
+    nextPaneSeq = allocated.nextSeq;
+    panes[allocated.id] = makePane(allocated.id, 'about:blank', sourceTab.title || 'New Tab', {
+      lastActiveAt: now,
+    });
+    clonedRoot = makeSplitLeaf(allocated.id);
+  }
+
+  const mappedActive = idMap.get(sourceTab.activePaneId);
+  const clonedActivePaneId =
+    (mappedActive && panes[mappedActive] ? mappedActive : undefined) ??
+    collectLeafIds(clonedRoot)[0] ??
+    clonedFloating[clonedFloating.length - 1]?.paneId ??
+    '';
+
+  const newTab: TabState = {
+    id: newTabId,
+    title: sourceTab.title,
+    group: sourceTab.group,
+    ...(sourceTab.faviconUrl !== undefined ? { faviconUrl: sourceTab.faviconUrl } : {}),
+    root: clonedRoot,
+    activePaneId: clonedActivePaneId,
+    isPinned: false,
+  };
+
+  const pinnedCount = state.tabs.filter((current) => current.isPinned === true).length;
+  const insertIndex = Math.max(sourceIndex + 1, pinnedCount);
+  const tabs = [
+    ...state.tabs.slice(0, insertIndex),
+    newTab,
+    ...state.tabs.slice(insertIndex),
+  ];
+  const floatingPanes =
+    clonedFloating.length > 0
+      ? normalizeFloatingZOrder(
+          [...state.floatingPanes, ...clonedFloating],
+          clonedFloating.some((entry) => entry.paneId === clonedActivePaneId)
+            ? clonedActivePaneId
+            : undefined,
+        )
+      : state.floatingPanes;
+  const activate = options.activate !== false;
+  return {
+    ...state,
+    tabs,
+    panes,
+    floatingPanes,
+    nextTabSeq,
+    nextPaneSeq,
+    activeTabId: activate ? newTabId : state.activeTabId,
+    activePaneId: activate ? clonedActivePaneId : state.activePaneId,
+    zoomedPaneId: activate ? null : (state.zoomedPaneId ?? null),
+  };
+}
+
+/**
+ * Splits `paneId` (defaulting to the active pane) with a duplicate of its URL
+ * and metadata (`title`, `faviconUrl`, `isMuted`).
+ */
+export function duplicatePane(
+  state: WorkspaceState,
+  paneId?: string,
+  direction: SplitDirection = 'horizontal',
+): WorkspaceState {
+  const targetPaneId = paneId ?? state.activePaneId;
+  const sourcePane = state.panes[targetPaneId];
+  if (!sourcePane) return state;
+  const beforeIds = new Set(Object.keys(state.panes));
+  const splitState = splitPane(state, targetPaneId, direction, sourcePane.url);
+  if (splitState === state) return state;
+  const newPaneId = Object.keys(splitState.panes).find((id) => !beforeIds.has(id));
+  if (!newPaneId) return splitState;
+  const created = splitState.panes[newPaneId];
+  if (!created) return splitState;
+  const nextPane: PaneState = {
+    ...created,
+    title: sourcePane.title,
+    ...(sourcePane.faviconUrl !== undefined ? { faviconUrl: sourcePane.faviconUrl } : {}),
+    isMuted: sourcePane.isMuted,
+  };
+  return {
+    ...splitState,
+    panes: { ...splitState.panes, [newPaneId]: nextPane },
+  };
+}
+
+/**
+ * Marks a pane sleeping or awake cleanly. Sleeping records `sleptAt`; waking
+ * clears `sleptAt` and updates `lastActiveAt`.
+ */
+export function setPaneSleeping(
+  state: WorkspaceState,
+  paneId: string,
+  sleeping: boolean,
+  now: number = Date.now(),
+): WorkspaceState {
+  const pane = state.panes[paneId];
+  if (!pane) return state;
+  const timestamp = Number.isFinite(now) ? now : Date.now();
+  if (sleeping) {
+    if (pane.isSleeping === true && pane.sleptAt !== undefined) return state;
+    const nextPane: PaneState = {
+      ...pane,
+      isSleeping: true,
+      sleptAt: timestamp,
+      lastActiveAt: pane.lastActiveAt ?? timestamp,
+    };
+    return { ...state, panes: { ...state.panes, [paneId]: nextPane } };
+  }
+  if (pane.isSleeping !== true && pane.sleptAt === undefined) return state;
+  const nextPane: PaneState = {
+    ...pane,
+    isSleeping: false,
+    lastActiveAt: timestamp,
+  };
+  delete nextPane.sleptAt;
+  return { ...state, panes: { ...state.panes, [paneId]: nextPane } };
+}
+
+/**
+ * Updates `lastActiveAt` for `paneId` and clears any sleeping state.
+ */
+export function touchPaneActivity(
+  state: WorkspaceState,
+  paneId: string,
+  now: number = Date.now(),
+): WorkspaceState {
+  const panes = wakePaneInMap(state.panes, paneId, now);
+  if (panes === state.panes) return state;
+  return { ...state, panes };
 }
 
 export function setCommandBarOpen(state: WorkspaceState, open: boolean): WorkspaceState {
@@ -2081,9 +2663,14 @@ export function computeWorkspaceSnapshot(
   const windowLayout = computeWindowLayout(windowSize, state.tabBarMode, state.sidebarWidth);
   const activeTab = findTab(state, state.activeTabId);
   const activePaneId = state.activePaneId;
+  const effectiveZoomedPaneId =
+    activeTab && state.zoomedPaneId && containsPane(activeTab.root, state.zoomedPaneId)
+      ? state.zoomedPaneId
+      : null;
   const tabLayout = activeTab
     ? layoutSplitTree(activeTab.root, windowLayout.workspaceRect, {
         reservesTrafficLights: state.tabBarMode === 'hidden',
+        zoomedPaneId: effectiveZoomedPaneId,
       })
     : { panes: [], gutters: [] as GutterSnapshot[] };
 
@@ -2091,6 +2678,7 @@ export function computeWorkspaceSnapshot(
   for (const geometry of tabLayout.panes) {
     const meta = state.panes[geometry.paneId];
     if (!meta) continue;
+    const isSleeping = meta.isSleeping === true;
     const snapshot: PaneSnapshot = {
       id: meta.id,
       url: meta.url,
@@ -2101,6 +2689,9 @@ export function computeWorkspaceSnapshot(
       canGoForward: meta.canGoForward,
       isAudible: meta.isAudible,
       isMuted: meta.isMuted,
+      isSleeping,
+      ...(isSleeping && meta.sleptAt !== undefined ? { sleptAt: meta.sleptAt } : {}),
+      lastActiveAt: meta.lastActiveAt ?? 0,
       isActive: geometry.paneId === activePaneId,
       rect: geometry.rect,
       headerRect: geometry.headerRect,
@@ -2119,6 +2710,7 @@ export function computeWorkspaceSnapshot(
       const clamped = clampFloatingRect(entry.rect, windowLayout.workspaceRect);
       const geometry = computeFloatingPaneGeometry(clamped);
       const isActive = entry.paneId === activePaneId;
+      const isSleeping = meta.isSleeping === true;
       const snapshot: FloatingPaneSnapshot = {
         id: meta.id,
         url: meta.url,
@@ -2129,6 +2721,9 @@ export function computeWorkspaceSnapshot(
         canGoForward: meta.canGoForward,
         isAudible: meta.isAudible,
         isMuted: meta.isMuted,
+        isSleeping,
+        ...(isSleeping && meta.sleptAt !== undefined ? { sleptAt: meta.sleptAt } : {}),
+        lastActiveAt: meta.lastActiveAt ?? 0,
         isActive,
         focused: isActive,
         canClose: true,
@@ -2151,6 +2746,10 @@ export function computeWorkspaceSnapshot(
     const paneIds = [...tiledIds, ...floatingIds];
     const activePane = state.panes[tab.activePaneId];
     const faviconUrl = tab.faviconUrl ?? activePane?.faviconUrl;
+    const sleepingPaneCount = paneIds.reduce(
+      (count, paneId) => count + (state.panes[paneId]?.isSleeping === true ? 1 : 0),
+      0,
+    );
     return {
       id: tab.id,
       title: tab.title,
@@ -2159,6 +2758,8 @@ export function computeWorkspaceSnapshot(
       paneCount: paneIds.length,
       isActive: tab.id === state.activeTabId,
       isAudible: paneIds.some((paneId) => state.panes[paneId]?.isAudible === true),
+      isPinned: tab.isPinned === true,
+      ...(sleepingPaneCount > 0 ? { sleepingPaneCount } : {}),
     };
   });
 
@@ -2191,6 +2792,7 @@ export function computeWorkspaceSnapshot(
     floatingPanes,
     gutters: tabLayout.gutters,
     activePaneId,
+    zoomedPaneId: effectiveZoomedPaneId,
     canReopenClosed: closedHistoryOf(state).length > 0,
   };
   if (state.urlFocusRequestId !== undefined) {
@@ -2383,6 +2985,15 @@ export const WorkspaceEngine = {
   applyWorkspaceLinkDrop,
   updatePaneMeta,
   resizeGutter,
+  toggleZoomPane,
+  equalizeSplits,
+  rotateSplit,
+  swapPaneDirection,
+  togglePinTab,
+  duplicateTab,
+  duplicatePane,
+  setPaneSleeping,
+  touchPaneActivity,
   requestUrlFocus,
   clearUrlFocusRequest,
   setCommandBarOpen,

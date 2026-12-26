@@ -50,6 +50,11 @@ export interface TabLayout {
 export interface LayoutOptions {
     /** True when the active tab bar mode is `hidden`. */
     reservesTrafficLights?: boolean;
+    /**
+     * When set to a tiled pane ID present in `root`, lays out only that pane at
+     * full `workspaceRect` with no gutters while preserving `root` untouched.
+     */
+    zoomedPaneId?: string | null;
 }
 export interface SplitRects {
     first: Rect;
@@ -119,3 +124,21 @@ export declare function removeLeaf(node: SplitTreeNode, paneId: string): SplitTr
 export declare function findSplitAtPath(root: SplitTreeNode | null, splitPath: string, workspaceRect: Rect): SplitTarget | null;
 /** Immutably updates the ratio of the split at `splitPath`. */
 export declare function updateSplitRatioAtPath(root: SplitTreeNode | null, splitPath: string, ratio: number): SplitTreeNode | null;
+/**
+ * Immutably resets every split ratio in the tree proportionally along each
+ * split's axis (weighted by leaf count along that axis so N side-by-side or
+ * stacked panes become equal width/height). Returns the same node reference
+ * when the tree is already equalized.
+ */
+export declare function equalizeSplitTree(node: SplitTreeNode | null): SplitTreeNode | null;
+/**
+ * Immutably flips the immediate parent split node of `paneId` between
+ * `'horizontal'` and `'vertical'`. Returns the same node reference when
+ * `paneId` is absent or is the sole root leaf.
+ */
+export declare function rotateSplitForPane(node: SplitTreeNode | null, paneId: string): SplitTreeNode | null;
+/**
+ * Immutably swaps two leaf pane IDs in a single pass while preserving the
+ * split tree's structure, directions, and ratios.
+ */
+export declare function swapLeaves(node: SplitTreeNode | null, paneIdA: string, paneIdB: string): SplitTreeNode | null;

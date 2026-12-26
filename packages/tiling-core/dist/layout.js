@@ -20,6 +20,9 @@ exports.replaceLeaf = replaceLeaf;
 exports.removeLeaf = removeLeaf;
 exports.findSplitAtPath = findSplitAtPath;
 exports.updateSplitRatioAtPath = updateSplitRatioAtPath;
+exports.equalizeSplitTree = equalizeSplitTree;
+exports.rotateSplitForPane = rotateSplitForPane;
+exports.swapLeaves = swapLeaves;
 const tokens_ts_1 = require("./tokens.js");
 exports.WINDOW_INSET = tokens_ts_1.TILDE_TOKENS.space.windowInset;
 exports.GUTTER_SIZE = tokens_ts_1.TILDE_TOKENS.space.gutter;
@@ -275,6 +278,32 @@ function layoutSplitTree(root, workspaceRect, options = {}) {
     const gutters = [];
     const base = normalizeRect(workspaceRect);
     const reserve = options.reservesTrafficLights === true;
+    if (options.zoomedPaneId && containsPane(root, options.zoomedPaneId)) {
+        const headerRect = {
+            x: base.x,
+            y: base.y,
+            width: base.width,
+            height: exports.HEADER_HEIGHT,
+        };
+        const contentRect = {
+            x: base.x,
+            y: base.y + exports.HEADER_HEIGHT,
+            width: base.width,
+            height: Math.max(0, base.height - exports.HEADER_HEIGHT),
+        };
+        return {
+            panes: [
+                {
+                    paneId: options.zoomedPaneId,
+                    rect: base,
+                    headerRect,
+                    contentRect,
+                    reservesTrafficLights: reserve,
+                },
+            ],
+            gutters: [],
+        };
+    }
     let isFirstLeaf = true;
     const visit = (node, rect, path) => {
         if (node.type === 'leaf') {
@@ -441,4 +470,86 @@ function updateSplitRatioAtPath(root, splitPath, ratio) {
         return second === null ? null : { ...node, second };
     };
     return update(root, 0);
+}
+const EQUALIZE_MIN_RATIO = 0.05;
+const EQUALIZE_MAX_RATIO = 0.95;
+function axisLeafWeight(node, axis) {
+    if (node.type === 'leaf')
+        return 1;
+    if (node.direction === axis) {
+        return axisLeafWeight(node.first, axis) + axisLeafWeight(node.second, axis);
+    }
+    return Math.max(axisLeafWeight(node.first, axis), axisLeafWeight(node.second, axis));
+}
+/**
+ * Immutably resets every split ratio in the tree proportionally along each
+ * split's axis (weighted by leaf count along that axis so N side-by-side or
+ * stacked panes become equal width/height). Returns the same node reference
+ * when the tree is already equalized.
+ */
+function equalizeSplitTree(node) {
+    if (!node || node.type === 'leaf')
+        return node;
+    const first = equalizeSplitTree(node.first);
+    const second = equalizeSplitTree(node.second);
+    const firstWeight = axisLeafWeight(first, node.direction);
+    const secondWeight = axisLeafWeight(second, node.direction);
+    const rawRatio = firstWeight / (firstWeight + secondWeight);
+    const ratio = Math.min(EQUALIZE_MAX_RATIO, Math.max(EQUALIZE_MIN_RATIO, rawRatio));
+    if (first === node.first &&
+        second === node.second &&
+        Math.abs(node.ratio - ratio) < 1e-12) {
+        return node;
+    }
+    return { ...node, ratio, first, second };
+}
+/**
+ * Immutably flips the immediate parent split node of `paneId` between
+ * `'horizontal'` and `'vertical'`. Returns the same node reference when
+ * `paneId` is absent or is the sole root leaf.
+ */
+function rotateSplitForPane(node, paneId) {
+    if (!node || node.type === 'leaf')
+        return node;
+    if ((node.first.type === 'leaf' && node.first.paneId === paneId) ||
+        (node.second.type === 'leaf' && node.second.paneId === paneId)) {
+        return {
+            ...node,
+            direction: node.direction === 'horizontal' ? 'vertical' : 'horizontal',
+        };
+    }
+    const nextFirst = rotateSplitForPane(node.first, paneId);
+    if (nextFirst !== node.first && nextFirst) {
+        return { ...node, first: nextFirst };
+    }
+    const nextSecond = rotateSplitForPane(node.second, paneId);
+    if (nextSecond !== node.second && nextSecond) {
+        return { ...node, second: nextSecond };
+    }
+    return node;
+}
+/**
+ * Immutably swaps two leaf pane IDs in a single pass while preserving the
+ * split tree's structure, directions, and ratios.
+ */
+function swapLeaves(node, paneIdA, paneIdB) {
+    if (!node || paneIdA === paneIdB)
+        return node;
+    if (!containsPane(node, paneIdA) || !containsPane(node, paneIdB))
+        return node;
+    const visit = (current) => {
+        if (current.type === 'leaf') {
+            if (current.paneId === paneIdA)
+                return { type: 'leaf', paneId: paneIdB };
+            if (current.paneId === paneIdB)
+                return { type: 'leaf', paneId: paneIdA };
+            return current;
+        }
+        const first = visit(current.first);
+        const second = visit(current.second);
+        if (first === current.first && second === current.second)
+            return current;
+        return { ...current, first, second };
+    };
+    return visit(node);
 }

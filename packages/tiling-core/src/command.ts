@@ -14,6 +14,12 @@ export type CommandActionId =
   | 'dock-active-pane'
   | 'split-right'
   | 'split-down'
+  | 'toggle-zoom-pane'
+  | 'equalize-splits'
+  | 'rotate-split'
+  | 'toggle-pin-tab'
+  | 'duplicate-tab'
+  | 'duplicate-pane'
   | 'toggle-pane-header-autohide'
   | 'new-tab'
   | 'focus-url'
@@ -352,6 +358,9 @@ function buildActionDefinitions(
   activeIsFloating: boolean,
   paneHeaderAutoHide: boolean,
 ): ActionDefinition[] {
+  const activeTab = state.tabs.find((tab) => tab.id === state.activeTabId);
+  const activeTabPinned = activeTab?.isPinned === true;
+  const isZoomed = Boolean(state.zoomedPaneId);
   return [
     {
       actionId: 'toggle-tab-bar',
@@ -382,6 +391,42 @@ function buildActionDefinitions(
       title: 'Split pane down',
       keywords: 'split vertical row below new pane',
       shortcut: '⇧⌘D',
+    },
+    {
+      actionId: 'toggle-zoom-pane',
+      title: isZoomed ? 'Unzoom pane' : 'Zoom active pane',
+      keywords: 'zoom maximize fullscreen focus expand pane',
+      shortcut: '⇧⌘Z',
+    },
+    {
+      actionId: 'equalize-splits',
+      title: 'Equalize splits',
+      keywords: 'equalize balance reset ratios evenly layout',
+      shortcut: '⌥⌘=',
+    },
+    {
+      actionId: 'rotate-split',
+      title: 'Rotate split orientation',
+      keywords: 'rotate flip horizontal vertical split layout',
+      shortcut: '⌥⌘R',
+    },
+    {
+      actionId: 'toggle-pin-tab',
+      title: activeTabPinned ? 'Unpin active tab' : 'Pin active tab',
+      keywords: 'pin unpin lock tab protect',
+      shortcut: '',
+    },
+    {
+      actionId: 'duplicate-tab',
+      title: 'Duplicate active tab',
+      keywords: 'duplicate clone copy tab layout',
+      shortcut: '',
+    },
+    {
+      actionId: 'duplicate-pane',
+      title: 'Duplicate active pane',
+      keywords: 'duplicate clone copy split pane url',
+      shortcut: '',
     },
     {
       actionId: 'toggle-pane-header-autohide',

@@ -136,6 +136,7 @@ function serializeWorkspace(state) {
         ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
         root: cloneSplitTree(tab.root),
         activePaneId: tab.activePaneId,
+        isPinned: tab.isPinned === true,
     }));
     const livePaneIds = new Set();
     for (const tab of state.tabs) {
@@ -264,6 +265,7 @@ function deserializeWorkspace(raw) {
         }
     }
     // 3. Panes map (all candidate panes; pruned to live panes at the end)
+    const now = Date.now();
     const candidatePanes = {};
     if (isRecord(parsed.panes)) {
         for (const [key, rawPane] of Object.entries(parsed.panes)) {
@@ -285,6 +287,8 @@ function deserializeWorkspace(raw) {
                 canGoForward: false,
                 isAudible: false,
                 isMuted: rawPane.isMuted === true,
+                isSleeping: false,
+                lastActiveAt: now,
             };
         }
     }
@@ -330,6 +334,7 @@ function deserializeWorkspace(raw) {
                 ...(faviconUrl !== undefined ? { faviconUrl } : {}),
                 root,
                 activePaneId,
+                isPinned: rawTab.isPinned === true,
             });
         }
     }
@@ -373,6 +378,8 @@ function deserializeWorkspace(raw) {
             canGoForward: false,
             isAudible: false,
             isMuted: false,
+            isSleeping: false,
+            lastActiveAt: now,
         };
         finalTabs = [
             {
@@ -381,11 +388,15 @@ function deserializeWorkspace(raw) {
                 group: groups[0].id,
                 root: { type: 'leaf', paneId },
                 activePaneId: paneId,
+                isPinned: false,
             },
         ];
     }
     else {
-        finalTabs = tabsWithContent;
+        finalTabs = [
+            ...tabsWithContent.filter((tab) => tab.isPinned === true),
+            ...tabsWithContent.filter((tab) => tab.isPinned !== true),
+        ];
         for (const tab of finalTabs) {
             for (const paneId of (0, layout_ts_1.collectLeafIds)(tab.root)) {
                 const pane = candidatePanes[paneId];
@@ -451,5 +462,6 @@ function deserializeWorkspace(raw) {
         nextPaneSeq,
         nextGroupSeq,
         closedHistory: [],
+        zoomedPaneId: null,
     };
 }

@@ -1,7 +1,7 @@
 /**
  * Pure/immutable workspace state model and snapshot builders.
  */
-import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, Point, Rect, Size, SplitDirection, TabBarMode, TabGroup, TabGroupState, WorkspaceSnapshot, WorkspaceState } from './types.js';
+import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, Point, Rect, Size, SplitDirection, SwapDirection, TabBarMode, TabGroup, TabGroupState, WorkspaceSnapshot, WorkspaceState } from './types.js';
 export declare const DEFAULT_TAB_GROUPS: readonly TabGroup[];
 /** Maximum number of closed tab/pane entries retained for `reopenLastClosed`. */
 export declare const MAX_CLOSED_HISTORY = 25;
@@ -16,6 +16,14 @@ export interface CreateTabOptions {
     group?: TabGroup;
     /** Defaults to true. */
     activate?: boolean;
+}
+export interface DuplicateTabOptions {
+    /** Defaults to true. */
+    activate?: boolean;
+}
+export interface CloseTabOptions {
+    /** Allows closing a pinned tab when `true`. */
+    force?: boolean;
 }
 export interface DragInput {
     draggedPaneId: string;
@@ -72,8 +80,8 @@ export declare function toggleGroupCollapsed(state: WorkspaceState, groupId: Tab
 export declare function setPaneHeaderAutoHide(state: WorkspaceState, enabled: boolean): WorkspaceState;
 export declare function togglePaneHeaderAutoHide(state: WorkspaceState): WorkspaceState;
 export declare function createTab(state: WorkspaceState, options?: CreateTabOptions): WorkspaceState;
-export declare function selectTab(state: WorkspaceState, tabId: string): WorkspaceState;
-export declare function closeTab(state: WorkspaceState, tabId: string): WorkspaceState;
+export declare function selectTab(state: WorkspaceState, tabId: string, now?: number): WorkspaceState;
+export declare function closeTab(state: WorkspaceState, tabId: string, options?: CloseTabOptions | boolean): WorkspaceState;
 export declare function setTabBarMode(state: WorkspaceState, mode: TabBarMode): WorkspaceState;
 /** `⌘/`: hidden ↔ last visible mode (top or side). */
 export declare function toggleTabBar(state: WorkspaceState): WorkspaceState;
@@ -95,8 +103,8 @@ export declare function reopenLastClosed(state: WorkspaceState, windowSize?: Siz
  * Focuses a floating pane and raises it to the top of its stacking layer
  * (regular floating panes stay below `alwaysOnTop` floating panes).
  */
-export declare function focusFloatingPane(state: WorkspaceState, paneId: string): WorkspaceState;
-export declare function focusPane(state: WorkspaceState, paneId: string): WorkspaceState;
+export declare function focusFloatingPane(state: WorkspaceState, paneId: string, now?: number): WorkspaceState;
+export declare function focusPane(state: WorkspaceState, paneId: string, now?: number): WorkspaceState;
 /**
  * Detaches a tiled pane into a floating island, collapsing its parent split
  * cleanly. Handles detaching the last tiled pane of a tab gracefully (`root: null`).
@@ -144,6 +152,55 @@ export declare function createFloatingPaneWithUrl(state: WorkspaceState, url: st
  * for unsafe or malformed URLs.
  */
 export declare function applyWorkspaceLinkDrop(state: WorkspaceState, url: string, activeDrop: ActiveDrop | null, options?: ApplyLinkDropOptions): WorkspaceState;
+/**
+ * Toggles temporary full-workspace zoom for a tiled pane in the active tab
+ * without mutating the underlying split tree. Passing `paneId` zooms that
+ * tiled pane (or unzooms if it is already zoomed); omitting `paneId` unzooms
+ * when zoomed or zooms the active tiled pane otherwise.
+ */
+export declare function toggleZoomPane(state: WorkspaceState, paneId?: string, now?: number): WorkspaceState;
+/**
+ * Resets all split ratios in the active (or specified) tab's split tree
+ * proportionally along each split axis so N side-by-side / stacked panes
+ * receive equal width / height.
+ */
+export declare function equalizeSplits(state: WorkspaceState, tabId?: string): WorkspaceState;
+/**
+ * Flips the immediate parent split node of `paneId` (defaulting to the active
+ * pane) between `'horizontal'` and `'vertical'`.
+ */
+export declare function rotateSplit(state: WorkspaceState, paneId?: string): WorkspaceState;
+/**
+ * Finds the nearest adjacent tiled pane in `direction` (`left`/`right`/`up`/`down`)
+ * using computed layout geometry and swaps their leaf positions in the split
+ * tree without moving focus away from the moved pane.
+ */
+export declare function swapPaneDirection(state: WorkspaceState, direction: SwapDirection, paneId?: string, windowSize?: Size): WorkspaceState;
+/**
+ * Pins or unpins a tab, maintaining the invariant that all pinned tabs remain
+ * ordered before all unpinned tabs.
+ */
+export declare function togglePinTab(state: WorkspaceState, tabId?: string, pinned?: boolean): WorkspaceState;
+/**
+ * Clones a tab's split tree, pane URLs/metadata, and tab-scoped floating panes
+ * into a new unpinned tab inserted immediately adjacent to the source tab
+ * (while keeping pinned tabs ordered before unpinned tabs).
+ */
+export declare function duplicateTab(state: WorkspaceState, tabId?: string, options?: DuplicateTabOptions): WorkspaceState;
+/**
+ * Splits `paneId` (defaulting to the active pane) with a duplicate of its URL
+ * and metadata (`title`, `faviconUrl`, `isMuted`).
+ */
+export declare function duplicatePane(state: WorkspaceState, paneId?: string, direction?: SplitDirection): WorkspaceState;
+/**
+ * Marks a pane sleeping or awake cleanly. Sleeping records `sleptAt`; waking
+ * clears `sleptAt` and updates `lastActiveAt`.
+ */
+export declare function setPaneSleeping(state: WorkspaceState, paneId: string, sleeping: boolean, now?: number): WorkspaceState;
+/**
+ * Updates `lastActiveAt` for `paneId` and clears any sleeping state.
+ */
+export declare function touchPaneActivity(state: WorkspaceState, paneId: string, now?: number): WorkspaceState;
 export declare function setCommandBarOpen(state: WorkspaceState, open: boolean): WorkspaceState;
 /** Moves focus to the geometrically nearest pane in a direction. */
 export declare function focusPaneInDirection(state: WorkspaceState, direction: DockDirection, windowSize?: Size): WorkspaceState;
@@ -203,6 +260,15 @@ export declare const WorkspaceEngine: {
     readonly applyWorkspaceLinkDrop: typeof applyWorkspaceLinkDrop;
     readonly updatePaneMeta: typeof updatePaneMeta;
     readonly resizeGutter: typeof resizeGutter;
+    readonly toggleZoomPane: typeof toggleZoomPane;
+    readonly equalizeSplits: typeof equalizeSplits;
+    readonly rotateSplit: typeof rotateSplit;
+    readonly swapPaneDirection: typeof swapPaneDirection;
+    readonly togglePinTab: typeof togglePinTab;
+    readonly duplicateTab: typeof duplicateTab;
+    readonly duplicatePane: typeof duplicatePane;
+    readonly setPaneSleeping: typeof setPaneSleeping;
+    readonly touchPaneActivity: typeof touchPaneActivity;
     readonly requestUrlFocus: typeof requestUrlFocus;
     readonly clearUrlFocusRequest: typeof clearUrlFocusRequest;
     readonly setCommandBarOpen: typeof setCommandBarOpen;

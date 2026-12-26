@@ -58,6 +58,7 @@ export interface SerializedTab {
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
+  isPinned?: boolean;
 }
 
 export interface SerializedTabGroup {
@@ -237,6 +238,7 @@ export function serializeWorkspace(state: WorkspaceState): SerializedWorkspace {
     ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
     root: cloneSplitTree(tab.root),
     activePaneId: tab.activePaneId,
+    isPinned: tab.isPinned === true,
   }));
 
   const livePaneIds = new Set<string>();
@@ -379,6 +381,7 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
   }
 
   // 3. Panes map (all candidate panes; pruned to live panes at the end)
+  const now = Date.now();
   const candidatePanes: Record<string, PaneState> = {};
   if (isRecord(parsed.panes)) {
     for (const [key, rawPane] of Object.entries(parsed.panes)) {
@@ -399,6 +402,8 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
         canGoForward: false,
         isAudible: false,
         isMuted: rawPane.isMuted === true,
+        isSleeping: false,
+        lastActiveAt: now,
       };
     }
   }
@@ -442,6 +447,7 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
         ...(faviconUrl !== undefined ? { faviconUrl } : {}),
         root,
         activePaneId,
+        isPinned: rawTab.isPinned === true,
       });
     }
   }
@@ -490,6 +496,8 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
       canGoForward: false,
       isAudible: false,
       isMuted: false,
+      isSleeping: false,
+      lastActiveAt: now,
     };
     finalTabs = [
       {
@@ -498,10 +506,14 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
         group: groups[0]!.id,
         root: { type: 'leaf', paneId },
         activePaneId: paneId,
+        isPinned: false,
       },
     ];
   } else {
-    finalTabs = tabsWithContent;
+    finalTabs = [
+      ...tabsWithContent.filter((tab) => tab.isPinned === true),
+      ...tabsWithContent.filter((tab) => tab.isPinned !== true),
+    ];
     for (const tab of finalTabs) {
       for (const paneId of collectLeafIds(tab.root)) {
         const pane = candidatePanes[paneId];
@@ -591,5 +603,6 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
     nextPaneSeq,
     nextGroupSeq,
     closedHistory: [],
+    zoomedPaneId: null,
   };
 }

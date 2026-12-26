@@ -16,6 +16,8 @@ export type SplitDirection = 'horizontal' | 'vertical';
 
 export type DockDirection = 'left' | 'right' | 'top' | 'bottom';
 
+export type SwapDirection = 'left' | 'right' | 'up' | 'down';
+
 export type DropZoneKind =
   | 'pane-left'
   | 'pane-right'
@@ -76,6 +78,12 @@ export interface PaneState {
   canGoForward: boolean;
   isAudible: boolean;
   isMuted: boolean;
+  /** True when the pane has been put to sleep / discarded due to inactivity (defaults to `false`). */
+  isSleeping?: boolean;
+  /** Epoch timestamp (ms) when the pane was put to sleep, if sleeping. */
+  sleptAt?: number;
+  /** Epoch timestamp (ms) when the pane was last active/focused. */
+  lastActiveAt?: number;
 }
 
 /** Patch accepted by `updatePaneMeta`. `faviconUrl: null` clears the favicon. */
@@ -100,6 +108,9 @@ export interface PaneSnapshot {
   canGoForward: boolean;
   isAudible: boolean;
   isMuted: boolean;
+  isSleeping: boolean;
+  sleptAt?: number;
+  lastActiveAt: number;
   isActive: boolean;
   rect: Rect;
   headerRect: Rect;
@@ -171,6 +182,8 @@ export interface TabState {
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
+  /** True when the tab is pinned to the start of the tab list (defaults to `false`). */
+  isPinned?: boolean;
 }
 
 export interface TabSummary {
@@ -181,6 +194,8 @@ export interface TabSummary {
   paneCount: number;
   isActive: boolean;
   isAudible: boolean;
+  isPinned: boolean;
+  sleepingPaneCount?: number;
 }
 
 /** Serializable pane metadata captured in the closed-history stack. */
@@ -209,6 +224,7 @@ export interface ClosedTabEntry {
   tabIndex: number;
   root: SplitTreeNode | null;
   activePaneId: string;
+  isPinned?: boolean;
   panes: Readonly<Record<string, ClosedPaneSnapshot>>;
   floatingPanes: readonly ClosedFloatingPaneRecord[];
 }
@@ -251,6 +267,8 @@ export interface WorkspaceState {
   nextGroupSeq?: number;
   /** LIFO stack of recently closed tabs & panes (index 0 is most recent), bounded to 25. */
   closedHistory?: readonly ClosedHistoryEntry[];
+  /** Temporary full-workspace zoom target (a tiled pane ID in the active tab), or `null`. */
+  zoomedPaneId?: string | null;
   urlFocusRequestId?: number;
   commandBarOpen?: boolean;
 }
@@ -274,6 +292,8 @@ export interface WorkspaceSnapshot {
   floatingPanes: FloatingPaneSnapshot[];
   gutters: GutterSnapshot[];
   activePaneId: string;
+  /** Identifier of the currently zoomed tiled pane in the active tab, or `null`. */
+  zoomedPaneId: string | null;
   canReopenClosed: boolean;
   urlFocusRequestId?: number;
   commandBarOpen?: boolean;
