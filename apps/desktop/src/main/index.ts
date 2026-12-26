@@ -581,6 +581,7 @@ function installApplicationMenu(): void {
       equalizeSplits: withFocusedWindow((win) => win.equalizeSplits()),
       rotateSplit: withFocusedWindow((win) => win.rotateSplit()),
       swapPane: (direction) => withFocusedWindow((win) => win.swapPane(direction))(),
+      focusPaneInDirection: (direction) => withFocusedWindow((win) => win.focusPaneInDirection(direction))(),
       toggleTabBar: withFocusedWindow((win) => win.toggleTabBar()),
       toggleTabBarOrientation: withFocusedWindow((win) => win.toggleTabBarOrientation()),
       togglePaneHeaderAutoHide: withFocusedWindow((win) => win.togglePaneHeaderAutoHide()),
@@ -602,6 +603,8 @@ function installApplicationMenu(): void {
       clearCache: withFocusedWindow((win) => {
         void win.clearCacheNow();
       }),
+      selectNextTab: withFocusedWindow((win) => win.cycleTab(1)),
+      selectPreviousTab: withFocusedWindow((win) => win.cycleTab(-1)),
       togglePinActiveTab: withFocusedWindow((win) => win.togglePinActiveTab()),
     },
     { appName: app.name },

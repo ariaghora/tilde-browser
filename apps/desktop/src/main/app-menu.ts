@@ -44,6 +44,7 @@ export interface AppMenuCallbacks {
   equalizeSplits?: () => void;
   rotateSplit?: () => void;
   swapPane?: (direction: SwapDirection) => void;
+  focusPaneInDirection?: (direction: SwapDirection) => void;
   toggleTabBar?: () => void;
   toggleTabBarOrientation?: () => void;
   togglePaneHeaderAutoHide?: () => void;
@@ -61,6 +62,8 @@ export interface AppMenuCallbacks {
   clearCache?: () => void;
 
   // Window / Tab menu
+  selectNextTab?: () => void;
+  selectPreviousTab?: () => void;
   togglePinActiveTab?: () => void;
 }
 
@@ -338,6 +341,35 @@ export function buildAppMenuTemplate(
         },
         { type: 'separator' },
         {
+          label: 'Focus Pane Left',
+          accelerator: 'Alt+CmdOrCtrl+Left',
+          click: () => {
+            callbacks.focusPaneInDirection?.('left');
+          },
+        },
+        {
+          label: 'Focus Pane Right',
+          accelerator: 'Alt+CmdOrCtrl+Right',
+          click: () => {
+            callbacks.focusPaneInDirection?.('right');
+          },
+        },
+        {
+          label: 'Focus Pane Up',
+          accelerator: 'Alt+CmdOrCtrl+Up',
+          click: () => {
+            callbacks.focusPaneInDirection?.('up');
+          },
+        },
+        {
+          label: 'Focus Pane Down',
+          accelerator: 'Alt+CmdOrCtrl+Down',
+          click: () => {
+            callbacks.focusPaneInDirection?.('down');
+          },
+        },
+        { type: 'separator' },
+        {
           label: 'Swap Pane Left',
           accelerator: 'Shift+Alt+CmdOrCtrl+Left',
           click: () => {
@@ -477,6 +509,21 @@ export function buildAppMenuTemplate(
       submenu: [
         { role: 'minimize' },
         { role: 'zoom' },
+        { type: 'separator' },
+        {
+          label: 'Select Next Tab',
+          accelerator: 'Control+Tab',
+          click: () => {
+            callbacks.selectNextTab?.();
+          },
+        },
+        {
+          label: 'Select Previous Tab',
+          accelerator: 'Control+Shift+Tab',
+          click: () => {
+            callbacks.selectPreviousTab?.();
+          },
+        },
         { type: 'separator' },
         {
           label: 'Pin / Unpin Active Tab',

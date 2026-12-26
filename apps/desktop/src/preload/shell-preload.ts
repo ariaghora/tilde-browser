@@ -137,6 +137,9 @@ const CH: typeof IPC_CHANNELS.shell = {
   equalizeSplits: 'tilde:equalize-splits',
   rotateSplit: 'tilde:rotate-split',
   swapPane: 'tilde:swap-pane',
+  focusPaneInDirection: 'tilde:focus-pane-in-direction',
+  cycleTab: 'tilde:cycle-tab',
+  selectTabByIndex: 'tilde:select-tab-by-index',
   setTabPinned: 'tilde:set-tab-pinned',
   renameTab: 'tilde:rename-tab',
   requestTabRename: 'tilde:request-tab-rename',
@@ -647,6 +650,18 @@ const bridge: Required<TildeShellBridge> = {
 
   swapPane(direction: SwapDirection, paneId?: string): Promise<void> {
     return invokeVoid(CH.swapPane, direction, paneId);
+  },
+
+  focusPaneInDirection(direction: SwapDirection | DockDirection): Promise<void> {
+    return invokeVoid(CH.focusPaneInDirection, direction);
+  },
+
+  cycleTab(delta: 1 | -1): Promise<void> {
+    return invokeVoid(CH.cycleTab, delta);
+  },
+
+  selectTabByIndex(index: number): Promise<void> {
+    return invokeVoid(CH.selectTabByIndex, index);
   },
 
   setTabPinned(tabId: string, pinned: boolean): Promise<void> {

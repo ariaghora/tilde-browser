@@ -510,6 +510,14 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.apply(WorkspaceEngine.selectTab(this.state, tabId));
   }
 
+  cycleTab(delta: 1 | -1): void {
+    this.apply(WorkspaceEngine.cycleTab(this.state, delta));
+  }
+
+  selectTabByIndex(index: number): void {
+    this.apply(WorkspaceEngine.selectTabByIndex(this.state, index));
+  }
+
   closeTab(tabId?: string, options?: { force?: boolean } | boolean): void {
     const id = tabId ?? this.state.activeTabId;
     this.apply(WorkspaceEngine.closeTab(this.state, id, options));
@@ -658,6 +666,10 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   focusPane(paneId: string): void {
     this.apply(WorkspaceEngine.focusPane(this.state, paneId));
+  }
+
+  focusPaneInDirection(direction: SwapDirection | DockDirection): void {
+    this.apply(WorkspaceEngine.focusPaneInDirection(this.state, direction, this.windowSize));
   }
 
   navigatePane(paneId: string, input: string): void {

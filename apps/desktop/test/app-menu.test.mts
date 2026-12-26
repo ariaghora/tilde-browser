@@ -85,6 +85,7 @@ function createRecordingCallbacks(): {
     equalizeSplits: () => calls.push('equalizeSplits'),
     rotateSplit: () => calls.push('rotateSplit'),
     swapPane: (direction) => calls.push(`swapPane:${direction}`),
+    focusPaneInDirection: (direction) => calls.push(`focusPaneInDirection:${direction}`),
     toggleTabBar: () => calls.push('toggleTabBar'),
     toggleTabBarOrientation: () => calls.push('toggleTabBarOrientation'),
     togglePaneHeaderAutoHide: () => calls.push('togglePaneHeaderAutoHide'),
@@ -98,6 +99,8 @@ function createRecordingCallbacks(): {
     clearCurrentSiteData: () => calls.push('clearCurrentSiteData'),
     clearBrowsingData: () => calls.push('clearBrowsingData'),
     clearCache: () => calls.push('clearCache'),
+    selectNextTab: () => calls.push('selectNextTab'),
+    selectPreviousTab: () => calls.push('selectPreviousTab'),
     togglePinActiveTab: () => calls.push('togglePinActiveTab'),
   };
   return { callbacks, calls };
@@ -205,6 +208,10 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
     { menu: 'View', label: 'Toggle Zoom Pane', accelerator: 'Shift+CmdOrCtrl+Return', expectedCall: 'toggleZoomPane' },
     { menu: 'View', label: 'Equalize Splits', accelerator: 'Shift+CmdOrCtrl+=', expectedCall: 'equalizeSplits' },
     { menu: 'View', label: 'Rotate Split', accelerator: 'Alt+CmdOrCtrl+R', expectedCall: 'rotateSplit' },
+    { menu: 'View', label: 'Focus Pane Left', accelerator: 'Alt+CmdOrCtrl+Left', expectedCall: 'focusPaneInDirection:left' },
+    { menu: 'View', label: 'Focus Pane Right', accelerator: 'Alt+CmdOrCtrl+Right', expectedCall: 'focusPaneInDirection:right' },
+    { menu: 'View', label: 'Focus Pane Up', accelerator: 'Alt+CmdOrCtrl+Up', expectedCall: 'focusPaneInDirection:up' },
+    { menu: 'View', label: 'Focus Pane Down', accelerator: 'Alt+CmdOrCtrl+Down', expectedCall: 'focusPaneInDirection:down' },
     { menu: 'View', label: 'Swap Pane Left', accelerator: 'Shift+Alt+CmdOrCtrl+Left', expectedCall: 'swapPane:left' },
     { menu: 'View', label: 'Swap Pane Right', accelerator: 'Shift+Alt+CmdOrCtrl+Right', expectedCall: 'swapPane:right' },
     { menu: 'View', label: 'Swap Pane Up', accelerator: 'Shift+Alt+CmdOrCtrl+Up', expectedCall: 'swapPane:up' },
@@ -227,6 +234,8 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
     { menu: 'History', label: 'Clear Cache', expectedCall: 'clearCache' },
 
     // Window
+    { menu: 'Window', label: 'Select Next Tab', accelerator: 'Control+Tab', expectedCall: 'selectNextTab' },
+    { menu: 'Window', label: 'Select Previous Tab', accelerator: 'Control+Shift+Tab', expectedCall: 'selectPreviousTab' },
     { menu: 'Window', label: 'Pin / Unpin Active Tab', expectedCall: 'togglePinActiveTab' },
   ];
 

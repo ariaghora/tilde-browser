@@ -6,6 +6,7 @@ import type {
   CommandExecutionRequest,
   CommandHistoryEntry,
   DevToolsMode,
+  DockDirection,
   DockTargetOption,
   DownloadItemSnapshot,
   DragOverlaySnapshot,
@@ -1601,19 +1602,33 @@ function rotateParentSplitInTree(
 function findDirectionalNeighborPane(
   panes: PaneSnapshot[],
   current: PaneSnapshot,
-  direction: SwapDirection,
+  direction: SwapDirection | DockDirection,
+  paneFocusOrder: readonly string[] = [],
 ): PaneSnapshot | null {
+  const dir: SwapDirection =
+    direction === 'top' ? 'up' : direction === 'bottom' ? 'down' : direction;
   const cx = current.rect.x + current.rect.width / 2;
   const cy = current.rect.y + current.rect.height / 2;
   const currentLeft = current.rect.x;
   const currentRight = current.rect.x + current.rect.width;
   const currentTop = current.rect.y;
   const currentBottom = current.rect.y + current.rect.height;
+  const mruIndex = new Map<string, number>();
+  paneFocusOrder.forEach((id, i) => {
+    if (!mruIndex.has(id)) mruIndex.set(id, i);
+  });
 
-  let best: PaneSnapshot | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
+  const candidates: Array<{
+    pane: PaneSnapshot;
+    primaryGap: number;
+    overlap: number;
+    perpCenterDist: number;
+    mruRank: number;
+    orderIndex: number;
+  }> = [];
 
-  for (const candidate of panes) {
+  for (let orderIndex = 0; orderIndex < panes.length; orderIndex += 1) {
+    const candidate = panes[orderIndex]!;
     if (candidate.id === current.id) {
       continue;
     }
@@ -1624,39 +1639,44 @@ function findDirectionalNeighborPane(
     const candTop = candidate.rect.y;
     const candBottom = candidate.rect.y + candidate.rect.height;
 
-    let primaryGap = -1;
-    let crossPenalty = 0;
-    let overlapsCross = false;
+    const rawGap =
+      dir === 'left'
+        ? currentLeft - candRight
+        : dir === 'right'
+          ? candLeft - currentRight
+          : dir === 'up'
+            ? currentTop - candBottom
+            : candTop - currentBottom;
+    if (rawGap < -1) continue;
 
-    if (direction === 'left') {
-      if (tx >= cx) continue;
-      primaryGap = Math.max(0, currentLeft - candRight) + Math.max(0, cx - tx) * 0.05;
-      overlapsCross = Math.min(currentBottom, candBottom) - Math.max(currentTop, candTop) > 0;
-      crossPenalty = Math.abs(ty - cy);
-    } else if (direction === 'right') {
-      if (tx <= cx) continue;
-      primaryGap = Math.max(0, candLeft - currentRight) + Math.max(0, tx - cx) * 0.05;
-      overlapsCross = Math.min(currentBottom, candBottom) - Math.max(currentTop, candTop) > 0;
-      crossPenalty = Math.abs(ty - cy);
-    } else if (direction === 'up') {
-      if (ty >= cy) continue;
-      primaryGap = Math.max(0, currentTop - candBottom) + Math.max(0, cy - ty) * 0.05;
-      overlapsCross = Math.min(currentRight, candRight) - Math.max(currentLeft, candLeft) > 0;
-      crossPenalty = Math.abs(tx - cx);
-    } else {
-      if (ty <= cy) continue;
-      primaryGap = Math.max(0, candTop - currentBottom) + Math.max(0, ty - cy) * 0.05;
-      overlapsCross = Math.min(currentRight, candRight) - Math.max(currentLeft, candLeft) > 0;
-      crossPenalty = Math.abs(tx - cx);
-    }
+    const isHorizontal = dir === 'left' || dir === 'right';
+    const overlap = isHorizontal
+      ? Math.max(0, Math.min(currentBottom, candBottom) - Math.max(currentTop, candTop))
+      : Math.max(0, Math.min(currentRight, candRight) - Math.max(currentLeft, candLeft));
+    const perpCenterDist = isHorizontal ? Math.abs(ty - cy) : Math.abs(tx - cx);
 
-    const score = primaryGap * 10 + crossPenalty + (overlapsCross ? 0 : 10_000);
-    if (score < bestScore) {
-      bestScore = score;
-      best = candidate;
-    }
+    candidates.push({
+      pane: candidate,
+      primaryGap: Math.max(0, rawGap),
+      overlap,
+      perpCenterDist,
+      mruRank: mruIndex.get(candidate.id) ?? Number.POSITIVE_INFINITY,
+      orderIndex,
+    });
   }
-  return best;
+  if (candidates.length === 0) return null;
+  const overlapping = candidates.filter((c) => c.overlap > 0);
+  const pool = overlapping.length > 0 ? overlapping : candidates;
+  const minGap = Math.min(...pool.map((c) => c.primaryGap));
+  const closest = pool.filter((c) => c.primaryGap <= minGap + 2);
+  const maxOverlap = Math.max(...closest.map((c) => c.overlap));
+  const bestOverlap = closest.filter((c) => c.overlap >= maxOverlap - 1);
+  bestOverlap.sort((a, b) => {
+    if (a.mruRank !== b.mruRank) return a.mruRank < b.mruRank ? -1 : 1;
+    if (Math.abs(a.perpCenterDist - b.perpCenterDist) > 1e-6) return a.perpCenterDist - b.perpCenterDist;
+    return a.orderIndex - b.orderIndex;
+  });
+  return bestOverlap[0]?.pane ?? null;
 }
 
 function clonePaneForDuplicate(pane: MockPaneState): MockPaneState {
@@ -2745,6 +2765,45 @@ export function createMockShellBridge(): TildeShellBridge {
           void bridge.viewPaneSource?.(store.activePaneId);
         }
         return;
+      }
+      const modalBlocking =
+        store.commandBarOpen ||
+        store.settingsOpen ||
+        Boolean(store.pendingHttpAuth);
+      if (!modalBlocking && event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'Tab' || event.code === 'Tab')) {
+        event.preventDefault();
+        void bridge.cycleTab?.(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (!modalBlocking && mod && !event.altKey && !event.shiftKey && !event.ctrlKey) {
+        const digitMatch = /^Digit([1-9])$/.exec(event.code) ?? /^([1-9])$/.exec(event.key);
+        if (digitMatch) {
+          event.preventDefault();
+          void bridge.selectTabByIndex?.(Number(digitMatch[1]));
+          return;
+        }
+      }
+      if (!modalBlocking && mod && event.altKey && !event.shiftKey && !event.ctrlKey) {
+        if (event.key === 'ArrowLeft' || event.code === 'ArrowLeft') {
+          event.preventDefault();
+          void bridge.focusPaneInDirection?.('left');
+          return;
+        }
+        if (event.key === 'ArrowRight' || event.code === 'ArrowRight') {
+          event.preventDefault();
+          void bridge.focusPaneInDirection?.('right');
+          return;
+        }
+        if (event.key === 'ArrowUp' || event.code === 'ArrowUp') {
+          event.preventDefault();
+          void bridge.focusPaneInDirection?.('up');
+          return;
+        }
+        if (event.key === 'ArrowDown' || event.code === 'ArrowDown') {
+          event.preventDefault();
+          void bridge.focusPaneInDirection?.('down');
+          return;
+        }
       }
     });
   }
@@ -4104,6 +4163,70 @@ export function createMockShellBridge(): TildeShellBridge {
       store.activePaneId = paneA.id;
       store.zoomedPaneId = null;
       emit();
+    },
+
+    async focusPaneInDirection(direction: SwapDirection | DockDirection) {
+      if (store.zoomedPaneId) {
+        return;
+      }
+      const tab = getActiveTab(store);
+      if (!tab.root) {
+        return;
+      }
+      const geometry = computeGeometry(store);
+      const bookmarkedUrls = new Set(store.bookmarks.map((entry) => entry.url));
+      const layout = layoutTab(tab, geometry, store.tabBarMode, store.activePaneId, bookmarkedUrls, null);
+      const currentSnap = layout.panes.find((pane) => pane.id === store.activePaneId);
+      if (!currentSnap) {
+        return;
+      }
+      const neighborSnap = findDirectionalNeighborPane(
+        layout.panes,
+        currentSnap,
+        direction,
+        tab.paneFocusOrder,
+      );
+      if (!neighborSnap) {
+        return;
+      }
+      await bridge.focusPane(neighborSnap.id);
+    },
+
+    async cycleTab(delta: 1 | -1) {
+      const order = (() => {
+        if (store.tabBarMode !== 'side') return store.tabs.map((tab) => tab.id);
+        const groupOrder = store.tabGroups.map((group) => group.name.trim().toLowerCase());
+        const buckets = new Map<string, string[]>();
+        const ungrouped: string[] = [];
+        for (const key of groupOrder) buckets.set(key, []);
+        for (const tab of store.tabs) {
+          const key = tab.group.trim().toLowerCase();
+          if (!key) {
+            ungrouped.push(tab.id);
+            continue;
+          }
+          const bucket = buckets.get(key) ?? [];
+          bucket.push(tab.id);
+          buckets.set(key, bucket);
+        }
+        return [...buckets.values()].flat().concat(ungrouped);
+      })();
+      if (order.length <= 1) return;
+      const idx = order.indexOf(store.activeTabId);
+      const step = delta >= 0 ? 1 : -1;
+      const nextIdx = idx === -1 ? (step > 0 ? 0 : order.length - 1) : (idx + step + order.length) % order.length;
+      const targetId = order[nextIdx];
+      if (targetId) await bridge.selectTab(targetId);
+    },
+
+    async selectTabByIndex(index: number) {
+      if (!Number.isInteger(index) || index < 1 || index > 9) return;
+      const order = store.tabBarMode === 'side'
+        ? [...store.tabGroups.flatMap((group) => store.tabs.filter((tab) => tab.group.trim().toLowerCase() === group.name.trim().toLowerCase()).map((tab) => tab.id)), ...store.tabs.filter((tab) => !tab.group.trim()).map((tab) => tab.id)]
+        : store.tabs.map((tab) => tab.id);
+      if (order.length === 0) return;
+      const targetId = index === 9 ? order[order.length - 1] : order[index - 1];
+      if (targetId) await bridge.selectTab(targetId);
     },
 
     async setTabPinned(tabId: string, pinned: boolean) {

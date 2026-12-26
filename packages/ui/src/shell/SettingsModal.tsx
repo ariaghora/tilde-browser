@@ -185,6 +185,7 @@ const SHORTCUT_GROUPS: ReadonlyArray<ShortcutGroup> = [
       { id: 'tab-close', action: 'Close active pane or tab', keys: ['⌘W'] },
       { id: 'tab-reopen', action: 'Reopen last closed pane or tab', keys: ['⇧⌘T'] },
       { id: 'tab-cycle', action: 'Next or previous tab', keys: ['⌃⇥', '⌃⇧⇥'] },
+      { id: 'tab-jump', action: 'Jump to tab 1–8, or last tab', keys: ['⌘1–⌘8', '⌘9'] },
     ],
   },
   {
@@ -205,6 +206,7 @@ const SHORTCUT_GROUPS: ReadonlyArray<ShortcutGroup> = [
       { id: 'tile-zoom', action: 'Zoom or unzoom active pane', keys: ['⇧⌘↵'] },
       { id: 'tile-equalize', action: 'Equalize split ratios', keys: ['⇧⌘='] },
       { id: 'tile-rotate', action: 'Rotate split orientation', keys: ['⌥⌘R'] },
+      { id: 'tile-focus', action: 'Focus pane in direction', keys: ['⌥⌘ Arrows'] },
       { id: 'tile-swap', action: 'Swap pane with neighbor', keys: ['⇧⌥⌘ Arrows'] },
       { id: 'tile-split', action: 'Split pane right or down', keys: ['⌘D', '⇧⌘D'] },
       { id: 'tile-float-drag', action: 'Detach pane as floating window', note: 'Hold Option while dragging a pane header', keys: ['⌥ Drag'], isGesture: true },

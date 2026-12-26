@@ -112,6 +112,8 @@ Primary macOS shortcuts from `apps/desktop/src/main/app-menu.ts`:
 | --- | --- |
 | New Window | `⌘N` |
 | New Tab | `⌘T` |
+| Next / Previous Tab | `⌃⇥` / `⌃⇧⇥` (`Ctrl+Tab` / `Ctrl+Shift+Tab`) |
+| Jump to Tab 1–8 / Last Tab | `⌘1`–`⌘8` / `⌘9` |
 | Reopen Last Closed (Tab or Pane) | `⇧⌘T` |
 | Close Pane or Tab | `⌘W` |
 | Close Window | `⇧⌘W` |
@@ -127,6 +129,7 @@ Primary macOS shortcuts from `apps/desktop/src/main/app-menu.ts`:
 | Toggle Zoom Pane | `⇧⌘↩` |
 | Equalize Splits | `⇧⌘=` |
 | Rotate Split | `⌥⌘R` |
+| Focus Pane (Left / Right / Up / Down) | `⌥⌘←` / `→` / `↑` / `↓` |
 | Swap Pane (Left / Right / Up / Down) | `⇧⌥⌘←` / `→` / `↑` / `↓` |
 | Toggle Tab Bar | `⌘/` |
 | Flip Tab Bar Top/Side | `⌥⌘/` |

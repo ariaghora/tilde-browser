@@ -758,6 +758,9 @@ export interface TildeShellBridge {
   equalizeSplits?(): Promise<void>;
   rotateSplit?(paneId?: string): Promise<void>;
   swapPane?(direction: SwapDirection, paneId?: string): Promise<void>;
+  focusPaneInDirection?(direction: SwapDirection | DockDirection): Promise<void>;
+  cycleTab?(delta: 1 | -1): Promise<void>;
+  selectTabByIndex?(index: number): Promise<void>;
   setTabPinned?(tabId: string, pinned: boolean): Promise<void>;
   renameTab?(tabId: string, title: string): Promise<void>;
   /** Requests inline rename mode in chromeView for a tab (defaults to active tab). */
@@ -904,6 +907,9 @@ export const IPC_CHANNELS = {
     equalizeSplits: 'tilde:equalize-splits',
     rotateSplit: 'tilde:rotate-split',
     swapPane: 'tilde:swap-pane',
+    focusPaneInDirection: 'tilde:focus-pane-in-direction',
+    cycleTab: 'tilde:cycle-tab',
+    selectTabByIndex: 'tilde:select-tab-by-index',
     setTabPinned: 'tilde:set-tab-pinned',
     renameTab: 'tilde:rename-tab',
     requestTabRename: 'tilde:request-tab-rename',

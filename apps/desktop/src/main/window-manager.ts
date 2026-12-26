@@ -1199,6 +1199,54 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
+  /** ⌃⇥ / ⌃⇧⇥: cycles to the next or previous tab in visible tab order and transfers focus. */
+  cycleTab(delta: 1 | -1): void {
+    const beforeSnap = this.controller.getSnapshot();
+    this.controller.cycleTab(delta);
+    const afterSnap = this.controller.getSnapshot();
+    if (afterSnap.activeTabId === beforeSnap.activeTabId) return;
+    if (this.htmlFullScreenPaneId) {
+      this.clearHtmlFullScreenAndExit(this.htmlFullScreenPaneId);
+      this.refresh(false);
+    }
+    if (this.topPopoverState.kind !== 'none') {
+      this.closeTopPopover();
+    }
+    if (afterSnap.activePaneId) {
+      this.paneViews.focusPaneView(afterSnap.activePaneId);
+    }
+  }
+
+  /** ⌘1–⌘9: jumps to the 1st–8th tab (or last tab for 9) in visible tab order and transfers focus. */
+  selectTabByIndex(index: number): void {
+    const beforeSnap = this.controller.getSnapshot();
+    this.controller.selectTabByIndex(index);
+    const afterSnap = this.controller.getSnapshot();
+    if (afterSnap.activeTabId === beforeSnap.activeTabId) return;
+    if (this.htmlFullScreenPaneId) {
+      this.clearHtmlFullScreenAndExit(this.htmlFullScreenPaneId);
+      this.refresh(false);
+    }
+    if (this.topPopoverState.kind !== 'none') {
+      this.closeTopPopover();
+    }
+    if (afterSnap.activePaneId) {
+      this.paneViews.focusPaneView(afterSnap.activePaneId);
+    }
+  }
+
+  /** ⌥⌘←/→/↑/↓: focuses the closest and most overlapping pane in direction within the active tab. */
+  focusPaneInDirection(direction: SwapDirection | DockDirection): void {
+    const beforeSnap = this.controller.getSnapshot();
+    this.controller.focusPaneInDirection(direction);
+    const afterSnap = this.controller.getSnapshot();
+    if (!afterSnap.activePaneId || afterSnap.activePaneId === beforeSnap.activePaneId) return;
+    if (this.topPopoverState.kind !== 'none') {
+      this.closeTopPopover();
+    }
+    this.paneViews.focusPaneView(afterSnap.activePaneId);
+  }
+
   navigatePane(paneId: string, input: string): void {
     if (this.disposed) return;
     const wasAutocomplete = this.topPopoverState.kind === 'url-autocomplete';
@@ -5056,6 +5104,17 @@ export class MainWindow implements RegistrableWindow<WebContents> {
    * detach, `Esc` cancel) across every WebContents in the window, including
    * focused third-party web pages.
    */
+  private isModalOverlayBlockingNavigation(): boolean {
+    return Boolean(
+      this.dragActive ||
+        this.commandBar.isOpen() ||
+        this.settingsOverlay.isOpen() ||
+        this.extensionsManagerState?.open ||
+        this.extensionPopup.isOpen() ||
+        this.getActiveHttpAuthPrompt(),
+    );
+  }
+
   private attachGlobalKeyboardHandler(wc: WebContents): void {
     wc.on('before-input-event', (event, input) => {
       // Belt-and-suspenders pane focus sync: if keyboard input arrives inside a
@@ -5265,6 +5324,68 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         if (input.key === 'ArrowDown') {
           event.preventDefault();
           this.swapPane('down');
+          return;
+        }
+      }
+
+      // ⌥⌘←/→/↑/↓: focus closest and most overlapping pane in direction within active tab.
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        input.alt &&
+        !input.shift &&
+        !input.control &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        if (input.key === 'ArrowLeft' || input.code === 'ArrowLeft') {
+          event.preventDefault();
+          this.focusPaneInDirection('left');
+          return;
+        }
+        if (input.key === 'ArrowRight' || input.code === 'ArrowRight') {
+          event.preventDefault();
+          this.focusPaneInDirection('right');
+          return;
+        }
+        if (input.key === 'ArrowUp' || input.code === 'ArrowUp') {
+          event.preventDefault();
+          this.focusPaneInDirection('up');
+          return;
+        }
+        if (input.key === 'ArrowDown' || input.code === 'ArrowDown') {
+          event.preventDefault();
+          this.focusPaneInDirection('down');
+          return;
+        }
+      }
+
+      // ⌃⇥ / ⌃⇧⇥: cycle to next / previous tab in visible tab order.
+      if (
+        input.type === 'keyDown' &&
+        input.control &&
+        !input.meta &&
+        !input.alt &&
+        (input.key === 'Tab' || input.code === 'Tab') &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        event.preventDefault();
+        this.cycleTab(input.shift ? -1 : 1);
+        return;
+      }
+
+      // ⌘1–⌘9: jump to 1st–8th tab in visible tab order (⌘9 jumps to last tab).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        !input.shift &&
+        !input.control &&
+        !this.isModalOverlayBlockingNavigation()
+      ) {
+        const digitMatch = /^Digit([1-9])$/.exec(input.code) ?? /^([1-9])$/.exec(input.key);
+        if (digitMatch) {
+          event.preventDefault();
+          this.selectTabByIndex(Number(digitMatch[1]));
           return;
         }
       }
@@ -6511,6 +6632,29 @@ export function registerShellIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    S.focusPaneInDirection,
+    shellHandler((win, direction: unknown) => {
+      const normalized =
+        direction === 'top' ? 'up' : direction === 'bottom' ? 'down' : direction;
+      win.focusPaneInDirection(sanitizeSwapDirection(normalized));
+    }),
+  );
+
+  ipcMain.handle(
+    S.cycleTab,
+    shellHandler((win, delta: unknown) => {
+      win.cycleTab(delta === -1 ? -1 : 1);
+    }),
+  );
+
+  ipcMain.handle(
+    S.selectTabByIndex,
+    shellHandler((win, index: unknown) => {
+      if (typeof index === 'number') win.selectTabByIndex(index);
+    }),
+  );
+
+  ipcMain.handle(
     S.setTabPinned,
     shellHandler((win, tabId: unknown, pinned: unknown) => {
       win.setTabPinned(asString(tabId), pinned === true);
@@ -6862,6 +7006,7 @@ export function buildApplicationMenu(
       equalizeSplits: withWindow((win) => win.equalizeSplits()),
       rotateSplit: withWindow((win) => win.rotateSplit()),
       swapPane: (direction) => withWindow((win) => win.swapPane(direction))(),
+      focusPaneInDirection: (direction) => withWindow((win) => win.focusPaneInDirection(direction))(),
       toggleTabBar: withWindow((win) => win.toggleTabBar()),
       toggleTabBarOrientation: withWindow((win) => win.toggleTabBarOrientation()),
       togglePaneHeaderAutoHide: withWindow((win) => win.togglePaneHeaderAutoHide()),
@@ -6883,6 +7028,8 @@ export function buildApplicationMenu(
       clearCache: withWindow((win) => {
         void win.clearCacheNow();
       }),
+      selectNextTab: withWindow((win) => win.cycleTab(1)),
+      selectPreviousTab: withWindow((win) => win.cycleTab(-1)),
       togglePinActiveTab: withWindow((win) => win.togglePinActiveTab()),
     },
     { appName: app.name },

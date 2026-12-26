@@ -169,6 +169,8 @@ export interface WorkspaceController {
 
   createTab(options?: { url?: string; group?: string }): string;
   selectTab(tabId: string): void;
+  cycleTab(delta: 1 | -1): void;
+  selectTabByIndex(index: number): void;
   closeTab(tabId?: string, options?: { force?: boolean } | boolean): void;
   reopenLastClosed(): boolean;
   setTabPinned(tabId: string, pinned: boolean): void;
@@ -189,6 +191,7 @@ export interface WorkspaceController {
   reorderTabGroups(orderedIds: string[]): void;
 
   focusPane(paneId: string): void;
+  focusPaneInDirection(direction: SwapDirection | DockDirection): void;
   navigatePane(paneId: string, input: string): void;
   splitPane(paneId: string, direction: DockDirection, url?: string): string | null;
   duplicatePane(paneId?: string): string | null;
@@ -1243,6 +1246,55 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.emit();
   }
 
+  private getVisibleTabOrderIds(): string[] {
+    const orientation =
+      this.tabBarMode === 'hidden' ? this.lastVisibleTabBarMode : this.tabBarMode;
+    if (orientation !== 'side') {
+      return this.tabs.map((tab) => tab.id);
+    }
+    const preferredOrder = ['work', 'reading', 'media'];
+    const buckets = new Map<string, string[]>();
+    const ungrouped: string[] = [];
+    for (const tab of this.tabs) {
+      const key = tab.group.trim().toLowerCase();
+      if (!key) {
+        ungrouped.push(tab.id);
+        continue;
+      }
+      const list = buckets.get(key) ?? [];
+      list.push(tab.id);
+      buckets.set(key, list);
+    }
+    const keys = [...buckets.keys()].sort((a, b) => {
+      const ia = preferredOrder.indexOf(a);
+      const ib = preferredOrder.indexOf(b);
+      if (ia !== -1 || ib !== -1) {
+        return (ia === -1 ? Number.MAX_SAFE_INTEGER : ia) - (ib === -1 ? Number.MAX_SAFE_INTEGER : ib);
+      }
+      return a.localeCompare(b);
+    });
+    return [...keys.flatMap((key) => buckets.get(key) ?? []), ...ungrouped];
+  }
+
+  cycleTab(delta: 1 | -1): void {
+    const order = this.getVisibleTabOrderIds();
+    if (order.length <= 1) return;
+    const idx = order.indexOf(this.activeTabId);
+    const step = delta >= 0 ? 1 : -1;
+    const nextIdx =
+      idx === -1 ? (step > 0 ? 0 : order.length - 1) : (idx + step + order.length) % order.length;
+    const targetId = order[nextIdx];
+    if (targetId) this.selectTab(targetId);
+  }
+
+  selectTabByIndex(index: number): void {
+    if (!Number.isInteger(index) || index < 1 || index > 9) return;
+    const order = this.getVisibleTabOrderIds();
+    if (order.length === 0) return;
+    const targetId = index === 9 ? order[order.length - 1] : order[index - 1];
+    if (targetId) this.selectTab(targetId);
+  }
+
   closeTab(tabId?: string, options?: { force?: boolean } | boolean): void {
     const id = tabId ?? this.activeTabId;
     const index = this.tabs.findIndex((tab) => tab.id === id);
@@ -1393,6 +1445,83 @@ class FallbackWorkspaceController implements WorkspaceController {
 
   focusPane(paneId: string): void {
     if (this.applyFocusPane(paneId)) this.emit();
+  }
+
+  focusPaneInDirection(direction: SwapDirection | DockDirection): void {
+    if (this.zoomedPaneId) return;
+    const tab = this.activeTab();
+    if (!tab) return;
+    const dir: DockDirection =
+      direction === 'up' ? 'top' : direction === 'down' ? 'bottom' : direction;
+    const workspaceRect: Rect = {
+      x: LAYOUT.windowInset,
+      y: LAYOUT.windowInset,
+      width: Math.max(0, this.windowSize.width - LAYOUT.windowInset * 2),
+      height: Math.max(0, this.windowSize.height - LAYOUT.windowInset * 2),
+    };
+    const sidebarWidth = clamp(this.sidebarWidth, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth);
+    const contentArea = this.contentAreaFor(workspaceRect, sidebarWidth);
+    const computed = computeLayout(tab.layout, contentArea, LAYOUT.gutter);
+    const currentRect = computed.rects.get(tab.activePaneId);
+    if (!currentRect || computed.rects.size <= 1) return;
+
+    const currentCx = currentRect.x + currentRect.width / 2;
+    const currentCy = currentRect.y + currentRect.height / 2;
+    const mruIndex = new Map<string, number>();
+    tab.paneFocusOrder.forEach((id, i) => {
+      if (!mruIndex.has(id)) mruIndex.set(id, i);
+    });
+
+    const candidates: Array<{
+      paneId: string;
+      primaryGap: number;
+      overlap: number;
+      perpCenterDist: number;
+      mruRank: number;
+      orderIndex: number;
+    }> = [];
+    let orderIndex = 0;
+    for (const [candidateId, rect] of computed.rects.entries()) {
+      orderIndex += 1;
+      if (candidateId === tab.activePaneId) continue;
+      const rawGap =
+        dir === 'left'
+          ? currentRect.x - (rect.x + rect.width)
+          : dir === 'right'
+            ? rect.x - (currentRect.x + currentRect.width)
+            : dir === 'top'
+              ? currentRect.y - (rect.y + rect.height)
+              : rect.y - (currentRect.y + currentRect.height);
+      if (rawGap < -1) continue;
+      const isHorizontal = dir === 'left' || dir === 'right';
+      const overlap = isHorizontal
+        ? Math.max(0, Math.min(currentRect.y + currentRect.height, rect.y + rect.height) - Math.max(currentRect.y, rect.y))
+        : Math.max(0, Math.min(currentRect.x + currentRect.width, rect.x + rect.width) - Math.max(currentRect.x, rect.x));
+      const perpCenterDist = isHorizontal
+        ? Math.abs(rect.y + rect.height / 2 - currentCy)
+        : Math.abs(rect.x + rect.width / 2 - currentCx);
+      candidates.push({
+        paneId: candidateId,
+        primaryGap: Math.max(0, rawGap),
+        overlap,
+        perpCenterDist,
+        mruRank: mruIndex.get(candidateId) ?? Number.POSITIVE_INFINITY,
+        orderIndex,
+      });
+    }
+    if (candidates.length === 0) return;
+    const overlapping = candidates.filter((c) => c.overlap > 0);
+    const pool = overlapping.length > 0 ? overlapping : candidates;
+    const minGap = Math.min(...pool.map((c) => c.primaryGap));
+    const closest = pool.filter((c) => c.primaryGap <= minGap + 2);
+    const maxOverlap = Math.max(...closest.map((c) => c.overlap));
+    const bestOverlap = closest.filter((c) => c.overlap >= maxOverlap - 1);
+    bestOverlap.sort((a, b) => {
+      if (a.mruRank !== b.mruRank) return a.mruRank < b.mruRank ? -1 : 1;
+      if (Math.abs(a.perpCenterDist - b.perpCenterDist) > 1e-6) return a.perpCenterDist - b.perpCenterDist;
+      return a.orderIndex - b.orderIndex;
+    });
+    if (bestOverlap[0]) this.focusPane(bestOverlap[0].paneId);
   }
 
   navigatePane(paneId: string, input: string): void {
