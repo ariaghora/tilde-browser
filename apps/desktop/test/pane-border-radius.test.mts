@@ -18,6 +18,8 @@ class FakeWebContents extends EventEmitter {
   destroyed = false;
   focused = false;
   lastUrl = '';
+  loadCalls: string[] = [];
+  nextLoadError: Error | null = null;
   windowOpenHandler: ((details: unknown) => unknown) | null = null;
   session = {};
 
@@ -67,6 +69,12 @@ class FakeWebContents extends EventEmitter {
 
   loadURL(url: string): Promise<void> {
     this.lastUrl = url;
+    this.loadCalls.push(url);
+    if (this.nextLoadError) {
+      const err = this.nextLoadError;
+      this.nextLoadError = null;
+      return Promise.reject(err);
+    }
     return Promise.resolve();
   }
 
@@ -879,5 +887,81 @@ test('static guardrail: PaneIsland and FloatingPaneIsland never override dark is
       false,
       `${rel} must keep the dark island backdrop (#16171a) behind pane WebContentsViews instead of painting sampled pageBackground (which caused white corner wedges on dark pages)`,
     );
+  }
+});
+
+test('PaneViewManager does not re-trigger loadURL after server redirects / did-finish-load and suppresses (-3) aborts', async () => {
+  const logs: string[] = [];
+  const metaPatches: Array<{ paneId: string; patch: Record<string, unknown> }> = [];
+  const contentView = {
+    children: [] as unknown[],
+    addChildView(v: unknown) {
+      this.children.push(v);
+    },
+    removeChildView(v: unknown) {
+      this.children = this.children.filter((c) => c !== v);
+    },
+  };
+
+  const initialUrl = 'https://www.netflix.com/jp-en/login?nextpage=https%3A%2F%2Fwww.netflix.com%2Fbrowse';
+  const redirectedUrl = `${initialUrl}&serverState=BgiTestToken123`;
+
+  let activeUrl = initialUrl;
+  const manager = new PaneViewManager({
+    contentView: contentView as never,
+    userAgent: 'TestChrome/156',
+    log: (m) => logs.push(m),
+    callbacks: {
+      onMetadata: (paneId, patch) => {
+        metaPatches.push({ paneId, patch: patch as Record<string, unknown> });
+        if (patch.url) {
+          activeUrl = patch.url;
+          // Simulate MainWindow synchronously re-running sync() when metadata updates pane.url.
+          manager.sync(
+            makeSnapshot({
+              panes: [makePane('pane-nf', { url: activeUrl, autoHide: true })],
+              activePaneId: 'pane-nf',
+            }),
+            { openPaneIds: new Set(['pane-nf']) },
+          );
+        }
+      },
+      onRequestNewTab: () => {},
+      onFocus: () => {},
+    },
+  });
+
+  try {
+    manager.sync(
+      makeSnapshot({
+        panes: [makePane('pane-nf', { url: initialUrl, autoHide: true })],
+        activePaneId: 'pane-nf',
+      }),
+      { openPaneIds: new Set(['pane-nf']) },
+    );
+    const view = manager.getView('pane-nf') as unknown as FakeWebContentsView;
+    assert.deepEqual(view.webContents.loadCalls, [initialUrl]);
+
+    // Simulate Netflix server redirect + did-finish-load without did-navigate updating requestedUrl first.
+    view.webContents.lastUrl = redirectedUrl;
+    view.webContents.emit('did-redirect-navigation', {}, redirectedUrl, false, true);
+    view.webContents.emit('did-finish-load');
+
+    // Must NOT call loadURL a second time with redirectedUrl!
+    assert.deepEqual(view.webContents.loadCalls, [initialUrl]);
+
+    // Simulate Electron 45 `(-3)` ERR_ABORTED rejection (no "ERR_ABORTED" substring in message).
+    view.webContents.nextLoadError = Object.assign(new Error(` (-3) loading '${redirectedUrl}'`), { errno: -3 });
+    manager.sync(
+      makeSnapshot({
+        panes: [makePane('pane-nf', { url: 'https://www.netflix.com/watch/81234567', autoHide: true })],
+        activePaneId: 'pane-nf',
+      }),
+      { openPaneIds: new Set(['pane-nf']) },
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(logs.some((m) => m.includes('failed to load')), false);
+  } finally {
+    manager.disposeAll();
   }
 });

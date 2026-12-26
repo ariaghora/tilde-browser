@@ -1944,7 +1944,11 @@ export class PaneViewManager {
       if (pane.title) record.lastTitle = pane.title;
       if (pane.faviconUrl) record.lastFaviconUrl = pane.faviconUrl;
       if (!record.isDevToolsHost && pane.url && pane.url !== record.requestedUrl) {
-        this.loadUrl(record, pane.url);
+        if (safeWebContentsUrl(record.view.webContents) === pane.url) {
+          record.requestedUrl = pane.url;
+        } else {
+          this.loadUrl(record, pane.url);
+        }
       }
 
       this.syncPaneActivityFromSnapshot(pane, {
@@ -2218,8 +2222,16 @@ export class PaneViewManager {
         : wc.loadURL(url);
       if (promise && typeof promise.catch === 'function') {
         promise.catch((error: unknown) => {
+          const errLike = error as { code?: unknown; errno?: unknown } | null;
           const message = error instanceof Error ? error.message : String(error);
-          if (message.includes('ERR_ABORTED')) return; // superseded navigation
+          if (
+            errLike?.code === 'ERR_ABORTED' ||
+            errLike?.errno === -3 ||
+            message.includes('ERR_ABORTED') ||
+            /\(-3\)/.test(message)
+          ) {
+            return; // superseded navigation
+          }
           this.log(`pane ${record.paneId} failed to load ${url}: ${message}`);
           this.callbacks.onMetadata(record.paneId, { isLoading: false });
         });
@@ -2359,6 +2371,14 @@ export class PaneViewManager {
 
     wc.on('did-redirect-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace) return;
+      if (
+        url &&
+        !(url.toLowerCase() === 'about:blank' &&
+          record.requestedUrl &&
+          record.requestedUrl.toLowerCase() !== 'about:blank')
+      ) {
+        record.requestedUrl = url;
+      }
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
         record.lastCertificateError = null;
         record.lastCertificateErrorUrl = null;
@@ -2613,6 +2633,9 @@ export class PaneViewManager {
         record.requestedUrl.toLowerCase() !== 'about:blank'
       ) {
         return;
+      }
+      if (finishedUrl) {
+        record.requestedUrl = finishedUrl;
       }
       const liveTitle = resolveLivePageTitle(wc, finishedUrl, false);
       if (liveTitle) {
