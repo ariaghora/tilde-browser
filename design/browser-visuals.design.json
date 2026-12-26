@@ -4307,8 +4307,8 @@
                         {
                           "type": "text",
                           "id": "QCrhR73Hbh",
-                          "name": "Switch to pane  ↩",
-                          "runs": [{"text": "Switch to pane  ↩"}],
+                          "name": "Switch to pane  ⏎",
+                          "runs": [{"text": "Switch to pane  ⏎"}],
                           "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 400, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                         }
                       ]
@@ -4608,8 +4608,8 @@
                             {
                               "type": "text",
                               "id": "6UTQOXrAJH",
-                              "name": "↩",
-                              "runs": [{"text": "↩"}],
+                              "name": "⏎",
+                              "runs": [{"text": "⏎"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -4650,8 +4650,8 @@
                             {
                               "type": "text",
                               "id": "mVPGZHFjjY",
-                              "name": "⌘↩",
-                              "runs": [{"text": "⌘↩"}],
+                              "name": "⌘⏎",
+                              "runs": [{"text": "⌘⏎"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
@@ -4692,8 +4692,8 @@
                             {
                               "type": "text",
                               "id": "MsKIxIWiUN",
-                              "name": "⌥↩",
-                              "runs": [{"text": "⌥↩"}],
+                              "name": "⌥⏎",
+                              "runs": [{"text": "⌥⏎"}],
                               "style": {"fontFamily": "$font.ui", "fontSize": 11, "fontWeight": 600, "lineHeight": 1.4, "fills": [{"type": "solid", "color": "$color.text"}]}
                             }
                           ]
