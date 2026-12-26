@@ -8,9 +8,17 @@
  */
 
 import { app, BaseWindow, BrowserWindow, nativeImage, session, WebContentsView } from 'electron';
-import type { WebContents } from 'electron';
+import type { Session as ElectronSession, WebContents } from 'electron';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -41,30 +49,47 @@ import {
   isAutoAllowedElectronPermission,
   type PermissionManager,
 } from './permission-manager';
+import {
+  createProfileRuntimeManager,
+  type ProfileRuntimeManager,
+} from './profile-runtime';
 import { attachRendererDiagnostics, createRendererDiagnostics } from './renderer-diagnostics';
 import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
 import {
   createBrowsingStore,
   createPermissionsStore,
+  createProfileStore,
   createSettingsStore,
   createWorkspaceStore,
+  DEFAULT_PROFILE_ID,
   type BrowsingStore,
   type PermissionsStore,
   type PersistedWorkspaceExtras,
+  type ProfileStore,
   type SettingsStore,
   type WorkspaceStore,
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
-import { MainWindow, registerShellIpcHandlers, setActiveMainWindow } from './window-manager';
+import {
+  MainWindow,
+  mainWindowRegistry,
+  normalizeProfileAvatarIcon,
+  registerShellIpcHandlers,
+  setActiveMainWindow,
+  setProfileIpcHandlers,
+} from './window-manager';
 import type {
   ClearBrowsingDataResult,
   CommandBarSnapshot,
+  CreateProfileInput,
   DragOverlaySnapshot,
   ExtensionLoadResult,
   ExtensionSnapshot,
+  ProfileSummary,
   SiteInfoSnapshot,
   SitePermissionEntry,
   TildeSettings,
+  UpdateProfileInput,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -694,6 +719,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let keyboardNavigationE2e = false;
   let keyboardNavigationE2eReport: Record<string, unknown> = {};
   let dailyDriverReport: Record<string, unknown> = {};
+  let flatSidebarZeroGroupsOk = false;
+  let legacyWorkspaceMigrationOk = false;
+  let flatTabKeyboardNavTopAndSideOk = false;
+  let flatSidebarReport: Record<string, unknown> = {};
+  let multiProfileDefaultPersonalOk = false;
+  let multiProfileSwitcherPopoverZOrderOk = false;
+  let multiProfileCreateWorkAndIsolationOk = false;
+  let multiProfileCrossWindowDragRejectedOk = false;
+  let multiProfileReloadAndDeleteOk = false;
+  let multiProfileReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{
     mode: string;
     visible: boolean | null;
@@ -742,7 +777,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     pageCrashes: [],
     loadFailures: [],
   };
+  let multiProfileDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
   let primaryDiagnosticsCaptured = false;
+  let reloadedDiagnosticsCaptured = false;
 
   let paneCapabilities: {
     borderRadiusSupported: boolean;
@@ -6682,6 +6723,1246 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       notes.push('Track 2 smoke checks required at least 2 tiled panes.');
     }
 
+    // Capture reloadedWindow diagnostics and destroy it so the multi-profile &
+    // flat-sidebar E2E suite starts with a clean MainWindow registry.
+    if (reloadedWindow) {
+      reloadedShellDiagnostics = {
+        consoleErrors: [...reloadedWindow.diagnostics.consoleErrors],
+        pageCrashes: [...reloadedWindow.diagnostics.pageCrashes],
+        loadFailures: [...reloadedWindow.diagnostics.loadFailures],
+      };
+      reloadedDiagnosticsCaptured = true;
+      try {
+        if (!reloadedWindow.window.isDestroyed()) {
+          reloadedWindow.window.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      reloadedWindow = null;
+      await delay(80);
+    }
+
+    // -------------------------------------------------------------------------
+    // Flat Sidebar, Legacy Migration & Multi-Profile Isolated Sessions E2E
+    // -------------------------------------------------------------------------
+    log('e2e: flat sidebar, legacy workspace.json migration & multi-profile session isolation');
+    const legacyMigrationDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-legacy-'));
+    const profileDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-profiles-'));
+    const resolvedProfileDataDir = path.resolve(profileDataDir);
+    const profileE2eAlphaUrl = `${baseUrl}/alpha`;
+    const profileE2eBetaUrl = `${baseUrl}/beta`;
+    const profileE2eNoteUrl = `${baseUrl}/alpha-note`;
+    const profileE2eSiteDataUrl = `${baseUrl}/site-data`;
+    const profileE2eWindows = new Set<MainWindow>();
+    let profileSettingsStore: SettingsStore | null = null;
+    let profileStore: ProfileStore | null = null;
+    let profileRuntimes: ProfileRuntimeManager | null = null;
+    let reloadedProfileSettingsStore: SettingsStore | null = null;
+    let reloadedProfileStore: ProfileStore | null = null;
+    let reloadedProfileRuntimes: ProfileRuntimeManager | null = null;
+    const collectDiag = (diag: RendererDiagnosticsSnapshot): void => {
+      multiProfileDiagnostics.consoleErrors.push(...diag.consoleErrors);
+      multiProfileDiagnostics.pageCrashes.push(...diag.pageCrashes);
+      multiProfileDiagnostics.loadFailures.push(...diag.loadFailures);
+    };
+    const captureWindowDiagnostics = (targetWin: MainWindow): void => {
+      collectDiag(targetWin.diagnostics);
+      collectDiag(targetWin.topPopoverOverlay.diagnostics);
+      collectDiag(targetWin.settingsOverlay.diagnostics);
+    };
+    const clickSelectorReal = async (
+      targetWc: WebContents,
+      selector: string,
+    ): Promise<boolean> => {
+      const point = await evaluate<{ x: number; y: number } | null>(
+        targetWc,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`,
+      );
+      if (!point) return false;
+      targetWc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+      targetWc.sendInputEvent({
+        type: 'mouseDown',
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        clickCount: 1,
+      });
+      targetWc.sendInputEvent({
+        type: 'mouseUp',
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        clickCount: 1,
+      });
+      return true;
+    };
+    const clickByTextReal = async (
+      targetWc: WebContents,
+      selector: string,
+      textIncludes: string,
+    ): Promise<boolean> => {
+      const point = await evaluate<{ x: number; y: number } | null>(
+        targetWc,
+        `(() => {
+          const els = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+          const el = els.find((node) => (node.textContent || '').includes(${JSON.stringify(textIncludes)}));
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`,
+      );
+      if (!point) return false;
+      targetWc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+      targetWc.sendInputEvent({
+        type: 'mouseDown',
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        clickCount: 1,
+      });
+      targetWc.sendInputEvent({
+        type: 'mouseUp',
+        x: point.x,
+        y: point.y,
+        button: 'left',
+        clickCount: 1,
+      });
+      return true;
+    };
+    const typeTextReal = async (targetWc: WebContents, text: string): Promise<void> => {
+      for (const ch of text) {
+        targetWc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+        targetWc.sendInputEvent({ type: 'char', keyCode: ch });
+        targetWc.sendInputEvent({ type: 'keyUp', keyCode: ch });
+        await delay(15);
+      }
+    };
+    const sendKeyShortcut = (
+      targetWc: WebContents,
+      keyCode: string,
+      modifiers: Array<'meta' | 'control' | 'shift' | 'alt'> = [],
+    ): void => {
+      targetWc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+      targetWc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    };
+
+    try {
+      // 1. Legacy workspace.json migration (groups, nextGroupSeq, tab.group)
+      const legacyFile = path.join(legacyMigrationDir, 'workspace.json');
+      const legacyPayload = {
+        version: 2,
+        savedAt: Date.now(),
+        windows: [
+          {
+            tabBarMode: 'side',
+            lastVisibleTabBarMode: 'side',
+            sidebarWidth: 240,
+            activeTabId: 'tab-2',
+            activePaneId: 'pane-2',
+            nextTabSeq: 4,
+            nextPaneSeq: 4,
+            nextGroupSeq: 3,
+            groups: [
+              { id: 'grp-1', name: 'Work', collapsed: false },
+              { id: 'grp-2', name: 'Research', collapsed: true },
+            ],
+            tabs: [
+              {
+                id: 'tab-1',
+                title: 'Alpha Research Hub',
+                group: 'grp-1',
+                isPinned: true,
+                activePaneId: 'pane-1',
+                root: { type: 'leaf', paneId: 'pane-1' },
+              },
+              {
+                id: 'tab-2',
+                title: 'Beta Design Spec',
+                group: 'grp-1',
+                isPinned: false,
+                activePaneId: 'pane-2',
+                root: { type: 'leaf', paneId: 'pane-2' },
+              },
+              {
+                id: 'tab-3',
+                title: 'Alpha Plain Note',
+                group: 'grp-2',
+                isPinned: false,
+                activePaneId: 'pane-3',
+                root: { type: 'leaf', paneId: 'pane-3' },
+              },
+            ],
+            panes: {
+              'pane-1': { id: 'pane-1', url: profileE2eAlphaUrl, title: 'Alpha Research Hub' },
+              'pane-2': { id: 'pane-2', url: profileE2eBetaUrl, title: 'Beta Design Spec' },
+              'pane-3': { id: 'pane-3', url: profileE2eNoteUrl, title: 'Alpha Plain Note' },
+            },
+            floatingPanes: [],
+          },
+        ],
+      };
+      writeFileSync(legacyFile, JSON.stringify(legacyPayload, null, 2), 'utf8');
+      const legacyStore = createWorkspaceStore({
+        dataDir: legacyMigrationDir,
+        autoBindBeforeQuit: false,
+        log,
+      });
+      try {
+        const migrated = legacyStore.load();
+        const dirEntriesAfterLoad = readdirSync(legacyMigrationDir);
+        const noQuarantineFiles = !dirEntriesAfterLoad.some((name) => name.includes('corrupt'));
+        const migratedTabs = migrated?.state.tabs ?? [];
+        const migratedTabIds = migratedTabs.map((t) => t.id);
+        const migratedController = migrated
+          ? createTilingCoreWorkspaceController({ initialState: migrated.state })
+          : null;
+        const migratedSnapTabs = migratedController?.getSnapshot().tabs ?? [];
+        let rewrittenStrippedGroups = false;
+        if (migrated) {
+          legacyStore.saveNow(migrated.state);
+          const rewrittenRaw = JSON.parse(readFileSync(legacyFile, 'utf8')) as {
+            windows?: Array<Record<string, unknown>>;
+          };
+          const win0 = rewrittenRaw.windows?.[0] ?? {};
+          const win0Tabs = Array.isArray(win0.tabs)
+            ? (win0.tabs as Array<Record<string, unknown>>)
+            : [];
+          rewrittenStrippedGroups =
+            !('groups' in win0) &&
+            !('nextGroupSeq' in win0) &&
+            win0Tabs.length === 3 &&
+            win0Tabs.every((t) => !('group' in t));
+        }
+        legacyWorkspaceMigrationOk = Boolean(
+          migrated &&
+            noQuarantineFiles &&
+            migratedTabIds.length === 3 &&
+            migratedTabIds[0] === 'tab-1' &&
+            migratedTabIds[1] === 'tab-2' &&
+            migratedTabIds[2] === 'tab-3' &&
+            migratedTabs[0]?.isPinned === true &&
+            migrated.state.activeTabId === 'tab-2' &&
+            migrated.state.panes['pane-1']?.url === profileE2eAlphaUrl &&
+            migrated.state.panes['pane-2']?.url === profileE2eBetaUrl &&
+            migrated.state.panes['pane-3']?.url === profileE2eNoteUrl &&
+            migratedSnapTabs.length === 3 &&
+            rewrittenStrippedGroups,
+        );
+      } finally {
+        legacyStore.dispose();
+      }
+
+      // 2. Boot production-equivalent multi-profile stack in isolated profileDataDir
+      const shellSessionRef = session.fromPartition(SHELL_SESSION_PARTITION);
+      const shellUaBefore = shellSessionRef.getUserAgent();
+      profileSettingsStore = createSettingsStore({ dataDir: profileDataDir, log });
+      profileStore = createProfileStore({ dataDir: profileDataDir, log });
+      profileRuntimes = createProfileRuntimeManager({
+        dataDir: profileDataDir,
+        settingsStore: profileSettingsStore,
+        shellSession: shellSessionRef,
+        resolvePaneId: (webContents, profileId) => {
+          if (!webContents) return null;
+          const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+          if (!match || match.window.profileId !== profileId) return null;
+          return match.paneId;
+        },
+        log,
+      });
+
+      let activeStoreRef: ProfileStore = profileStore;
+      let activeRuntimesRef: ProfileRuntimeManager = profileRuntimes;
+      let activeSettingsRef: SettingsStore = profileSettingsStore;
+      const buildProfileSummariesE2e = (): ProfileSummary[] => {
+        const openWindows = mainWindowRegistry.getAllWindows();
+        const winCount = new Map<string, number>();
+        const tabCount = new Map<string, number>();
+        for (const w of openWindows) {
+          if (w.isDestroyed()) continue;
+          winCount.set(w.profileId, (winCount.get(w.profileId) ?? 0) + 1);
+          tabCount.set(
+            w.profileId,
+            (tabCount.get(w.profileId) ?? 0) + w.controller.getSnapshot().tabs.length,
+          );
+        }
+        return activeStoreRef.list().map((rec) => ({
+          id: rec.id,
+          name: rec.name,
+          icon: normalizeProfileAvatarIcon(rec.icon),
+          isDefault: rec.isDefault,
+          openWindowCount: winCount.get(rec.id) ?? 0,
+          tabCount: tabCount.get(rec.id) ?? 0,
+          lastUsedAt: 0,
+        }));
+      };
+      const broadcastProfileUpdatesE2e = (): void => {
+        for (const w of mainWindowRegistry.getAllWindows()) {
+          if (!w.isDestroyed()) w.refreshProfileSnapshot();
+        }
+      };
+      const createProfileMainWindowE2e = async (
+        profileId: string,
+        initialState?: ReturnType<
+          NonNullable<ReturnType<typeof createTilingCoreWorkspaceController>['getWorkspaceState']>
+        >,
+      ): Promise<MainWindow> => {
+        const rt = await activeRuntimesRef.ensureProfileInitialized(profileId);
+        const ctrl = createTilingCoreWorkspaceController({
+          ...(initialState ? { initialState } : { initialUrl: 'about:blank' }),
+        });
+        if (!initialState) {
+          for (const p of ctrl.getSnapshot().panes) {
+            ctrl.navigatePane(p.id, 'about:blank');
+          }
+        }
+        const w = new MainWindow({
+          controller: ctrl,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          profileId,
+          browsingSession: rt.session as ElectronSession,
+          browsingStore: rt.browsingStore,
+          extensionManager: rt.extensionManager,
+          downloadManager: rt.downloadManager,
+          settingsStore: activeSettingsRef,
+          siteDataManager: rt.siteDataManager,
+          permissionManager: rt.permissionManager,
+          getProfilesSnapshot: buildProfileSummariesE2e,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+        profileE2eWindows.add(w);
+        await withTimeout(w.chromeReady, 8000, undefined);
+        await waitForAsync(
+          async () =>
+            (await evaluate<string>(w.chromeView.webContents, 'typeof window.tilde')) === 'object' &&
+            (await evaluate<number>(
+              w.chromeView.webContents,
+              "document.querySelectorAll('.pane-island').length",
+            )) > 0,
+          6000,
+          60,
+        );
+        broadcastProfileUpdatesE2e();
+        return w;
+      };
+      const closeWindowsForProfileE2e = async (profileId: string): Promise<void> => {
+        const targets = mainWindowRegistry.getWindowsByProfile(profileId);
+        for (const w of targets) {
+          captureWindowDiagnostics(w);
+          profileE2eWindows.delete(w);
+          if (!w.window.isDestroyed()) {
+            w.window.destroy();
+          }
+        }
+        await delay(60);
+      };
+
+      setProfileIpcHandlers({
+        listProfiles: () => buildProfileSummariesE2e(),
+        createProfile: async (input: CreateProfileInput) => {
+          const created = activeStoreRef.create({
+            name: input.name,
+            ...(input.icon ? { icon: input.icon } : {}),
+          });
+          if (input.openWindow) {
+            await createProfileMainWindowE2e(created.id);
+          } else {
+            broadcastProfileUpdatesE2e();
+          }
+          return (
+            buildProfileSummariesE2e().find((entry) => entry.id === created.id) ?? {
+              id: created.id,
+              name: created.name,
+              icon: normalizeProfileAvatarIcon(created.icon),
+              isDefault: created.isDefault,
+              openWindowCount: 0,
+              tabCount: 0,
+              lastUsedAt: 0,
+            }
+          );
+        },
+        updateProfile: (profileId: string, patch: UpdateProfileInput) => {
+          const updated = activeStoreRef.update(profileId, patch);
+          broadcastProfileUpdatesE2e();
+          return (
+            buildProfileSummariesE2e().find((entry) => entry.id === updated.id) ?? {
+              id: updated.id,
+              name: updated.name,
+              icon: normalizeProfileAvatarIcon(updated.icon),
+              isDefault: updated.isDefault,
+              openWindowCount: 0,
+              tabCount: 0,
+              lastUsedAt: 0,
+            }
+          );
+        },
+        deleteProfile: async (profileId: string) => {
+          if (profileId === DEFAULT_PROFILE_ID) {
+            throw new Error('Cannot delete the default profile.');
+          }
+          if (!activeStoreRef.get(profileId)) return false;
+          await closeWindowsForProfileE2e(profileId);
+          activeStoreRef.delete(profileId);
+          await activeRuntimesRef.deleteProfileRuntime(profileId);
+          broadcastProfileUpdatesE2e();
+          return true;
+        },
+        switchProfile: async (profileId: string) => {
+          if (!activeStoreRef.get(profileId)) return;
+          activeStoreRef.setLastActiveProfileId(profileId);
+          const existing = mainWindowRegistry.getWindowsByProfile(profileId);
+          if (existing.length === 0) {
+            await createProfileMainWindowE2e(profileId);
+          } else {
+            mainWindowRegistry.setFocused(existing[0]!);
+          }
+          broadcastProfileUpdatesE2e();
+        },
+        openProfileWindow: async (profileId: string) => {
+          if (!activeStoreRef.get(profileId)) {
+            throw new Error(`Profile "${profileId}" does not exist.`);
+          }
+          await createProfileMainWindowE2e(profileId);
+        },
+      });
+
+      // 3. Default 'Personal' profile uses session.defaultSession and root <TILDE_DATA_DIR>
+      const defaultRecord = profileStore.get(DEFAULT_PROFILE_ID);
+      const personalRuntime = await profileRuntimes.ensureProfileInitialized(DEFAULT_PROFILE_ID);
+      const personalWindow = await createProfileMainWindowE2e(DEFAULT_PROFILE_ID);
+      const personalChromeWc = personalWindow.chromeView.webContents;
+      const getPersonalState = (): Promise<WorkspaceSnapshot> =>
+        evaluate<WorkspaceSnapshot>(personalChromeWc, 'window.tilde.getState()');
+
+      const personalInitialSnap = await getPersonalState();
+      const personalInitialPaneWc = personalInitialSnap.panes[0]
+        ? await waitForPaneWebContents(personalWindow, personalInitialSnap.panes[0].id, 3000)
+        : null;
+      multiProfileDefaultPersonalOk = Boolean(
+        defaultRecord &&
+          defaultRecord.id === 'default' &&
+          defaultRecord.name === 'Personal' &&
+          defaultRecord.isDefault === true &&
+          personalRuntime.isDefault === true &&
+          personalRuntime.partition === null &&
+          personalRuntime.dataDir === resolvedProfileDataDir &&
+          personalRuntime.session === session.defaultSession &&
+          personalRuntime.session !== shellSessionRef &&
+          personalWindow.profileId === 'default' &&
+          personalInitialPaneWc !== null &&
+          personalInitialPaneWc.session === session.defaultSession,
+      );
+
+      // 4. Flat sidebar zero group headers / zero tab-group-menu + Top & Side flat keyboard nav
+      await evaluate<void>(personalChromeWc, "window.tilde.setTabBarMode('side')");
+      await evaluate<void>(
+        personalChromeWc,
+        `window.tilde.createTab(${JSON.stringify({ url: profileE2eAlphaUrl })})`,
+      );
+      await evaluate<void>(
+        personalChromeWc,
+        `window.tilde.createTab(${JSON.stringify({ url: profileE2eBetaUrl })})`,
+      );
+      await evaluate<void>(
+        personalChromeWc,
+        `window.tilde.createTab(${JSON.stringify({ url: profileE2eNoteUrl })})`,
+      );
+      const multiTabSnap = await getPersonalState();
+      // Pin the second tab so pinned-first flat order is actively exercised
+      if (multiTabSnap.tabs[1]) {
+        await evaluate<void>(
+          personalChromeWc,
+          `window.tilde.setTabPinned(${JSON.stringify(multiTabSnap.tabs[1].id)}, true)`,
+        );
+      }
+      await delay(80);
+      const flatSideSnap = await getPersonalState();
+      const sideDomCheck = await evaluate<{
+        hasSideBar: boolean;
+        tabItemCount: number;
+        groupSelectorCount: number;
+        groupHeaderTextCount: number;
+      }>(
+        personalChromeWc,
+        `(() => {
+          const sideBar = document.querySelector('.side-tab-bar');
+          const tabItems = document.querySelectorAll('.side-tabs .tab-item');
+          const groupEls = document.querySelectorAll(
+            '.tab-group, .side-group, .tab-group-header, .group-header, [class*="tab-group"], [data-group-id], [data-group]'
+          );
+          const groupRoleHeaders = Array.from(document.querySelectorAll('.side-tabs [role="button"], .side-tabs button'))
+            .filter((el) => /group/i.test(el.getAttribute('aria-label') || ''));
+          return {
+            hasSideBar: Boolean(sideBar),
+            tabItemCount: tabItems.length,
+            groupSelectorCount: groupEls.length,
+            groupHeaderTextCount: groupRoleHeaders.length,
+          };
+        })()`,
+      );
+      // Verify legacy 'tab-group-menu' popover kind is rejected/sanitized to 'none'
+      await evaluate<void>(
+        personalChromeWc,
+        `window.tilde.openTopPopover({
+          kind: 'tab-group-menu',
+          anchorRect: { x: 40, y: 120, width: 120, height: 28 },
+          placement: 'side',
+        })`,
+      );
+      await delay(60);
+      const afterRejectedGroupMenu = await getPersonalState();
+      const tabGroupMenuRejected =
+        !personalWindow.topPopoverOverlay.isMounted() &&
+        afterRejectedGroupMenu.topPopover === null;
+
+      flatSidebarZeroGroupsOk = Boolean(
+        flatSideSnap.tabBarMode === 'side' &&
+          flatSideSnap.tabs.length >= 4 &&
+          sideDomCheck.hasSideBar &&
+          sideDomCheck.tabItemCount === flatSideSnap.tabs.length &&
+          sideDomCheck.groupSelectorCount === 0 &&
+          sideDomCheck.groupHeaderTextCount === 0 &&
+          tabGroupMenuRejected,
+      );
+
+      // Real sendInputEvent Ctrl+Tab and Cmd+1..9 flat traversal in BOTH top and side tab bars
+      const verifyFlatKeyboardNavInMode = async (
+        mode: 'top' | 'side',
+      ): Promise<{ ok: boolean; details: Record<string, unknown> }> => {
+        await evaluate<void>(
+          personalChromeWc,
+          `window.tilde.setTabBarMode(${JSON.stringify(mode)})`,
+        );
+        await delay(80);
+        const snap0 = await getPersonalState();
+        const tabIds = snap0.tabs.map((t) => t.id);
+        if (tabIds.length < 3) {
+          return { ok: false, details: { mode, reason: 'insufficient tabs', count: tabIds.length } };
+        }
+        await evaluate<void>(
+          personalChromeWc,
+          `window.tilde.selectTab(${JSON.stringify(tabIds[0])})`,
+        );
+        await delay(50);
+
+        const getActivePaneWc = async (): Promise<WebContents | null> => {
+          const s = await getPersonalState();
+          if (!s.activePaneId) return null;
+          personalWindow.paneViews.focusPaneView(s.activePaneId);
+          return waitForPaneWebContents(personalWindow, s.activePaneId, 3000);
+        };
+
+        // Walk every tab via real Ctrl+Tab in exact flat order + wrap back to tabIds[0]
+        let ctrlTabCycleOk = true;
+        for (let step = 1; step <= tabIds.length; step += 1) {
+          const expectedId = tabIds[step % tabIds.length]!;
+          const wc = await getActivePaneWc();
+          if (!wc) {
+            ctrlTabCycleOk = false;
+            break;
+          }
+          sendKeyShortcut(wc, 'Tab', ['control']);
+          const matched = await waitForAsync(
+            async () => (await getPersonalState()).activeTabId === expectedId,
+            2000,
+            25,
+          );
+          if (!matched) {
+            ctrlTabCycleOk = false;
+            break;
+          }
+        }
+
+        // Verify Cmd+1, Cmd+2, Cmd+3, Cmd+9 (last tab) in flat order
+        const cmdDigitChecks: Record<string, boolean> = {};
+        const digitTargets: Array<[string, string]> = [
+          ['2', tabIds[1]!],
+          ['3', tabIds[2]!],
+          ['9', tabIds[tabIds.length - 1]!],
+          ['1', tabIds[0]!],
+        ];
+        for (const [digit, expectedId] of digitTargets) {
+          const wc = await getActivePaneWc();
+          if (!wc) {
+            cmdDigitChecks[`cmd${digit}`] = false;
+            continue;
+          }
+          sendKeyShortcut(wc, digit, ['meta']);
+          cmdDigitChecks[`cmd${digit}`] = await waitForAsync(
+            async () => (await getPersonalState()).activeTabId === expectedId,
+            2000,
+            25,
+          );
+        }
+        const digitsOk = Object.values(cmdDigitChecks).every(Boolean);
+        return {
+          ok: snap0.tabBarMode === mode && ctrlTabCycleOk && digitsOk,
+          details: { mode, tabCount: tabIds.length, ctrlTabCycleOk, ...cmdDigitChecks },
+        };
+      };
+
+      const topFlatNav = await verifyFlatKeyboardNavInMode('top');
+      const sideFlatNav = await verifyFlatKeyboardNavInMode('side');
+      flatTabKeyboardNavTopAndSideOk = topFlatNav.ok && sideFlatNav.ok;
+      flatSidebarReport = {
+        flatSidebarZeroGroupsOk,
+        sideDomCheck,
+        tabGroupMenuRejected,
+        legacyWorkspaceMigrationOk,
+        flatTabKeyboardNavTopAndSideOk,
+        topFlatNav: topFlatNav.details,
+        sideFlatNav: sideFlatNav.details,
+      };
+
+      // 5. Real sendInputEvent click on Profile Switcher trigger -> #top-popover mounts
+      //    strictly above ALL tiled and floating pane WebContentsViews, then detaches on close.
+      const preSwitcherSnap = await getPersonalState();
+      const switcherSeedPaneId = preSwitcherSnap.panes[0]?.id;
+      let switcherFloatPaneId: string | null = null;
+      if (switcherSeedPaneId) {
+        await evaluate<void>(
+          personalChromeWc,
+          `window.tilde.splitPane(${JSON.stringify(switcherSeedPaneId)}, 'right', ${JSON.stringify(profileE2eNoteUrl)})`,
+        );
+        const afterSplitForFloat = await getPersonalState();
+        const floatTarget = afterSplitForFloat.panes.find((p) => p.id !== switcherSeedPaneId);
+        if (floatTarget) {
+          switcherFloatPaneId = floatTarget.id;
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.floatPane(${JSON.stringify(floatTarget.id)}, ${JSON.stringify({ x: 260, y: 150, width: 420, height: 280 })})`,
+          );
+        }
+      }
+      await delay(100);
+      const withFloatSnap = await getPersonalState();
+      const maxPersonalPaneChildIndex = (): number => {
+        const children = personalWindow.window.contentView.children;
+        let maxIdx = -1;
+        for (const p of withFloatSnap.panes) {
+          const v = personalWindow.paneViews.getView(p.id);
+          if (v) maxIdx = Math.max(maxIdx, children.indexOf(v));
+        }
+        for (const fp of withFloatSnap.floatingPanes) {
+          const cv = personalWindow.floatingChrome.getView(fp.id);
+          const wv = personalWindow.paneViews.getView(fp.id);
+          if (cv) maxIdx = Math.max(maxIdx, children.indexOf(cv));
+          if (wv) maxIdx = Math.max(maxIdx, children.indexOf(wv));
+        }
+        return maxIdx;
+      };
+
+      const profileBtnClicked = await clickSelectorReal(
+        personalChromeWc,
+        '.profile-trigger-btn--side',
+      );
+      const switcherOpened = profileBtnClicked
+        ? await waitForAsync(async () => {
+            const snap = await getPersonalState();
+            return (
+              snap.topPopover?.kind === 'profile-switcher' &&
+              personalWindow.topPopoverOverlay.isMounted()
+            );
+          }, 3000, 40)
+        : false;
+      const topPopView = personalWindow.topPopoverOverlay.getView();
+      const topPopWc = personalWindow.topPopoverOverlay.getWebContents();
+      const childrenWhenSwitcherOpen = personalWindow.window.contentView.children;
+      const topPopIdx = topPopView ? childrenWhenSwitcherOpen.indexOf(topPopView) : -1;
+      const maxPaneIdx = maxPersonalPaneChildIndex();
+      const switcherAboveAllPanes =
+        withFloatSnap.floatingPanes.length >= 1 &&
+        maxPaneIdx > 0 &&
+        topPopIdx > maxPaneIdx;
+      const switcherMenuRendered = topPopWc
+        ? await waitForAsync(
+            async () =>
+              evaluate<boolean>(
+                topPopWc,
+                "Boolean(document.querySelector('.tilde-profile-menu') && (document.querySelector('.tilde-profile-menu')?.textContent || '').includes('Personal'))",
+              ),
+            4000,
+            40,
+          )
+        : false;
+
+      // Close via real sendInputEvent Escape on #top-popover and verify clean detach
+      if (topPopWc) {
+        sendKeyShortcut(topPopWc, 'Escape');
+      }
+      const switcherDetachedOnClose = await waitForAsync(async () => {
+        const snap = await getPersonalState();
+        return (
+          snap.topPopover === null &&
+          !personalWindow.topPopoverOverlay.isMounted() &&
+          (!topPopView || !personalWindow.window.contentView.children.includes(topPopView))
+        );
+      }, 3000, 40);
+
+      multiProfileSwitcherPopoverZOrderOk = Boolean(
+        profileBtnClicked &&
+          switcherOpened &&
+          switcherAboveAllPanes &&
+          switcherMenuRendered &&
+          switcherDetachedOnClose,
+      );
+
+      if (switcherFloatPaneId) {
+        await evaluate<void>(
+          personalChromeWc,
+          `window.tilde.closePane(${JSON.stringify(switcherFloatPaneId)})`,
+        );
+        await delay(40);
+      }
+
+      // 6. Re-open Profile Switcher via real click, create 'Work' profile via real UI input,
+      //    open its window, verify isolated dir/session, and prove 100% storage/session isolation.
+      const reopenedForCreate = await clickSelectorReal(
+        personalChromeWc,
+        '.profile-trigger-btn--side',
+      );
+      const readyForCreateClick = reopenedForCreate
+        ? await waitForAsync(
+            async () =>
+              Boolean(
+                topPopWc &&
+                  personalWindow.topPopoverOverlay.isMounted() &&
+                  (await evaluate<boolean>(
+                    topPopWc,
+                    "Boolean(document.querySelector('.tilde-profile-menu'))",
+                  )),
+              ),
+            3000,
+            40,
+          )
+        : false;
+      const clickedNewProfile =
+        readyForCreateClick && topPopWc
+          ? await clickByTextReal(topPopWc, '.tilde-profile-menu [role="menuitem"]', 'New Profile')
+          : false;
+      const createFormVisible =
+        clickedNewProfile && topPopWc
+          ? await waitForAsync(
+              async () =>
+                evaluate<boolean>(
+                  topPopWc,
+                  'Boolean(document.querySelector(\'input[aria-label="New profile name"]\'))',
+                ),
+              3000,
+              40,
+            )
+          : false;
+      let workCreatedViaUi = false;
+      if (createFormVisible && topPopWc) {
+        await clickSelectorReal(topPopWc, 'input[aria-label="New profile name"]');
+        await delay(40);
+        await typeTextReal(topPopWc, 'Work');
+        await delay(40);
+        await clickSelectorReal(topPopWc, '.tilde-profile-menu__create button[type="submit"]');
+        workCreatedViaUi = await waitForAsync(async () => {
+          const rec = profileStore?.list().find((p) => p.name === 'Work');
+          if (!rec) return false;
+          return mainWindowRegistry.getWindowsByProfile(rec.id).length === 1;
+        }, 8000, 60);
+      }
+
+      const workRecord = profileStore.list().find((p) => p.name === 'Work') ?? null;
+      const workProfileId = workRecord?.id ?? '';
+      const workRuntime = workProfileId ? profileRuntimes.getRuntime(workProfileId) : null;
+      const workWindow = workProfileId
+        ? mainWindowRegistry.getWindowsByProfile(workProfileId)[0] ?? null
+        : null;
+      const expectedWorkDir = workProfileId
+        ? path.join(resolvedProfileDataDir, 'profiles', workProfileId)
+        : '';
+      const expectedWorkPartition = workProfileId ? `persist:profile-${workProfileId}` : '';
+      const workSessionRef = expectedWorkPartition
+        ? session.fromPartition(expectedWorkPartition)
+        : null;
+
+      let workIsolatedDirAndSessionOk = false;
+      let cookieAndLocalStorageIsolationOk = false;
+      let historyAndBookmarksIsolationOk = false;
+      let permissionsIsolationOk = false;
+      let shellPartitionUntouchedOk = false;
+
+      if (workRecord && workRuntime && workWindow && workSessionRef) {
+        const workChromeWc = workWindow.chromeView.webContents;
+        const getWorkState = (): Promise<WorkspaceSnapshot> =>
+          evaluate<WorkspaceSnapshot>(workChromeWc, 'window.tilde.getState()');
+
+        const personalWorkSnap = await getPersonalState();
+        const workSnap0 = await getWorkState();
+        const pPaneId = personalWorkSnap.activePaneId;
+        const wPaneId = workSnap0.activePaneId;
+        const pPaneWc = pPaneId ? await waitForPaneWebContents(personalWindow, pPaneId, 4000) : null;
+        const wPaneWc = wPaneId ? await waitForPaneWebContents(workWindow, wPaneId, 4000) : null;
+
+        workIsolatedDirAndSessionOk = Boolean(
+          workCreatedViaUi &&
+            workRuntime.isDefault === false &&
+            workRuntime.partition === expectedWorkPartition &&
+            workRuntime.dataDir === expectedWorkDir &&
+            workRuntime.session === workSessionRef &&
+            workRuntime.session !== session.defaultSession &&
+            workRuntime.session !== shellSessionRef &&
+            wPaneWc !== null &&
+            wPaneWc.session === workSessionRef &&
+            pPaneWc !== null &&
+            pPaneWc.session === session.defaultSession,
+        );
+
+        if (pPaneId && wPaneId && pPaneWc && wPaneWc) {
+          // Navigate both profiles to local 127.0.0.1 /site-data and set distinct cookies & localStorage
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(pPaneId)}, ${JSON.stringify(profileE2eSiteDataUrl)})`,
+          );
+          await evaluate<void>(
+            workChromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(wPaneId)}, ${JSON.stringify(profileE2eSiteDataUrl)})`,
+          );
+          await waitForAsync(
+            async () =>
+              pPaneWc.getURL() === profileE2eSiteDataUrl &&
+              !pPaneWc.isLoadingMainFrame() &&
+              wPaneWc.getURL() === profileE2eSiteDataUrl &&
+              !wPaneWc.isLoadingMainFrame(),
+            8000,
+            60,
+          );
+          await delay(80);
+
+          await evaluate<void>(
+            pPaneWc,
+            `document.cookie = 'tilde_prof_cookie=personal_only; path=/'; localStorage.setItem('tilde_prof_ls', 'personal_secret');`,
+          );
+          await evaluate<void>(
+            wPaneWc,
+            `document.cookie = 'tilde_prof_cookie=work_only; path=/'; localStorage.setItem('tilde_prof_ls', 'work_secret');`,
+          );
+
+          const pStorageRead = await evaluate<{ cookie: string; ls: string | null }>(
+            pPaneWc,
+            `({ cookie: document.cookie, ls: localStorage.getItem('tilde_prof_ls') })`,
+          );
+          const wStorageRead = await evaluate<{ cookie: string; ls: string | null }>(
+            wPaneWc,
+            `({ cookie: document.cookie, ls: localStorage.getItem('tilde_prof_ls') })`,
+          );
+          const personalSessionCookies = await session.defaultSession.cookies.get({
+            url: baseUrl,
+            name: 'tilde_prof_cookie',
+          });
+          const workSessionCookies = await workSessionRef.cookies.get({
+            url: baseUrl,
+            name: 'tilde_prof_cookie',
+          });
+          const shellSessionCookies = await shellSessionRef.cookies.get({ url: baseUrl });
+
+          cookieAndLocalStorageIsolationOk = Boolean(
+            pStorageRead.cookie.includes('tilde_prof_cookie=personal_only') &&
+              !pStorageRead.cookie.includes('work_only') &&
+              pStorageRead.ls === 'personal_secret' &&
+              wStorageRead.cookie.includes('tilde_prof_cookie=work_only') &&
+              !wStorageRead.cookie.includes('personal_only') &&
+              wStorageRead.ls === 'work_secret' &&
+              personalSessionCookies.some((c) => c.value === 'personal_only') &&
+              !personalSessionCookies.some((c) => c.value === 'work_only') &&
+              workSessionCookies.some((c) => c.value === 'work_only') &&
+              !workSessionCookies.some((c) => c.value === 'personal_only'),
+          );
+          shellPartitionUntouchedOk =
+            shellSessionCookies.length === 0 && shellSessionRef.getUserAgent() === shellUaBefore;
+
+          // Distinct history & bookmarks per profile
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(pPaneId)}, ${JSON.stringify(profileE2eAlphaUrl)})`,
+          );
+          await evaluate<void>(
+            workChromeWc,
+            `window.tilde.navigatePane(${JSON.stringify(wPaneId)}, ${JSON.stringify(profileE2eBetaUrl)})`,
+          );
+          await waitForAsync(
+            async () =>
+              personalRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) !== null &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) !== null,
+            8000,
+            60,
+          );
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eAlphaUrl)}, 'Alpha Research Hub')`,
+          );
+          await evaluate<void>(
+            workChromeWc,
+            `window.tilde.toggleBookmark(${JSON.stringify(profileE2eBetaUrl)}, 'Beta Design Spec')`,
+          );
+          personalRuntime.browsingStore.flush();
+          workRuntime.browsingStore.flush();
+          await delay(40);
+          const pSnapHist = await getPersonalState();
+          const wSnapHist = await getWorkState();
+
+          historyAndBookmarksIsolationOk = Boolean(
+            personalRuntime.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
+              !personalRuntime.browsingStore.isBookmarked(profileE2eBetaUrl) &&
+              personalRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) !== null &&
+              personalRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) === null &&
+              workRuntime.browsingStore.isBookmarked(profileE2eBetaUrl) &&
+              !workRuntime.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2eBetaUrl) !== null &&
+              workRuntime.browsingStore.getHistoryEntry(profileE2eAlphaUrl) === null &&
+              Boolean(pSnapHist.bookmarks?.some((b) => b.url === profileE2eAlphaUrl)) &&
+              !pSnapHist.bookmarks?.some((b) => b.url === profileE2eBetaUrl) &&
+              Boolean(wSnapHist.bookmarks?.some((b) => b.url === profileE2eBetaUrl)) &&
+              !wSnapHist.bookmarks?.some((b) => b.url === profileE2eAlphaUrl),
+          );
+
+          // Distinct site permissions per profile on the same origin
+          await evaluate<void>(
+            personalChromeWc,
+            `window.tilde.setSitePermission(${JSON.stringify(baseUrl)}, 'notifications', 'allow')`,
+          );
+          await evaluate<void>(
+            workChromeWc,
+            `window.tilde.setSitePermission(${JSON.stringify(baseUrl)}, 'notifications', 'deny')`,
+          );
+          const pPerms = await evaluate<SitePermissionEntry[]>(
+            personalChromeWc,
+            `window.tilde.listSitePermissions(${JSON.stringify(baseUrl)})`,
+          );
+          const wPerms = await evaluate<SitePermissionEntry[]>(
+            workChromeWc,
+            `window.tilde.listSitePermissions(${JSON.stringify(baseUrl)})`,
+          );
+          permissionsIsolationOk = Boolean(
+            personalRuntime.permissionsStore.getDecision(baseUrl, 'notifications') === 'allow' &&
+              workRuntime.permissionsStore.getDecision(baseUrl, 'notifications') === 'deny' &&
+              pPerms.some((e) => e.permission === 'notifications' && e.decision === 'allow') &&
+              wPerms.some((e) => e.permission === 'notifications' && e.decision === 'deny') &&
+              existsSync(expectedWorkDir),
+          );
+        }
+
+        multiProfileCreateWorkAndIsolationOk = Boolean(
+          workIsolatedDirAndSessionOk &&
+            cookieAndLocalStorageIsolationOk &&
+            historyAndBookmarksIsolationOk &&
+            permissionsIsolationOk &&
+            shellPartitionUntouchedOk,
+        );
+
+        // 7. Cross-profile drag boundary rejects dropping a 'Personal' tab into 'Work' window
+        const personalBeforeDrag = await getPersonalState();
+        const workBeforeDrag = await getWorkState();
+        const personalDragTabId = personalBeforeDrag.tabs[0]?.id ?? '';
+        const workBounds = workWindow.getWindowBounds();
+        const workCenterPoint = {
+          x: Math.round(workBounds.x + workBounds.width / 2),
+          y: Math.round(workBounds.y + workBounds.height / 2),
+        };
+        const registryBlocksCrossProfileTarget =
+          mainWindowRegistry.findWindowAtScreenPoint(
+            workCenterPoint,
+            personalWindow.windowId,
+            personalWindow.profileId,
+          ) === null;
+        personalWindow.startTabDrag(personalDragTabId);
+        const directDropRejected = !workWindow.acceptCrossWindowTabDrop(
+          personalWindow.windowId,
+          personalDragTabId,
+        );
+        await evaluate<void>(
+          workChromeWc,
+          `window.tilde.acceptCrossWindowTabDrop(${personalWindow.windowId}, ${JSON.stringify(personalDragTabId)})`,
+        );
+        mainWindowRegistry.clearTabDrag(personalDragTabId);
+        await delay(40);
+        const personalAfterDrag = await getPersonalState();
+        const workAfterDrag = await getWorkState();
+        multiProfileCrossWindowDragRejectedOk = Boolean(
+          personalDragTabId &&
+            registryBlocksCrossProfileTarget &&
+            directDropRejected &&
+            personalAfterDrag.tabs.length === personalBeforeDrag.tabs.length &&
+            workAfterDrag.tabs.length === workBeforeDrag.tabs.length &&
+            personalAfterDrag.tabs.some((t) => t.id === personalDragTabId) &&
+            !workAfterDrag.tabs.some((t) => t.id === personalDragTabId),
+        );
+
+        // 8. Persistence reload restores profiles & per-profile workspaces cleanly,
+        //    deleting 'default' is refused, and deleting 'Work' cleans up cleanly.
+        const savedPersonalState = personalWindow.controller.getWorkspaceState?.();
+        const savedWorkState = workWindow.controller.getWorkspaceState?.();
+        if (savedPersonalState) {
+          personalRuntime.workspaceStore.saveWindowsNow([{ state: savedPersonalState }]);
+        }
+        if (savedWorkState) {
+          workRuntime.workspaceStore.saveWindowsNow([{ state: savedWorkState }]);
+        }
+        personalRuntime.browsingStore.flush();
+        workRuntime.browsingStore.flush();
+        session.defaultSession.flushStorageData();
+        workSessionRef.flushStorageData();
+
+        await closeWindowsForProfileE2e(DEFAULT_PROFILE_ID);
+        await closeWindowsForProfileE2e(workProfileId);
+        profileRuntimes.dispose({ flush: true });
+        profileRuntimes = null;
+        profileStore.dispose();
+        profileStore = null;
+        profileSettingsStore.dispose();
+        profileSettingsStore = null;
+        await delay(80);
+
+        // Boot fresh stores, runtimes, and windows from profileDataDir
+        reloadedProfileSettingsStore = createSettingsStore({ dataDir: profileDataDir, log });
+        reloadedProfileStore = createProfileStore({ dataDir: profileDataDir, log });
+        reloadedProfileRuntimes = createProfileRuntimeManager({
+          dataDir: profileDataDir,
+          settingsStore: reloadedProfileSettingsStore,
+          shellSession: shellSessionRef,
+          resolvePaneId: (webContents, profileId) => {
+            if (!webContents) return null;
+            const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+            if (!match || match.window.profileId !== profileId) return null;
+            return match.paneId;
+          },
+          log,
+        });
+        activeStoreRef = reloadedProfileStore;
+        activeRuntimesRef = reloadedProfileRuntimes;
+        activeSettingsRef = reloadedProfileSettingsStore;
+
+        const reloadedProfiles = reloadedProfileStore.list();
+        const reloadedPersonalRt =
+          await reloadedProfileRuntimes.ensureProfileInitialized(DEFAULT_PROFILE_ID);
+        const reloadedWorkRt =
+          await reloadedProfileRuntimes.ensureProfileInitialized(workProfileId);
+        const reloadedPersonalWs = reloadedPersonalRt.workspaceStore.loadWindows()[0] ?? null;
+        const reloadedWorkWs = reloadedWorkRt.workspaceStore.loadWindows()[0] ?? null;
+        const reloadedPersonalWin = await createProfileMainWindowE2e(
+          DEFAULT_PROFILE_ID,
+          reloadedPersonalWs?.state,
+        );
+        const reloadedWorkWin = await createProfileMainWindowE2e(
+          workProfileId,
+          reloadedWorkWs?.state,
+        );
+        const reloadedPersonalSnap = await evaluate<WorkspaceSnapshot>(
+          reloadedPersonalWin.chromeView.webContents,
+          'window.tilde.getState()',
+        );
+        const reloadedWorkSnap = await evaluate<WorkspaceSnapshot>(
+          reloadedWorkWin.chromeView.webContents,
+          'window.tilde.getState()',
+        );
+        const reloadedPersonalCookies = await session.defaultSession.cookies.get({
+          url: baseUrl,
+          name: 'tilde_prof_cookie',
+        });
+        const reloadedWorkCookies = await workSessionRef.cookies.get({
+          url: baseUrl,
+          name: 'tilde_prof_cookie',
+        });
+
+        const reloadRestoredOk = Boolean(
+          reloadedProfiles.some((p) => p.id === DEFAULT_PROFILE_ID && p.name === 'Personal') &&
+            reloadedProfiles.some((p) => p.id === workProfileId && p.name === 'Work') &&
+            reloadedPersonalWs !== null &&
+            reloadedWorkWs !== null &&
+            reloadedPersonalSnap.tabs.length === personalBeforeDrag.tabs.length &&
+            reloadedWorkSnap.tabs.length === workBeforeDrag.tabs.length &&
+            reloadedPersonalRt.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
+            !reloadedPersonalRt.browsingStore.isBookmarked(profileE2eBetaUrl) &&
+            reloadedWorkRt.browsingStore.isBookmarked(profileE2eBetaUrl) &&
+            !reloadedWorkRt.browsingStore.isBookmarked(profileE2eAlphaUrl) &&
+            reloadedPersonalRt.permissionsStore.getDecision(baseUrl, 'notifications') === 'allow' &&
+            reloadedWorkRt.permissionsStore.getDecision(baseUrl, 'notifications') === 'deny' &&
+            reloadedPersonalCookies.some((c) => c.value === 'personal_only') &&
+            reloadedWorkCookies.some((c) => c.value === 'work_only'),
+        );
+
+        // Refusing deletion of 'default' across store, runtime, and IPC
+        let storeRefusedDefaultDelete = false;
+        try {
+          reloadedProfileStore.delete(DEFAULT_PROFILE_ID);
+        } catch {
+          storeRefusedDefaultDelete = true;
+        }
+        let runtimeRefusedDefaultDelete = false;
+        try {
+          await reloadedProfileRuntimes.deleteProfileRuntime(DEFAULT_PROFILE_ID);
+        } catch {
+          runtimeRefusedDefaultDelete = true;
+        }
+        const ipcRefusedDefaultDelete = await evaluate<boolean>(
+          reloadedPersonalWin.chromeView.webContents,
+          `(async () => {
+            try {
+              await window.tilde.deleteProfile('default');
+              return false;
+            } catch {
+              return true;
+            }
+          })()`,
+        );
+
+        // Deleting 'Work' cleans up its windows, store entry, runtime, directory, and session
+        const deleteWorkReturnedTrue = await evaluate<boolean>(
+          reloadedPersonalWin.chromeView.webContents,
+          `window.tilde.deleteProfile(${JSON.stringify(workProfileId)})`,
+        );
+        await delay(80);
+        const workCookiesAfterDelete = await workSessionRef.cookies.get({
+          url: baseUrl,
+          name: 'tilde_prof_cookie',
+        });
+        const personalCookiesAfterDelete = await session.defaultSession.cookies.get({
+          url: baseUrl,
+          name: 'tilde_prof_cookie',
+        });
+        const shellCookiesAfterDelete = await shellSessionRef.cookies.get({ url: baseUrl });
+        const deleteWorkCleanOk = Boolean(
+          deleteWorkReturnedTrue === true &&
+            mainWindowRegistry.getWindowsByProfile(workProfileId).length === 0 &&
+            reloadedProfileStore.get(workProfileId) === null &&
+            reloadedProfileStore.get(DEFAULT_PROFILE_ID) !== null &&
+            !reloadedProfileRuntimes.hasRuntime(workProfileId) &&
+            !existsSync(expectedWorkDir) &&
+            workCookiesAfterDelete.length === 0 &&
+            personalCookiesAfterDelete.some((c) => c.value === 'personal_only') &&
+            shellCookiesAfterDelete.length === 0,
+        );
+
+        multiProfileReloadAndDeleteOk = Boolean(
+          reloadRestoredOk &&
+            storeRefusedDefaultDelete &&
+            runtimeRefusedDefaultDelete &&
+            ipcRefusedDefaultDelete &&
+            deleteWorkCleanOk,
+        );
+
+        multiProfileReport = {
+          multiProfileDefaultPersonalOk,
+          multiProfileSwitcherPopoverZOrderOk,
+          switcherDetails: {
+            profileBtnClicked,
+            switcherOpened,
+            switcherAboveAllPanes,
+            topPopIdx,
+            maxPaneIdx,
+            switcherMenuRendered,
+            switcherDetachedOnClose,
+          },
+          multiProfileCreateWorkAndIsolationOk,
+          isolationDetails: {
+            workCreatedViaUi,
+            workProfileId,
+            workIsolatedDirAndSessionOk,
+            cookieAndLocalStorageIsolationOk,
+            historyAndBookmarksIsolationOk,
+            permissionsIsolationOk,
+            shellPartitionUntouchedOk,
+          },
+          multiProfileCrossWindowDragRejectedOk,
+          crossWindowDetails: {
+            registryBlocksCrossProfileTarget,
+            directDropRejected,
+            personalTabsBefore: personalBeforeDrag.tabs.length,
+            personalTabsAfter: personalAfterDrag.tabs.length,
+            workTabsBefore: workBeforeDrag.tabs.length,
+            workTabsAfter: workAfterDrag.tabs.length,
+          },
+          multiProfileReloadAndDeleteOk,
+          reloadAndDeleteDetails: {
+            reloadRestoredOk,
+            storeRefusedDefaultDelete,
+            runtimeRefusedDefaultDelete,
+            ipcRefusedDefaultDelete,
+            deleteWorkCleanOk,
+          },
+        };
+      } else {
+        multiProfileReport = {
+          multiProfileDefaultPersonalOk,
+          multiProfileSwitcherPopoverZOrderOk,
+          workCreatedViaUi,
+          workRecordFound: Boolean(workRecord),
+          workRuntimeFound: Boolean(workRuntime),
+          workWindowFound: Boolean(workWindow),
+        };
+      }
+    } catch (error) {
+      notes.push(`flat-sidebar/multi-profile E2E failed: ${String(error)}`);
+    } finally {
+      setProfileIpcHandlers(null);
+      for (const w of Array.from(profileE2eWindows)) {
+        try {
+          captureWindowDiagnostics(w);
+          if (!w.window.isDestroyed()) w.window.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      profileE2eWindows.clear();
+      try {
+        profileRuntimes?.dispose({ flush: false });
+      } catch {
+        // ignore
+      }
+      try {
+        profileStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        profileSettingsStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        reloadedProfileRuntimes?.dispose({ flush: false });
+      } catch {
+        // ignore
+      }
+      try {
+        reloadedProfileStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        reloadedProfileSettingsStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(legacyMigrationDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(profileDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
     } catch {
@@ -6742,7 +8023,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         loadFailures: [...mainWindow.topPopoverOverlay.diagnostics.loadFailures],
       };
     }
-    if (reloadedWindow) {
+    if (!reloadedDiagnosticsCaptured && reloadedWindow) {
       reloadedShellDiagnostics = {
         consoleErrors: [...reloadedWindow.diagnostics.consoleErrors],
         pageCrashes: [...reloadedWindow.diagnostics.pageCrashes],
@@ -6817,6 +8098,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     settingsConsoleClean: settingsDiagnostics.consoleErrors.length === 0,
     topPopoverConsoleClean: topPopoverDiagnostics.consoleErrors.length === 0,
     reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
+    multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
@@ -6825,6 +8107,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     settingsNoPageCrash: settingsDiagnostics.pageCrashes.length === 0,
     topPopoverNoPageCrash: topPopoverDiagnostics.pageCrashes.length === 0,
     reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
+    multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
@@ -6833,7 +8116,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       extensionPopupDiagnostics.loadFailures.length === 0 &&
       settingsDiagnostics.loadFailures.length === 0 &&
       topPopoverDiagnostics.loadFailures.length === 0 &&
-      reloadedShellDiagnostics.loadFailures.length === 0,
+      reloadedShellDiagnostics.loadFailures.length === 0 &&
+      multiProfileDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
     commandBridgeExposed,
@@ -6907,6 +8191,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     pointerFocusAndHoverZeroOcclusion,
     unfocusedHoverNoFocusSteal,
     keyboardNavigationE2e,
+    flatSidebarZeroGroupsOk,
+    legacyWorkspaceMigrationOk,
+    flatTabKeyboardNavTopAndSideOk,
+    multiProfileDefaultPersonalOk,
+    multiProfileSwitcherPopoverZOrderOk,
+    multiProfileCreateWorkAndIsolationOk,
+    multiProfileCrossWindowDragRejectedOk,
+    multiProfileReloadAndDeleteOk,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -6987,6 +8279,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       settings: settingsDiagnostics,
       topPopover: topPopoverDiagnostics,
       reloadedShell: reloadedShellDiagnostics,
+      multiProfile: multiProfileDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -7009,6 +8302,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     realClickE2eNavigation: realClickE2eNavigationReport,
     htmlFullScreen: htmlFullScreenReport,
     dailyDriver: dailyDriverReport,
+    flatSidebar: flatSidebarReport,
+    multiProfile: multiProfileReport,
     paneCornerRadius: (paneCornerRadiusReport = {
       ok: paneCornerRadiusPolicyVerified,
       paneHeaderAutoHideDefault,
