@@ -11,7 +11,7 @@ import { app, BaseWindow, nativeImage, session, WebContentsView } from 'electron
 import type { WebContents } from 'electron';
 import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -184,24 +184,8 @@ async function waitForPaneWebContents(
 
 function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string }> {
   return new Promise((resolve, reject) => {
-    let flakyAttempts = 0;
     const server = http.createServer((req, res) => {
       const urlPath = (req.url ?? '/').split('?', 1)[0];
-      if (urlPath === '/flaky-recover') {
-        flakyAttempts += 1;
-        if (flakyAttempts === 1) {
-          req.socket.destroy();
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        res.end(
-          '<!doctype html><html><head><meta charset="utf-8"><title>Recovered Page</title></head><body><h1>Recovered Page</h1></body></html>',
-        );
-        return;
-      }
       if (urlPath === '/identity-fetch') {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -282,12 +266,28 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
     });
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
-      const addr = server.address() as AddressInfo | null;
+      const addr = server.address() as net.AddressInfo | null;
       if (!addr || typeof addr.port !== 'number') {
         reject(new Error('Failed to bind local smoke HTTP server'));
         return;
       }
       resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function reserveUnusedLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const addr = probe.address() as net.AddressInfo | null;
+      const port = addr && typeof addr.port === 'number' ? addr.port : 0;
+      probe.close((err) => {
+        if (err) reject(err);
+        else if (port <= 0) reject(new Error('Failed to reserve loopback port'));
+        else resolve(port);
+      });
     });
   });
 }
@@ -905,13 +905,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
       await evaluate<void>(
         chromeWc,
-        `window.tilde.startPaneDrag(${JSON.stringify(draggedPane.id)}, ${targetX}, ${targetY})`,
+        `(async () => {
+          await window.tilde.startPaneDrag(${JSON.stringify(draggedPane.id)}, ${targetX}, ${targetY});
+          await window.tilde.updatePaneDrag(${targetX}, ${targetY}, true);
+          await window.tilde.endPaneDrag(true);
+        })()`,
       );
-      await evaluate<void>(
-        chromeWc,
-        `window.tilde.updatePaneDrag(${targetX}, ${targetY}, false)`,
-      );
-      await evaluate<void>(chromeWc, 'window.tilde.endPaneDrag(true)');
       const afterCommit = await getShellState();
       const draggedAfter = afterCommit.panes.find((pane) => pane.id === draggedPane.id);
       const targetAfter = afterCommit.panes.find((pane) => pane.id === targetPane.id);
@@ -3347,6 +3346,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 },
               })})`,
             );
+            // Check history deletion BEFORE reloading ddPaneB (reloading records a fresh visit).
+            const recentHistoryWiped =
+              !browsingStore.getHistoryEntry(ddSiteDataUrlB) &&
+              !browsingStore.getHistoryEntry(ddSiteDataUrlA);
+            const oldHistoryPreserved = Boolean(browsingStore.getHistoryEntry(ddOldHistoryUrl));
+
             await evaluate<void>(
               chromeWc,
               `window.tilde.reloadPane(${JSON.stringify(ddPaneB.id)})`,
@@ -3361,10 +3366,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               ddWcB,
               "localStorage.getItem('tilde_ls_b')",
             );
-            const recentHistoryWiped =
-              !browsingStore.getHistoryEntry(ddSiteDataUrlB) &&
-              !browsingStore.getHistoryEntry(ddSiteDataUrlA);
-            const oldHistoryPreserved = Boolean(browsingStore.getHistoryEntry(ddOldHistoryUrl));
             const snapAfterRangeClear = await getShellState();
             const extPreservedAfterRangeClear =
               !ddExtId || extensionManager.listExtensions().some((ext) => ext.id === ddExtId);
@@ -3501,30 +3502,57 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           let hoverCleared = false;
 
           if (ddRestoredWcB) {
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.navigatePane(${JSON.stringify(ddPaneB.id)}, ${JSON.stringify(ddFlakyUrl)})`,
-            );
-            loadErrorDetected = await waitForAsync(async () => {
-              const s = await getShellState();
-              const err = s.panes.find((p) => p.id === ddPaneB.id)?.error;
-              return Boolean(err && err.url.includes('/flaky-recover'));
-            }, 5000, 50);
-
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.retryPane(${JSON.stringify(ddPaneB.id)})`,
-            );
-            loadErrorRecovered = await waitForAsync(async () => {
-              const s = await getShellState();
-              const paneState = s.panes.find((p) => p.id === ddPaneB.id);
-              return Boolean(
-                paneState &&
-                  paneState.error == null &&
-                  !ddRestoredWcB.isLoading() &&
-                  ddRestoredWcB.getTitle() === 'Recovered Page',
+            const recoveryPort = await reserveUnusedLoopbackPort();
+            const recoveryUrl = `http://127.0.0.1:${recoveryPort}/flaky-recover`;
+            let recoveryServer: http.Server | null = null;
+            try {
+              // Port is closed -> deterministic ERR_CONNECTION_REFUSED load error.
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.navigatePane(${JSON.stringify(ddPaneB.id)}, ${JSON.stringify(recoveryUrl)})`,
               );
-            }, 5000, 50);
+              loadErrorDetected = await waitForAsync(async () => {
+                const s = await getShellState();
+                const err = s.panes.find((p) => p.id === ddPaneB.id)?.error;
+                return Boolean(err && err.url.includes('/flaky-recover'));
+              }, 5000, 50);
+
+              // Bring up HTTP server on the exact port and trigger retryPane -> clean recovery.
+              recoveryServer = http.createServer((_req, res) => {
+                res.writeHead(200, {
+                  'Content-Type': 'text/html; charset=utf-8',
+                  'Cache-Control': 'no-store',
+                });
+                res.end(
+                  '<!doctype html><html><head><meta charset="utf-8"><title>Recovered Page</title></head><body><h1>Recovered Page</h1></body></html>',
+                );
+              });
+              await new Promise<void>((resolve, reject) => {
+                recoveryServer!.once('error', reject);
+                recoveryServer!.listen(recoveryPort, '127.0.0.1', () => resolve());
+              });
+
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.retryPane(${JSON.stringify(ddPaneB.id)})`,
+              );
+              loadErrorRecovered = await waitForAsync(async () => {
+                const s = await getShellState();
+                const paneState = s.panes.find((p) => p.id === ddPaneB.id);
+                return Boolean(
+                  paneState &&
+                    paneState.error == null &&
+                    !ddRestoredWcB.isLoading() &&
+                    ddRestoredWcB.getTitle() === 'Recovered Page',
+                );
+              }, 5000, 50);
+            } finally {
+              try {
+                recoveryServer?.close();
+              } catch {
+                // ignore
+              }
+            }
             await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
           }
 
@@ -3572,157 +3600,191 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
           // setTabPinned, duplicatePane, duplicateTab
           log('daily-driver: 5/7 tiling ergonomics');
+          const tabBeforeErgonomics = (await getShellState()).activeTabId;
           await evaluate<void>(
             chromeWc,
-            `window.tilde.toggleZoomPane(${JSON.stringify(ddPaneA.id)})`,
+            `window.tilde.createTab(${JSON.stringify({ url: alphaUrl })})`,
           );
-          const zoomedSnap = await getShellState();
-          const zoomOnOk = Boolean(
-            zoomedSnap.zoomedPaneId === ddPaneA.id &&
-              zoomedSnap.panes.find((p) => p.id === ddPaneA.id)?.isZoomed === true &&
-              mainWindow.paneViews.isMounted(ddPaneA.id) === true &&
-              mainWindow.paneViews.isMounted(ddPaneB.id) === false &&
-              mainWindow.paneViews.getWebContents(ddPaneB.id) !== null,
-          );
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.toggleZoomPane(${JSON.stringify(ddPaneA.id)})`,
-          );
-          const unzoomedSnap = await getShellState();
-          const zoomOffOk = Boolean(
-            unzoomedSnap.zoomedPaneId == null &&
-              mainWindow.paneViews.isMounted(ddPaneA.id) === true &&
-              mainWindow.paneViews.isMounted(ddPaneB.id) === true,
-          );
-
+          const ergoTabSnap0 = await getShellState();
+          const ergoTabId = ergoTabSnap0.activeTabId;
+          const ergoPaneA = ergoTabSnap0.panes[0];
+          let zoomOnOk = false;
+          let zoomOffOk = false;
           let equalizeOk = false;
           let rotateOk = false;
-          const gutterBeforeEq = unzoomedSnap.gutters[0];
-          if (gutterBeforeEq) {
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.resizeGutter(${JSON.stringify(gutterBeforeEq.splitPath)}, 100)`,
-            );
-            const skewedSnap = await getShellState();
-            const skewedRatio = skewedSnap.gutters[0]?.ratio ?? 0.5;
-            await evaluate<void>(chromeWc, 'window.tilde.equalizeSplits()');
-            const equalizedSnap = await getShellState();
-            const equalizedRatio = equalizedSnap.gutters[0]?.ratio ?? 0;
-            equalizeOk =
-              Math.abs(skewedRatio - 0.5) > 0.04 && Math.abs(equalizedRatio - 0.5) < 0.01;
-
-            const dirBeforeRotate = equalizedSnap.gutters[0]?.direction;
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.rotateSplit(${JSON.stringify(ddPaneA.id)})`,
-            );
-            const rotatedSnap = await getShellState();
-            const dirAfterRotate = rotatedSnap.gutters[0]?.direction;
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.rotateSplit(${JSON.stringify(ddPaneA.id)})`,
-            );
-            const restoredRotateSnap = await getShellState();
-            rotateOk = Boolean(
-              dirBeforeRotate &&
-                dirAfterRotate &&
-                dirAfterRotate !== dirBeforeRotate &&
-                restoredRotateSnap.gutters[0]?.direction === dirBeforeRotate,
-            );
-          }
-
-          const beforeSwapSnap = await getShellState();
-          const swapA = beforeSwapSnap.panes.find((p) => p.id === ddPaneA.id);
-          const swapB = beforeSwapSnap.panes.find((p) => p.id === ddPaneB.id);
           let swapOk = false;
-          if (swapA && swapB) {
-            const dir =
-              swapB.rect.x > swapA.rect.x
-                ? 'right'
-                : swapB.rect.x < swapA.rect.x
-                  ? 'left'
-                  : swapB.rect.y > swapA.rect.y
-                    ? 'down'
-                    : 'up';
-            const reverseDir =
-              dir === 'right' ? 'left' : dir === 'left' ? 'right' : dir === 'down' ? 'up' : 'down';
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.swapPane(${JSON.stringify(dir)}, ${JSON.stringify(ddPaneA.id)})`,
-            );
-            const afterSwapSnap = await getShellState();
-            const swappedA = afterSwapSnap.panes.find((p) => p.id === ddPaneA.id);
-            const swappedB = afterSwapSnap.panes.find((p) => p.id === ddPaneB.id);
-            swapOk = Boolean(
-              swappedA &&
-                swappedB &&
-                rectMatches(swappedA.rect, swapB.rect) &&
-                rectMatches(swappedB.rect, swapA.rect),
-            );
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.swapPane(${JSON.stringify(reverseDir)}, ${JSON.stringify(ddPaneA.id)})`,
-            );
-          }
+          let tabPinnedOk = false;
+          let duplicatePaneOk = false;
+          let duplicateTabOk = false;
 
-          const pinTabId = (await getShellState()).activeTabId;
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.setTabPinned(${JSON.stringify(pinTabId)}, true)`,
-          );
-          const pinnedTabSnap = await getShellState();
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.setTabPinned(${JSON.stringify(pinTabId)}, false)`,
-          );
-          const unpinnedTabSnap = await getShellState();
-          const tabPinnedOk = Boolean(
-            pinnedTabSnap.tabs.find((t) => t.id === pinTabId)?.pinned === true &&
-              unpinnedTabSnap.tabs.find((t) => t.id === pinTabId)?.pinned !== true,
-          );
-
-          const beforeDupPane = await getShellState();
-          const beforeDupPaneIds = new Set(beforeDupPane.panes.map((p) => p.id));
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.duplicatePane(${JSON.stringify(ddPaneA.id)})`,
-          );
-          const afterDupPane = await getShellState();
-          const duplicatedPane = afterDupPane.panes.find((p) => !beforeDupPaneIds.has(p.id));
-          const duplicatePaneOk = Boolean(
-            duplicatedPane &&
-              duplicatedPane.url === alphaUrl &&
-              afterDupPane.panes.length === beforeDupPane.panes.length + 1,
-          );
-          if (duplicatedPane) {
+          if (ergoPaneA) {
             await evaluate<void>(
               chromeWc,
-              `window.tilde.closePane(${JSON.stringify(duplicatedPane.id)})`,
+              `window.tilde.splitPane(${JSON.stringify(ergoPaneA.id)}, 'right', ${JSON.stringify(betaUrl)})`,
             );
-          }
+            const ergoSplitSnap = await getShellState();
+            const ergoPaneB = ergoSplitSnap.panes.find((p) => p.id !== ergoPaneA.id);
 
-          const beforeDupTab = await getShellState();
-          const beforeDupTabIds = new Set(beforeDupTab.tabs.map((t) => t.id));
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.duplicateTab(${JSON.stringify(beforeDupTab.activeTabId)})`,
-          );
-          const afterDupTab = await getShellState();
-          const duplicatedTab = afterDupTab.tabs.find((t) => !beforeDupTabIds.has(t.id));
-          const duplicateTabOk = Boolean(
-            duplicatedTab &&
-              afterDupTab.tabs.length === beforeDupTab.tabs.length + 1 &&
-              afterDupTab.panes.length === beforeDupTab.panes.length,
-          );
-          if (duplicatedTab) {
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.closeTab(${JSON.stringify(duplicatedTab.id)})`,
-            );
+            if (ergoPaneB) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.toggleZoomPane(${JSON.stringify(ergoPaneA.id)})`,
+              );
+              const zoomedSnap = await getShellState();
+              zoomOnOk = Boolean(
+                zoomedSnap.zoomedPaneId === ergoPaneA.id &&
+                  zoomedSnap.panes.find((p) => p.id === ergoPaneA.id)?.isZoomed === true &&
+                  mainWindow.paneViews.isMounted(ergoPaneA.id) === true &&
+                  mainWindow.paneViews.isMounted(ergoPaneB.id) === false &&
+                  mainWindow.paneViews.getWebContents(ergoPaneB.id) !== null,
+              );
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.toggleZoomPane(${JSON.stringify(ergoPaneA.id)})`,
+              );
+              const unzoomedSnap = await getShellState();
+              zoomOffOk = Boolean(
+                unzoomedSnap.zoomedPaneId == null &&
+                  mainWindow.paneViews.isMounted(ergoPaneA.id) === true &&
+                  mainWindow.paneViews.isMounted(ergoPaneB.id) === true,
+              );
+
+              const gutterBeforeEq = unzoomedSnap.gutters[0];
+              if (gutterBeforeEq) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.resizeGutter(${JSON.stringify(gutterBeforeEq.splitPath)}, 120)`,
+                );
+                const skewedSnap = await getShellState();
+                const skewedRatio = skewedSnap.gutters[0]?.ratio ?? 0.5;
+                await evaluate<void>(chromeWc, 'window.tilde.equalizeSplits()');
+                const equalizedSnap = await getShellState();
+                const equalizedRatio = equalizedSnap.gutters[0]?.ratio ?? 0;
+                equalizeOk =
+                  Math.abs(skewedRatio - 0.5) > 0.04 && Math.abs(equalizedRatio - 0.5) < 0.01;
+
+                const dirBeforeRotate = equalizedSnap.gutters[0]?.direction;
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.rotateSplit(${JSON.stringify(ergoPaneA.id)})`,
+                );
+                const rotatedSnap = await getShellState();
+                const dirAfterRotate = rotatedSnap.gutters[0]?.direction;
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.rotateSplit(${JSON.stringify(ergoPaneA.id)})`,
+                );
+                const restoredRotateSnap = await getShellState();
+                rotateOk = Boolean(
+                  dirBeforeRotate &&
+                    dirAfterRotate &&
+                    dirAfterRotate !== dirBeforeRotate &&
+                    restoredRotateSnap.gutters[0]?.direction === dirBeforeRotate,
+                );
+              }
+
+              const beforeSwapSnap = await getShellState();
+              const swapA = beforeSwapSnap.panes.find((p) => p.id === ergoPaneA.id);
+              const swapB = beforeSwapSnap.panes.find((p) => p.id === ergoPaneB.id);
+              if (swapA && swapB) {
+                const dir =
+                  swapB.rect.x > swapA.rect.x
+                    ? 'right'
+                    : swapB.rect.x < swapA.rect.x
+                      ? 'left'
+                      : swapB.rect.y > swapA.rect.y
+                        ? 'down'
+                        : 'up';
+                const reverseDir =
+                  dir === 'right'
+                    ? 'left'
+                    : dir === 'left'
+                      ? 'right'
+                      : dir === 'down'
+                        ? 'up'
+                        : 'down';
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.swapPane(${JSON.stringify(dir)}, ${JSON.stringify(ergoPaneA.id)})`,
+                );
+                const afterSwapSnap = await getShellState();
+                const swappedA = afterSwapSnap.panes.find((p) => p.id === ergoPaneA.id);
+                const swappedB = afterSwapSnap.panes.find((p) => p.id === ergoPaneB.id);
+                swapOk = Boolean(
+                  swappedA &&
+                    swappedB &&
+                    rectMatches(swappedA.rect, swapB.rect) &&
+                    rectMatches(swappedB.rect, swapA.rect),
+                );
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.swapPane(${JSON.stringify(reverseDir)}, ${JSON.stringify(ergoPaneA.id)})`,
+                );
+              }
+
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.setTabPinned(${JSON.stringify(ergoTabId)}, true)`,
+              );
+              const pinnedTabSnap = await getShellState();
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.setTabPinned(${JSON.stringify(ergoTabId)}, false)`,
+              );
+              const unpinnedTabSnap = await getShellState();
+              tabPinnedOk = Boolean(
+                pinnedTabSnap.tabs.find((t) => t.id === ergoTabId)?.pinned === true &&
+                  unpinnedTabSnap.tabs.find((t) => t.id === ergoTabId)?.pinned !== true,
+              );
+
+              const beforeDupPane = await getShellState();
+              const beforeDupPaneIds = new Set(beforeDupPane.panes.map((p) => p.id));
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.duplicatePane(${JSON.stringify(ergoPaneA.id)})`,
+              );
+              const afterDupPane = await getShellState();
+              const duplicatedPane = afterDupPane.panes.find((p) => !beforeDupPaneIds.has(p.id));
+              duplicatePaneOk = Boolean(
+                duplicatedPane &&
+                  duplicatedPane.url === alphaUrl &&
+                  afterDupPane.panes.length === beforeDupPane.panes.length + 1,
+              );
+              if (duplicatedPane) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.closePane(${JSON.stringify(duplicatedPane.id)})`,
+                );
+              }
+
+              const beforeDupTab = await getShellState();
+              const beforeDupTabIds = new Set(beforeDupTab.tabs.map((t) => t.id));
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.duplicateTab(${JSON.stringify(ergoTabId)})`,
+              );
+              const afterDupTab = await getShellState();
+              const duplicatedTab = afterDupTab.tabs.find((t) => !beforeDupTabIds.has(t.id));
+              duplicateTabOk = Boolean(
+                duplicatedTab &&
+                  afterDupTab.tabs.length === beforeDupTab.tabs.length + 1 &&
+                  afterDupTab.panes.length === beforeDupTab.panes.length,
+              );
+              if (duplicatedTab) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.closeTab(${JSON.stringify(duplicatedTab.id)})`,
+                );
+              }
+            }
           }
           await evaluate<void>(
             chromeWc,
-            `window.tilde.selectTab(${JSON.stringify(beforeDupTab.activeTabId)})`,
+            `window.tilde.closeTab(${JSON.stringify(ergoTabId)})`,
+          );
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.selectTab(${JSON.stringify(tabBeforeErgonomics)})`,
           );
           dailyDriverTilingErgonomics =
             zoomOnOk &&
