@@ -25,7 +25,8 @@
 #   --build-number <str>           CFBundleVersion (default: $TILDE_BUILD_NUMBER or version)
 #   --credentials <file>           Apple signing & notarization credentials file (0600/0400)
 #                                  (default: $TILDE_APPLE_CREDENTIALS or
-#                                  ${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials)
+#                                  ${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials,
+#                                  falling back to ${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials)
 #   --keychain-profile <name>      Use an `xcrun notarytool store-credentials` keychain profile
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
@@ -48,7 +49,7 @@
 #        (or APPLE_API_KEY_ID + APPLE_API_ISSUER)
 #        Optional key path: APP_STORE_CONNECT_API_KEY_PATH / APPLE_API_KEY_PATH
 #        (defaults to $HOME/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8; 0600/0400 required)
-#     3) APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD
+#     3) APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (alias: APPLE_PASSWORD)
 #   castLabs EVS:
 #     castlabs-evs Python package installed + logged in (`python3 -m castlabs_evs.account signup`),
 #     or via `uv run --with castlabs-evs python`,
@@ -186,6 +187,9 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    --)
+      shift
+      ;;
     *)
       echo "error: unknown option: $1" >&2
       usage >&2
@@ -282,12 +286,19 @@ API_KEY_ID="${APPLE_API_KEY_ID:-${APP_STORE_CONNECT_API_KEY_ID:-}}"
 API_ISSUER="${APPLE_API_ISSUER:-${APP_STORE_CONNECT_API_ISSUER_ID:-}}"
 API_KEY_PATH="${APPLE_API_KEY_PATH:-${APP_STORE_CONNECT_API_KEY_PATH:-}}"
 NOTARY_APPLE_ID="${APPLE_ID:-}"
-NOTARY_APP_PASSWORD="${APPLE_APP_PASSWORD:-}"
+NOTARY_APP_PASSWORD="${APPLE_APP_PASSWORD:-${APPLE_PASSWORD:-}}"
 CREDENTIALS_LOADED_FROM=""
 
 if [[ "${UNSIGNED}" -eq 0 ]]; then
   if [[ -z "${CREDENTIALS_FILE}" ]]; then
-    CREDENTIALS_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/tilde/apple-credentials"
+    XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
+    if [[ -f "${XDG_CONFIG_DIR}/tilde/apple-credentials" ]]; then
+      CREDENTIALS_FILE="${XDG_CONFIG_DIR}/tilde/apple-credentials"
+    elif [[ -f "${XDG_CONFIG_DIR}/apple-credentials" ]]; then
+      CREDENTIALS_FILE="${XDG_CONFIG_DIR}/apple-credentials"
+    else
+      CREDENTIALS_FILE="${XDG_CONFIG_DIR}/tilde/apple-credentials"
+    fi
   fi
   CREDENTIALS_FILE="$(expand_tilde "${CREDENTIALS_FILE}")"
 
@@ -301,6 +312,7 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
     FILE_API_KEY_PATH=""
     FILE_APPLE_ID=""
     FILE_APP_PASSWORD=""
+    FILE_APPLE_PASSWORD=""
     while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
       line="${raw_line%$'\r'}"
       case "${line}" in
@@ -320,11 +332,13 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
             APPLE_API_KEY_PATH|APP_STORE_CONNECT_API_KEY_PATH) FILE_API_KEY_PATH="${value}" ;;
             APPLE_ID) FILE_APPLE_ID="${value}" ;;
             APPLE_APP_PASSWORD) FILE_APP_PASSWORD="${value}" ;;
+            APPLE_PASSWORD) FILE_APPLE_PASSWORD="${value}" ;;
             *) ;;
           esac
           ;;
       esac
     done < "${CREDENTIALS_FILE}"
+    [[ -z "${FILE_APP_PASSWORD}" && -n "${FILE_APPLE_PASSWORD}" ]] && FILE_APP_PASSWORD="${FILE_APPLE_PASSWORD}"
 
     [[ -z "${SIGNING_IDENTITY}" && -n "${FILE_SIGNING_IDENTITY}" ]] && SIGNING_IDENTITY="${FILE_SIGNING_IDENTITY}"
     [[ -z "${TEAM_ID}" && -n "${FILE_TEAM_ID}" ]] && TEAM_ID="${FILE_TEAM_ID}"
@@ -433,9 +447,19 @@ fi
 
 SIGNING_IDENTITY_DISPLAY="<APPLE_SIGNING_IDENTITY>"
 
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  MODE_LABEL="dry-run"
+elif [[ "${UNSIGNED}" -eq 1 ]]; then
+  MODE_LABEL="unsigned"
+elif [[ "${SKIP_NOTARIZE}" -eq 1 ]]; then
+  MODE_LABEL="signed-local"
+else
+  MODE_LABEL="signed-release"
+fi
+
 echo "==================================================================="
 echo "Tilde macOS Release Pipeline"
-echo "  Mode:         $(if [[ "${DRY_RUN}" -eq 1 ]]; then echo -n "dry-run"; elif [[ "${UNSIGNED}" -eq 1 ]]; then echo -n "unsigned"; else echo -n "signed-release"; fi)"
+echo "  Mode:         ${MODE_LABEL}"
 echo "  Version:      ${VERSION} (build ${BUILD_NUMBER})"
 echo "  Arch:         ${ARCH}"
 echo "  Bundle ID:    ${BUNDLE_ID}"
@@ -705,7 +729,7 @@ notarize_artifact() {
   local status=""
 
   echo "==> Submitting $(basename "${file}") to Apple notarization service (mode: ${NOTARY_AUTH_MODE})"
-  if ! result="$(xcrun notarytool submit "${file}" "${NOTARY_ARGS[@]}" --wait --output-format json)"; then
+  if ! result="$(xcrun notarytool submit "${file}" ${NOTARY_ARGS[@]+"${NOTARY_ARGS[@]}"} --wait --output-format json)"; then
     echo "error: xcrun notarytool submit failed for $(basename "${file}")" >&2
     if [[ -n "${result}" ]]; then
       echo "${result}" >&2
@@ -724,7 +748,7 @@ notarize_artifact() {
   if [[ "${status}" != "Accepted" ]]; then
     echo "error: Apple notary service returned '${status:-unknown}' for $(basename "${file}") (submission ${submission:-unknown}). Fetching notary log:" >&2
     if [[ -n "${submission}" ]]; then
-      xcrun notarytool log "${submission}" "${NOTARY_ARGS[@]}" >&2 || true
+      xcrun notarytool log "${submission}" ${NOTARY_ARGS[@]+"${NOTARY_ARGS[@]}"} >&2 || true
     fi
     exit 1
   fi
@@ -742,11 +766,11 @@ elif [[ "${DRY_RUN}" -eq 1 ]]; then
   if [[ "${NO_DMG}" -eq 1 ]]; then
     printf '[dry-run] ditto -c -k --keepParent %q %q\n' "${APP_PATH}" "<temp-notarize.zip>"
     printf '[dry-run] xcrun notarytool submit %q' "<temp-notarize.zip>"
-    printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
+    printf ' %q' ${NOTARY_DISPLAY_ARGS[@]+"${NOTARY_DISPLAY_ARGS[@]}"}
     printf ' --wait --output-format json\n'
   else
     printf '[dry-run] xcrun notarytool submit %q' "${DMG_PATH}"
-    printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
+    printf ' %q' ${NOTARY_DISPLAY_ARGS[@]+"${NOTARY_DISPLAY_ARGS[@]}"}
     printf ' --wait --output-format json\n'
     printf '[dry-run] xcrun stapler staple %q\n' "${DMG_PATH}"
     printf '[dry-run] xcrun stapler validate %q\n' "${DMG_PATH}"

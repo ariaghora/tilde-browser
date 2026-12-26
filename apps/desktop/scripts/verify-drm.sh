@@ -96,6 +96,9 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
+    --)
+      shift
+      ;;
     *)
       echo "error: unknown option: $1" >&2
       usage >&2
@@ -276,10 +279,10 @@ trap 'rm -f "${RAW_OUT}"' EXIT
 
 set +e
 if [[ "${DEV_MODE}" -eq 1 ]]; then
-  pnpm --dir "${DESKTOP_DIR}" exec electron "${EXTRA_ARGS[@]}" . --verify-drm >"${RAW_OUT}" 2>&1
+  pnpm --dir "${DESKTOP_DIR}" exec electron ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} . --verify-drm >"${RAW_OUT}" 2>&1
   PROBE_EXIT=$?
 else
-  "${APP_PATH}/Contents/MacOS/Tilde" "${EXTRA_ARGS[@]}" --verify-drm >"${RAW_OUT}" 2>&1
+  "${APP_PATH}/Contents/MacOS/Tilde" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --verify-drm >"${RAW_OUT}" 2>&1
   PROBE_EXIT=$?
 fi
 set -e

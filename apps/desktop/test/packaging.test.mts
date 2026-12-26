@@ -202,6 +202,11 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
   assert.ok(dryRunDefault.includes('ditto'), 'dry-run should show ditto staging step');
   assert.ok(dryRunDefault.includes('com.apple.quarantine'), 'dry-run should show quarantine cleanup');
   assert.ok(dryRunDefault.includes('Dry-run complete'), 'dry-run should complete cleanly');
+  assert.match(
+    dryRunDefault,
+    /^\s*Mode:\s+dry-run \(signed local release build\)$/m,
+    'install-mac.sh Mode banner must never print literal -n',
+  );
 
   const dryRunSigned = execFileSync('bash', [installScript, '--dry-run', '--signed'], {
     encoding: 'utf8',
@@ -451,7 +456,7 @@ exit 0
   }
 });
 
-test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Tilde keys, and keeps dry-run secret-safe', () => {
+test('release-mac.sh --credentials enforces 0600 permissions, supports shared credentials files and APPLE_PASSWORD alias, and keeps dry-run secret-safe', () => {
   if (process.platform !== 'darwin') return;
 
   const releaseScript = path.join(scriptsDir, 'release-mac.sh');
@@ -465,6 +470,7 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       'APPLE_TEAM_ID',
       'APPLE_ID',
       'APPLE_APP_PASSWORD',
+      'APPLE_PASSWORD',
       'APPLE_NOTARY_PROFILE',
       'NOTARY_KEYCHAIN_PROFILE',
       'APPLE_API_KEY_ID',
@@ -486,6 +492,8 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
     const fakeTeam = 'TESTTEAM99';
     const fakeName = 'Secret Example Person';
     const fakeProfile = 'secret-notary-profile';
+    const fakeAppleId = 'secret-dev@example.invalid';
+    const fakePassword = 'xxxx-yyyy-zzzz-wwww';
 
     const p8Dir = path.join(tempRoot, '.appstoreconnect', 'private_keys');
     mkdirSync(p8Dir, { recursive: true });
@@ -515,10 +523,10 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       },
     );
 
-    // 2. Valid 0600 dokar-style credentials file using default AuthKey_<KEY_ID>.p8 path
-    const dokarCreds = path.join(tempRoot, 'dokar-style-creds');
+    // 2. Valid 0600 external credentials file using default AuthKey_<KEY_ID>.p8 path
+    const externalCreds = path.join(tempRoot, 'external-credentials');
     writeFileSync(
-      dokarCreds,
+      externalCreds,
       [
         '# comment line',
         `export APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"`,
@@ -528,18 +536,23 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       ].join('\n') + '\n',
       { mode: 0o600 },
     );
-    const dokarDryOut = execFileSync(
+    const externalDryOut = execFileSync(
       'bash',
-      [releaseScript, '--dry-run', '--credentials', dokarCreds],
+      [releaseScript, '--dry-run', '--credentials', externalCreds],
       { encoding: 'utf8', env: cleanEnv() },
     );
-    assert.match(dokarDryOut, /--key \\?<APPLE_API_KEY_PATH\\?>/);
-    assert.match(dokarDryOut, /--key-id \\?<APPLE_API_KEY_ID\\?>/);
-    assert.match(dokarDryOut, /--issuer \\?<APPLE_API_ISSUER\\?>/);
-    assert.ok(dokarDryOut.includes('spctl --assess --type execute'));
+    assert.match(
+      externalDryOut,
+      /^\s*Mode:\s+(dry-run|unsigned|signed-release|signed-local)$/m,
+      'release-mac.sh Mode banner must match expected labels without literal -n',
+    );
+    assert.match(externalDryOut, /--key \\?<APPLE_API_KEY_PATH\\?>/);
+    assert.match(externalDryOut, /--key-id \\?<APPLE_API_KEY_ID\\?>/);
+    assert.match(externalDryOut, /--issuer \\?<APPLE_API_ISSUER\\?>/);
+    assert.ok(externalDryOut.includes('spctl --assess --type execute'));
     for (const secret of [fakeKeyId, fakeIssuer, fakeTeam, fakeName]) {
       assert.equal(
-        dokarDryOut.includes(secret),
+        externalDryOut.includes(secret),
         false,
         `dry-run output must never leak credential value "${secret}"`,
       );
@@ -549,7 +562,7 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
     chmodSync(defaultP8, 0o644);
     assert.throws(
       () =>
-        execFileSync('bash', [releaseScript, '--dry-run', '--credentials', dokarCreds], {
+        execFileSync('bash', [releaseScript, '--dry-run', '--credentials', externalCreds], {
           stdio: 'pipe',
           env: cleanEnv(),
         }),
@@ -562,7 +575,83 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
     );
     chmodSync(defaultP8, 0o600);
 
-    // 4. Auto-loaded ${XDG_CONFIG_HOME}/tilde/apple-credentials with NOTARY_KEYCHAIN_PROFILE
+    // 4. APPLE_PASSWORD alias works in credentials file and env vars without leaking values
+    const passwordCreds = path.join(tempRoot, 'password-alias-creds');
+    writeFileSync(
+      passwordCreds,
+      [
+        `APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"`,
+        `APPLE_TEAM_ID=${fakeTeam}`,
+        `APPLE_ID=${fakeAppleId}`,
+        `APPLE_PASSWORD=${fakePassword}`,
+      ].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const passwordFileOut = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--credentials', passwordCreds],
+      { encoding: 'utf8', env: cleanEnv() },
+    );
+    assert.equal(
+      passwordFileOut.includes('Apple notarization credentials not set'),
+      false,
+      'APPLE_PASSWORD in credentials file should satisfy apple-id notarization auth',
+    );
+    assert.match(passwordFileOut, /--apple-id \\?<APPLE_ID\\?>/);
+    assert.match(passwordFileOut, /--team-id \\?<APPLE_TEAM_ID\\?>/);
+    assert.match(passwordFileOut, /--password \\?<APPLE_APP_PASSWORD\\?>/);
+    for (const secret of [fakeAppleId, fakePassword, fakeTeam, fakeName]) {
+      assert.equal(passwordFileOut.includes(secret), false, `must not leak "${secret}"`);
+    }
+
+    const passwordEnvOut = execFileSync('bash', [releaseScript, '--dry-run'], {
+      encoding: 'utf8',
+      env: cleanEnv({
+        APPLE_SIGNING_IDENTITY: `Developer ID Application: ${fakeName} (${fakeTeam})`,
+        APPLE_TEAM_ID: fakeTeam,
+        APPLE_ID: fakeAppleId,
+        APPLE_PASSWORD: fakePassword,
+      }),
+    });
+    assert.equal(
+      passwordEnvOut.includes('Apple notarization credentials not set'),
+      false,
+      'APPLE_PASSWORD in env should satisfy apple-id notarization auth',
+    );
+    assert.match(passwordEnvOut, /--apple-id \\?<APPLE_ID\\?>/);
+    assert.match(passwordEnvOut, /--password \\?<APPLE_APP_PASSWORD\\?>/);
+    for (const secret of [fakeAppleId, fakePassword, fakeTeam, fakeName]) {
+      assert.equal(passwordEnvOut.includes(secret), false, `must not leak "${secret}"`);
+    }
+
+    // 5. Generic ${XDG_CONFIG_HOME}/apple-credentials fallback when tilde/apple-credentials is absent
+    const xdgConfigDir = path.join(tempRoot, '.config');
+    mkdirSync(xdgConfigDir, { recursive: true });
+    const sharedFallbackCreds = path.join(xdgConfigDir, 'apple-credentials');
+    writeFileSync(
+      sharedFallbackCreds,
+      [
+        `APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"`,
+        `APPLE_TEAM_ID=${fakeTeam}`,
+        `APPLE_ID=${fakeAppleId}`,
+        `APPLE_PASSWORD=${fakePassword}`,
+      ].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const fallbackDryOut = execFileSync('bash', [releaseScript, '--dry-run'], {
+      encoding: 'utf8',
+      env: cleanEnv(),
+    });
+    assert.ok(
+      fallbackDryOut.includes(`Loaded Apple credentials from ${sharedFallbackCreds}`),
+      'should fall back to ${XDG_CONFIG_HOME}/apple-credentials when tilde/apple-credentials is absent',
+    );
+    assert.equal(fallbackDryOut.includes('Apple notarization credentials not set'), false);
+    for (const secret of [fakeAppleId, fakePassword, fakeTeam, fakeName]) {
+      assert.equal(fallbackDryOut.includes(secret), false, `must not leak "${secret}"`);
+    }
+
+    // 6. Auto-loaded ${XDG_CONFIG_HOME}/tilde/apple-credentials takes precedence over shared fallback
     const tildeConfigDir = path.join(tempRoot, '.config', 'tilde');
     mkdirSync(tildeConfigDir, { recursive: true });
     const autoCreds = path.join(tildeConfigDir, 'apple-credentials');
@@ -579,9 +668,45 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       encoding: 'utf8',
       env: cleanEnv(),
     });
+    assert.ok(
+      autoDryOut.includes(`Loaded Apple credentials from ${autoCreds}`),
+      'tilde/apple-credentials must take precedence over shared apple-credentials',
+    );
     assert.match(autoDryOut, /--keychain-profile \\?<NOTARY_KEYCHAIN_PROFILE\\?>/);
     assert.equal(autoDryOut.includes(fakeProfile), false, 'dry-run must not leak profile name');
     assert.equal(autoDryOut.includes(fakeName), false, 'dry-run must not leak signing identity');
+
+    // 7. Non-dry-run Mode banner renders clean signed-release / signed-local labels (never -n)
+    rmSync(autoCreds);
+    rmSync(sharedFallbackCreds);
+    for (const { args, expectedMode } of [
+      { args: [], expectedMode: 'signed-release' },
+      { args: ['--skip-notarize'], expectedMode: 'signed-local' },
+    ]) {
+      assert.throws(
+        () =>
+          execFileSync('bash', [releaseScript, ...args], {
+            encoding: 'utf8',
+            stdio: 'pipe',
+            env: cleanEnv({
+              APPLE_SIGNING_IDENTITY: `Developer ID Application: ${fakeName} (${fakeTeam})`,
+              APPLE_TEAM_ID: fakeTeam,
+            }),
+          }),
+        (err: unknown) => {
+          const e = err as { status?: number; stdout?: string | Buffer };
+          assert.notEqual(e.status, 0);
+          const stdout = String(e.stdout ?? '');
+          assert.match(
+            stdout,
+            new RegExp(`^\\s*Mode:\\s+${expectedMode}$`, 'm'),
+            `expected clean Mode: ${expectedMode} without -n, got:\n${stdout}`,
+          );
+          assert.equal(stdout.includes('Mode:         -n'), false);
+          return true;
+        },
+      );
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

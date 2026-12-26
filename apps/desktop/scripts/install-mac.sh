@@ -407,9 +407,15 @@ elif [[ "${NOTARIZE}" -eq 1 ]]; then
   MODE_LABEL="signed + notarized release build"
 fi
 
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  MODE_DISPLAY="dry-run (${MODE_LABEL})"
+else
+  MODE_DISPLAY="${MODE_LABEL}"
+fi
+
 echo "==================================================================="
 echo "Tilde macOS Build & Install"
-echo "  Mode:         $(if [[ "${DRY_RUN}" -eq 1 ]]; then echo -n "dry-run (${MODE_LABEL})"; else echo -n "${MODE_LABEL}"; fi)"
+echo "  Mode:         ${MODE_DISPLAY}"
 if [[ -z "${APP_OVERRIDE}" ]]; then
   echo "  Arch:         ${ARCH}"
 fi

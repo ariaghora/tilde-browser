@@ -31,9 +31,11 @@ pnpm --dir apps/desktop release:mac:dry-run
 
 ### 3. Full Signed, VMP-Signed & Notarized Release (1 Command)
 
-Using a `0600` credentials file (recommended — defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials`):
+Using a `0600` credentials file (recommended — auto-discovered from `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials`, falling back to `${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials`):
 
 ```bash
+pnpm release:mac
+# Or pass a specific credentials file explicitly:
 bash apps/desktop/scripts/release-mac.sh --credentials ~/.config/tilde/apple-credentials
 ```
 
@@ -101,7 +103,7 @@ Optional environment variables:
 ### Apple Developer ID Codesigning & Notarization
 
 <!-- dowel:claim key=doc-credentials-loader kind=derived_fact supports=entity-59869e07506869c4,entity-7cc9d8b056baab9a -->
-`release-mac.sh` (and `install-mac.sh --signed`) supports loading Apple signing and notarization settings from a `0600`/`0400` credentials file passed via `--credentials <file>` or `TILDE_APPLE_CREDENTIALS`, and automatically checks `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials` when present. Explicit environment variables override file values.
+`release-mac.sh` (and `install-mac.sh --signed`) supports loading Apple signing and notarization settings from a `0600`/`0400` credentials file passed via `--credentials <file>` or `TILDE_APPLE_CREDENTIALS`, and automatically checks `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials` first, falling back to `${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials`. Explicit environment variables override file values.
 
 Example `~/.config/tilde/apple-credentials` (`chmod 600`):
 
@@ -125,8 +127,8 @@ Supported variables (in environment or `--credentials` file):
 | `APPLE_TEAM_ID` | Codesign / Notarization | 10-character Apple Developer Team ID (verified against `APPLE_SIGNING_IDENTITY` when set). |
 | `APPLE_NOTARY_PROFILE` / `NOTARY_KEYCHAIN_PROFILE` | Notarization (Option 1) | Keychain profile stored via `xcrun notarytool store-credentials <profile>` (also passable via `--keychain-profile`). |
 | `APP_STORE_CONNECT_API_KEY_ID`, `APP_STORE_CONNECT_API_ISSUER_ID`, `APP_STORE_CONNECT_API_KEY_PATH` | Notarization (Option 2) | App Store Connect API Key ID, Issuer UUID, and `.p8` key path (defaults to `$HOME/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`, `0600`/`0400` enforced). Aliases: `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`. |
-| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | Notarization (Option 3) | Apple Developer account email, Team ID, and app-specific password. |
-| `TILDE_APPLE_CREDENTIALS` | Credentials File | Default path for `--credentials` (falls back to `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials`; `0600`/`0400` enforced). |
+| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | Notarization (Option 3) | Apple Developer account email, Team ID, and app-specific password (alias: `APPLE_PASSWORD`). |
+| `TILDE_APPLE_CREDENTIALS` | Credentials File | Default path for `--credentials` (falls back to `${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials`, then `${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials`; `0600`/`0400` enforced). |
 
 Optional packaging overrides:
 
