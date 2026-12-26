@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import Module, { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import type * as ContractModule from '../src/shared/contract';
+import type * as BrowsingStoreModule from '../src/main/storage/browsing-store';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
 
 const DESKTOP_DIR = path.resolve(import.meta.dirname, '..');
@@ -78,6 +80,9 @@ moduleInternals._load = function patchedLoad(
 
 const require = createRequire(import.meta.url);
 const topPopoverMod = require('../dist/main/top-popover-window.js') as typeof TopPopoverModule;
+const browsingStoreMod = require(
+  '../dist/main/storage/browsing-store.js',
+) as typeof BrowsingStoreModule;
 
 function makeBaseSnapshot(
   overrides: Partial<ContractModule.WorkspaceSnapshot> = {},
@@ -313,4 +318,178 @@ test('TopPopoverController mounts url-autocomplete with synced suggestions & sel
   assert.equal(hostWin.children.length, 0);
 
   ctrl.dispose();
+});
+
+test('BrowsingStore.querySuggestions emits unique IDs for multi-pane inactive tabs, deduplicates URLs, and ranks prefix matches above scattered fuzzy hits', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-url-ac-test-'));
+  try {
+    const now = 1_750_000_000_000;
+    const store = new browsingStoreMod.BrowsingStore({
+      dataDir: tempDir,
+      autoBindBeforeQuit: false,
+      now: () => now,
+    });
+
+    // Seed high-frecency pages from an inactive multi-pane tab ("Bebacaan")
+    // plus older Netflix history entries.
+    for (let i = 0; i < 12; i += 1) {
+      store.recordVisit({
+        url: 'https://github.com/resarytrew/bookworm',
+        title:
+          'GitHub - resarytrew/bookworm: Bookworm is a 3D PDF reader with realistic page turning effect',
+        visitedAt: now - 5 * 60_000,
+      });
+      store.recordVisit({
+        url: 'https://news.ycombinator.com/',
+        title: 'Hacker News',
+        visitedAt: now - 3 * 60_000,
+      });
+    }
+    store.recordVisit({
+      url: 'https://www.netflix.com/',
+      title: 'Netflix',
+      visitedAt: now - 3 * 24 * 3_600_000,
+    });
+    store.recordVisit({
+      url: 'https://www.netflix.com/jp/',
+      title: 'Netflix Japan - Watch TV Shows Online, Watch Movies Online',
+      visitedAt: now - 4 * 24 * 3_600_000,
+    });
+
+    // Inactive tab with multiple panes sharing the exact same tabId, plus a duplicate URL pane.
+    const openTargets: BrowsingStoreModule.OpenSuggestionTarget[] = [
+      {
+        kind: 'open-tab',
+        tabId: 'tab-bebacaan',
+        paneId: 'pane-gh',
+        url: 'https://github.com/resarytrew/bookworm',
+        title:
+          'GitHub - resarytrew/bookworm: Bookworm is a 3D PDF reader with realistic page turning effect',
+        group: 'Bebacaan',
+      },
+      {
+        kind: 'open-tab',
+        tabId: 'tab-bebacaan',
+        paneId: 'pane-hn',
+        url: 'https://news.ycombinator.com/',
+        title: 'Hacker News',
+        group: 'Bebacaan',
+      },
+      {
+        kind: 'open-tab',
+        tabId: 'tab-bebacaan',
+        paneId: 'pane-hn-dup',
+        url: 'https://news.ycombinator.com',
+        title: 'Hacker News Duplicate',
+        group: 'Bebacaan',
+      },
+      {
+        kind: 'open-tab',
+        tabId: 'tab-bebacaan',
+        paneId: 'pane-nyt',
+        url: 'https://www.nytimes.com/',
+        title: 'New York Times',
+        group: 'Bebacaan',
+      },
+    ];
+
+    // 1. Query "n": multiple panes in the same inactive tab must ALL have unique IDs,
+    //    and duplicate open URLs (with/without trailing slash) must be collapsed.
+    const nHits = store.querySuggestions('n', openTargets, 8, { now });
+    const nIds = nHits.map((item) => item.id);
+    assert.equal(
+      new Set(nIds).size,
+      nIds.length,
+      `expected strictly unique suggestion IDs for "n", got: ${JSON.stringify(nIds)}`,
+    );
+    assert.equal(
+      nHits.filter((item) => item.url.includes('news.ycombinator.com')).length,
+      1,
+      'duplicate open target URLs must be deduplicated',
+    );
+    assert.ok(nHits.length <= 8);
+
+    // 2. Query "net": exact prefix matches (Netflix, Netflix Japan) must rank first,
+    //    and scattered interior-letter accidents (news.ycombinator.com, turning effect)
+    //    must not outrank or pollute prefix matches.
+    const netHits = store.querySuggestions('net', openTargets, 8, { now });
+    assert.ok(netHits.length >= 2, 'expected Netflix history entries for "net"');
+    assert.equal(netHits[0]!.url, 'https://www.netflix.com/');
+    assert.equal(netHits[1]!.url, 'https://www.netflix.com/jp/');
+    assert.equal(
+      netHits.some((item) => item.url.includes('news.ycombinator.com')),
+      false,
+      'scattered interior-letter match news.ycombinator.com must not match "net"',
+    );
+    assert.equal(
+      netHits.some((item) => item.url.includes('github.com/resarytrew/bookworm')),
+      false,
+      'scattered interior-letter match in bookworm title must not match "net"',
+    );
+
+    // 3. Word-boundary initials like "hn" still match Hacker News cleanly.
+    const hnHits = store.querySuggestions('hn', openTargets, 5, { now });
+    assert.ok(
+      hnHits.some((item) => item.url === 'https://news.ycombinator.com/'),
+      'word-boundary initials "hn" should still match Hacker News',
+    );
+
+    store.dispose({ flush: false });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('hover selection updates use selection-only IPC without ping-pong echoes, stale-query clobber, or duplicate keys', () => {
+  const topPopoverHostSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'TopPopoverHost.tsx'),
+    'utf8',
+  );
+  const coordinatorSrc = fs.readFileSync(
+    path.join(SHELL_UI_DIR, 'UrlAutocompletePopover.tsx'),
+    'utf8',
+  );
+  const windowManagerSrc = fs.readFileSync(
+    path.join(DESKTOP_DIR, 'src', 'main', 'window-manager.ts'),
+    'utf8',
+  );
+
+  // TopUrlAutocompletePopover must deduplicate/cap suggestions and send selection-only
+  // hover updates (never spreading stale `...topPopover` with full suggestions).
+  assert.match(
+    topPopoverHostSrc,
+    /dedupeAndCapSuggestions\(rawSuggestions\)/,
+    'TopUrlAutocompletePopover must defensively deduplicate and cap rendered suggestions',
+  );
+  assert.doesNotMatch(
+    topPopoverHostSrc,
+    /handleItemMouseEnter[\s\S]{0,600}\.\.\.topPopover/,
+    'handleItemMouseEnter must not spread stale topPopover objects back into openTopPopover',
+  );
+
+  // Coordinator must update lastPayloadSigRef when accepting remote hover selectedIndex
+  // so it never echoes openTopPopover back to main.
+  assert.match(
+    coordinatorSrc,
+    /lastPayloadSigRef\.current\s*=\s*`\$\{lastBaseSigRef\.current\}\|\$\{remoteIdx\}`/,
+    'UrlAutocompletePopover must update lastPayloadSigRef on remote selection sync to prevent IPC ping-pong',
+  );
+
+  // MainWindow.openTopPopover must preserve authoritative query/suggestions on selection-only
+  // updates, reject stale-query hovers, and skip redundant refresh calls.
+  assert.match(
+    windowManagerSrc,
+    /topPopoverStatesEqual\(this\.topPopoverState,\s*nextState\)/,
+    'MainWindow.openTopPopover must short-circuit identical state updates',
+  );
+  assert.match(
+    windowManagerSrc,
+    /state\.query\s*!==\s*undefined\s*&&\s*state\.query\s*!==\s*this\.topPopoverState\.query/,
+    'MainWindow.openTopPopover must drop stale-query selection updates',
+  );
+  assert.match(
+    windowManagerSrc,
+    /if\s*\(out\.length\s*>=\s*8\)\s*break;[\s\S]*?seenIds\.has\(id\)/,
+    'sanitizeOptionalUrlSuggestions must cap to 8 items and deduplicate IDs',
+  );
 });
