@@ -105,23 +105,24 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     align-items: center;
     max-width: min(520px, 60vw);
     min-width: 0;
-    height: 25px;
-    padding: 0 9px;
-    border-radius: 7px;
-    background: rgba(20, 21, 26, 0.88);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: rgba(28, 29, 33, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.08),
-      0 8px 20px -6px rgba(0, 0, 0, 0.62),
-      0 2px 5px rgba(0, 0, 0, 0.36);
-    -webkit-backdrop-filter: blur(18px) saturate(1.4);
-    backdrop-filter: blur(18px) saturate(1.4);
-    color: rgba(237, 237, 240, 0.94);
-    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      0 10px 28px rgba(0, 0, 0, 0.46),
+      0 1px 3px rgba(0, 0, 0, 0.34);
+    -webkit-backdrop-filter: blur(20px) saturate(1.3);
+    backdrop-filter: blur(20px) saturate(1.3);
+    color: #ededf0;
+    font-family: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
     font-size: 11.5px;
     font-weight: 450;
     line-height: 1;
+    font-variant-numeric: tabular-nums;
     letter-spacing: -0.01em;
+    -webkit-font-smoothing: antialiased;
     opacity: 0;
     transform: translate3d(0, 3px, 0);
     transition: opacity 130ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -152,7 +153,7 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
   .hover-tail {
     flex: 0 0 auto;
     white-space: pre;
-    color: rgba(182, 185, 196, 0.84);
+    color: #a0a2ab;
   }
   #toast-stack {
     position: fixed;
@@ -161,55 +162,53 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 8px;
+    gap: 6px;
     max-width: min(360px, calc(100vw - 28px));
   }
   .toast-pill {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
+    gap: 7px;
     max-width: 100%;
     min-height: 34px;
-    padding: 7px 12px;
-    border-radius: 10px;
-    background: rgba(22, 23, 28, 0.9);
+    padding: 7px 14px;
+    border-radius: 17px;
+    background: rgba(28, 29, 33, 0.9);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.09),
-      0 12px 28px -8px rgba(0, 0, 0, 0.65),
-      0 2px 6px rgba(0, 0, 0, 0.4);
-    -webkit-backdrop-filter: blur(20px) saturate(1.45);
-    backdrop-filter: blur(20px) saturate(1.45);
-    color: rgba(237, 237, 240, 0.95);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
-    font-size: 12.5px;
-    font-weight: 450;
-    line-height: 1.35;
-    animation: toast-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      0 10px 28px rgba(0, 0, 0, 0.46),
+      0 1px 3px rgba(0, 0, 0, 0.34);
+    -webkit-backdrop-filter: blur(22px) saturate(1.35);
+    backdrop-filter: blur(22px) saturate(1.35);
+    color: #ededf0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.005em;
+    line-height: 1.3;
+    -webkit-font-smoothing: antialiased;
+    animation: toast-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
-  .toast-dot {
+  .toast-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex: 0 0 auto;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #7aa2ff;
-    box-shadow: 0 0 0 3px rgba(122, 162, 255, 0.2);
+    width: 14px;
+    height: 14px;
+    color: rgba(160, 162, 171, 0.95);
   }
-  .toast-pill--success .toast-dot {
-    background: #4cc38a;
-    box-shadow: 0 0 0 3px rgba(76, 195, 138, 0.2);
-  }
-  .toast-pill--warning .toast-dot,
-  .toast-pill--error .toast-dot {
-    background: #f5b951;
-    box-shadow: 0 0 0 3px rgba(245, 185, 81, 0.2);
+  .toast-icon svg {
+    display: block;
+    width: 14px;
+    height: 14px;
   }
   .toast-msg {
     min-width: 0;
     overflow-wrap: anywhere;
   }
   @keyframes toast-in {
-    from { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.98); }
+    from { opacity: 0; transform: translate3d(0, 4px, 0) scale(0.98); }
     to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -229,12 +228,46 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
 </div>
 <script>
   (function () {
+    var SVG_NS = 'http://www.w3.org/2000/svg';
     var hoverPill = document.getElementById('hover-pill');
     var hoverHead = document.getElementById('hover-head');
     var hoverTail = document.getElementById('hover-tail');
     var toastStack = document.getElementById('toast-stack');
     var fadeTimer = null;
     var renderedToastsKey = '';
+
+    function createSvgPath(d) {
+      var p = document.createElementNS(SVG_NS, 'path');
+      p.setAttribute('d', d);
+      return p;
+    }
+
+    function createToastGlyph(tone) {
+      if (tone !== 'success' && tone !== 'warning') return null;
+      var wrap = document.createElement('span');
+      wrap.className = 'toast-icon';
+      wrap.setAttribute('aria-hidden', 'true');
+      var svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('width', '14');
+      svg.setAttribute('height', '14');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('aria-hidden', 'true');
+      if (tone === 'success') {
+        svg.setAttribute('stroke-width', '2');
+        svg.appendChild(createSvgPath('M20 6 9 17l-5-5'));
+      } else {
+        svg.setAttribute('stroke-width', '1.85');
+        svg.appendChild(createSvgPath('m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3'));
+        svg.appendChild(createSvgPath('M12 9v4'));
+        svg.appendChild(createSvgPath('M12 17h.01'));
+      }
+      wrap.appendChild(svg);
+      return wrap;
+    }
 
     function applyHover(url, leftOffset, suppressed) {
       if (fadeTimer !== null) {
@@ -281,12 +314,14 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
         var pill = document.createElement('div');
         var tone = t.tone === 'success' ? 'success' : (t.tone === 'warning' || t.tone === 'error' ? 'warning' : 'info');
         pill.className = 'toast-pill toast-pill--' + tone;
-        var dot = document.createElement('span');
-        dot.className = 'toast-dot';
+        pill.setAttribute('role', 'status');
+        var glyph = createToastGlyph(tone);
+        if (glyph) {
+          pill.appendChild(glyph);
+        }
         var msg = document.createElement('span');
         msg.className = 'toast-msg';
         msg.textContent = String(t.message || '');
-        pill.appendChild(dot);
         pill.appendChild(msg);
         toastStack.appendChild(pill);
       }

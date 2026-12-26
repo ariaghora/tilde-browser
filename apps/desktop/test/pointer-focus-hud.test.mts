@@ -583,6 +583,24 @@ test('PassiveHudController configures click-through non-focusable child BrowserW
   assert.equal(child.destroyed, true);
 });
 
+test('PASSIVE_HUD_HTML renders native macOS toast HUD pills with monochrome glyphs and zero colored dots', () => {
+  const html = passiveHudMod.PASSIVE_HUD_HTML;
+
+  // Zero colored status dots or glowing dot halos
+  assert.doesNotMatch(html, /toast-dot/i, 'PASSIVE_HUD_HTML must not include .toast-dot markup or styles');
+  assert.doesNotMatch(html, /#7aa2ff|#4cc38a|#f5b951/i, 'PASSIVE_HUD_HTML must not hardcode colored dot hexes');
+  assert.doesNotMatch(html, /0\s+0\s+0\s+3px/, 'PASSIVE_HUD_HTML must not render glowing dot ring box-shadows');
+  assert.doesNotMatch(html, /inset\s+0\s+1px\s+0/, 'PASSIVE_HUD_HTML must not add harsh inner specular highlights');
+
+  // Canonical native macOS HUD surface, hairline, typography, and monochrome SVG glyphs
+  assert.match(html, /background:\s*rgba\(28,\s*29,\s*33,\s*0\.9\)/);
+  assert.match(html, /border:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.14\)/);
+  assert.match(html, /font-size:\s*13px/);
+  assert.match(html, /color:\s*rgba\(160,\s*162,\s*171,\s*0\.95\)/);
+  assert.match(html, /createToastGlyph/);
+  assert.match(html, /if\s*\(\s*tone\s*!==\s*'success'\s*&&\s*tone\s*!==\s*'warning'\s*\)\s*return\s*null/);
+});
+
 // ---------------------------------------------------------------------------
 // 3. Reliable Pane Focus on Newly Opened Pages & Click-to-Focus (Fix #2)
 // ---------------------------------------------------------------------------
