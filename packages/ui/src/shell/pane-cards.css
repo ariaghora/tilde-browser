@@ -1,0 +1,1014 @@
+/* ==========================================================================
+   Tilde Pane Recovery & Sleeping Cards — Liquid Glass
+   Scoped strictly to .tilde-pane-error-* and .tilde-pane-sleep-*.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Error / Crash Recovery Card
+   -------------------------------------------------------------------------- */
+
+.tilde-pane-error-stage {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+  box-sizing: border-box;
+  font-family: var(--font-ui);
+  color: var(--color-text);
+  background:
+    radial-gradient(
+      480px 260px at 50% 18%,
+      rgba(122, 162, 255, 0.08),
+      rgba(122, 162, 255, 0) 72%
+    ),
+    radial-gradient(
+      420px 260px at 50% 88%,
+      rgba(255, 107, 107, 0.055),
+      rgba(255, 107, 107, 0) 72%
+    ),
+    var(--color-content-backdrop);
+  -webkit-font-smoothing: antialiased;
+  user-select: text;
+}
+
+.tilde-pane-error-stage[data-kind='ssl'],
+.tilde-pane-error-stage[data-kind='timeout'] {
+  background:
+    radial-gradient(
+      480px 260px at 50% 18%,
+      rgba(245, 180, 76, 0.08),
+      rgba(245, 180, 76, 0) 72%
+    ),
+    radial-gradient(
+      420px 240px at 50% 88%,
+      rgba(122, 162, 255, 0.05),
+      rgba(122, 162, 255, 0) 72%
+    ),
+    var(--color-content-backdrop);
+}
+
+.tilde-pane-error-stage[data-kind='crashed'],
+.tilde-pane-error-stage[data-kind='oom'] {
+  background:
+    radial-gradient(
+      480px 260px at 50% 18%,
+      rgba(255, 107, 107, 0.1),
+      rgba(255, 107, 107, 0) 72%
+    ),
+    radial-gradient(
+      420px 240px at 50% 88%,
+      rgba(122, 162, 255, 0.05),
+      rgba(122, 162, 255, 0) 72%
+    ),
+    var(--color-content-backdrop);
+}
+
+.tilde-pane-error-card {
+  --gx: 50%;
+  --gy: 0%;
+  --error-tone: var(--color-accent);
+  --error-tone-soft: var(--color-accent-wash);
+  --error-tone-ring: rgba(122, 162, 255, 0.34);
+
+  position: relative;
+  isolation: isolate;
+  margin: auto;
+  width: 100%;
+  max-width: 440px;
+  min-width: 0;
+  padding: 26px 24px 22px;
+  border-radius: var(--radius-window);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: hidden;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.085) 0%,
+      rgba(255, 255, 255, 0.025) 100%
+    ),
+    rgba(24, 25, 30, 0.8);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.08),
+    var(--overlay-shadow);
+  -webkit-backdrop-filter: blur(26px) saturate(1.65) brightness(1.04);
+  backdrop-filter: blur(26px) saturate(1.65) brightness(1.04);
+  transition:
+    box-shadow 180ms var(--ease-glass),
+    transform 180ms var(--ease-glass);
+}
+
+.tilde-pane-error-card[data-kind='ssl'],
+.tilde-pane-error-card[data-kind='timeout'] {
+  --error-tone: #f5b95b;
+  --error-tone-soft: rgba(245, 185, 91, 0.14);
+  --error-tone-ring: rgba(245, 185, 91, 0.34);
+}
+
+.tilde-pane-error-card[data-kind='crashed'],
+.tilde-pane-error-card[data-kind='oom'] {
+  --error-tone: var(--color-danger);
+  --error-tone-soft: rgba(255, 107, 107, 0.14);
+  --error-tone-ring: rgba(255, 107, 107, 0.36);
+}
+
+/* Specular Liquid Glass 1px rim */
+.tilde-pane-error-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      115% 125% at 8% -10%,
+      rgba(246, 250, 255, 0.62) 0%,
+      rgba(212, 230, 255, 0.24) 28%,
+      rgba(212, 230, 255, 0) 58%
+    ),
+    radial-gradient(
+      100% 115% at 94% 112%,
+      rgba(214, 230, 255, 0.32) 0%,
+      rgba(214, 230, 255, 0.1) 26%,
+      rgba(214, 230, 255, 0) 54%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.2),
+      rgba(255, 255, 255, 0.04) 48%,
+      rgba(255, 255, 255, 0.09)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* Pointer-tracking catchlight sheen */
+.tilde-pane-error-card::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    240px 140px at var(--gx) var(--gy),
+    rgba(255, 255, 255, 0.075),
+    rgba(255, 255, 255, 0.02) 46%,
+    rgba(255, 255, 255, 0) 74%
+  );
+}
+
+.tilde-pane-error-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+
+.tilde-pane-error-icon {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--error-tone);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02)),
+    var(--error-tone-soft);
+  box-shadow:
+    inset 0 0 0 1px var(--error-tone-ring),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 4px 12px rgba(0, 0, 0, 0.25);
+}
+
+.tilde-pane-error-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tilde-pane-error-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.tilde-pane-error-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tilde-pane-error-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-muted);
+}
+
+.tilde-pane-error-hint-icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--color-text-faint);
+}
+
+.tilde-pane-error-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-control);
+  background: rgba(8, 9, 11, 0.45);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+}
+
+.tilde-pane-error-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-pane-error-copy-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-faint);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 140ms var(--ease-glass),
+    color 140ms var(--ease-glass);
+}
+
+.tilde-pane-error-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text);
+}
+
+.tilde-pane-error-copy-btn.is-copied {
+  color: var(--color-positive);
+}
+
+.tilde-pane-error-copy-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tilde-pane-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.tilde-pane-error-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-control);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 150ms var(--ease-glass),
+    box-shadow 150ms var(--ease-glass),
+    color 150ms var(--ease-glass),
+    transform 120ms var(--ease-glass);
+}
+
+.tilde-pane-error-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  pointer-events: none;
+}
+
+.tilde-pane-error-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-pane-error-btn--primary {
+  color: #f6f9ff;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(140, 176, 255, 0.42) 0%,
+      rgba(122, 162, 255, 0.24) 100%
+    ),
+    rgba(66, 108, 224, 0.45);
+  box-shadow:
+    inset 0 0 0 1px rgba(154, 186, 255, 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 2px 8px rgba(12, 24, 58, 0.35);
+}
+
+.tilde-pane-error-btn--primary:hover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(154, 188, 255, 0.5) 0%,
+      rgba(122, 162, 255, 0.32) 100%
+    ),
+    rgba(74, 118, 236, 0.55);
+  box-shadow:
+    inset 0 0 0 1px rgba(174, 200, 255, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 4px 14px rgba(24, 52, 128, 0.42);
+}
+
+.tilde-pane-error-btn--primary:active {
+  transform: translateY(0.5px) scale(0.99);
+  box-shadow: var(--glass-shadow-pressed);
+}
+
+.tilde-pane-error-btn--secondary {
+  color: var(--color-text);
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.085) 0%,
+      rgba(255, 255, 255, 0.03) 100%
+    ),
+    rgba(255, 255, 255, 0.03);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.tilde-pane-error-btn--secondary:hover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.13) 0%,
+      rgba(255, 255, 255, 0.05) 100%
+    ),
+    rgba(255, 255, 255, 0.05);
+  box-shadow:
+    inset 0 0 0 1px var(--color-glass-edge),
+    var(--glass-shadow-hover);
+}
+
+.tilde-pane-error-btn--secondary:active {
+  transform: translateY(0.5px) scale(0.99);
+  box-shadow: var(--glass-shadow-pressed);
+}
+
+.tilde-pane-error-btn--subtle {
+  color: var(--color-text-muted);
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+}
+
+.tilde-pane-error-btn--subtle:hover {
+  color: var(--color-text);
+  background: rgba(255, 255, 255, 0.075);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    var(--glass-shadow-hover);
+}
+
+.tilde-pane-error-btn--subtle:active {
+  transform: translateY(0.5px) scale(0.99);
+}
+
+.tilde-pane-error-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-rim);
+}
+
+.tilde-pane-error-details-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-faint);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: color 140ms var(--ease-glass);
+}
+
+.tilde-pane-error-details-toggle:hover {
+  color: var(--color-text-muted);
+}
+
+.tilde-pane-error-details-toggle:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-pane-error-details-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.tilde-pane-error-chevron {
+  display: inline-flex;
+  transition: transform 160ms var(--ease-glass);
+}
+
+.tilde-pane-error-details-toggle[aria-expanded='true'] .tilde-pane-error-chevron {
+  transform: rotate(180deg);
+}
+
+.tilde-pane-error-code-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-pane-error-details-panel {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: rgba(8, 9, 11, 0.42);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.tilde-pane-error-detail-key {
+  color: var(--color-text-faint);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tilde-pane-error-detail-value {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------------------
+   Sleeping Pane Placeholder Card
+   -------------------------------------------------------------------------- */
+
+.tilde-pane-sleep-stage {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+  box-sizing: border-box;
+  font-family: var(--font-ui);
+  color: var(--color-text);
+  background:
+    radial-gradient(
+      440px 240px at 50% 24%,
+      rgba(122, 162, 255, 0.065),
+      rgba(122, 162, 255, 0) 74%
+    ),
+    var(--color-content-backdrop);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.tilde-pane-sleep-card {
+  --gx: 50%;
+  --gy: 0%;
+
+  position: relative;
+  isolation: isolate;
+  margin: auto;
+  width: 100%;
+  max-width: 360px;
+  min-width: 0;
+  padding: 26px 22px 22px;
+  border-radius: var(--radius-window);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  overflow: hidden;
+  cursor: pointer;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.068) 0%,
+      rgba(255, 255, 255, 0.018) 100%
+    ),
+    rgba(22, 24, 29, 0.72);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.06),
+    0 16px 40px rgba(0, 0, 0, 0.38),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  backdrop-filter: blur(22px) saturate(1.5);
+  transition:
+    background 180ms var(--ease-glass),
+    box-shadow 180ms var(--ease-glass),
+    transform 180ms var(--ease-glass);
+}
+
+.tilde-pane-sleep-card:hover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.092) 0%,
+      rgba(255, 255, 255, 0.028) 100%
+    ),
+    rgba(25, 27, 34, 0.78);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.11),
+    0 20px 48px rgba(0, 0, 0, 0.44),
+    0 3px 10px rgba(0, 0, 0, 0.32);
+  transform: translateY(-1px);
+}
+
+.tilde-pane-sleep-card:active {
+  transform: translateY(0) scale(0.994);
+}
+
+.tilde-pane-sleep-card:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* Specular Liquid Glass 1px rim */
+.tilde-pane-sleep-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 120% at 10% -12%,
+      rgba(246, 250, 255, 0.5) 0%,
+      rgba(212, 230, 255, 0.18) 28%,
+      rgba(212, 230, 255, 0) 58%
+    ),
+    radial-gradient(
+      100% 110% at 92% 112%,
+      rgba(214, 230, 255, 0.24) 0%,
+      rgba(214, 230, 255, 0.08) 26%,
+      rgba(214, 230, 255, 0) 54%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.16),
+      rgba(255, 255, 255, 0.03) 50%,
+      rgba(255, 255, 255, 0.07)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* Pointer-tracking catchlight sheen */
+.tilde-pane-sleep-card::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    200px 120px at var(--gx) var(--gy),
+    rgba(255, 255, 255, 0.075),
+    rgba(255, 255, 255, 0.02) 45%,
+    rgba(255, 255, 255, 0) 72%
+  );
+}
+
+.tilde-pane-sleep-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--color-text-faint);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-glass),
+    color 140ms var(--ease-glass);
+}
+
+.tilde-pane-sleep-close:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--color-text);
+}
+
+.tilde-pane-sleep-close:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tilde-pane-sleep-emblem {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02)),
+    rgba(14, 16, 20, 0.68);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 6px 16px rgba(0, 0, 0, 0.28);
+}
+
+.tilde-pane-sleep-favicon {
+  border-radius: 6px;
+  opacity: 0.88;
+  transition: opacity 160ms var(--ease-glass);
+}
+
+.tilde-pane-sleep-card:hover .tilde-pane-sleep-favicon {
+  opacity: 1;
+}
+
+.tilde-pane-sleep-moon-dot {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-overlay);
+  color: var(--color-accent);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.42),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.tilde-pane-sleep-identity {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.tilde-pane-sleep-title {
+  margin: 0;
+  max-width: 100%;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+  color: var(--color-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.tilde-pane-sleep-host {
+  margin: 0;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--color-text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-pane-sleep-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--radius-tab);
+  background: rgba(122, 162, 255, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.24);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--color-text-muted);
+}
+
+.tilde-pane-sleep-badge-icon {
+  flex: 0 0 auto;
+  color: var(--color-accent);
+}
+
+.tilde-pane-sleep-elapsed {
+  color: var(--color-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tilde-pane-sleep-wake-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  margin-top: 4px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--radius-tab);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1;
+  color: #f6f9ff;
+  cursor: pointer;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(140, 176, 255, 0.36) 0%,
+      rgba(122, 162, 255, 0.2) 100%
+    ),
+    rgba(66, 108, 224, 0.38);
+  box-shadow:
+    inset 0 0 0 1px rgba(154, 186, 255, 0.46),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 2px 8px rgba(12, 24, 58, 0.3);
+  transition:
+    background 150ms var(--ease-glass),
+    box-shadow 150ms var(--ease-glass),
+    transform 120ms var(--ease-glass);
+}
+
+.tilde-pane-sleep-card:hover .tilde-pane-sleep-wake-btn,
+.tilde-pane-sleep-wake-btn:hover {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(154, 188, 255, 0.48) 0%,
+      rgba(122, 162, 255, 0.3) 100%
+    ),
+    rgba(74, 118, 236, 0.5);
+  box-shadow:
+    inset 0 0 0 1px rgba(174, 200, 255, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 4px 14px rgba(24, 52, 128, 0.38);
+}
+
+.tilde-pane-sleep-wake-btn:active {
+  transform: scale(0.985);
+}
+
+.tilde-pane-sleep-wake-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-pane-sleep-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--color-text-faint);
+  opacity: 0.82;
+}
+
+/* --------------------------------------------------------------------------
+   Responsive Compact Layout for Narrow Splits (<= 380px / <= 300px)
+   -------------------------------------------------------------------------- */
+
+.tilde-pane-error-stage[data-compact='narrow'],
+.tilde-pane-error-stage[data-compact='micro'],
+.tilde-pane-sleep-stage[data-compact='narrow'],
+.tilde-pane-sleep-stage[data-compact='micro'] {
+  padding: 12px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-card,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-card {
+  padding: 18px 16px 16px;
+  gap: 11px;
+  border-radius: var(--radius-island);
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-header,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-header {
+  gap: 11px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-icon,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-title,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-title {
+  font-size: 14.5px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-message,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-message {
+  font-size: 12.5px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-actions,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-actions {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-btn,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-btn {
+  width: 100%;
+  min-height: 32px;
+}
+
+.tilde-pane-error-stage[data-compact='narrow'] .tilde-pane-error-details-panel,
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-details-panel {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-header {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.tilde-pane-error-stage[data-compact='micro'] .tilde-pane-error-code-pill {
+  max-width: 48%;
+}
+
+.tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-card,
+.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-card {
+  padding: 20px 16px 18px;
+  gap: 10px;
+  border-radius: var(--radius-island);
+}
+
+.tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-emblem,
+.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-emblem {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+}
+
+.tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-title,
+.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-title {
+  font-size: 13.5px;
+}
+
+.tilde-pane-sleep-stage[data-compact='narrow'] .tilde-pane-sleep-wake-btn,
+.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-wake-btn {
+  width: 100%;
+  min-height: 32px;
+}
+
+.tilde-pane-sleep-stage[data-compact='micro'] .tilde-pane-sleep-hint {
+  display: none;
+}
+
+@media (max-width: 380px) {
+  .tilde-pane-error-stage,
+  .tilde-pane-sleep-stage {
+    padding: 12px;
+  }
+
+  .tilde-pane-error-card {
+    padding: 18px 16px 16px;
+    gap: 11px;
+    border-radius: var(--radius-island);
+  }
+
+  .tilde-pane-error-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tilde-pane-error-btn,
+  .tilde-pane-sleep-wake-btn {
+    width: 100%;
+    min-height: 32px;
+  }
+
+  .tilde-pane-sleep-card {
+    padding: 20px 16px 18px;
+    gap: 10px;
+    border-radius: var(--radius-island);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Reduced Motion
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .tilde-pane-error-card,
+  .tilde-pane-error-btn,
+  .tilde-pane-error-copy-btn,
+  .tilde-pane-error-details-toggle,
+  .tilde-pane-error-chevron,
+  .tilde-pane-sleep-card,
+  .tilde-pane-sleep-close,
+  .tilde-pane-sleep-favicon,
+  .tilde-pane-sleep-wake-btn {
+    transition: none;
+  }
+
+  .tilde-pane-error-btn:active,
+  .tilde-pane-sleep-card:hover,
+  .tilde-pane-sleep-card:active,
+  .tilde-pane-sleep-wake-btn:active {
+    transform: none;
+  }
+}
