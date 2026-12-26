@@ -265,7 +265,8 @@ export function UrlAutocompletePopover({
   bridgeRef.current = bridge;
   const onExternalCloseRef = useRef(onExternalClose);
   onExternalCloseRef.current = onExternalClose;
-  const lastSyncedSelectionRef = useRef<number>(selectedIndex);
+  const lastSentSelectionRef = useRef<number>(selectedIndex);
+  const prevRemoteSelectionRef = useRef<number | undefined>(activeTopPopover?.selectedIndex);
   const lastPayloadSigRef = useRef<string>('');
 
   const useTopLayer = Boolean(paneId) && typeof bridge?.openTopPopover === 'function';
@@ -290,8 +291,12 @@ export function UrlAutocompletePopover({
 
   // Sync hover/selection updates from `#top-popover` back to the URL input so
   // hovering a row and then pressing ArrowDown/Enter stays 100% in sync.
+  // Only react when `activeTopPopover.selectedIndex` itself changes so a stale
+  // snapshot from before our own `openTopPopover` round-trip never rolls back
+  // keyboard navigation (`ArrowDown` / `ArrowUp`).
   useEffect(() => {
     if (!useTopLayer || !open || !paneId) {
+      prevRemoteSelectionRef.current = undefined;
       return;
     }
     if (
@@ -299,16 +304,19 @@ export function UrlAutocompletePopover({
       activeTopPopover.paneId === paneId
     ) {
       observedOpenRef.current = true;
+      const remoteIdx = activeTopPopover.selectedIndex;
+      const prevRemoteIdx = prevRemoteSelectionRef.current;
+      prevRemoteSelectionRef.current = remoteIdx;
       if (
-        typeof activeTopPopover.selectedIndex === 'number' &&
-        activeTopPopover.selectedIndex !== lastSyncedSelectionRef.current &&
-        activeTopPopover.selectedIndex !== selectedIndex
+        typeof remoteIdx === 'number' &&
+        remoteIdx !== prevRemoteIdx &&
+        remoteIdx !== lastSentSelectionRef.current
       ) {
-        lastSyncedSelectionRef.current = activeTopPopover.selectedIndex;
-        onSelectIndex(activeTopPopover.selectedIndex);
+        lastSentSelectionRef.current = remoteIdx;
+        onSelectIndex(remoteIdx);
       }
     }
-  }, [useTopLayer, open, paneId, activeTopPopover, selectedIndex, onSelectIndex]);
+  }, [useTopLayer, open, paneId, activeTopPopover?.kind, activeTopPopover?.paneId, activeTopPopover?.selectedIndex, onSelectIndex]);
 
   // Exit local URL edit mode whenever `#top-popover` closes externally
   // (e.g. Escape handled in main process, backdrop click, or suggestion click).
@@ -380,7 +388,7 @@ export function UrlAutocompletePopover({
         return;
       }
       lastPayloadSigRef.current = payloadSig;
-      lastSyncedSelectionRef.current = selectedIndex;
+      lastSentSelectionRef.current = selectedIndex;
       openedTopPopoverRef.current = true;
       invoke(
         bridge.openTopPopover({

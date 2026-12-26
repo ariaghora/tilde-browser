@@ -4088,6 +4088,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           //    and detaches #top-popover cleanly.
           let topUrlAutocompleteOk = false;
           try {
+            // Seed a fresh history entry (daily-driver 2/7 cleared recent history)
+            // so autocomplete always has a concrete history row to click.
+            browsingStore?.recordVisit({ url: alphaNoteUrl, title: 'Alpha Plain Note' });
+            browsingStore?.recordVisit({ url: betaUrl, title: 'Beta Design Spec' });
+            await delay(20);
             await evaluate<void>(
               chromeWc,
               `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
@@ -4207,7 +4212,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   async () =>
                     evaluate<boolean>(
                       acWc,
-                      "Array.from(document.querySelectorAll('.url-ac__item')).some((el) => (el.textContent || '').includes('Alpha Plain Note'))",
+                      "Array.from(document.querySelectorAll('.url-ac__item[data-suggestion-kind=\"history\"]')).some((el) => (el.textContent || '').includes('Alpha Plain Note'))",
                     ),
                   4000,
                   50,
@@ -4225,7 +4230,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               await evaluate<void>(
                 acWc,
                 `(() => {
-                  const btn = Array.from(document.querySelectorAll('.url-ac__item'))
+                  const btn = Array.from(document.querySelectorAll('.url-ac__item[data-suggestion-kind="history"]'))
                     .find((el) => (el.textContent || '').includes('Alpha Plain Note'));
                   if (!btn) return;
                   btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));

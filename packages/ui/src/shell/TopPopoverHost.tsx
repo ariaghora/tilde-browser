@@ -886,6 +886,7 @@ function TopUrlAutocompletePopover({
               type="button"
               role="option"
               aria-selected={isSelected}
+              data-suggestion-kind={item.kind}
               className={`url-ac__item${isSelected ? ' is-selected' : ''}`}
               onMouseEnter={() => handleItemMouseEnter(index)}
               onPointerDown={(event) => {
