@@ -126,8 +126,10 @@ export interface ConfigureBrowserIdentitySessionOptions {
 interface SessionIdentityTracker {
   readonly profile: BrowserIdentityProfile;
   readonly googleAuthWebContentsIds: Set<number>;
-  pendingGoogleAuthPopups: number;
+  readonly pendingGoogleAuthPopupDeadlines: number[];
 }
+
+const GOOGLE_AUTH_POPUP_TTL_MS = 5_000;
 
 /** Desktop macOS Safari UA used strictly on Google sign-in/auth flows. */
 export const GOOGLE_AUTH_SAFARI_USER_AGENT =
@@ -644,7 +646,8 @@ function attachScopedGoogleAuthListeners(
       // ignore destroyed/malformed navigation events
     }
   });
-  wc.on('will-redirect', (_event, url) => {
+  wc.on('will-redirect', (_event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame === false || isInPlace === true) return;
     try {
       syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
@@ -680,8 +683,12 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
       try {
         const tracker = sessionTrackers.get(createdWc.session as unknown as object);
         if (!tracker) return; // Never touch isolated shell/overlay partitions.
-        if (tracker.pendingGoogleAuthPopups > 0) {
-          tracker.pendingGoogleAuthPopups -= 1;
+        const now = Date.now();
+        while (tracker.pendingGoogleAuthPopupDeadlines.length > 0 && tracker.pendingGoogleAuthPopupDeadlines[0]! < now) {
+          tracker.pendingGoogleAuthPopupDeadlines.shift();
+        }
+        if (tracker.pendingGoogleAuthPopupDeadlines.length > 0) {
+          tracker.pendingGoogleAuthPopupDeadlines.shift();
           tracker.googleAuthWebContentsIds.add(createdWc.id);
           createdWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
         }
@@ -721,7 +728,11 @@ export function notifyGoogleAuthPopupOpening(
   if (!targetSession || !isGoogleAuthHost(url)) return false;
   const tracker = sessionTrackers.get(targetSession as object);
   if (!tracker) return false;
-  tracker.pendingGoogleAuthPopups += 1;
+  const now = Date.now();
+  while (tracker.pendingGoogleAuthPopupDeadlines.length > 0 && tracker.pendingGoogleAuthPopupDeadlines[0]! < now) {
+    tracker.pendingGoogleAuthPopupDeadlines.shift();
+  }
+  tracker.pendingGoogleAuthPopupDeadlines.push(now + GOOGLE_AUTH_POPUP_TTL_MS);
   return true;
 }
 
@@ -801,7 +812,7 @@ export function configureBrowserIdentitySession(
   const tracker: SessionIdentityTracker = {
     profile,
     googleAuthWebContentsIds: new Set<number>(),
-    pendingGoogleAuthPopups: 0,
+    pendingGoogleAuthPopupDeadlines: [],
   };
   sessionTrackers.set(sessionObj, tracker);
   ensureWebContentsCreatedHook(log);
@@ -843,7 +854,8 @@ export function configureBrowserIdentitySession(
         } catch {
           // ignore malformed response headers
         }
-        callback({ responseHeaders: details.responseHeaders });
+        // Zero-modification passthrough so Chromium preserves Set-Cookie and all headers verbatim.
+        callback({});
       });
     } catch (error) {
       log(`could not attach onHeadersReceived listener: ${String(error)}`);
@@ -878,12 +890,12 @@ export function configureBrowserIdentitySession(
             requestedHints,
             useGoogleAuthSafari,
           });
-          callback({ requestHeaders: result.headers });
+          callback(result.modified ? { requestHeaders: result.headers } : {});
           return;
         } catch {
           // Fall through with original headers on unexpected input.
         }
-        callback({ requestHeaders: details.requestHeaders });
+        callback({});
       });
     } catch (error) {
       log(`could not attach onBeforeSendHeaders listener: ${String(error)}`);

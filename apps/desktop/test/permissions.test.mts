@@ -413,6 +413,39 @@ test('PermissionManager ALWAYS auto-allows Widevine mediaKeySystem and HTML5 ful
     );
     assert.equal(fullscreenGranted, true);
 
+    // Standard web-platform storage, sync, and playback permissions required by streaming
+    // sites (e.g. Netflix persistent-storage, reCAPTCHA storage-access, background-sync,
+    // screen-wake-lock, automatic-fullscreen) are also auto-allowed without prompting.
+    for (const streamingPerm of [
+      'automatic-fullscreen',
+      'persistent-storage',
+      'storage-access',
+      'top-level-storage-access',
+      'background-sync',
+      'screen-wake-lock',
+    ]) {
+      assert.equal(
+        isAutoAllowedElectronPermission(streamingPerm),
+        true,
+        `expected ${streamingPerm} to be auto-allowed`,
+      );
+      assert.equal(
+        session.checkHandler(wc, streamingPerm, 'https://www.netflix.com', { isMainFrame: true }),
+        true,
+        `expected checkHandler to allow ${streamingPerm}`,
+      );
+      let grantedResult: boolean | null = null;
+      session.requestHandler(
+        wc,
+        streamingPerm,
+        (granted) => {
+          grantedResult = granted;
+        },
+        { requestingUrl: 'https://www.netflix.com/watch/12345', isMainFrame: false },
+      );
+      assert.equal(grantedResult, true, `expected requestHandler to grant ${streamingPerm}`);
+    }
+
     assert.deepEqual(manager.getPendingPrompts(), []);
     assert.equal(promptUpdates.length, 0);
 

@@ -379,15 +379,21 @@ test('configureBrowserIdentitySession tracks Accept-CH, scopes Safari per auth W
   assert.ok(headersReceivedCb && beforeSendCb);
 
   // 1. Simulate Accept-CH response from a normal HTTPS origin (app.example.com).
+  let headersReceivedResp: { responseHeaders?: Record<string, string[]> } | null = null;
   headersReceivedCb!(
     {
       url: 'https://app.example.com/login',
       responseHeaders: {
         'Accept-CH': ['Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version'],
+        'Set-Cookie': ['session=abc; Path=/; HttpOnly'],
       },
     },
-    () => undefined,
+    (resp) => {
+      headersReceivedResp = resp;
+    },
   );
+  // Zero-modification passthrough must not rewrite or re-serialize Set-Cookie/responseHeaders.
+  assert.deepEqual(headersReceivedResp, {});
 
   let outHeaders: Record<string, string> | undefined;
   beforeSendCb!(
@@ -513,4 +519,113 @@ test('configureBrowserIdentitySession tracks Accept-CH, scopes Safari per auth W
     identity.notifyGoogleAuthPopupOpening(mockSession, 'https://github.com/login/oauth/authorize'),
     false,
   );
+
+  // 5. Non-HTTP(S) request returns zero-modification passthrough `{}` in onBeforeSendHeaders.
+  let extResponse: { requestHeaders?: Record<string, string> } | null = null;
+  beforeSendCb!(
+    {
+      url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 99,
+      requestHeaders: { 'User-Agent': 'Original-UA' },
+    },
+    (res) => {
+      extResponse = res;
+    },
+  );
+  assert.deepEqual(extResponse, {});
+});
+
+test('will-redirect ignores subframe Google auth redirects so Netflix panes keep Chrome identity', () => {
+  const profile = identity.buildBrowserIdentityProfile({
+    chromeVersion: '156.0.8078.109',
+    platform: 'darwin',
+    arch: 'arm64',
+    osVersion: '15.3.1',
+  });
+
+  let beforeSendCb:
+    | ((
+        details: {
+          url: string;
+          method?: string;
+          referrer?: string;
+          resourceType?: string;
+          webContentsId?: number;
+          requestHeaders: Record<string, string>;
+        },
+        callback: (response: { requestHeaders?: Record<string, string> }) => void,
+      ) => void)
+    | null = null;
+
+  const mockSession: BrowserIdentityModule.BrowserIdentitySessionLike = {
+    setUserAgent() {},
+    webRequest: {
+      onHeadersReceived() {},
+      onBeforeSendHeaders(listener) {
+        beforeSendCb = listener;
+      },
+    },
+  };
+
+  identity.configureBrowserIdentitySession(mockSession, { profile });
+
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  let currentUa = profile.userAgent;
+  const fakeWc = {
+    id: 77,
+    session: mockSession,
+    isDestroyed: () => false,
+    getUserAgent: () => currentUa,
+    setUserAgent: (ua: string) => {
+      currentUa = ua;
+    },
+    on: (event: string, fn: (...args: unknown[]) => void) => {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+  };
+
+  // Prepare pane for Netflix.
+  assert.equal(
+    identity.prepareWebContentsForUrl(fakeWc as never, 'https://www.netflix.com/watch/81234567'),
+    profile.userAgent,
+  );
+  assert.equal(currentUa, profile.userAgent);
+
+  // A subframe redirect to accounts.google.com must NOT flip the Netflix pane into Safari mode.
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn({}, 'https://accounts.google.com/o/oauth2/iframerpc', false, false);
+  }
+  assert.equal(currentUa, profile.userAgent);
+
+  let mslHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://www.netflix.com/nq/msl_v1/cadmium/pbo_manifests/%5E1.0.0/router',
+      method: 'POST',
+      resourceType: 'xhr',
+      webContentsId: 77,
+      requestHeaders: { 'User-Agent': 'Electron/45.5.0' },
+    },
+    (res) => {
+      mslHeaders = res.requestHeaders;
+    },
+  );
+  assert.ok(mslHeaders);
+  assert.equal(mslHeaders['User-Agent'], profile.userAgent);
+  assert.equal(mslHeaders['Sec-CH-UA'], profile.secChUa);
+
+  // By contrast, a main-frame redirect to accounts.google.com DOES switch to Safari,
+  // and a main-frame redirect back to netflix.com restores Chrome.
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn({}, 'https://accounts.google.com/v3/signin/identifier', false, true);
+  }
+  assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn({}, 'https://www.netflix.com/browse', false, true);
+  }
+  assert.equal(currentUa, profile.userAgent);
 });

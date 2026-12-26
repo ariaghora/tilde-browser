@@ -122,11 +122,22 @@ export interface CancelForPaneOptions {
 /**
  * Electron permissions that MUST always be allowed without prompting or blocking:
  * - `mediaKeySystem`: Widevine EME / DRM playback (Netflix, Disney+, Spotify, etc.)
- * - `fullscreen`: HTML5 video / element fullscreen
+ * - `fullscreen` / `automatic-fullscreen`: HTML5 video / element fullscreen
+ * - `persistent-storage`: durable IndexedDB / EME / MSL playback & session storage
+ * - `storage-access` / `top-level-storage-access`: Storage Access API for embedded
+ *   auth / reCAPTCHA / streaming frames (e.g. Netflix reCAPTCHA Enterprise)
+ * - `background-sync`: standard Chromium background sync capability checked on load
+ * - `screen-wake-lock`: prevents display sleep during video playback
  */
 export const AUTO_ALLOW_ELECTRON_PERMISSIONS: ReadonlySet<string> = new Set([
   'mediaKeySystem',
   'fullscreen',
+  'automatic-fullscreen',
+  'persistent-storage',
+  'storage-access',
+  'top-level-storage-access',
+  'background-sync',
+  'screen-wake-lock',
 ]);
 
 /**
