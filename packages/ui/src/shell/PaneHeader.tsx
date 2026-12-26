@@ -5,7 +5,6 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
-  DevToolsMode,
   PaneSnapshot,
   Rect,
   SiteSecurityState,
@@ -14,27 +13,21 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { invoke } from '../bridge';
-import { compactDomain, displayTitle, formatZoomPercent } from '../shared/format';
+import { displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
-  Code2Icon,
-  Columns2Icon,
   InfoIcon,
   Minimize2Icon,
   MoonIcon,
-  PictureInPicture2Icon,
-  PinIcon,
-  PinOffIcon,
+  MoreHorizontalIcon,
   ReloadIcon,
-  Rows2Icon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
-  XIcon,
 } from '../shared/icons';
 import {
   UrlAutocompletePopover,
@@ -89,14 +82,14 @@ function resolveSecurityState(pane: PaneSnapshot): SiteSecurityState {
 function securityTooltip(state: SiteSecurityState): string {
   switch (state) {
     case 'cert-error':
-      return 'Certificate error — view site info';
+      return 'Certificate error: View site info';
     case 'insecure':
-      return 'Connection is not secure — view site info';
+      return 'Connection is not secure: View site info';
     case 'internal':
-      return 'Internal page — view site info';
+      return 'Internal page: View site info';
     case 'secure':
     default:
-      return 'Connection is secure — view site info';
+      return 'Connection is secure: View site info';
   }
 }
 
@@ -219,14 +212,13 @@ export function PaneHeader({
   onStartUrlEdit,
   onStopUrlEdit,
   headerHeight,
-  autoHide,
+  autoHide: _autoHide,
   dragActive,
   mockMode,
 }: PaneHeaderProps) {
   const headerRef = useRef<HTMLDivElement | null>(null);
   const urlFieldRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const devToolsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
@@ -237,8 +229,8 @@ export function PaneHeader({
   const [isDragging, setIsDragging] = useState(false);
 
   const useTopLayerAutocomplete = typeof bridge.openTopPopover === 'function';
-  const devToolsMenuOpen =
-    workspace?.topPopover?.kind === 'pane-devtools-menu' &&
+  const overflowMenuOpen =
+    workspace?.topPopover?.kind === 'pane-overflow-menu' &&
     workspace.topPopover.paneId === pane.id;
   const progressBar = useLoadingProgressBar(pane.id, pane.isLoading, pane.loadingProgress);
 
@@ -285,41 +277,21 @@ export function PaneHeader({
   }, [selectedSuggestionIndex, suggestions.length]);
 
   useEffect(() => {
-    if (editingUrl && devToolsMenuOpen) {
+    if (editingUrl && overflowMenuOpen) {
       invoke(bridge.closeTopPopover?.());
     }
-  }, [editingUrl, devToolsMenuOpen, bridge]);
+  }, [editingUrl, overflowMenuOpen, bridge]);
 
-  const launchDevTools = (mode: DevToolsMode): void => {
-    if (mode === 'companion-split') {
-      invoke(
-        bridge.toggleDevTools
-          ? bridge.toggleDevTools(pane.id, 'companion-split')
-          : bridge.openDevTools?.(pane.id, 'companion-split'),
-      );
-      return;
-    }
-    invoke(
-      bridge.openDevTools
-        ? bridge.openDevTools(pane.id, 'detached')
-        : bridge.toggleDevTools?.(pane.id, 'detached'),
-    );
-  };
-
-  const handleDevToolsButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+  const handleOverflowButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
-    if (event.altKey) {
-      launchDevTools('detached');
-      return;
-    }
-    if (devToolsMenuOpen) {
+    if (overflowMenuOpen) {
       invoke(bridge.closeTopPopover?.());
       return;
     }
     const rect = event.currentTarget.getBoundingClientRect();
     invoke(
       bridge.openTopPopover?.({
-        kind: 'pane-devtools-menu',
+        kind: 'pane-overflow-menu',
         paneId: pane.id,
         anchorRect: {
           x: Math.round(rect.left),
@@ -670,12 +642,10 @@ export function PaneHeader({
   };
 
   const title = displayTitle(pane);
-  const host = compactDomain(pane.url);
   const securityState = resolveSecurityState(pane);
   const securityLabel = securityTooltip(securityState);
   const isSiteInfoOpen =
     workspace?.topPopover?.kind === 'site-info' && workspace.topPopover.paneId === pane.id;
-  const showDomainPill = !editingUrl && pane.isActive && Boolean(host) && pane.rect.width >= 380;
   const showAudioBadge = !editingUrl && (pane.isAudible || pane.isMuted);
   const isPaneZoomed =
     pane.isZoomed !== undefined ? pane.isZoomed : workspace?.zoomedPaneId === pane.id;
@@ -784,17 +754,6 @@ export function PaneHeader({
           >
             {title}
           </div>
-          {showDomainPill ? (
-            <button
-              type="button"
-              className="pane-domain-pill"
-              data-no-drag
-              title={`Edit ${pane.url}`}
-              onClick={() => onStartUrlEdit(pane.id)}
-            >
-              <span>{host}</span>
-            </button>
-          ) : null}
           {showAudioBadge ? (
             <button
               type="button"
@@ -813,8 +772,8 @@ export function PaneHeader({
               type="button"
               className="pane-workspace-zoom-pill"
               data-no-drag
-              title="Pane zoomed — click to restore splits"
-              aria-label="Pane zoomed — click to restore splits"
+              title="Pane zoomed. Click to restore splits."
+              aria-label="Restore zoomed pane"
               aria-pressed={true}
               onClick={() => invoke(bridge.toggleZoomPane?.(pane.id))}
             >
@@ -827,8 +786,8 @@ export function PaneHeader({
               type="button"
               className="pane-sleep-badge"
               data-no-drag
-              title="Pane sleeping to save memory — click to wake"
-              aria-label="Sleeping pane — click to wake"
+              title="Pane sleeping to save memory. Click to wake."
+              aria-label="Wake sleeping pane"
               onClick={() => invoke(bridge.wakePane?.(pane.id) ?? bridge.focusPane(pane.id))}
             >
               <MoonIcon size={11} />
@@ -866,27 +825,7 @@ export function PaneHeader({
       />
 
       {!editingUrl ? (
-        <div className={`pane-actions${devToolsMenuOpen ? ' is-menu-open' : ''}`} data-no-drag>
-          <button
-            type="button"
-            className={`pane-action pane-action--star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
-            title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-            aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-            aria-pressed={Boolean(pane.isBookmarked)}
-            onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
-          >
-            <StarIcon size={14} filled={Boolean(pane.isBookmarked)} />
-          </button>
-          <button
-            type="button"
-            className={`pane-action${autoHide ? '' : ' is-on'}`}
-            title={autoHide ? 'Pin pane titlebars (⇧⌘H)' : 'Auto-hide pane titlebars (⇧⌘H)'}
-            aria-label={autoHide ? 'Pin pane titlebars' : 'Auto-hide pane titlebars'}
-            aria-pressed={!autoHide}
-            onClick={() => invoke(bridge.togglePaneHeaderAutoHide())}
-          >
-            {autoHide ? <PinIcon /> : <PinOffIcon />}
-          </button>
+        <div className={`pane-actions${overflowMenuOpen ? ' is-menu-open' : ''}`} data-no-drag>
           <button
             type="button"
             className="pane-action"
@@ -917,57 +856,15 @@ export function PaneHeader({
             <ReloadIcon />
           </button>
           <button
-            ref={devToolsTriggerRef}
             type="button"
-            className={`pane-action pane-action--devtools${pane.devToolsOpen || devToolsMenuOpen ? ' is-on' : ''}`}
-            title={
-              pane.devToolsOpen
-                ? `DevTools (${pane.devToolsMode === 'detached' ? 'Detached' : 'Companion Split'}) · ⌥⌘I`
-                : 'DevTools — Inspect in Companion Split (⌥⌘I) or Detached'
-            }
-            aria-label="DevTools"
-            aria-expanded={devToolsMenuOpen}
+            className={`pane-action${overflowMenuOpen ? ' is-on' : ''}`}
+            title="More Pane Actions"
+            aria-label="More Pane Actions"
+            aria-expanded={overflowMenuOpen}
             aria-haspopup="menu"
-            aria-pressed={Boolean(pane.devToolsOpen)}
-            onClick={handleDevToolsButtonClick}
+            onClick={handleOverflowButtonClick}
           >
-            <Code2Icon size={14} />
-          </button>
-          <button
-            type="button"
-            className="pane-action"
-            title="Split right (⌘D)"
-            aria-label="Split right"
-            onClick={() => invoke(bridge.splitPane(pane.id, 'right'))}
-          >
-            <Columns2Icon />
-          </button>
-          <button
-            type="button"
-            className="pane-action"
-            title="Split down"
-            aria-label="Split down"
-            onClick={() => invoke(bridge.splitPane(pane.id, 'bottom'))}
-          >
-            <Rows2Icon />
-          </button>
-          <button
-            type="button"
-            className="pane-action"
-            title="Float pane (⌘⇧F)"
-            aria-label="Float pane"
-            onClick={() => invoke(bridge.floatPane(pane.id))}
-          >
-            <PictureInPicture2Icon />
-          </button>
-          <button
-            type="button"
-            className="pane-action pane-action--close"
-            title="Close pane"
-            aria-label="Close pane"
-            onClick={() => invoke(bridge.closePane(pane.id))}
-          >
-            <XIcon />
+            <MoreHorizontalIcon size={14} />
           </button>
         </div>
       ) : null}

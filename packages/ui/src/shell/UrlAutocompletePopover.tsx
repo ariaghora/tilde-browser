@@ -131,7 +131,9 @@ export function buildLocalUrlSuggestions(
         id: `tab:${tab.id}`,
         kind: 'tab',
         title: tab.title || 'Untitled',
-        url: tab.group ? `${tab.group} · ${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}` : `${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`,
+        url: tab.group
+          ? `${tab.group}, ${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`
+          : `${tab.paneCount} ${tab.paneCount === 1 ? 'pane' : 'panes'}`,
         faviconUrl: tab.faviconUrl,
         badge: 'Switch tab',
         tabId: tab.id,

@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
-  CSSProperties,
   DragEvent as ReactDragEvent,
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -19,7 +18,6 @@ import {
   VolumeXIcon,
   XIcon,
 } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import './tabbar-milestone.css';
 
 export interface TabItemProps {
@@ -75,9 +73,6 @@ export function TabItem({
   const hasSleepingPanes = sleepingCount > 0;
   const isAllSleeping = hasSleepingPanes && sleepingCount >= Math.max(1, tab.paneCount);
   const showAudioBadge = tab.isAudible || Boolean(tab.isMuted);
-  const [lensRef, lens] = useLiquidGlassLens();
-  const lensRefLatest = useRef(lensRef);
-  lensRefLatest.current = lensRef;
   const tabNodeRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameDoneRef = useRef(false);
@@ -131,11 +126,6 @@ export function TabItem({
       input.select();
     }
   }, [editing]);
-
-  const setTabNode = useCallback((node: HTMLDivElement | null): void => {
-    tabNodeRef.current = node;
-    lensRefLatest.current(node);
-  }, []);
 
   const openTopContextMenu = (anchorRect: Rect): void => {
     invoke(
@@ -194,24 +184,22 @@ export function TabItem({
     hasSleepingPanes ? sleepLabel : null,
   ]
     .filter(Boolean)
-    .join(' · ');
+    .join(', ');
 
   return (
     <div
-        ref={setTabNode}
+        ref={tabNodeRef}
         role="tab"
         aria-selected={tab.isActive}
         tabIndex={editing ? -1 : 0}
         draggable={editing ? false : draggable}
-        className={`tab-pill${variant === 'side' ? ' tab-pill--side' : ''}${tab.isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${hasSleepingPanes ? ' is-sleeping' : ''}${isAllSleeping ? ' is-all-sleeping' : ''}${menuOpen ? ' is-menu-open' : ''}${editing ? ' is-editing' : ''}${lens ? ' has-lens' : ''}${isDragging ? ' is-dragging' : ''}${isDropBefore ? ' is-drop-before' : ''}`}
-        style={lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined}
+        className={`tab-pill${variant === 'side' ? ' tab-pill--side' : ''}${tab.isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${hasSleepingPanes ? ' is-sleeping' : ''}${isAllSleeping ? ' is-all-sleeping' : ''}${menuOpen ? ' is-menu-open' : ''}${editing ? ' is-editing' : ''}${isDragging ? ' is-dragging' : ''}${isDropBefore ? ' is-drop-before' : ''}`}
         title={tabTooltip}
         onClick={() => {
           if (!editing) onSelect(tab.id);
         }}
         onDoubleClick={handleDoubleClick}
         onContextMenu={handleContextMenu}
-        onPointerMove={trackGlassPointer}
         onDragStart={
           editing
             ? (event) => event.preventDefault()
@@ -237,8 +225,6 @@ export function TabItem({
           }
         }}
       >
-        {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-        <span className="tab-pill__glint" aria-hidden="true" />
         <span className="tab-pill__icon">
           {isTiled ? (
             <Columns2Icon size={16} />

@@ -118,7 +118,7 @@ function buildTabSections(
     return {
       key,
       name,
-      label: name.toUpperCase(),
+      label: name,
       collapsed: group ? group.collapsed : false,
       tabs: group ? group.tabs : [],
     };
@@ -455,8 +455,8 @@ export function SideTabBar({
         <button
           type="button"
           className={`icon-button${addingGroup ? ' is-active' : ''}`}
-          title="New tab group"
-          aria-label="New tab group"
+          title="New Tab Group"
+          aria-label="New Tab Group"
           onClick={() => setAddingGroup((prev) => !prev)}
         >
           <FolderPlusIcon />
@@ -464,8 +464,8 @@ export function SideTabBar({
         <button
           type="button"
           className="icon-button"
-          title="New tab (⌘T)"
-          aria-label="New tab"
+          title="New Tab (⌘T)"
+          aria-label="New Tab"
           onClick={() => invoke(bridge.createTab())}
         >
           <PlusIcon />
@@ -689,7 +689,6 @@ export function SideTabBar({
         <div className="side-footer__profile">
           <CircleUserIcon size={16} />
           <span className="side-footer__label">Personal</span>
-          <span className="side-footer__sync" title="Synced" aria-label="Synced" />
         </div>
         <div className="side-footer__spacer" />
         <DownloadsControl
@@ -701,8 +700,8 @@ export function SideTabBar({
         <button
           type="button"
           className="icon-button"
-          title="Command bar (⌘K)"
-          aria-label="Open command bar"
+          title="Command Bar (⌘K)"
+          aria-label="Open Command Bar"
           onClick={() => invoke(bridge.openCommandBar())}
         >
           <CommandIcon />
@@ -720,8 +719,8 @@ export function SideTabBar({
         <button
           type="button"
           className="icon-button"
-          title="Move tab bar to top (⌥⌘/)"
-          aria-label="Move tab bar to top"
+          title="Move Tab Bar to Top (⌥⌘/)"
+          aria-label="Move Tab Bar to Top"
           onClick={() => invoke(bridge.toggleTabBarOrientation())}
         >
           <PanelTopIcon />
@@ -729,8 +728,8 @@ export function SideTabBar({
         <button
           type="button"
           className="icon-button"
-          title="Hide tab bar (⌘/)"
-          aria-label="Hide tab bar"
+          title="Hide Tab Bar (⌘/)"
+          aria-label="Hide Tab Bar"
           onClick={() => invoke(bridge.toggleTabBar())}
         >
           <PanelLeftCloseIcon />

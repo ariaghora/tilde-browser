@@ -130,7 +130,8 @@ export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}
       state?.topPopover &&
       (state.topPopover.kind === 'site-info' ||
         state.topPopover.kind === 'url-autocomplete' ||
-        state.topPopover.kind === 'pane-devtools-menu') &&
+        state.topPopover.kind === 'pane-devtools-menu' ||
+        state.topPopover.kind === 'pane-overflow-menu') &&
       state.topPopover.paneId === pane.id,
   );
 

@@ -13,17 +13,17 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { invoke } from '../bridge';
-import { compactDomain, displayTitle, formatZoomPercent } from '../shared/format';
+import { displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
   LockIcon,
-  PanelBottomCloseIcon,
-  PinIcon,
-  PinOffIcon,
+  MoreHorizontalIcon,
+  ReloadIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
-  XIcon,
 } from '../shared/icons';
 import { MockPage } from './MockPage';
 import {
@@ -89,6 +89,9 @@ export function FloatingPaneIsland({
   const [resizingDir, setResizingDir] = useState<ResizeDirection | null>(null);
   const [busyAction, setBusyAction] = useState<'reload' | 'clear-site-data' | null>(null);
   const useTopLayerAutocomplete = typeof bridge.openTopPopover === 'function';
+  const overflowMenuOpen =
+    workspace?.topPopover?.kind === 'pane-overflow-menu' &&
+    workspace.topPopover.paneId === pane.id;
 
   const clearBlurTimer = (): void => {
     if (blurTimerRef.current !== null) {
@@ -142,6 +145,12 @@ export function FloatingPaneIsland({
       setSelectedSuggestionIndex(suggestions.length > 0 ? suggestions.length - 1 : -1);
     }
   }, [selectedSuggestionIndex, suggestions.length]);
+
+  useEffect(() => {
+    if (editingUrl && overflowMenuOpen) {
+      invoke(bridge.closeTopPopover?.());
+    }
+  }, [editingUrl, overflowMenuOpen, bridge]);
 
   const cancelScheduledFrame = (): void => {
     if (rafRef.current !== null) {
@@ -466,59 +475,26 @@ export function FloatingPaneIsland({
     };
   };
 
-  const handleDockButtonPointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
-    if (event.button !== 0) {
+  const handleOverflowButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    if (overflowMenuOpen) {
+      invoke(bridge.closeTopPopover?.());
       return;
     }
-    event.stopPropagation();
-    focusThisFloatingPane();
-    clearListeners();
-
-    const pointerId = event.pointerId;
-    const startScreenX = event.screenX;
-    const startScreenY = event.screenY;
-    const buttonEl = event.currentTarget;
-    let startedDrag = false;
-
-    try {
-      buttonEl.setPointerCapture(pointerId);
-    } catch {
-      // Best-effort capture.
-    }
-
-    const handleMove = (moveEvent: PointerEvent): void => {
-      if (moveEvent.pointerId !== pointerId || startedDrag) return;
-      const dx = moveEvent.screenX - startScreenX;
-      const dy = moveEvent.screenY - startScreenY;
-      if (Math.hypot(dx, dy) > 4) {
-        startedDrag = true;
-        beginDockingDrag(pointerId, buttonEl, moveEvent.clientX, moveEvent.clientY);
-      }
-    };
-
-    const handleUp = (upEvent: PointerEvent): void => {
-      if (upEvent.pointerId !== pointerId) return;
-      clearListeners();
-      if (buttonEl.hasPointerCapture?.(pointerId)) {
-        try {
-          buttonEl.releasePointerCapture(pointerId);
-        } catch {
-          // Ignore.
-        }
-      }
-      if (!startedDrag) {
-        invoke(bridge.dockFloatingPane(pane.id));
-      }
-    };
-
-    window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
-    cleanupRef.current = () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
-    };
+    const rect = event.currentTarget.getBoundingClientRect();
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'pane-overflow-menu',
+        paneId: pane.id,
+        anchorRect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        placement: 'below',
+      }),
+    );
   };
 
   const handleResizePointerDown =
@@ -636,9 +612,7 @@ export function FloatingPaneIsland({
     };
 
   const title = displayTitle(pane);
-  const host = compactDomain(pane.url);
   const headerHeight = pane.headerRect.height || 28;
-  const showDomainPill = !editingUrl && Boolean(host) && pane.rect.width >= 380;
   const showZoomPill =
     !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
 
@@ -718,12 +692,6 @@ export function FloatingPaneIsland({
               width: pane.rect.width,
               height: pane.rect.height,
               zIndex: 40 + pane.zIndex,
-              ...(isZoomed
-                ? {
-                    boxShadow:
-                      '0 0 0 2px var(--color-accent-soft), 0 0 20px rgba(122, 162, 255, 0.24), var(--overlay-shadow)',
-                  }
-                : undefined),
             }
       }
       aria-label={`${title} floating pane`}
@@ -800,17 +768,6 @@ export function FloatingPaneIsland({
             >
               {title}
             </div>
-            {showDomainPill ? (
-              <button
-                type="button"
-                className="pane-domain-pill"
-                data-no-drag
-                title={`Edit ${pane.url}`}
-                onClick={() => onStartUrlEdit(pane.id)}
-              >
-                <span>{host}</span>
-              </button>
-            ) : null}
             {showZoomPill ? (
               <button
                 type="button"
@@ -858,47 +815,43 @@ export function FloatingPaneIsland({
             ) : null}
             <button
               type="button"
-              className={`pane-action pane-action--star${pane.isBookmarked ? ' is-bookmarked' : ''}`}
-              title={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-              aria-label={pane.isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
-              aria-pressed={Boolean(pane.isBookmarked)}
-              onClick={() => invoke(bridge.toggleBookmark?.(pane.id))}
+              className="pane-action"
+              title="Back"
+              aria-label="Back"
+              disabled={!pane.canGoBack}
+              onClick={() => invoke(bridge.goBack(pane.id))}
             >
-              <StarIcon size={14} filled={Boolean(pane.isBookmarked)} />
-            </button>
-            <button
-              type="button"
-              className={`pane-action${pane.alwaysOnTop ? ' is-on' : ''}`}
-              title={pane.alwaysOnTop ? 'Always on top (click to unpin)' : 'Keep on top'}
-              aria-label={pane.alwaysOnTop ? 'Disable always on top' : 'Keep floating pane on top'}
-              aria-pressed={pane.alwaysOnTop}
-              onClick={() => invoke(bridge.setFloatingPaneAlwaysOnTop(pane.id, !pane.alwaysOnTop))}
-            >
-              {pane.alwaysOnTop ? <PinIcon size={14} /> : <PinOffIcon size={14} />}
+              <ChevronLeftIcon />
             </button>
             <button
               type="button"
               className="pane-action"
-              title="Dock into grid (click, or drag to pick split zone)"
-              aria-label="Dock back into grid"
-              onPointerDown={handleDockButtonPointerDown}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  invoke(bridge.dockFloatingPane(pane.id));
-                }
-              }}
+              title="Forward"
+              aria-label="Forward"
+              disabled={!pane.canGoForward}
+              onClick={() => invoke(bridge.goForward(pane.id))}
             >
-              <PanelBottomCloseIcon size={14} />
+              <ChevronRightIcon />
             </button>
             <button
               type="button"
-              className="pane-action pane-action--close"
-              title="Close floating pane"
-              aria-label="Close floating pane"
-              onClick={() => invoke(bridge.closePane(pane.id))}
+              className="pane-action"
+              title="Reload"
+              aria-label="Reload"
+              onClick={() => invoke(bridge.reloadPane(pane.id))}
             >
-              <XIcon size={14} />
+              <ReloadIcon />
+            </button>
+            <button
+              type="button"
+              className={`pane-action${overflowMenuOpen ? ' is-on' : ''}`}
+              title="More Pane Actions"
+              aria-label="More Pane Actions"
+              aria-expanded={overflowMenuOpen}
+              aria-haspopup="menu"
+              onClick={handleOverflowButtonClick}
+            >
+              <MoreHorizontalIcon size={14} />
             </button>
           </div>
         ) : null}
@@ -931,22 +884,6 @@ export function FloatingPaneIsland({
           <MockPage pane={pane} />
         ) : null}
       </div>
-
-      {isZoomed ? (
-        <div
-          className="pane-zoom-rim"
-          aria-hidden="true"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            borderRadius: 'inherit',
-            pointerEvents: 'none',
-            zIndex: 6,
-            boxShadow:
-              'inset 0 0 0 1.5px var(--color-accent), inset 0 1px 0 rgba(214, 232, 255, 0.45)',
-          }}
-        />
-      ) : null}
 
       {RESIZE_HANDLES.map(({ dir, label }) => (
         <div

@@ -1,16 +1,8 @@
 import { useState } from 'react';
-import type { DragEvent as ReactDragEvent } from 'react';
+import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent } from 'react';
 import type { TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { invoke } from '../bridge';
-import {
-  ChevronsUpDownIcon,
-  CommandIcon,
-  LayersIcon,
-  PanelLeftCloseIcon,
-  PanelLeftIcon,
-  PlusIcon,
-  SettingsIcon,
-} from '../shared/icons';
+import { MoreHorizontalIcon, PlusIcon } from '../shared/icons';
 import { DownloadsControl } from './DownloadsControl';
 import { ExtensionsControl } from './ExtensionsControl';
 import { TabItem } from './TabItem';
@@ -107,6 +99,29 @@ export function TopTabBar({
     );
   };
 
+  const overflowMenuOpen = state.topPopover?.kind === 'tabbar-overflow-menu';
+
+  const handleOverflowClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    if (overflowMenuOpen) {
+      invoke(bridge.closeTopPopover?.());
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'tabbar-overflow-menu',
+        anchorRect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        placement: 'top',
+      }),
+    );
+  };
+
   return (
     <header
       className="top-tab-bar"
@@ -118,15 +133,6 @@ export function TopTabBar({
       }}
     >
       <div className="top-tab-bar__clearance" aria-hidden="true" />
-
-      <div className="workspace-switcher" aria-label="Workspace Tilde, Personal">
-        <LayersIcon size={16} className="workspace-switcher__icon" />
-        <span className="workspace-switcher__name">Tilde</span>
-        <span className="workspace-switcher__org">Personal</span>
-        <ChevronsUpDownIcon size={12} className="workspace-switcher__chevron" />
-      </div>
-
-      <span className="top-tab-bar__divider" aria-hidden="true" />
 
       <div
         className="top-tabs"
@@ -195,48 +201,22 @@ export function TopTabBar({
         <button
           type="button"
           className="icon-button"
-          title="Command bar (⌘K)"
-          aria-label="Open command bar"
-          onClick={() => invoke(bridge.openCommandBar())}
-        >
-          <CommandIcon />
-        </button>
-        <button
-          type="button"
-          className={`icon-button settings-trigger-btn${state.settingsOpen ? ' is-active' : ''}`}
-          title="Settings (⌘,)"
-          aria-label="Settings"
-          aria-pressed={Boolean(state.settingsOpen)}
-          onClick={() => invoke(bridge.openSettings?.())}
-        >
-          <SettingsIcon size={15} />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="Move tab bar to side (⌥⌘/)"
-          aria-label="Move tab bar to side"
-          onClick={() => invoke(bridge.toggleTabBarOrientation())}
-        >
-          <PanelLeftIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="Hide tab bar (⌘/)"
-          aria-label="Hide tab bar"
-          onClick={() => invoke(bridge.toggleTabBar())}
-        >
-          <PanelLeftCloseIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="New tab (⌘T)"
-          aria-label="New tab"
+          title="New Tab (⌘T)"
+          aria-label="New Tab"
           onClick={() => invoke(bridge.createTab())}
         >
           <PlusIcon />
+        </button>
+        <button
+          type="button"
+          className={`icon-button${overflowMenuOpen ? ' is-active' : ''}`}
+          title="More Options"
+          aria-label="More Options"
+          aria-haspopup="menu"
+          aria-expanded={overflowMenuOpen}
+          onClick={handleOverflowClick}
+        >
+          <MoreHorizontalIcon />
         </button>
       </div>
     </header>

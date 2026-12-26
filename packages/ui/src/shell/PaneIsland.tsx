@@ -157,17 +157,11 @@ export function PaneIsland({
         top: pane.rect.y,
         width: pane.rect.width,
         height: pane.rect.height,
-        ...(isZoomed
-          ? {
-              boxShadow:
-                '0 0 0 2px var(--color-accent-soft), 0 0 18px rgba(122, 162, 255, 0.22)',
-            }
-          : undefined),
       }}
       aria-label={`${pane.title || 'Untitled'} pane`}
       onPointerDown={(event) => {
         const target = event.target as Element | null;
-        if (target?.closest('.pane-title, .pane-domain-pill, .pane-url-field')) {
+        if (target?.closest('.pane-title, .pane-url-field')) {
           return;
         }
         if (!pane.isActive) {
@@ -201,21 +195,6 @@ export function PaneIsland({
           <MockPage pane={pane} />
         ) : null}
       </div>
-      {isZoomed ? (
-        <div
-          className="pane-zoom-rim"
-          aria-hidden="true"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            borderRadius: 'inherit',
-            pointerEvents: 'none',
-            zIndex: 6,
-            boxShadow:
-              'inset 0 0 0 1.5px var(--color-accent), inset 0 1px 0 rgba(214, 232, 255, 0.45)',
-          }}
-        />
-      ) : null}
     </section>
   );
 }
