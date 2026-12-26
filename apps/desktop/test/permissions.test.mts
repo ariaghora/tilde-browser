@@ -4,20 +4,59 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire, registerHooks } from 'node:module';
 import type * as AtomicFsModule from '../src/main/storage/atomic-fs';
 import type * as PermissionsStoreModule from '../src/main/storage/permissions-store';
 import type * as PermissionManagerModule from '../src/main/permission-manager';
 
 const require = createRequire(import.meta.url);
-const atomicFs = require('../dist/main/storage/atomic-fs.js') as typeof AtomicFsModule;
-const permissionsStoreMod = require(
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const hasBuiltDist =
+  fs.existsSync(path.resolve(testDir, '../dist/main/storage/permissions-store.js')) &&
+  fs.existsSync(path.resolve(testDir, '../dist/main/permission-manager.js'));
+
+if (!hasBuiltDist && typeof registerHooks === 'function') {
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith('./') || specifier.startsWith('../')) &&
+        !path.extname(specifier) &&
+        context.parentURL?.startsWith('file:')
+      ) {
+        const candidate = path.resolve(
+          path.dirname(fileURLToPath(context.parentURL)),
+          `${specifier}.ts`,
+        );
+        if (fs.existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+function loadDesktopModule<T>(distRelPath: string, srcRelPath: string): T {
+  return (hasBuiltDist ? require(distRelPath) : require(srcRelPath)) as T;
+}
+
+const atomicFs = loadDesktopModule<typeof AtomicFsModule>(
+  '../dist/main/storage/atomic-fs.js',
+  '../src/main/storage/atomic-fs.ts',
+);
+const permissionsStoreMod = loadDesktopModule<typeof PermissionsStoreModule>(
   '../dist/main/storage/permissions-store.js',
-) as typeof PermissionsStoreModule;
-const permissionManagerMod = require(
+  '../src/main/storage/permissions-store.ts',
+);
+const permissionManagerMod = loadDesktopModule<typeof PermissionManagerModule>(
   '../dist/main/permission-manager.js',
-) as typeof PermissionManagerModule;
-const storageBarrel = require('../dist/main/storage/index.js') as Record<string, unknown>;
+  '../src/main/permission-manager.ts',
+);
+const storageBarrel = loadDesktopModule<Record<string, unknown>>(
+  '../dist/main/storage/index.js',
+  '../src/main/storage/index.ts',
+);
 
 const { TILDE_DATA_DIR_ENV } = atomicFs;
 const {
