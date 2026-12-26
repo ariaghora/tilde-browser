@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Tilde — build and install Tilde.app into macOS Applications.
 #
-# Default mode performs a fast local host-arch build via package-mac.sh --no-dmg,
-# gracefully quits any running target Tilde.app instance, stages the new bundle
-# with ditto (preserving macOS symlinks, frameworks, xattrs, and code signatures),
-# removes quarantine xattrs, swaps it atomically with rollback protection, and
-# refreshes LaunchServices registration.
+# Default mode performs a signed local release build via release-mac.sh
+# (EVS VMP + Developer ID Hardened Runtime, skipping Apple notarization unless
+# --notarize is passed), gracefully quits any running target Tilde.app instance,
+# stages the new bundle with ditto (preserving macOS symlinks, frameworks,
+# xattrs, and code signatures), removes quarantine xattrs, swaps it atomically
+# with rollback protection, and refreshes LaunchServices registration.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +22,9 @@ ARCH="${DEFAULT_ARCH}"
 DEST_DIR="/Applications"
 OUT_DIR="${DESKTOP_DIR}/release"
 APP_OVERRIDE=""
-SIGNED=0
+SIGNED=1
+EXPLICIT_SIGNED=0
+EXPLICIT_UNSIGNED=0
 NOTARIZE=0
 CREDENTIALS_FILE=""
 KEYCHAIN_PROFILE=""
@@ -41,20 +44,27 @@ Usage:
   bash apps/desktop/scripts/install-mac.sh [options]
   pnpm install:mac [-- [options]]
 
+Default behavior:
+  Builds a signed local release via release-mac.sh (EVS VMP + Developer ID
+  Hardened Runtime, passing --skip-notarize unless --notarize is passed), then
+  atomically installs Tilde.app into /Applications.
+
 Options:
   --dest <dir>                   Target Applications directory (default: /Applications)
   --arch <arm64|x64|universal>   Target architecture forwarded to package/release script
                                  (default: host arch)
   --out-dir <dir>                Staging build output directory (default: apps/desktop/release)
-  --signed                       Build via release-mac.sh (EVS VMP + Developer ID codesign;
+  --signed                       Explicitly build via release-mac.sh (default;
                                  passes --skip-notarize unless --notarize is also passed)
-  --notarize                     Enable Apple notarization (requires --signed)
-  --credentials <file>           Forward --credentials <file> to release-mac.sh (requires --signed;
-                                 file must have 0600/0400 permissions)
+  --unsigned                     Opt out of signing and build an unsigned local bundle via
+                                 package-mac.sh (Widevine/Netflix playback requires EVS VMP)
+  --notarize                     Enable Apple notarization (incompatible with --unsigned)
+  --credentials <file>           Forward --credentials <file> to release-mac.sh
+                                 (incompatible with --unsigned; file must have 0600/0400 perms)
   --keychain-profile <name>      Forward --keychain-profile <name> to release-mac.sh
-                                 (requires --signed)
-  --skip-evs                     Forward --skip-evs to release-mac.sh (with --signed)
-  --skip-verify                  Forward --skip-verify to release-mac.sh (with --signed)
+                                 (incompatible with --unsigned)
+  --skip-evs                     Forward --skip-evs to release-mac.sh
+  --skip-verify                  Forward --skip-verify to release-mac.sh
   --skip-build                   Forward --skip-build to package-mac.sh / release-mac.sh
   --no-sandbox                   Forward --no-sandbox to release-mac.sh (for CI/sandboxed verification)
   --app <path>                   Install an existing .app bundle directly without rebuilding
@@ -118,6 +128,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --signed)
       SIGNED=1
+      EXPLICIT_SIGNED=1
+      shift
+      ;;
+    --unsigned)
+      SIGNED=0
+      EXPLICIT_UNSIGNED=1
       shift
       ;;
     --notarize)
@@ -198,16 +214,20 @@ case "${ARCH}" in
     ;;
 esac
 
+if [[ "${EXPLICIT_SIGNED}" -eq 1 && "${EXPLICIT_UNSIGNED}" -eq 1 ]]; then
+  echo "error: --unsigned cannot be combined with --signed" >&2
+  exit 2
+fi
 if [[ "${NOTARIZE}" -eq 1 && "${SIGNED}" -eq 0 ]]; then
-  echo "error: --notarize requires --signed" >&2
+  echo "error: --notarize cannot be combined with --unsigned" >&2
   exit 2
 fi
 if [[ -n "${CREDENTIALS_FILE}" && "${SIGNED}" -eq 0 ]]; then
-  echo "error: --credentials requires --signed" >&2
+  echo "error: --credentials cannot be combined with --unsigned" >&2
   exit 2
 fi
 if [[ -n "${KEYCHAIN_PROFILE}" && "${SIGNED}" -eq 0 ]]; then
-  echo "error: --keychain-profile requires --signed" >&2
+  echo "error: --keychain-profile cannot be combined with --unsigned" >&2
   exit 2
 fi
 
@@ -378,15 +398,13 @@ quit_running_dest_app() {
   exit 1
 }
 
-MODE_LABEL="fast local build"
+MODE_LABEL="signed local release build"
 if [[ -n "${APP_OVERRIDE}" ]]; then
   MODE_LABEL="prebuilt app"
-elif [[ "${SIGNED}" -eq 1 ]]; then
-  if [[ "${NOTARIZE}" -eq 1 ]]; then
-    MODE_LABEL="signed + notarized release build"
-  else
-    MODE_LABEL="signed local release build"
-  fi
+elif [[ "${SIGNED}" -eq 0 ]]; then
+  MODE_LABEL="unsigned local build"
+elif [[ "${NOTARIZE}" -eq 1 ]]; then
+  MODE_LABEL="signed + notarized release build"
 fi
 
 echo "==================================================================="
@@ -398,6 +416,10 @@ fi
 echo "  Source App:   ${SOURCE_APP}"
 echo "  Destination:  ${DEST_APP}"
 echo "==================================================================="
+
+if [[ -z "${APP_OVERRIDE}" && "${SIGNED}" -eq 0 ]]; then
+  echo "warning: --unsigned selected; Widevine/Netflix playback requires EVS VMP signing."
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Build / package Tilde.app (unless --app was provided)

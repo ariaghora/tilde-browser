@@ -141,6 +141,7 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
   assert.ok(helpOutput.includes('--dest'), 'help should document --dest');
   assert.ok(helpOutput.includes('--arch'), 'help should document --arch');
   assert.ok(helpOutput.includes('--signed'), 'help should document --signed');
+  assert.ok(helpOutput.includes('--unsigned'), 'help should document --unsigned');
   assert.ok(helpOutput.includes('--credentials'), 'help should document --credentials');
   assert.ok(helpOutput.includes('--keychain-profile'), 'help should document --keychain-profile');
   assert.ok(helpOutput.includes('--app'), 'help should document --app');
@@ -161,23 +162,46 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
     },
   );
 
-  assert.throws(
-    () => execFileSync('bash', [installScript, '--notarize'], { stdio: 'pipe' }),
-    (err: unknown) => {
-      const e = err as { status?: number };
-      assert.equal(e.status, 2, '--notarize without --signed must exit with status 2');
-      return true;
+  const conflictingFlagCases: Array<{ args: string[]; label: string }> = [
+    { args: ['--unsigned', '--signed'], label: '--unsigned with --signed' },
+    { args: ['--signed', '--unsigned'], label: '--signed with --unsigned' },
+    { args: ['--unsigned', '--notarize'], label: '--unsigned with --notarize' },
+    {
+      args: ['--unsigned', '--credentials', '/tmp/fake-creds'],
+      label: '--unsigned with --credentials',
     },
-  );
+    {
+      args: ['--unsigned', '--keychain-profile', 'fake-profile'],
+      label: '--unsigned with --keychain-profile',
+    },
+  ];
+  for (const { args, label } of conflictingFlagCases) {
+    assert.throws(
+      () => execFileSync('bash', [installScript, ...args], { stdio: 'pipe' }),
+      (err: unknown) => {
+        const e = err as { status?: number };
+        assert.equal(e.status, 2, `${label} must exit with status 2`);
+        return true;
+      },
+    );
+  }
 
   if (process.platform !== 'darwin') return;
 
-  const dryRunFast = execFileSync('bash', [installScript, '--dry-run'], { encoding: 'utf8' });
-  assert.ok(dryRunFast.includes('package-mac.sh'), 'default dry-run should invoke package-mac.sh');
-  assert.ok(dryRunFast.includes('--no-dmg'), 'default dry-run should pass --no-dmg');
-  assert.ok(dryRunFast.includes('ditto'), 'dry-run should show ditto staging step');
-  assert.ok(dryRunFast.includes('com.apple.quarantine'), 'dry-run should show quarantine cleanup');
-  assert.ok(dryRunFast.includes('Dry-run complete'), 'dry-run should complete cleanly');
+  const dryRunDefault = execFileSync('bash', [installScript, '--dry-run'], { encoding: 'utf8' });
+  assert.ok(
+    dryRunDefault.includes('release-mac.sh'),
+    'default dry-run should invoke release-mac.sh (signed by default)',
+  );
+  assert.ok(dryRunDefault.includes('--no-dmg'), 'default dry-run should pass --no-dmg');
+  assert.ok(
+    dryRunDefault.includes('--skip-notarize'),
+    'default dry-run should pass --skip-notarize unless --notarize is given',
+  );
+  assert.equal(dryRunDefault.includes('package-mac.sh'), false, 'default dry-run must not invoke package-mac.sh');
+  assert.ok(dryRunDefault.includes('ditto'), 'dry-run should show ditto staging step');
+  assert.ok(dryRunDefault.includes('com.apple.quarantine'), 'dry-run should show quarantine cleanup');
+  assert.ok(dryRunDefault.includes('Dry-run complete'), 'dry-run should complete cleanly');
 
   const dryRunSigned = execFileSync('bash', [installScript, '--dry-run', '--signed'], {
     encoding: 'utf8',
@@ -188,29 +212,44 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
     '--signed dry-run should default to --skip-notarize',
   );
 
+  const dryRunUnsigned = execFileSync('bash', [installScript, '--dry-run', '--unsigned'], {
+    encoding: 'utf8',
+  });
+  assert.ok(dryRunUnsigned.includes('package-mac.sh'), '--unsigned dry-run should invoke package-mac.sh');
+  assert.ok(dryRunUnsigned.includes('--no-dmg'), '--unsigned dry-run should pass --no-dmg');
+  assert.equal(
+    dryRunUnsigned.includes('release-mac.sh'),
+    false,
+    '--unsigned dry-run must not invoke release-mac.sh',
+  );
+  assert.ok(
+    dryRunUnsigned.includes('Widevine') && dryRunUnsigned.includes('EVS VMP'),
+    '--unsigned dry-run should warn about Widevine/EVS VMP signing',
+  );
+
   const dryRunNotarized = execFileSync(
     'bash',
-    [installScript, '--dry-run', '--signed', '--notarize'],
+    [installScript, '--dry-run', '--notarize'],
     { encoding: 'utf8' },
   );
   assert.ok(
     dryRunNotarized.includes('release-mac.sh'),
-    '--signed --notarize dry-run should invoke release-mac.sh',
+    '--notarize dry-run should invoke release-mac.sh',
   );
   assert.equal(
     dryRunNotarized.includes('--skip-notarize'),
     false,
-    '--signed --notarize should not pass --skip-notarize',
+    '--notarize should not pass --skip-notarize',
   );
 
   const dryRunCreds = execFileSync(
     'bash',
-    [installScript, '--dry-run', '--signed', '--notarize', '--credentials', '/tmp/fake-creds'],
+    [installScript, '--dry-run', '--notarize', '--credentials', '/tmp/fake-creds'],
     { encoding: 'utf8' },
   );
   assert.ok(
     dryRunCreds.includes('--credentials /tmp/fake-creds'),
-    '--signed --credentials dry-run should forward --credentials to release-mac.sh',
+    '--credentials dry-run should forward --credentials to release-mac.sh',
   );
 });
 
