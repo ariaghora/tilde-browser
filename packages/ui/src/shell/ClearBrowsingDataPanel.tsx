@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { CheckIcon, ChevronsUpDownIcon, XIcon } from '../shared/icons';
+import { CheckIcon, XIcon } from '../shared/icons';
+import { Button, Select, TextField } from '../primitives';
 import './clear-browsing-data.css';
 
 export type ClearBrowsingDataRange = 'hour' | 'day' | 'week' | 'fourWeeks' | 'all';
@@ -244,7 +245,7 @@ export function ClearBrowsingDataPanel({
 
   return (
     <section
-      className="tilde-clear-data-panel"
+      className="tilde-sheet tilde-sheet-surface tilde-clear-data-panel"
       aria-labelledby={headingId}
     >
       <div className="tilde-clear-data-header">
@@ -259,52 +260,48 @@ export function ClearBrowsingDataPanel({
             <label htmlFor={rangeLabelId} className="tilde-clear-data-pref-label">
               Time range
             </label>
-            <div className="tilde-clear-data-select-wrap">
-              <select
-                id={rangeLabelId}
-                className="tilde-clear-data-select"
-                value={range}
-                disabled={isBusy}
-                onChange={(event) => handleRangeChange(event.target.value as ClearBrowsingDataRange)}
-              >
-                {TIME_RANGES.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-              <ChevronsUpDownIcon size={12} className="tilde-clear-data-select-chevron" />
-            </div>
+            <Select
+              id={rangeLabelId}
+              className="tilde-clear-data-select"
+              value={range}
+              disabled={isBusy}
+              options={TIME_RANGES.map((option) => ({
+                value: option.id,
+                label: option.label,
+              }))}
+              onValueChange={(value) => handleRangeChange(value as ClearBrowsingDataRange)}
+            />
           </div>
 
           <div className="tilde-clear-data-pref-row">
             <label htmlFor={hostInputId} className="tilde-clear-data-pref-label">
               Site
             </label>
-            <div className="tilde-clear-data-host-field">
-              <input
-                id={hostInputId}
-                type="text"
-                className="tilde-clear-data-host-input"
-                value={hostInput}
-                disabled={isBusy}
-                placeholder="All sites"
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(event) => handleHostChange(event.target.value)}
-              />
-              {hostInput.length > 0 ? (
-                <button
-                  type="button"
-                  className="tilde-clear-data-clear-pill"
-                  disabled={isBusy}
-                  aria-label="Clear host filter"
-                  onClick={() => handleHostChange('')}
-                >
-                  <XIcon size={11} />
-                </button>
-              ) : null}
-            </div>
+            <TextField
+              id={hostInputId}
+              type="text"
+              value={hostInput}
+              disabled={isBusy}
+              placeholder="All sites"
+              autoComplete="off"
+              spellCheck={false}
+              className="tilde-clear-data-host-field"
+              wrapperClassName="tilde-clear-data-host-field"
+              onValueChange={handleHostChange}
+              trailing={
+                hostInput.length > 0 ? (
+                  <button
+                    type="button"
+                    className="tilde-clear-data-clear-pill"
+                    disabled={isBusy}
+                    aria-label="Clear host filter"
+                    onClick={() => handleHostChange('')}
+                  >
+                    <XIcon size={12} />
+                  </button>
+                ) : undefined
+              }
+            />
           </div>
         </div>
 
@@ -338,7 +335,7 @@ export function ClearBrowsingDataPanel({
                     onChange={() => handleToggleCategory(item.key)}
                   />
                   <span className="tilde-clear-data-checkbox-box" aria-hidden="true">
-                    {checked ? <CheckIcon size={11} strokeWidth={2.6} /> : null}
+                    {checked ? <CheckIcon size={12} strokeWidth={2.4} /> : null}
                   </span>
                   <span className="tilde-clear-data-row-body">
                     <span className="tilde-clear-data-row-title">{item.label}</span>
@@ -359,9 +356,9 @@ export function ClearBrowsingDataPanel({
             aria-live={lastResult.ok ? 'polite' : 'assertive'}
           >
             {lastResult.ok ? (
-              <CheckIcon size={13} className="tilde-clear-data-result-icon" />
+              <CheckIcon size={14} className="tilde-clear-data-result-icon" />
             ) : (
-              <XIcon size={13} className="tilde-clear-data-result-icon" />
+              <XIcon size={14} className="tilde-clear-data-result-icon" />
             )}
             <span className="tilde-clear-data-result-text">
               {lastResult.ok
@@ -377,21 +374,21 @@ export function ClearBrowsingDataPanel({
               {buildConfirmationMessage(range, categories.cookiesAndSiteData, normalizedHost)}
             </p>
             <div className="tilde-clear-data-confirm-actions">
-              <button
-                type="button"
-                className="tilde-clear-data-btn tilde-clear-data-btn--secondary"
+              <Button
+                variant="secondary"
                 disabled={isBusy}
                 onClick={() => setConfirming(false)}
               >
                 Cancel
-              </button>
-              <button
+              </Button>
+              <Button
                 type="submit"
-                className="tilde-clear-data-btn tilde-clear-data-btn--danger-solid"
+                variant="destructive"
+                emphasis="solid"
                 disabled={!hasSelection || isBusy}
               >
                 {isBusy ? 'Clearing…' : 'Clear Data'}
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
@@ -403,13 +400,13 @@ export function ClearBrowsingDataPanel({
                   }`
                 : 'Select at least one item.'}
             </span>
-            <button
+            <Button
               type="submit"
-              className="tilde-clear-data-btn tilde-clear-data-btn--danger"
+              variant="destructive"
               disabled={!hasSelection || isBusy}
             >
-              {isBusy ? 'Clearing…' : 'Clear Data…'}
-            </button>
+              {isBusy ? 'Clearing…' : requiresConfirmation ? 'Clear Data…' : 'Clear Data'}
+            </Button>
           </div>
         )}
       </form>
