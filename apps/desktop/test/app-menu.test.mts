@@ -99,6 +99,9 @@ function createRecordingCallbacks(): {
     clearCurrentSiteData: () => calls.push('clearCurrentSiteData'),
     clearBrowsingData: () => calls.push('clearBrowsingData'),
     clearCache: () => calls.push('clearCache'),
+    switchProfile: (profileId) => calls.push(`switchProfile:${profileId}`),
+    newProfileWindow: (profileId) => calls.push(profileId ? `newProfileWindow:${profileId}` : 'newProfileWindow'),
+    manageProfiles: () => calls.push('manageProfiles'),
     selectNextTab: () => calls.push('selectNextTab'),
     selectPreviousTab: () => calls.push('selectPreviousTab'),
     togglePinActiveTab: () => calls.push('togglePinActiveTab'),
@@ -112,7 +115,7 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
 
   assert.deepEqual(
     template.map((item) => item.label),
-    ['Tilde', 'File', 'Edit', 'View', 'History', 'Window'],
+    ['Tilde', 'File', 'Edit', 'View', 'History', 'Profiles', 'Window'],
   );
 
   // Tilde (App) menu
@@ -233,6 +236,11 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
     { menu: 'History', label: 'Clear Browsing Data…', accelerator: 'Shift+CmdOrCtrl+Backspace', expectedCall: 'clearBrowsingData' },
     { menu: 'History', label: 'Clear Cache', expectedCall: 'clearCache' },
 
+    // Profiles
+    { menu: 'Profiles', label: 'Personal', expectedCall: 'switchProfile:default' },
+    { menu: 'Profiles', label: 'New Profile Window', expectedCall: 'newProfileWindow' },
+    { menu: 'Profiles', label: 'Manage Profiles…', expectedCall: 'manageProfiles' },
+
     // Window
     { menu: 'Window', label: 'Select Next Tab', accelerator: 'Control+Tab', expectedCall: 'selectNextTab' },
     { menu: 'Window', label: 'Select Previous Tab', accelerator: 'Control+Shift+Tab', expectedCall: 'selectPreviousTab' },
@@ -292,7 +300,7 @@ test('buildAppMenuTemplate adapts DevTools accelerators and File quit/settings i
 
   assert.deepEqual(
     template.map((item) => item.label),
-    ['File', 'Edit', 'View', 'History', 'Window'],
+    ['File', 'Edit', 'View', 'History', 'Profiles', 'Window'],
   );
 
   const fileSubmenu = getSubmenu(template, 'File');
@@ -358,4 +366,39 @@ test('installAppMenu builds and registers the application menu via the provided 
 
   // Returns null cleanly when explicitly given no Menu adapter.
   assert.equal(installAppMenu(callbacks, { menu: null }), null);
+});
+
+test('buildAppMenuTemplate renders Profiles menu entries with active checkmark and switch callbacks', () => {
+  const { callbacks, calls } = createRecordingCallbacks();
+  const template = buildAppMenuTemplate(callbacks, {
+    appName: 'Tilde',
+    platform: 'darwin',
+    activeProfileId: 'work',
+    profiles: [
+      { id: 'default', name: 'Personal', isDefault: true, isActive: false },
+      { id: 'work', name: 'Work', isDefault: false, isActive: true },
+    ],
+  });
+
+  const profilesSubmenu = getSubmenu(template, 'Profiles');
+  const personalItem = findMenuItem(profilesSubmenu, 'Personal');
+  const workItem = findMenuItem(profilesSubmenu, 'Work');
+  const newProfileWinItem = findMenuItem(profilesSubmenu, 'New Profile Window');
+  const manageProfilesItem = findMenuItem(profilesSubmenu, 'Manage Profiles…');
+
+  assert.equal(personalItem.type, 'checkbox');
+  assert.equal(personalItem.checked, false);
+  assert.equal(workItem.type, 'checkbox');
+  assert.equal(workItem.checked, true);
+
+  triggerClick(personalItem);
+  triggerClick(workItem);
+  triggerClick(newProfileWinItem);
+  triggerClick(manageProfilesItem);
+  assert.deepEqual(calls, [
+    'switchProfile:default',
+    'switchProfile:work',
+    'newProfileWindow',
+    'manageProfiles',
+  ]);
 });

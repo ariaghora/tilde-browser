@@ -67,6 +67,7 @@ interface FakeWindow extends WindowRegistryMod.RegistrableWindow<FakeSender> {
 function makeFakeWindow(
   windowId: number,
   bounds: { x: number; y: number; width: number; height: number },
+  profileId = 'default',
 ): FakeWindow {
   const chrome: FakeSender = { id: `win-${windowId}:chrome` };
   const overlay: FakeSender = { id: `win-${windowId}:overlay` };
@@ -78,6 +79,7 @@ function makeFakeWindow(
 
   return {
     windowId,
+    profileId,
     destroyed: false,
     visible: true,
     bounds,
@@ -597,4 +599,45 @@ test('Native traffic lights hide in hidden tab-bar mode, show+position in top/si
     );
     assert.deepEqual(calls, ['vis:false']);
   }
+});
+
+test('WindowRegistry enforces strict profile filtering for window lookups and cross-window drag hit-testing', () => {
+  const registry = new WindowRegistry<FakeWindow, FakeSender>();
+  const personalA = makeFakeWindow(10, { x: 0, y: 0, width: 1000, height: 700 }, 'default');
+  const personalB = makeFakeWindow(11, { x: 200, y: 100, width: 1000, height: 700 }, 'default');
+  const workA = makeFakeWindow(12, { x: 200, y: 100, width: 1000, height: 700 }, 'work');
+
+  registry.register(personalA);
+  registry.register(personalB);
+  registry.register(workA);
+
+  assert.deepEqual(
+    registry.getWindowsByProfile('default').map((w) => w.windowId),
+    [11, 10],
+  );
+  assert.deepEqual(
+    registry.getWindowsByProfile('work').map((w) => w.windowId),
+    [12],
+  );
+  assert.equal(registry.getFocusedWindowForProfile('default'), personalB);
+  assert.equal(registry.getFocusedWindowForProfile('work'), workA);
+  assert.equal(registry.getFocusedWindowForProfile('missing'), null);
+
+  // When workA sits on top of personalB at (300, 200):
+  // - A 'default' drag must NOT drop into workA AND must NOT drop through workA into hidden personalB.
+  assert.equal(registry.findWindowAtScreenPoint({ x: 300, y: 200 }, personalA.windowId, 'default'), null);
+  // - A 'work' drag from outside sees workA as a valid same-profile target.
+  assert.equal(registry.findWindowAtScreenPoint({ x: 300, y: 200 }, personalA.windowId, 'work'), workA);
+
+  // Promote personalB above workA: now a 'default' drag from personalA hits personalB cleanly.
+  registry.setFocused(personalB);
+  assert.equal(
+    registry.findWindowAtScreenPoint({ x: 300, y: 200 }, personalA.windowId, 'default'),
+    personalB,
+  );
+  // And a 'work' drag cannot drop into personalB.
+  assert.equal(
+    registry.findWindowAtScreenPoint({ x: 300, y: 200 }, workA.windowId, 'work'),
+    null,
+  );
 });
