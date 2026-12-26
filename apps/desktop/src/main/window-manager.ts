@@ -21,7 +21,7 @@
  */
 
 import { app, BaseWindow, clipboard, dialog, ipcMain, screen, WebContentsView } from 'electron';
-import type { IpcMainInvokeEvent, WebContents } from 'electron';
+import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
 import {
   linkTitleFallback,
   sanitizeHttpUrl,
@@ -35,6 +35,7 @@ import {
   type CommandBarSnapshot,
   type CommandExecutionRequest,
   type CommandHistoryEntry,
+  type CreateProfileInput,
   type DevToolsMode,
   type DockDirection,
   type DockTargetOption,
@@ -53,6 +54,8 @@ import {
   type PermissionDecision,
   type Point,
   type Rect,
+  type ProfileAvatarIcon,
+  type ProfileSummary,
   type SiteInfoSnapshot,
   type SitePermissionEntry,
   type SitePermissionKind,
@@ -65,6 +68,7 @@ import {
   type ToastSnapshot,
   type TopPopoverKind,
   type TopPopoverState,
+  type UpdateProfileInput,
   type UrlSuggestion,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -126,6 +130,8 @@ import {
   type TrafficLightWindowLike,
 } from './window-glass';
 import {
+  DEFAULT_PROFILE_ID,
+  DEFAULT_PROFILE_NAME,
   DEFAULT_TILDE_SETTINGS,
   normalizeOrigin,
   normalizeUrlKey,
@@ -156,6 +162,10 @@ export interface MainWindowOptions {
   commandPreloadPath?: string;
   panePreloadPath?: string;
   userAgent: string;
+  /** Browser profile ID owning this window (defaults to `'default'`). */
+  profileId?: string;
+  /** Profile browsing Electron session (`session.defaultSession` or `session.fromPartition('persist:profile-' + id)`). */
+  browsingSession?: Session;
   /** Set to false for smoke checks / headless runs. Default true. */
   show?: boolean;
   /** Ease pane rects toward a changed layout. Default true; smoke checks turn it off. */
@@ -176,10 +186,16 @@ export interface MainWindowOptions {
   memorySaver?: MemorySaverScheduler;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
+  /** Returns live profile summaries (including open window & tab counts) for snapshot broadcast. */
+  getProfilesSnapshot?: () => ProfileSummary[];
   /** Called whenever window bounds change (drives debounced workspace persistence). */
   onWindowBoundsChange?: (bounds: Rect) => void;
   /** Called whenever pane header auto-hide toggles. */
   onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
+  /** Called whenever this window's open tab count changes so other windows update profile badges. */
+  onTabCountChange?: (window: MainWindow) => void;
+  /** Called when this window gains OS focus so profile activity & native menu stay in sync. */
+  onWindowFocused?: (window: MainWindow) => void;
   /** Called when the user triggers ⌘N / New Window from this window. */
   onRequestNewWindow?: (sourceWindow: MainWindow) => void;
   /** Called when a tab is dragged outside all windows to spawn a detached window. */
@@ -321,6 +337,25 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'profile-switcher'
     ? value
     : 'none';
+}
+
+const VALID_PROFILE_AVATAR_ICONS = new Set<ProfileAvatarIcon>([
+  'user',
+  'briefcase',
+  'code',
+  'book',
+  'globe',
+  'sparkles',
+]);
+
+export function sanitizeProfileAvatarIcon(value: unknown): ProfileAvatarIcon | undefined {
+  return typeof value === 'string' && VALID_PROFILE_AVATAR_ICONS.has(value as ProfileAvatarIcon)
+    ? (value as ProfileAvatarIcon)
+    : undefined;
+}
+
+export function normalizeProfileAvatarIcon(value: unknown): ProfileAvatarIcon {
+  return sanitizeProfileAvatarIcon(value) ?? 'user';
 }
 
 export function storeSettingsToContract(stored: StoreTildeSettings): ContractTildeSettings {
@@ -526,6 +561,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   readonly controller: WorkspaceController;
   readonly window: BaseWindow;
   readonly windowId: number;
+  readonly profileId: string;
   readonly chromeView: WebContentsView;
   readonly paneViews: PaneViewManager;
   readonly floatingChrome: FloatingPaneChromeManager;
@@ -574,8 +610,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly siteDataManager?: SiteDataManager;
   private readonly permissionManager?: PermissionManager;
   private readonly memorySaver?: MemorySaverScheduler;
+  private readonly getProfilesSnapshot?: () => ProfileSummary[];
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
   private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
+  private readonly onTabCountChange?: (window: MainWindow) => void;
+  private readonly onWindowFocused?: (window: MainWindow) => void;
   private readonly onRequestNewWindow?: (sourceWindow: MainWindow) => void;
   private readonly onDetachTabToNewWindow?: (
     payload: TransferredTabPayload,
@@ -607,6 +646,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private lastFocusedBrowsingPaneId: string | null = null;
   private knownPaneIds = new Set<string>();
   private lastUrlFocusRequestId: string | number | undefined;
+  private lastReportedTabCount = -1;
   private armedLinkDrag: {
     sourcePaneId: string;
     url: string;
@@ -623,6 +663,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   constructor(options: MainWindowOptions) {
     this.controller = options.controller;
+    this.profileId = options.profileId?.trim() || DEFAULT_PROFILE_ID;
     this.log = options.log ?? ((message) => console.log(`[tilde:window] ${message}`));
     this.shouldShow = options.show !== false;
     this.animateLayout = options.animateLayout !== false;
@@ -632,8 +673,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.siteDataManager = options.siteDataManager;
     this.permissionManager = options.permissionManager;
     this.memorySaver = options.memorySaver;
+    this.getProfilesSnapshot = options.getProfilesSnapshot;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
     this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
+    this.onTabCountChange = options.onTabCountChange;
+    this.onWindowFocused = options.onWindowFocused;
     this.onRequestNewWindow = options.onRequestNewWindow;
     this.onDetachTabToNewWindow = options.onDetachTabToNewWindow;
     this.onDetachPaneToNewWindow = options.onDetachPaneToNewWindow;
@@ -723,6 +767,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       contentView: this.window.contentView,
       window: this.window,
       userAgent: options.userAgent,
+      ...(options.browsingSession ? { session: options.browsingSession } : {}),
       panePreloadPath,
       memorySaver: this.memorySaver,
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
@@ -963,6 +1008,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     } else {
       this.ownsDownloadManager = true;
       this.downloads = new DownloadManager({
+        ...(options.browsingSession ? { session: options.browsingSession } : {}),
         onChange: (downloads) => {
           this.downloadSnapshots = downloads;
           this.refresh(false);
@@ -975,6 +1021,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     // 9. Extension browser-action popover host (anchored floating window in browsing session).
     this.extensionPopup = new ExtensionPopupHost({
       hostWindow: this.window,
+      ...(options.browsingSession ? { session: options.browsingSession } : {}),
       getExtension: (extensionId) => this.extensionManager?.getExtension(extensionId) ?? null,
       getActiveTabTarget: () => this.resolveActiveBrowsingTarget(),
       onOpenUrl: (url) => {
@@ -1054,6 +1101,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.controller.setWindowFocused(true);
       this.header.setWindowActive(true);
       mainWindowRegistry.setFocused(this);
+      this.onWindowFocused?.(this);
     });
     this.window.on('blur', () => {
       this.controller.setWindowFocused(false);
@@ -1968,7 +2016,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     state.kind === 'tab-context-menu' ||
     state.kind === 'pane-devtools-menu' ||
     state.kind === 'pane-overflow-menu' ||
-    state.kind === 'tabbar-overflow-menu'
+    state.kind === 'tabbar-overflow-menu' ||
+    state.kind === 'profile-switcher'
   ) {
     this.topPopoverOverlay.focus();
   }
@@ -2722,9 +2771,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
     const screenPoint = this.resolveScreenPointForWindowDrag(pointerX, pointerY);
     const previousCross = mainWindowRegistry.getCrossWindowPaneDrag();
-    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(screenPoint, this.windowId);
+    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(
+      screenPoint,
+      this.windowId,
+      this.profileId,
+    );
 
-    if (targetWin && !targetWin.isDestroyed()) {
+    if (targetWin && !targetWin.isDestroyed() && targetWin.profileId === this.profileId) {
       if (
         previousCross &&
         previousCross.targetWindowId !== null &&
@@ -2829,7 +2882,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       const targetWin = mainWindowRegistry.getWindowById(cross.targetWindowId);
       this.clearCrossWindowPaneDragPreview();
       this.controller.cancelPaneDrag();
-      if (targetWin && !targetWin.isDestroyed()) {
+      if (targetWin && !targetWin.isDestroyed() && targetWin.profileId === this.profileId) {
         const payload = this.controller.exportPaneTransfer?.(paneId);
         if (payload) {
           const targetContent = targetWin.getContentBounds();
@@ -2885,9 +2938,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       // use supplied screen coordinates in headless tests
     }
 
-    // 1. Dropped onto another Tilde window -> transfer tab into that window.
-    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(point, this.windowId);
-    if (targetWin && !targetWin.isDestroyed()) {
+    // 1. Dropped onto another Tilde window in the SAME profile -> transfer tab into that window.
+    const targetWin = mainWindowRegistry.findWindowAtScreenPoint(
+      point,
+      this.windowId,
+      this.profileId,
+    );
+    if (targetWin && !targetWin.isDestroyed() && targetWin.profileId === this.profileId) {
       targetWin.acceptCrossWindowTabDrop(this.windowId, tabId);
       return;
     }
@@ -2907,7 +2964,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   ): boolean {
     if (this.disposed || sourceWindowId === this.windowId || !tabId) return false;
     const sourceWin = mainWindowRegistry.getWindowById(sourceWindowId);
-    if (!sourceWin || sourceWin.isDestroyed()) return false;
+    // Strict profile isolation boundary: never allow tab drops across different profiles.
+    if (!sourceWin || sourceWin.isDestroyed() || sourceWin.profileId !== this.profileId) return false;
     const payload = sourceWin.controller.exportTabTransfer?.(tabId);
     if (!payload) return false;
     const importedId = this.controller.importTabTransfer?.(payload, {
@@ -3679,6 +3737,29 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         sleepInactivePanes: () => {
           this.sleepInactivePanesNow();
         },
+        switchProfile: () => {
+          const targetProfileId = request.input?.trim();
+          if (targetProfileId && profileIpcHandlers) {
+            void Promise.resolve(profileIpcHandlers.switchProfile(targetProfileId)).catch((error) => {
+              this.log(`command switch-profile failed: ${String(error)}`);
+            });
+          } else {
+            this.openSettings('profiles');
+          }
+        },
+        newProfileWindow: () => {
+          const targetProfileId = request.input?.trim() || this.profileId;
+          if (profileIpcHandlers) {
+            void Promise.resolve(profileIpcHandlers.openProfileWindow(targetProfileId)).catch((error) => {
+              this.log(`command new-profile-window failed: ${String(error)}`);
+            });
+          } else {
+            this.requestNewWindow();
+          }
+        },
+        manageProfiles: () => {
+          this.openSettings('profiles');
+        },
       });
       if (result.restoreFocus) {
         const nextActive = this.controller.getSnapshot().activePaneId;
@@ -4035,6 +4116,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   private handleStateChange(snapshot: WorkspaceSnapshot): void {
     if (this.disposed) return;
+    const nextTabCount = snapshot.tabs.length;
+    const tabCountChanged =
+      this.lastReportedTabCount !== -1 && nextTabCount !== this.lastReportedTabCount;
+    this.lastReportedTabCount = nextTabCount;
     if (this.htmlFullScreenPaneId) {
       const visibleIds = new Set<string>([
         ...snapshot.panes.map((pane) => pane.id),
@@ -4070,6 +4155,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           }
         }
         this.runInstantLayout(() => this.refresh(false));
+        if (tabCountChanged) {
+          this.onTabCountChange?.(this);
+        }
         return;
       }
     }
@@ -4085,6 +4173,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       }
     }
     this.refresh(true);
+    if (tabCountChanged) {
+      this.onTabCountChange?.(this);
+    }
   }
 
   private sendState(snapshot: WorkspaceSnapshot): void {
@@ -4459,6 +4550,47 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.presented ?? this.controller.getSnapshot();
   }
 
+  /** Re-presents the current workspace snapshot so updated profile summaries reach shell renderers. */
+  refreshProfileSnapshot(): void {
+    if (this.disposed) return;
+    this.refresh(false);
+  }
+
+  private resolveProfilesForSnapshot(target: WorkspaceSnapshot): {
+    activeProfile: ProfileSummary;
+    profiles: ProfileSummary[];
+  } {
+    const provided = this.getProfilesSnapshot?.();
+    if (provided && provided.length > 0) {
+      const active =
+        provided.find((entry) => entry.id === this.profileId) ??
+        provided.find((entry) => entry.isDefault) ??
+        provided[0]!;
+      return { activeProfile: active, profiles: provided };
+    }
+
+    const sameProfileWindows = mainWindowRegistry.getWindowsByProfile(this.profileId);
+    const includesSelf = sameProfileWindows.some((win) => win.windowId === this.windowId);
+    const openWindowCount = sameProfileWindows.length + (includesSelf ? 0 : 1);
+    let tabCount = includesSelf ? 0 : target.tabs.length;
+    for (const win of sameProfileWindows) {
+      tabCount +=
+        win.windowId === this.windowId
+          ? target.tabs.length
+          : win.controller.getSnapshot().tabs.length;
+    }
+    const fallbackProfile: ProfileSummary = {
+      id: this.profileId,
+      name: this.profileId === DEFAULT_PROFILE_ID ? DEFAULT_PROFILE_NAME : this.profileId,
+      icon: 'user',
+      isDefault: this.profileId === DEFAULT_PROFILE_ID,
+      openWindowCount,
+      tabCount,
+      lastUsedAt: 0,
+    };
+    return { activeProfile: fallbackProfile, profiles: [fallbackProfile] };
+  }
+
   /**
    * Runs a layout change that must track the pointer 1:1 (window resize,
    * gutter drag, sidebar resize, floating pane move/resize): the result is
@@ -4730,6 +4862,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.findState = null;
     }
 
+    const { activeProfile, profiles } = this.resolveProfilesForSnapshot(target);
+
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
@@ -4762,6 +4896,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       pendingPermission: htmlFsActive ? null : this.getActivePermissionPrompt(target),
       pendingHttpAuth: htmlFsActive ? null : this.getActiveHttpAuthPrompt(target),
       toasts: htmlFsActive ? [] : [...this.toasts],
+      activeProfile,
+      profiles,
     };
 
     const currentAllPaneIds = this.controller.getAllPaneIds();
@@ -5646,8 +5782,25 @@ export { MainWindow as MainWindowController };
 // Multi-window registry & per-sender IPC registration
 // ---------------------------------------------------------------------------
 
+export interface ProfileIpcHandlers {
+  listProfiles(): Promise<ProfileSummary[]> | ProfileSummary[];
+  createProfile(input: CreateProfileInput): Promise<ProfileSummary> | ProfileSummary;
+  updateProfile(
+    profileId: string,
+    patch: UpdateProfileInput,
+  ): Promise<ProfileSummary> | ProfileSummary;
+  deleteProfile(profileId: string): Promise<boolean> | boolean;
+  switchProfile(profileId: string): Promise<void> | void;
+  openProfileWindow(profileId: string): Promise<void> | void;
+}
+
 export const mainWindowRegistry = new WindowRegistry<MainWindow, WebContents>();
 let ipcRegistered = false;
+let profileIpcHandlers: ProfileIpcHandlers | null = null;
+
+export function setProfileIpcHandlers(handlers: ProfileIpcHandlers | null): void {
+  profileIpcHandlers = handlers;
+}
 
 export function setActiveMainWindow(win: MainWindow | null): void {
   if (!win) return;
@@ -6659,6 +6812,98 @@ export function registerShellIpcHandlers(): void {
     S.closeTopPopover,
     shellHandler((win) => {
       win.closeTopPopover();
+    }),
+  );
+
+  ipcMain.handle(
+    S.listProfiles,
+    shellHandler(async (win) => {
+      if (profileIpcHandlers) {
+        return await profileIpcHandlers.listProfiles();
+      }
+      return win.getPresentedSnapshot().profiles ?? [];
+    }),
+  );
+
+  ipcMain.handle(
+    S.createProfile,
+    shellHandler(async (win, rawInput: unknown) => {
+      if (!profileIpcHandlers) {
+        throw new Error('Profile management is unavailable.');
+      }
+      const record =
+        rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
+      const icon = sanitizeProfileAvatarIcon(record.icon);
+      const input: CreateProfileInput = {
+        name: asString(record.name),
+        ...(icon ? { icon } : {}),
+        ...(typeof record.openWindow === 'boolean' ? { openWindow: record.openWindow } : {}),
+      };
+      const created = await profileIpcHandlers.createProfile(input);
+      if (input.openWindow && win.getTopPopoverState().kind === 'profile-switcher') {
+        win.closeTopPopover();
+      }
+      return created;
+    }),
+  );
+
+  ipcMain.handle(
+    S.updateProfile,
+    shellHandler(async (_win, rawProfileId: unknown, rawPatch: unknown) => {
+      if (!profileIpcHandlers) {
+        throw new Error('Profile management is unavailable.');
+      }
+      const profileId = asString(rawProfileId);
+      const record =
+        rawPatch && typeof rawPatch === 'object' ? (rawPatch as Record<string, unknown>) : {};
+      const icon = sanitizeProfileAvatarIcon(record.icon);
+      const patch: UpdateProfileInput = {
+        ...(typeof record.name === 'string' ? { name: record.name } : {}),
+        ...(icon ? { icon } : {}),
+      };
+      return await profileIpcHandlers.updateProfile(profileId, patch);
+    }),
+  );
+
+  ipcMain.handle(
+    S.deleteProfile,
+    shellHandler(async (win, rawProfileId: unknown) => {
+      if (!profileIpcHandlers) {
+        throw new Error('Profile management is unavailable.');
+      }
+      const profileId = asString(rawProfileId);
+      if (win.getTopPopoverState().kind === 'profile-switcher') {
+        win.closeTopPopover();
+      }
+      return await profileIpcHandlers.deleteProfile(profileId);
+    }),
+  );
+
+  ipcMain.handle(
+    S.switchProfile,
+    shellHandler(async (win, rawProfileId: unknown) => {
+      if (!profileIpcHandlers) {
+        throw new Error('Profile management is unavailable.');
+      }
+      const profileId = asString(rawProfileId);
+      if (win.getTopPopoverState().kind === 'profile-switcher') {
+        win.closeTopPopover();
+      }
+      await profileIpcHandlers.switchProfile(profileId);
+    }),
+  );
+
+  ipcMain.handle(
+    S.openProfileWindow,
+    shellHandler(async (win, rawProfileId: unknown) => {
+      if (!profileIpcHandlers) {
+        throw new Error('Profile management is unavailable.');
+      }
+      const profileId = asString(rawProfileId);
+      if (win.getTopPopoverState().kind === 'profile-switcher') {
+        win.closeTopPopover();
+      }
+      await profileIpcHandlers.openProfileWindow(profileId);
     }),
   );
 

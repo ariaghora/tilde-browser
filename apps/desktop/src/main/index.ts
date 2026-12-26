@@ -6,25 +6,28 @@
  * deterministic headless verification.
  */
 
-import { app, nativeImage, nativeTheme, screen, session, type WebContents } from 'electron';
+import {
+  app,
+  nativeImage,
+  nativeTheme,
+  screen,
+  session,
+  type Session as ElectronSession,
+  type WebContents,
+} from 'electron';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { installAppMenu } from './app-menu';
 import { applyEarlyBrowserIdentity } from './browser-identity';
-import { DownloadManager } from './download-manager';
 import { getDrmStatus, initDrm } from './drm';
 import { runDrmVerify } from './drm-verify';
 import type {
   TransferredPanePayload,
   TransferredTabPayload,
 } from './engine-adapter';
-import {
-  createExtensionManager,
-  SHELL_SESSION_PARTITION,
-  type ExtensionManager,
-} from './extensions';
+import { SHELL_SESSION_PARTITION } from './extensions';
 import {
   MemorySaverScheduler,
   type MemorySaverConfig,
@@ -35,23 +38,26 @@ import {
   formatStaleBundleWarning,
   resolveDockIconPath,
 } from './paths';
-import { createPermissionManager, type PermissionManager } from './permission-manager';
-import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
-import { runSmokeCheck } from './smoke-check';
-import type { Rect } from '../shared/contract';
 import {
-  createBrowsingStore,
-  createPermissionsStore,
+  createProfileRuntimeManager,
+  type ProfileRuntimeManager,
+} from './profile-runtime';
+import { runSmokeCheck } from './smoke-check';
+import type {
+  CreateProfileInput,
+  ProfileSummary,
+  Rect,
+  UpdateProfileInput,
+} from '../shared/contract';
+import {
+  createProfileStore,
   createSettingsStore,
-  createWorkspaceStore,
-  type BrowsingStore,
-  type PermissionsStore,
+  DEFAULT_PROFILE_ID,
   type PersistedWindowStateInput,
   type PersistedWorkspaceExtras,
-  type RestoredWorkspaceResult,
+  type ProfileStore,
   type SettingsStore,
   type TildeSettings,
-  type WorkspaceStore,
 } from './storage';
 import {
   createTilingCoreWorkspaceController,
@@ -61,7 +67,9 @@ import {
 import {
   MainWindow,
   mainWindowRegistry,
+  normalizeProfileAvatarIcon,
   registerShellIpcHandlers,
+  setProfileIpcHandlers,
 } from './window-manager';
 import { computeCascadedWindowBounds } from './window-registry';
 
@@ -92,20 +100,17 @@ app.setName('Tilde');
 // so every subsequent WebContentsView and OAuth popup inherits a consistent identity.
 applyEarlyBrowserIdentity({ log: (message) => console.log(`[tilde:identity] ${message}`) });
 
-let workspaceStore: WorkspaceStore | null = null;
-let browsingStore: BrowsingStore | null = null;
 let settingsStore: SettingsStore | null = null;
-let permissionsStore: PermissionsStore | null = null;
-let permissionManager: PermissionManager | null = null;
-let detachPermissionSession: (() => void) | null = null;
-let siteDataManager: SiteDataManager | null = null;
+let profileStore: ProfileStore | null = null;
+let profileRuntimeManager: ProfileRuntimeManager | null = null;
 let memorySaver: MemorySaverScheduler | null = null;
 let unsubscribeSettingsSync: (() => void) | null = null;
-let extensionManager: ExtensionManager | null = null;
-let downloadManager: DownloadManager | null = null;
-let restoredWindows: RestoredWorkspaceResult[] = [];
+let unsubscribeProfileStore: (() => void) | null = null;
 const windowExtrasById = new Map<number, PersistedWorkspaceExtras>();
-let lastClosedWindowEntry: PersistedWindowStateInput | null = null;
+const lastClosedWindowEntryByProfile = new Map<string, PersistedWindowStateInput>();
+const profileLastUsedAt = new Map<string, number>();
+const deletingProfileIds = new Set<string>();
+let lastMenuActiveProfileId: string | null = null;
 let quitFlushed = false;
 let appQuitting = false;
 const pendingExternalUrls: string[] = [];
@@ -177,10 +182,14 @@ function toMemorySaverConfig(settings: TildeSettings): MemorySaverConfig {
 }
 
 function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettings): void {
-  downloadManager?.updateSettings({
-    downloadDir: next.general.downloadDirectory,
-    askWhereToSave: next.general.askWhereToSave,
-  });
+  if (profileRuntimeManager) {
+    for (const runtime of profileRuntimeManager.getLoadedRuntimes()) {
+      runtime.downloadManager.updateSettings({
+        downloadDir: next.general.downloadDirectory,
+        askWhereToSave: next.general.askWhereToSave,
+      });
+    }
+  }
 
   if (memorySaver) {
     const memoryConfig = toMemorySaverConfig(next);
@@ -211,12 +220,9 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
 }
 
 interface SharedServices {
-  workspace: WorkspaceStore;
-  browsing: BrowsingStore;
   settings: SettingsStore;
-  permissions: PermissionsStore;
-  permissionManager: PermissionManager;
-  siteData: SiteDataManager;
+  profiles: ProfileStore;
+  runtimes: ProfileRuntimeManager;
   memorySaver: MemorySaverScheduler;
 }
 
@@ -224,60 +230,38 @@ function ensureStores(): SharedServices {
   const dataDir = process.env.TILDE_DATA_DIR?.trim() || undefined;
   const dataDirOptions = dataDir ? { dataDir } : {};
 
-  if (!workspaceStore) {
-    workspaceStore = createWorkspaceStore({
-      ...dataDirOptions,
-      log: (message) => console.log(message),
-    });
-    restoredWindows = workspaceStore.loadWindows();
-  }
-  if (!browsingStore) {
-    browsingStore = createBrowsingStore({
-      ...dataDirOptions,
-      log: (message) => console.log(message),
-    });
-  }
   if (!settingsStore) {
     settingsStore = createSettingsStore({
       ...dataDirOptions,
       log: (message) => console.log(message),
     });
   }
-  if (!permissionsStore) {
-    permissionsStore = createPermissionsStore({
+  if (!profileStore) {
+    profileStore = createProfileStore({
       ...dataDirOptions,
       log: (message) => console.log(message),
     });
+    profileLastUsedAt.set(profileStore.getLastActiveProfileId(), Date.now());
   }
-  if (!downloadManager) {
-    downloadManager = new DownloadManager({
+  if (!profileRuntimeManager) {
+    const shellSession = session.fromPartition(SHELL_SESSION_PARTITION);
+    profileRuntimeManager = createProfileRuntimeManager({
+      ...dataDirOptions,
       settingsStore,
-      log: (message) => console.log(`[tilde:downloads] ${message}`),
-    });
-  }
-  if (!permissionManager) {
-    permissionManager = createPermissionManager({
-      store: permissionsStore,
-      log: (message) => console.log(`[tilde:permissions] ${message}`),
-    });
-    detachPermissionSession = permissionManager.attachToSession(
-      session.defaultSession,
-      (webContents) => {
+      shellSession,
+      resolvePaneId: (webContents, profileId) => {
         if (!webContents) return null;
         const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
-        return match?.paneId ?? null;
+        if (!match || match.window.profileId !== profileId) return null;
+        return match.paneId;
       },
-    );
-  }
-  if (!siteDataManager) {
-    const browsingSession = session.defaultSession;
-    const shellSession = session.fromPartition(SHELL_SESSION_PARTITION);
-    siteDataManager = createSiteDataManager({
-      session: browsingSession,
-      forbiddenSessions: [shellSession],
-      browsingStore,
-      clearCompletedDownloads: () => downloadManager?.clearCompleted() ?? 0,
-      log: (message) => console.log(`[tilde:site-data] ${message}`),
+      getParentWindow: (profileId) => {
+        const focused =
+          mainWindowRegistry.getFocusedWindowForProfile(profileId) ??
+          mainWindowRegistry.getFocusedWindow();
+        return focused && !focused.isDestroyed() ? focused.window : null;
+      },
+      log: (message) => console.log(`[tilde:profiles] ${message}`),
     });
   }
   if (!memorySaver) {
@@ -311,20 +295,59 @@ function ensureStores(): SharedServices {
       propagateSettingsToServices(next, previous);
     });
   }
+  if (!unsubscribeProfileStore) {
+    unsubscribeProfileStore = profileStore.onChange(() => {
+      broadcastProfileUpdates();
+      installApplicationMenu();
+    });
+  }
 
   return {
-    workspace: workspaceStore,
-    browsing: browsingStore,
     settings: settingsStore,
-    permissions: permissionsStore,
-    permissionManager,
-    siteData: siteDataManager,
+    profiles: profileStore,
+    runtimes: profileRuntimeManager,
     memorySaver,
   };
 }
 
-function collectWindowPersistenceEntries(): PersistedWindowStateInput[] {
+function buildProfileSummaries(): ProfileSummary[] {
+  const { profiles } = ensureStores();
+  const records = profiles.list();
   const openWindows = mainWindowRegistry.getAllWindows();
+  const windowCountByProfile = new Map<string, number>();
+  const tabCountByProfile = new Map<string, number>();
+
+  for (const win of openWindows) {
+    if (win.isDestroyed()) continue;
+    const pid = win.profileId;
+    windowCountByProfile.set(pid, (windowCountByProfile.get(pid) ?? 0) + 1);
+    tabCountByProfile.set(
+      pid,
+      (tabCountByProfile.get(pid) ?? 0) + win.controller.getSnapshot().tabs.length,
+    );
+  }
+
+  return records.map((record) => ({
+    id: record.id,
+    name: record.name,
+    icon: normalizeProfileAvatarIcon(record.icon),
+    isDefault: record.isDefault,
+    openWindowCount: windowCountByProfile.get(record.id) ?? 0,
+    tabCount: tabCountByProfile.get(record.id) ?? 0,
+    lastUsedAt: profileLastUsedAt.get(record.id) ?? 0,
+  }));
+}
+
+function broadcastProfileUpdates(excludeWindowId?: number): void {
+  for (const win of mainWindowRegistry.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    if (excludeWindowId !== undefined && win.windowId === excludeWindowId) continue;
+    win.refreshProfileSnapshot();
+  }
+}
+
+function collectWindowPersistenceEntries(profileId: string): PersistedWindowStateInput[] {
+  const openWindows = mainWindowRegistry.getWindowsByProfile(profileId);
   const entries: PersistedWindowStateInput[] = [];
   for (const win of openWindows) {
     const state = win.controller.getWorkspaceState?.();
@@ -340,11 +363,13 @@ function collectWindowPersistenceEntries(): PersistedWindowStateInput[] {
   return entries;
 }
 
-function scheduleWorkspaceSave(): void {
-  if (!workspaceStore) return;
-  const entries = collectWindowPersistenceEntries();
+function scheduleWorkspaceSave(profileId: string): void {
+  if (deletingProfileIds.has(profileId)) return;
+  const runtime = profileRuntimeManager?.getRuntime(profileId);
+  if (!runtime) return;
+  const entries = collectWindowPersistenceEntries(profileId);
   if (entries.length === 0) return;
-  workspaceStore.saveWindows(entries);
+  runtime.workspaceStore.saveWindows(entries);
 }
 
 function flushPersistenceOnQuit(): void {
@@ -355,22 +380,36 @@ function flushPersistenceOnQuit(): void {
   } catch (error) {
     console.error('[tilde] failed stopping memory saver on quit:', error);
   }
-  try {
-    const entries = collectWindowPersistenceEntries();
-    if (workspaceStore && entries.length > 0) {
-      workspaceStore.saveWindowsNow(entries);
-    } else if (workspaceStore && lastClosedWindowEntry) {
-      workspaceStore.saveWindowsNow([lastClosedWindowEntry]);
-    } else {
-      workspaceStore?.flush();
+  if (profileRuntimeManager) {
+    for (const runtime of profileRuntimeManager.getLoadedRuntimes()) {
+      if (deletingProfileIds.has(runtime.profileId)) continue;
+      try {
+        const entries = collectWindowPersistenceEntries(runtime.profileId);
+        if (entries.length > 0) {
+          runtime.workspaceStore.saveWindowsNow(entries);
+        } else {
+          const lastClosed = lastClosedWindowEntryByProfile.get(runtime.profileId);
+          if (lastClosed) {
+            runtime.workspaceStore.saveWindowsNow([lastClosed]);
+          } else {
+            runtime.workspaceStore.flush();
+          }
+        }
+      } catch (error) {
+        console.error(
+          `[tilde] failed flushing workspace store on quit for profile "${runtime.profileId}":`,
+          error,
+        );
+      }
+      try {
+        runtime.browsingStore.flush();
+      } catch (error) {
+        console.error(
+          `[tilde] failed flushing browsing store on quit for profile "${runtime.profileId}":`,
+          error,
+        );
+      }
     }
-  } catch (error) {
-    console.error('[tilde] failed flushing workspace store on quit:', error);
-  }
-  try {
-    browsingStore?.flush();
-  } catch (error) {
-    console.error('[tilde] failed flushing browsing store on quit:', error);
   }
   // SettingsStore and PermissionsStore write atomically on every mutation;
   // invoke optional flush hooks if present to keep quit teardown symmetric.
@@ -379,14 +418,10 @@ function flushPersistenceOnQuit(): void {
   } catch (error) {
     console.error('[tilde] failed flushing settings store on quit:', error);
   }
-  try {
-    (permissionsStore as { flush?: () => void } | null)?.flush?.();
-  } catch (error) {
-    console.error('[tilde] failed flushing permissions store on quit:', error);
-  }
 }
 
 interface CreateMainWindowOptions {
+  profileId?: string;
   initialState?: WorkspaceState;
   initialUrl?: string;
   initialWindowBounds?: Rect;
@@ -396,12 +431,18 @@ interface CreateMainWindowOptions {
 
 function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
   const {
-    browsing,
     settings,
-    permissionManager: sharedPermissionManager,
-    siteData,
+    profiles,
+    runtimes,
     memorySaver: sharedMemorySaver,
   } = ensureStores();
+  const requestedProfileId = options.profileId?.trim() || DEFAULT_PROFILE_ID;
+  const profileId = profiles.get(requestedProfileId) ? requestedProfileId : DEFAULT_PROFILE_ID;
+  const runtime = runtimes.getOrCreateRuntime(profileId);
+  void runtime.initializeExtensions().catch((error) => {
+    console.error(`[tilde:extensions] failed initializing extensions for profile "${profileId}":`, error);
+  });
+  profileLastUsedAt.set(profileId, Date.now());
   const activeSettings = settings.get();
   let initialBounds = options.initialWindowBounds;
   if (!initialBounds && options.cascadeFrom && !options.cascadeFrom.isDestroyed()) {
@@ -432,7 +473,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
       blankLinkTarget: activeSettings.general.newLinkBehavior,
     },
     onStatePersist: () => {
-      scheduleWorkspaceSave();
+      scheduleWorkspaceSave(profileId);
     },
   });
   if (!options.initialState) {
@@ -451,26 +492,43 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     commandPreloadPath: commandPreloadPath(),
     panePreloadPath: panePreloadPath(),
     userAgent: getDrmStatus().userAgent,
-    browsingStore: browsing,
-    extensionManager: extensionManager ?? undefined,
-    downloadManager: downloadManager ?? undefined,
+    profileId,
+    browsingSession: runtime.session as ElectronSession,
+    browsingStore: runtime.browsingStore,
+    extensionManager: runtime.extensionManager,
+    downloadManager: runtime.downloadManager,
     settingsStore: settings,
-    siteDataManager: siteData,
-    permissionManager: sharedPermissionManager,
+    siteDataManager: runtime.siteDataManager,
+    permissionManager: runtime.permissionManager,
     memorySaver: sharedMemorySaver,
     initialWindowBounds: initialBounds,
+    getProfilesSnapshot: () => buildProfileSummaries(),
     onWindowBoundsChange: (bounds) => {
       const prev = windowExtrasById.get(win.windowId) ?? {};
       windowExtrasById.set(win.windowId, { ...prev, windowBounds: bounds });
-      scheduleWorkspaceSave();
+      scheduleWorkspaceSave(profileId);
     },
     onPaneHeaderAutoHideChange: (enabled) => {
       const prev = windowExtrasById.get(win.windowId) ?? {};
       windowExtrasById.set(win.windowId, { ...prev, paneHeaderAutoHide: enabled });
-      scheduleWorkspaceSave();
+      scheduleWorkspaceSave(profileId);
+    },
+    onTabCountChange: (sourceWin) => {
+      broadcastProfileUpdates(sourceWin.windowId);
+    },
+    onWindowFocused: (focusedWin) => {
+      profileLastUsedAt.set(focusedWin.profileId, Date.now());
+      if (profiles.get(focusedWin.profileId)) {
+        if (profiles.getLastActiveProfileId() !== focusedWin.profileId) {
+          profiles.setLastActiveProfileId(focusedWin.profileId);
+        } else if (lastMenuActiveProfileId !== focusedWin.profileId) {
+          installApplicationMenu();
+        }
+      }
     },
     onRequestNewWindow: (sourceWin) => {
       createMainWindow({
+        profileId: sourceWin.profileId,
         cascadeFrom: sourceWin,
         paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
       });
@@ -481,6 +539,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
         paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
       });
       createMainWindow({
+        profileId: sourceWin.profileId,
         initialState: detachedState,
         initialWindowBounds: bounds,
         paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
@@ -492,6 +551,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
         paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
       });
       createMainWindow({
+        profileId: sourceWin.profileId,
         initialState: detachedState,
         initialWindowBounds: bounds,
         paneHeaderAutoHide: sourceWin.isPaneHeaderAutoHide(),
@@ -506,28 +566,213 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
   });
 
   win.window.on('close', () => {
+    if (deletingProfileIds.has(profileId)) return;
     const state = win.controller.getWorkspaceState?.();
     if (state) {
-      lastClosedWindowEntry = {
+      lastClosedWindowEntryByProfile.set(profileId, {
         state,
         extras: {
           ...(windowExtrasById.get(win.windowId) ?? {}),
           paneHeaderAutoHide: win.isPaneHeaderAutoHide(),
           ...(win.isFullScreenActive() ? {} : { windowBounds: win.getWindowBounds() }),
         },
-      };
+      });
     }
   });
 
   win.onClosed = () => {
     windowExtrasById.delete(win.windowId);
-    if (!appQuitting) {
-      scheduleWorkspaceSave();
+    if (!appQuitting && !deletingProfileIds.has(profileId)) {
+      const remainingForProfile = mainWindowRegistry.getWindowsByProfile(profileId);
+      if (remainingForProfile.length > 0) {
+        scheduleWorkspaceSave(profileId);
+      } else {
+        const lastClosed = lastClosedWindowEntryByProfile.get(profileId);
+        const activeRuntime = profileRuntimeManager?.getRuntime(profileId);
+        if (lastClosed && activeRuntime) {
+          activeRuntime.workspaceStore.saveWindows([lastClosed]);
+        }
+      }
+      broadcastProfileUpdates();
+      installApplicationMenu();
     }
   };
 
-  scheduleWorkspaceSave();
+  scheduleWorkspaceSave(profileId);
+  broadcastProfileUpdates(win.windowId);
+  installApplicationMenu();
   return win;
+}
+
+async function openOrRestoreProfileWindows(
+  profileId: string,
+  options: { cascadeFrom?: MainWindow | null } = {},
+): Promise<MainWindow> {
+  const { settings, profiles, runtimes } = ensureStores();
+  const targetProfileId = profiles.get(profileId) ? profileId : DEFAULT_PROFILE_ID;
+  const runtime = await runtimes.ensureProfileInitialized(targetProfileId);
+  const activeSettings = settings.get();
+
+  if (activeSettings.general.startupBehavior === 'restore') {
+    const restored = runtime.workspaceStore.loadWindows();
+    if (restored.length > 0) {
+      let lastWin: MainWindow | null = null;
+      for (const entry of restored) {
+        lastWin = createMainWindow({
+          profileId: targetProfileId,
+          initialState: entry.state,
+          initialWindowBounds: entry.windowBounds,
+          paneHeaderAutoHide: entry.paneHeaderAutoHide,
+        });
+      }
+      if (lastWin) return lastWin;
+    }
+  }
+
+  const startupUrl =
+    activeSettings.general.startupBehavior === 'homepage'
+      ? activeSettings.general.homepageUrl.trim() || undefined
+      : undefined;
+  return createMainWindow({
+    profileId: targetProfileId,
+    cascadeFrom: options.cascadeFrom ?? mainWindowRegistry.getFocusedWindow(),
+    ...(startupUrl ? { initialUrl: startupUrl } : {}),
+  });
+}
+
+async function openProfileWindow(profileId: string): Promise<MainWindow> {
+  const { profiles, runtimes } = ensureStores();
+  if (!profiles.get(profileId)) {
+    throw new Error(`Profile "${profileId}" does not exist.`);
+  }
+  await runtimes.ensureProfileInitialized(profileId);
+  profileLastUsedAt.set(profileId, Date.now());
+  profiles.setLastActiveProfileId(profileId);
+  const cascadeFrom =
+    mainWindowRegistry.getFocusedWindowForProfile(profileId) ??
+    mainWindowRegistry.getFocusedWindow();
+  const win = createMainWindow({
+    profileId,
+    cascadeFrom,
+    ...(cascadeFrom ? { paneHeaderAutoHide: cascadeFrom.isPaneHeaderAutoHide() } : {}),
+  });
+  win.window.show();
+  win.window.focus();
+  broadcastProfileUpdates();
+  installApplicationMenu();
+  return win;
+}
+
+async function switchProfile(profileId: string): Promise<void> {
+  const { profiles } = ensureStores();
+  if (!profiles.get(profileId)) {
+    throw new Error(`Profile "${profileId}" does not exist.`);
+  }
+  profileLastUsedAt.set(profileId, Date.now());
+  profiles.setLastActiveProfileId(profileId);
+
+  const existing = mainWindowRegistry.getFocusedWindowForProfile(profileId);
+  if (existing && !existing.isDestroyed()) {
+    try {
+      if (existing.window.isMinimized?.()) {
+        existing.window.restore?.();
+      }
+      existing.window.show();
+      existing.window.focus();
+    } catch {
+      // ignore focus errors on closing/headless windows
+    }
+    mainWindowRegistry.setFocused(existing);
+    broadcastProfileUpdates();
+    installApplicationMenu();
+    return;
+  }
+
+  const win = await openOrRestoreProfileWindows(profileId);
+  win.window.show();
+  win.window.focus();
+  broadcastProfileUpdates();
+  installApplicationMenu();
+}
+
+async function closeWindowsForProfile(profileId: string): Promise<void> {
+  const targets = mainWindowRegistry.getWindowsByProfile(profileId);
+  if (targets.length === 0) return;
+
+  await Promise.all(
+    targets.map(
+      (win) =>
+        new Promise<void>((resolve) => {
+          if (win.isDestroyed()) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            try {
+              if (!win.window.isDestroyed()) {
+                win.window.destroy();
+              }
+            } catch {
+              // ignore
+            }
+            finish();
+          }, 2000);
+          if (typeof timer.unref === 'function') timer.unref();
+          win.window.once('closed', finish);
+          win.closeWindow();
+        }),
+    ),
+  );
+}
+
+async function deleteProfile(profileId: string): Promise<boolean> {
+  const { profiles, runtimes } = ensureStores();
+  if (profileId === DEFAULT_PROFILE_ID) {
+    throw new Error('Cannot delete the default profile.');
+  }
+  if (!profiles.get(profileId)) {
+    return false;
+  }
+
+  deletingProfileIds.add(profileId);
+  try {
+    await closeWindowsForProfile(profileId);
+    lastClosedWindowEntryByProfile.delete(profileId);
+    profileLastUsedAt.delete(profileId);
+    profiles.delete(profileId);
+    await runtimes.deleteProfileRuntime(profileId);
+  } finally {
+    deletingProfileIds.delete(profileId);
+  }
+
+  const remaining = mainWindowRegistry.getFocusedWindow();
+  if (remaining && !remaining.isDestroyed()) {
+    if (profiles.get(remaining.profileId)) {
+      profiles.setLastActiveProfileId(remaining.profileId);
+    }
+    try {
+      remaining.window.show();
+      remaining.window.focus();
+    } catch {
+      // ignore
+    }
+  } else {
+    profiles.setLastActiveProfileId(DEFAULT_PROFILE_ID);
+    const fallbackWin = await openOrRestoreProfileWindows(DEFAULT_PROFILE_ID);
+    fallbackWin.window.show();
+    fallbackWin.window.focus();
+  }
+
+  broadcastProfileUpdates();
+  installApplicationMenu();
+  return true;
 }
 
 function installApplicationMenu(): void {
@@ -537,6 +782,17 @@ function installApplicationMenu(): void {
       action(win);
     }
   };
+  const activeProfileId =
+    mainWindowRegistry.getFocusedWindow()?.profileId ??
+    profileStore?.getLastActiveProfileId() ??
+    DEFAULT_PROFILE_ID;
+  lastMenuActiveProfileId = activeProfileId;
+  const menuProfiles = (profileStore?.list() ?? []).map((profile) => ({
+    id: profile.id,
+    name: profile.name,
+    isDefault: profile.isDefault,
+    isActive: profile.id === activeProfileId,
+  }));
 
   installAppMenu(
     {
@@ -544,6 +800,7 @@ function installApplicationMenu(): void {
       newWindow: () => {
         const focused = mainWindowRegistry.getFocusedWindow();
         createMainWindow({
+          profileId: focused?.profileId ?? activeProfileId,
           cascadeFrom: focused,
           ...(focused ? { paneHeaderAutoHide: focused.isPaneHeaderAutoHide() } : {}),
         });
@@ -606,8 +863,31 @@ function installApplicationMenu(): void {
       selectNextTab: withFocusedWindow((win) => win.cycleTab(1)),
       selectPreviousTab: withFocusedWindow((win) => win.cycleTab(-1)),
       togglePinActiveTab: withFocusedWindow((win) => win.togglePinActiveTab()),
+      switchProfile: (profileId) => {
+        void switchProfile(profileId).catch((error) => {
+          console.error(`[tilde:profiles] switchProfile("${profileId}") failed:`, error);
+        });
+      },
+      newProfileWindow: (profileId) => {
+        const targetProfileId = profileId ?? activeProfileId;
+        void openProfileWindow(targetProfileId).catch((error) => {
+          console.error(`[tilde:profiles] openProfileWindow("${targetProfileId}") failed:`, error);
+        });
+      },
+      manageProfiles: () => {
+        const focused = mainWindowRegistry.getFocusedWindow();
+        if (focused && !focused.isDestroyed()) {
+          focused.openSettings('profiles');
+        } else {
+          void openProfileWindow(activeProfileId)
+            .then((win) => win.openSettings('profiles'))
+            .catch((error) => {
+              console.error('[tilde:profiles] manageProfiles failed:', error);
+            });
+        }
+      },
     },
-    { appName: app.name },
+    { appName: app.name, profiles: menuProfiles, activeProfileId },
   );
 }
 
@@ -669,43 +949,60 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  // Load persisted Chrome extensions into the persistent browsing session after
-  // Widevine CDM initialization so DRM and extension runtimes coexist cleanly.
-  extensionManager = createExtensionManager({
-    getParentWindow: () => {
-      const focused = mainWindowRegistry.getFocusedWindow();
-      return focused && !focused.isDestroyed() ? focused.window : null;
-    },
-    log: (message) => console.log(`[tilde:extensions] ${message}`),
-  });
-  try {
-    await extensionManager.initialize();
-  } catch (error) {
-    console.error('[tilde:extensions] failed initializing extension registry:', error);
-  }
-
   applyDockIcon();
   const services = ensureStores();
+  setProfileIpcHandlers({
+    listProfiles: () => buildProfileSummaries(),
+    createProfile: async (input: CreateProfileInput) => {
+      const created = services.profiles.create({
+        name: input.name,
+        ...(input.icon ? { icon: input.icon } : {}),
+      });
+      profileLastUsedAt.set(created.id, Date.now());
+      if (input.openWindow) {
+        await openProfileWindow(created.id);
+      } else {
+        broadcastProfileUpdates();
+        installApplicationMenu();
+      }
+      return (
+        buildProfileSummaries().find((entry) => entry.id === created.id) ?? {
+          id: created.id,
+          name: created.name,
+          icon: normalizeProfileAvatarIcon(created.icon),
+          isDefault: created.isDefault,
+          openWindowCount: 0,
+          tabCount: 0,
+          lastUsedAt: profileLastUsedAt.get(created.id) ?? 0,
+        }
+      );
+    },
+    updateProfile: (profileId: string, patch: UpdateProfileInput) => {
+      const updated = services.profiles.update(profileId, patch);
+      broadcastProfileUpdates();
+      installApplicationMenu();
+      return (
+        buildProfileSummaries().find((entry) => entry.id === updated.id) ?? {
+          id: updated.id,
+          name: updated.name,
+          icon: normalizeProfileAvatarIcon(updated.icon),
+          isDefault: updated.isDefault,
+          openWindowCount: 0,
+          tabCount: 0,
+          lastUsedAt: profileLastUsedAt.get(updated.id) ?? 0,
+        }
+      );
+    },
+    deleteProfile: (profileId: string) => deleteProfile(profileId),
+    switchProfile: (profileId: string) => switchProfile(profileId),
+    openProfileWindow: async (profileId: string) => {
+      await openProfileWindow(profileId);
+    },
+  });
   registerShellIpcHandlers();
 
-  const initialSettings = services.settings.get();
-  if (initialSettings.general.startupBehavior === 'restore' && restoredWindows.length > 0) {
-    for (const restored of restoredWindows) {
-      createMainWindow({
-        initialState: restored.state,
-        initialWindowBounds: restored.windowBounds,
-        paneHeaderAutoHide: restored.paneHeaderAutoHide,
-      });
-    }
-  } else {
-    const startupUrl =
-      initialSettings.general.startupBehavior === 'homepage'
-        ? initialSettings.general.homepageUrl.trim() || undefined
-        : undefined;
-    createMainWindow({
-      ...(startupUrl ? { initialUrl: startupUrl } : {}),
-    });
-  }
+  const startupProfileId = services.profiles.getLastActiveProfileId();
+  await openOrRestoreProfileWindows(startupProfileId);
 
   installApplicationMenu();
 
@@ -729,7 +1026,9 @@ async function bootstrap(): Promise<void> {
   app.on('second-instance', () => {
     const focused = mainWindowRegistry.getFocusedWindow();
     if (!focused) {
-      createMainWindow();
+      void openOrRestoreProfileWindows(services.profiles.getLastActiveProfileId()).catch((error) => {
+        console.error('[tilde] failed opening window on second-instance:', error);
+      });
       return;
     }
     if (!focused.isDestroyed()) {
@@ -740,7 +1039,9 @@ async function bootstrap(): Promise<void> {
 
   app.on('activate', () => {
     if (mainWindowRegistry.size === 0) {
-      createMainWindow();
+      void openOrRestoreProfileWindows(services.profiles.getLastActiveProfileId()).catch((error) => {
+        console.error('[tilde] failed opening window on activate:', error);
+      });
     }
   });
 
@@ -758,14 +1059,13 @@ async function bootstrap(): Promise<void> {
     flushPersistenceOnQuit();
     unsubscribeSettingsSync?.();
     unsubscribeSettingsSync = null;
+    unsubscribeProfileStore?.();
+    unsubscribeProfileStore = null;
+    setProfileIpcHandlers(null);
     memorySaver?.dispose();
-    detachPermissionSession?.();
-    detachPermissionSession = null;
-    permissionManager?.dispose();
-    permissionsStore?.dispose();
+    profileRuntimeManager?.dispose({ flush: false });
+    profileStore?.dispose();
     settingsStore?.dispose();
-    downloadManager?.dispose();
-    extensionManager?.dispose();
   });
 }
 
