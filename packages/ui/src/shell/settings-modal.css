@@ -1,0 +1,1433 @@
+/* Tilde Liquid Glass Settings Modal
+ * Scoped under .tilde-settings-* using tokens from ../tokens.css.
+ */
+
+.tilde-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(16px, 4vh, 36px) clamp(12px, 3vw, 28px);
+  background: rgba(6, 7, 10, 0.56);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  font-family: var(--font-ui);
+  color: var(--color-text);
+  animation: tilde-settings-backdrop-in 160ms var(--ease-glass) both;
+}
+
+.tilde-settings-dialog {
+  --gx: 50%;
+  --gy: 0%;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  width: min(900px, calc(100vw - 24px));
+  height: min(650px, calc(100vh - 40px));
+  min-height: 440px;
+  overflow: hidden;
+  border-radius: var(--radius-window);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.024) 100%),
+    rgba(22, 23, 28, 0.88);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.1),
+    var(--overlay-shadow);
+  -webkit-backdrop-filter: blur(30px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(30px) saturate(1.75) brightness(1.06);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  animation: tilde-settings-dialog-in 190ms var(--ease-glass) both;
+}
+
+.tilde-settings-dialog.has-lens {
+  backdrop-filter: var(--lens) blur(24px) saturate(1.75) brightness(1.08);
+}
+
+.tilde-settings-dialog .liquid-glass-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+/* Specular Liquid Glass rim around the modal */
+.tilde-settings-dialog::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 130% at 5% -10%,
+      rgba(246, 250, 255, 0.62) 0%,
+      rgba(212, 230, 255, 0.26) 28%,
+      rgba(212, 230, 255, 0) 58%
+    ),
+    radial-gradient(
+      100% 120% at 96% 112%,
+      rgba(214, 230, 255, 0.36) 0%,
+      rgba(214, 230, 255, 0.14) 26%,
+      rgba(214, 230, 255, 0) 54%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.22),
+      rgba(255, 255, 255, 0.04) 48%,
+      rgba(255, 255, 255, 0.1)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+/* Pointer-tracking catchlight sheen inside the glass modal */
+.tilde-settings-dialog::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    340px 200px at var(--gx) var(--gy),
+    rgba(255, 255, 255, 0.075),
+    rgba(255, 255, 255, 0.02) 45%,
+    rgba(255, 255, 255, 0) 74%
+  );
+}
+
+@keyframes tilde-settings-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tilde-settings-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Left navigation rail ---------------------------------------------------- */
+
+.tilde-settings-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 12px 14px;
+  background: rgba(10, 11, 15, 0.42);
+  border-right: 1px solid var(--color-rim);
+  min-height: 0;
+}
+
+.tilde-settings-rail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 6px;
+}
+
+.tilde-settings-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.tilde-settings-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-control);
+  background:
+    linear-gradient(180deg, rgba(122, 162, 255, 0.28) 0%, rgba(122, 162, 255, 0.1) 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  color: #dbe7ff;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.tilde-settings-brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tilde-settings-brand-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text);
+  line-height: 1.2;
+}
+
+.tilde-settings-brand-sub {
+  font-size: 10.5px;
+  color: var(--color-text-faint);
+  line-height: 1.25;
+}
+
+.tilde-settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+}
+
+.tilde-settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-tab-side);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 130ms var(--ease-glass),
+    box-shadow 130ms var(--ease-glass),
+    color 130ms ease,
+    transform 110ms var(--ease-glass);
+}
+
+.tilde-settings-nav-item:hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--color-text);
+}
+
+.tilde-settings-nav-item.is-active {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.04) 100%),
+    var(--color-accent-wash);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.4),
+    var(--glass-shadow-active);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.tilde-settings-nav-item:active {
+  transform: scale(0.985);
+}
+
+.tilde-settings-nav-item:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+.tilde-settings-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-faint);
+  transition: color 130ms ease;
+}
+
+.tilde-settings-nav-item:hover .tilde-settings-nav-icon {
+  color: var(--color-text-muted);
+}
+
+.tilde-settings-nav-item.is-active .tilde-settings-nav-icon {
+  color: var(--color-accent);
+}
+
+.tilde-settings-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-settings-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-tab);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tilde-settings-nav-item.is-active .tilde-settings-nav-badge {
+  background: rgba(122, 162, 255, 0.24);
+  color: #dbe7ff;
+}
+
+.tilde-settings-rail-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 8px 2px;
+  border-top: 1px solid var(--color-rim);
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+
+/* Main content pane ------------------------------------------------------- */
+
+.tilde-settings-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+.tilde-settings-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 18px 24px 14px;
+  border-bottom: 1px solid var(--color-rim);
+}
+
+.tilde-settings-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tilde-settings-section-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--color-text);
+  line-height: 1.25;
+}
+
+.tilde-settings-section-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  line-height: 1.4;
+}
+
+.tilde-settings-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    box-shadow 120ms ease,
+    color 120ms ease,
+    transform 120ms var(--ease-glass);
+}
+
+.tilde-settings-close-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  color: var(--color-text);
+}
+
+.tilde-settings-close-btn:active {
+  transform: scale(0.95);
+}
+
+.tilde-settings-close-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 24px 24px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.tilde-settings-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tilde-settings-body::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.tilde-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Cards & setting rows ---------------------------------------------------- */
+
+.tilde-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tilde-settings-group-title {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-island);
+  background: rgba(255, 255, 255, 0.032);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  overflow: hidden;
+}
+
+.tilde-settings-card--padded {
+  padding: 14px 16px;
+  gap: 12px;
+}
+
+.tilde-settings-card--danger {
+  background: rgba(255, 107, 107, 0.055);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.24);
+}
+
+.tilde-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 16px;
+}
+
+.tilde-settings-row + .tilde-settings-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.tilde-settings-row--stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.tilde-settings-row.is-dimmed {
+  opacity: 0.52;
+}
+
+.tilde-settings-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tilde-settings-row-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text);
+  line-height: 1.3;
+}
+
+.tilde-settings-row-desc {
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  line-height: 1.4;
+}
+
+.tilde-settings-row-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* Toggle switch ----------------------------------------------------------- */
+
+.tilde-settings-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-tab);
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  cursor: pointer;
+  transition:
+    background 160ms var(--ease-glass),
+    box-shadow 160ms ease;
+}
+
+.tilde-settings-switch:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.tilde-settings-switch.is-on {
+  background: var(--color-accent);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    0 0 12px -2px rgba(122, 162, 255, 0.6);
+}
+
+.tilde-settings-switch.is-on:hover:not(:disabled) {
+  background: #8cb0ff;
+}
+
+.tilde-settings-switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tilde-settings-switch:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-settings-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transform: translateX(0);
+  transition: transform 180ms var(--ease-glass);
+}
+
+.tilde-settings-switch.is-on .tilde-settings-switch-thumb {
+  transform: translateX(16px);
+}
+
+/* Segmented controls & option grids -------------------------------------- */
+
+.tilde-settings-segmented {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(8, 9, 11, 0.5);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim),
+    inset 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.tilde-settings-segmented--full {
+  display: grid;
+  width: 100%;
+}
+
+.tilde-settings-segmented--cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.tilde-settings-segmented--cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.tilde-settings-segment {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 130ms var(--ease-glass),
+    box-shadow 130ms var(--ease-glass),
+    color 130ms ease,
+    transform 110ms var(--ease-glass);
+}
+
+.tilde-settings-segment:hover:not(:disabled):not(.is-active) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--color-text);
+}
+
+.tilde-settings-segment.is-active {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.05) 100%),
+    rgba(122, 162, 255, 0.18);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.44),
+    var(--glass-shadow-active);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.tilde-settings-segment.is-active.is-positive {
+  background:
+    linear-gradient(180deg, rgba(76, 195, 138, 0.24) 0%, rgba(76, 195, 138, 0.1) 100%),
+    rgba(76, 195, 138, 0.12);
+  box-shadow:
+    inset 0 0 0 1px rgba(76, 195, 138, 0.48),
+    var(--glass-shadow-active);
+  color: #dcfce7;
+}
+
+.tilde-settings-segment.is-active.is-danger {
+  background:
+    linear-gradient(180deg, rgba(255, 107, 107, 0.24) 0%, rgba(255, 107, 107, 0.1) 100%),
+    rgba(255, 107, 107, 0.12);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 107, 107, 0.48),
+    var(--glass-shadow-active);
+  color: #ffe5e5;
+}
+
+.tilde-settings-segment:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.tilde-settings-segment:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tilde-settings-segment:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+/* Search engine grid */
+.tilde-settings-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tilde-settings-engine-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: rgba(8, 9, 11, 0.42);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 130ms var(--ease-glass),
+    box-shadow 130ms var(--ease-glass),
+    transform 110ms var(--ease-glass);
+}
+
+.tilde-settings-engine-card:hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+}
+
+.tilde-settings-engine-card.is-active {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.04) 100%),
+    var(--color-accent-wash);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.5),
+    var(--glass-shadow-active);
+}
+
+.tilde-settings-engine-card:active {
+  transform: scale(0.985);
+}
+
+.tilde-settings-engine-card:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-settings-engine-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.tilde-settings-engine-check {
+  color: var(--color-accent);
+}
+
+.tilde-settings-engine-host {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Inputs, fields & buttons ------------------------------------------------ */
+
+.tilde-settings-field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tilde-settings-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  background: rgba(8, 9, 11, 0.52);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim),
+    inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition:
+    background 130ms ease,
+    box-shadow 130ms ease;
+}
+
+.tilde-settings-input-wrap:focus-within {
+  background: rgba(12, 14, 19, 0.76);
+  box-shadow:
+    inset 0 0 0 1px rgba(122, 162, 255, 0.65),
+    0 0 0 3px var(--color-accent-wash);
+}
+
+.tilde-settings-input-wrap.is-invalid {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 107, 107, 0.72),
+    0 0 0 3px rgba(255, 107, 107, 0.16);
+}
+
+.tilde-settings-input-icon {
+  flex: 0 0 auto;
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-input-wrap:focus-within .tilde-settings-input-icon {
+  color: var(--color-accent);
+}
+
+.tilde-settings-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+
+.tilde-settings-input--mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.tilde-settings-input::placeholder {
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-input-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-settings-input-clear:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--color-text);
+}
+
+.tilde-settings-helper {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-helper--error {
+  color: var(--color-danger);
+}
+
+.tilde-settings-helper--positive {
+  color: var(--color-positive);
+}
+
+.tilde-settings-helper code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--color-text);
+}
+
+.tilde-settings-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    box-shadow 120ms ease,
+    color 120ms ease,
+    transform 110ms var(--ease-glass);
+}
+
+.tilde-settings-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 0 0 1px var(--color-glass-edge);
+}
+
+.tilde-settings-btn:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.tilde-settings-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.tilde-settings-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.tilde-settings-btn--sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.tilde-settings-btn--accent {
+  background: var(--color-accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.42);
+  color: #dbe7ff;
+}
+
+.tilde-settings-btn--accent:hover:not(:disabled) {
+  background: rgba(122, 162, 255, 0.28);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.62);
+  color: #ffffff;
+}
+
+.tilde-settings-btn--danger {
+  background: rgba(255, 107, 107, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.4);
+  color: #ffd4d4;
+}
+
+.tilde-settings-btn--danger:hover:not(:disabled) {
+  background: rgba(255, 107, 107, 0.24);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.62);
+  color: #ffffff;
+}
+
+.tilde-settings-path-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-control);
+  background: rgba(8, 9, 11, 0.46);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text-muted);
+}
+
+.tilde-settings-path-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Zoom slider & stepper --------------------------------------------------- */
+
+.tilde-settings-zoom-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tilde-settings-zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tilde-settings-zoom-stepper {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 110ms ease, box-shadow 110ms ease;
+}
+
+.tilde-settings-zoom-stepper:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+}
+
+.tilde-settings-zoom-stepper:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tilde-settings-range {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 6px;
+  margin: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.tilde-settings-zoom-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  background: rgba(122, 162, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.32);
+  color: #dbe7ff;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tilde-settings-zoom-ticks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 38px 0 38px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--color-text-faint);
+}
+
+/* Privacy slot & inline confirmations ------------------------------------ */
+
+.tilde-settings-slot {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.tilde-settings-slot > * {
+  max-width: 100% !important;
+  width: 100%;
+}
+
+.tilde-settings-slot-fallback {
+  padding: 18px 16px;
+  border-radius: var(--radius-island);
+  background: rgba(255, 255, 255, 0.03);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  text-align: center;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.tilde-settings-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(255, 107, 107, 0.22);
+  background: rgba(255, 107, 107, 0.08);
+  font-size: 12px;
+  color: #ffe0e0;
+}
+
+.tilde-settings-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.tilde-settings-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-tab);
+  background: rgba(76, 195, 138, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(76, 195, 138, 0.34);
+  color: #bbf7d0;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.tilde-settings-origin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 280px;
+  padding: 2px 8px;
+  border-radius: var(--radius-tab);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Site permissions list --------------------------------------------------- */
+
+.tilde-settings-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tilde-settings-perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tilde-settings-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.032);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+
+.tilde-settings-perm-row:hover {
+  background: rgba(255, 255, 255, 0.052);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+}
+
+.tilde-settings-perm-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tilde-settings-perm-origin {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-settings-perm-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tilde-settings-perm-kind {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-tab);
+  background: var(--color-accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.28);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #cfe0ff;
+}
+
+.tilde-settings-perm-date {
+  font-size: 10.5px;
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-perm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.tilde-settings-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-settings-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 107, 107, 0.16);
+  color: var(--color-danger);
+}
+
+.tilde-settings-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tilde-settings-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 32px 20px;
+  border-radius: var(--radius-island);
+  background: rgba(255, 255, 255, 0.024);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  text-align: center;
+}
+
+.tilde-settings-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px var(--color-rim);
+  color: var(--color-text-muted);
+}
+
+.tilde-settings-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.tilde-settings-empty-desc {
+  max-width: 320px;
+  font-size: 11.5px;
+  color: var(--color-text-faint);
+  line-height: 1.45;
+}
+
+/* Never-sleep allowlist --------------------------------------------------- */
+
+.tilde-settings-host-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tilde-settings-host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--radius-tab);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-text);
+}
+
+.tilde-settings-host-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-settings-host-chip-remove:hover {
+  background: rgba(255, 107, 107, 0.22);
+  color: var(--color-danger);
+}
+
+/* Shortcuts & Gestures table --------------------------------------------- */
+
+.tilde-settings-shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.tilde-settings-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 14px;
+}
+
+.tilde-settings-shortcut-row + .tilde-settings-shortcut-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.tilde-settings-shortcut-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tilde-settings-shortcut-action {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.tilde-settings-shortcut-note {
+  font-size: 11px;
+  color: var(--color-text-faint);
+}
+
+.tilde-settings-shortcut-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tilde-settings-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+
+.tilde-settings-kbd--gesture {
+  background: var(--color-accent-wash);
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.34);
+  font-family: var(--font-ui);
+  color: #dbe7ff;
+}
+
+.tilde-settings-kbd-sep {
+  font-size: 10.5px;
+  color: var(--color-text-faint);
+}
+
+/* Reduced motion & responsive layout -------------------------------------- */
+
+.tilde-settings-backdrop.is-reduced-motion,
+.tilde-settings-backdrop.is-reduced-motion *,
+.tilde-settings-backdrop.is-reduced-motion *::before,
+.tilde-settings-backdrop.is-reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tilde-settings-backdrop,
+  .tilde-settings-dialog,
+  .tilde-settings-backdrop * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .tilde-settings-dialog {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+    height: min(720px, calc(100vh - 24px));
+  }
+
+  .tilde-settings-rail {
+    padding: 12px 12px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-rim);
+  }
+
+  .tilde-settings-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 2px;
+  }
+
+  .tilde-settings-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+  }
+
+  .tilde-settings-rail-footer {
+    display: none;
+  }
+
+  .tilde-settings-engine-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tilde-settings-perm-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tilde-settings-perm-actions {
+    justify-content: space-between;
+  }
+}
