@@ -272,6 +272,67 @@ export function formatDisplayUrl(rawUrl: string): string {
   }
 }
 
+function isIpLiteral(host: string): boolean {
+  if (!host) return false;
+  if (host.startsWith('[') && host.endsWith(']')) return true;
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+/**
+ * Normalizes a hostname (or URL/host:port input) to a canonical lowercase
+ * hostname without leading/trailing dots. Returns `''` for empty/invalid input.
+ */
+export function normalizeHostname(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+
+  let candidate = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    try {
+      candidate = new URL(candidate).hostname;
+    } catch {
+      return '';
+    }
+  } else {
+    candidate = candidate.split(/[/?#]/, 1)[0] ?? '';
+    candidate = candidate.replace(/^\.+|\.+$/g, '');
+    if (candidate.startsWith('[')) {
+      const closeIdx = candidate.indexOf(']');
+      if (closeIdx !== -1) {
+        candidate = candidate.slice(0, closeIdx + 1);
+      }
+    } else {
+      const colonIdx = candidate.indexOf(':');
+      if (colonIdx !== -1) {
+        candidate = candidate.slice(0, colonIdx);
+      }
+    }
+  }
+
+  const cleaned = candidate.replace(/^\.+|\.+$/g, '').toLowerCase();
+  if (!cleaned) return '';
+  try {
+    return new URL(`https://${cleaned}`).hostname.replace(/\.+$/, '').toLowerCase();
+  } catch {
+    return cleaned;
+  }
+}
+
+function extractNormalizedUrlHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/\.+$/, '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function matchesHostOrSubdomain(entryHost: string, targetHost: string): boolean {
+  if (!entryHost || !targetHost) return false;
+  if (entryHost === targetHost) return true;
+  if (isIpLiteral(entryHost) || isIpLiteral(targetHost)) return false;
+  return entryHost.endsWith(`.${targetHost}`);
+}
+
 function extractHost(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -771,6 +832,51 @@ export class BrowsingStore {
           removed += 1;
         }
       }
+    }
+
+    if (removed > 0) {
+      this.writeHistoryNow();
+    }
+    return removed;
+  }
+
+  /**
+   * Deletes history entries visited at or after `sinceMs`, or all history entries
+   * when `sinceMs <= 0`. Persists atomically and never mutates bookmarks.
+   */
+  clearHistorySince(sinceMs: number): number {
+    if (Number.isNaN(sinceMs)) {
+      return 0;
+    }
+    if (sinceMs <= 0) {
+      return this.clearHistory();
+    }
+    return this.clearHistory({ since: sinceMs });
+  }
+
+  /**
+   * Deletes history entries matching the normalized `hostname` or any of its
+   * subdomains (optionally bounded by `sinceMs`). Persists atomically and never
+   * mutates bookmarks.
+   */
+  clearHistoryForHost(hostname: string, options: { sinceMs?: number } = {}): number {
+    const targetHost = normalizeHostname(hostname);
+    if (!targetHost) {
+      return 0;
+    }
+    const sinceMs = options.sinceMs;
+    if (sinceMs !== undefined && Number.isNaN(sinceMs)) {
+      return 0;
+    }
+    const hasThreshold = sinceMs !== undefined && sinceMs > 0;
+
+    let removed = 0;
+    for (const [key, record] of this.historyByKey.entries()) {
+      const entryHost = extractNormalizedUrlHost(record.entry.url);
+      if (!matchesHostOrSubdomain(entryHost, targetHost)) continue;
+      if (hasThreshold && record.entry.lastVisitedAt < sinceMs) continue;
+      this.historyByKey.delete(key);
+      removed += 1;
     }
 
     if (removed > 0) {
