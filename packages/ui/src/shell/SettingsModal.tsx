@@ -1,6 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type {
-  CSSProperties,
   ComponentType,
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
@@ -17,24 +16,16 @@ import type {
   TildeSettingsPatch,
 } from '../bridge-types';
 import {
-  CheckIcon,
+  ChevronsUpDownIcon,
   CommandIcon,
-  FolderIcon,
   GlobeIcon,
   LayersIcon,
   LockIcon,
-  PanelLeftCloseIcon,
-  PanelLeftIcon,
-  PanelTopIcon,
-  PlusIcon,
-  ReloadIcon,
   SearchIcon,
   SlidersHorizontalIcon,
-  Trash2Icon,
   XIcon,
   type IconProps,
 } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import './settings-modal.css';
 
 export type SettingsSectionId =
@@ -86,14 +77,12 @@ interface NavSectionMeta {
   id: SettingsSectionId;
   label: string;
   title: string;
-  description: string;
   Icon: ComponentType<IconProps>;
 }
 
 interface SearchEngineOption {
   id: SearchEnginePreset;
   label: string;
-  hostHint: string;
 }
 
 interface ShortcutItem {
@@ -131,57 +120,21 @@ function BoltGaugeIcon({ size = 16, strokeWidth = 1.5, className }: IconProps) {
 }
 
 const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
-  {
-    id: 'general',
-    label: 'General',
-    title: 'General',
-    description: 'Search engine, startup behavior, link routing, and downloads.',
-    Icon: SlidersHorizontalIcon,
-  },
-  {
-    id: 'appearance',
-    label: 'Appearance',
-    title: 'Appearance',
-    description: 'Tab bar layout, Liquid Glass titlebars, default zoom, and motion.',
-    Icon: LayersIcon,
-  },
-  {
-    id: 'privacy',
-    label: 'Privacy & Data',
-    title: 'Privacy & Data',
-    description: 'Clear browsing data, wipe the current site, or reset preferences.',
-    Icon: LockIcon,
-  },
-  {
-    id: 'permissions',
-    label: 'Site Permissions',
-    title: 'Site Permissions',
-    description: 'Review and revoke per-origin camera, mic, location, and notification grants.',
-    Icon: GlobeIcon,
-  },
-  {
-    id: 'performance',
-    label: 'Performance',
-    title: 'Performance (Memory Saver)',
-    description: 'Keep Tilde fast by discarding idle background panes while preserving layout.',
-    Icon: BoltGaugeIcon,
-  },
-  {
-    id: 'shortcuts',
-    label: 'Shortcuts',
-    title: 'Shortcuts & Gestures',
-    description: 'Keyboard shortcuts and macOS trackpad gestures across Tilde.',
-    Icon: CommandIcon,
-  },
+  { id: 'general', label: 'General', title: 'General', Icon: SlidersHorizontalIcon },
+  { id: 'appearance', label: 'Appearance', title: 'Appearance', Icon: LayersIcon },
+  { id: 'privacy', label: 'Privacy & Data', title: 'Privacy & Data', Icon: LockIcon },
+  { id: 'permissions', label: 'Site Permissions', title: 'Site Permissions', Icon: GlobeIcon },
+  { id: 'performance', label: 'Performance', title: 'Performance', Icon: BoltGaugeIcon },
+  { id: 'shortcuts', label: 'Shortcuts', title: 'Shortcuts', Icon: CommandIcon },
 ];
 
 const SEARCH_ENGINES: ReadonlyArray<SearchEngineOption> = [
-  { id: 'google', label: 'Google', hostHint: 'google.com' },
-  { id: 'duckduckgo', label: 'DuckDuckGo', hostHint: 'duckduckgo.com' },
-  { id: 'kagi', label: 'Kagi', hostHint: 'kagi.com' },
-  { id: 'brave', label: 'Brave', hostHint: 'search.brave.com' },
-  { id: 'perplexity', label: 'Perplexity', hostHint: 'perplexity.ai' },
-  { id: 'custom', label: 'Custom', hostHint: 'URL with %s' },
+  { id: 'google', label: 'Google' },
+  { id: 'duckduckgo', label: 'DuckDuckGo' },
+  { id: 'kagi', label: 'Kagi' },
+  { id: 'brave', label: 'Brave' },
+  { id: 'perplexity', label: 'Perplexity' },
+  { id: 'custom', label: 'Custom…' },
 ];
 
 const IDLE_TIMEOUT_OPTIONS: ReadonlyArray<{ minutes: number; label: string }> = [
@@ -205,48 +158,48 @@ const SHORTCUT_GROUPS: ReadonlyArray<ShortcutGroup> = [
     id: 'navigation',
     title: 'Navigation',
     items: [
-      { id: 'nav-url', action: 'Focus address bar', note: 'Edit URL or search in the active pane', keys: ['⌘L'] },
+      { id: 'nav-url', action: 'Focus address bar', keys: ['⌘L'] },
       { id: 'nav-back', action: 'Go back', keys: ['⌘[', '⌘←'] },
       { id: 'nav-forward', action: 'Go forward', keys: ['⌘]', '⌘→'] },
       { id: 'nav-reload', action: 'Reload active pane', keys: ['⌘R'] },
-      { id: 'nav-hard-reload', action: 'Hard reload (bypass cache)', keys: ['⇧⌘R'] },
+      { id: 'nav-hard-reload', action: 'Hard reload', keys: ['⇧⌘R'] },
       { id: 'nav-find', action: 'Find in page', keys: ['⌘F'] },
-      { id: 'nav-zoom', action: 'Zoom in / out / reset', keys: ['⌘+', '⌘-', '⌘0'] },
+      { id: 'nav-zoom', action: 'Zoom in, out, or reset', keys: ['⌘+', '⌘-', '⌘0'] },
     ],
   },
   {
     id: 'tabs',
-    title: 'Tab Bars & Tabs',
+    title: 'Tabs',
     items: [
-      { id: 'tab-bar-toggle', action: 'Toggle tab bar visibility', note: 'Show or hide the tab bar', keys: ['⌘/'] },
-      { id: 'tab-bar-orient', action: 'Toggle Top / Side tab bar', note: 'Switch between horizontal and sidebar layout', keys: ['⌥⌘/'] },
-      { id: 'tab-new', action: 'New workspace tab', keys: ['⌘T'] },
+      { id: 'tab-bar-toggle', action: 'Show or hide tab bar', keys: ['⌘/'] },
+      { id: 'tab-bar-orient', action: 'Switch top or side tab bar', keys: ['⌥⌘/'] },
+      { id: 'tab-new', action: 'New tab', keys: ['⌘T'] },
       { id: 'tab-close', action: 'Close active pane or tab', keys: ['⌘W'] },
       { id: 'tab-reopen', action: 'Reopen last closed pane or tab', keys: ['⇧⌘T'] },
-      { id: 'tab-cycle', action: 'Switch next / previous tab', keys: ['⌃⇥', '⌃⇧⇥'] },
+      { id: 'tab-cycle', action: 'Next or previous tab', keys: ['⌃⇥', '⌃⇧⇥'] },
     ],
   },
   {
     id: 'command',
-    title: 'Command Bar, Clean-up & Tools',
+    title: 'Command Bar & Tools',
     items: [
-      { id: 'cmd-bar', action: 'Open Command Bar', note: 'Jump to panes, tabs, history, or actions', keys: ['⌘K'] },
-      { id: 'cmd-cleanup', action: 'Clear Browsing Data (Clean-up)', note: 'Open Privacy & Data clean-up menu', keys: ['⇧⌘⌫'] },
+      { id: 'cmd-bar', action: 'Open Command Bar', keys: ['⌘K'] },
+      { id: 'cmd-cleanup', action: 'Clear Browsing Data', keys: ['⇧⌘⌫'] },
       { id: 'cmd-settings', action: 'Open Settings', keys: ['⌘,'] },
-      { id: 'cmd-devtools', action: 'Toggle DevTools', note: 'Inspect active pane in companion split or window', keys: ['⌥⌘I'] },
+      { id: 'cmd-devtools', action: 'Toggle DevTools', keys: ['⌥⌘I'] },
       { id: 'cmd-print', action: 'Print active pane', keys: ['⌘P'] },
     ],
   },
   {
     id: 'tiling',
-    title: 'Tiling Ergonomics',
+    title: 'Tiling',
     items: [
-      { id: 'tile-zoom', action: 'Zoom / unzoom active pane', note: 'Temporarily expand the focused pane to fill the workspace', keys: ['⇧⌘↵'] },
-      { id: 'tile-equalize', action: 'Equalize split ratios', note: 'Balance every split divider in the current tab', keys: ['⇧⌘='] },
-      { id: 'tile-rotate', action: 'Rotate split orientation', note: 'Flip horizontal and vertical split direction', keys: ['⌥⌘R'] },
-      { id: 'tile-swap', action: 'Swap pane with neighbor', note: 'Exchange active pane left, right, up, or down', keys: ['⇧⌥⌘←/→/↑/↓'] },
-      { id: 'tile-split', action: 'Split pane right / down', keys: ['⌘D', '⇧⌘D'] },
-      { id: 'tile-float-drag', action: 'Detach pane as floating island', note: 'Hold Option while dragging a pane header', keys: ['⌥ + Drag'], isGesture: true },
+      { id: 'tile-zoom', action: 'Zoom or unzoom active pane', keys: ['⇧⌘↵'] },
+      { id: 'tile-equalize', action: 'Equalize split ratios', keys: ['⇧⌘='] },
+      { id: 'tile-rotate', action: 'Rotate split orientation', keys: ['⌥⌘R'] },
+      { id: 'tile-swap', action: 'Swap pane with neighbor', keys: ['⇧⌥⌘←/→/↑/↓'] },
+      { id: 'tile-split', action: 'Split pane right or down', keys: ['⌘D', '⇧⌘D'] },
+      { id: 'tile-float-drag', action: 'Detach pane as floating window', note: 'Hold Option while dragging a pane header', keys: ['⌥ + Drag'], isGesture: true },
       { id: 'tile-swap-drag', action: 'Swap panes on drop', note: 'Hold Shift while dragging a pane header', keys: ['⇧ + Drag'], isGesture: true },
     ],
   },
@@ -254,10 +207,10 @@ const SHORTCUT_GROUPS: ReadonlyArray<ShortcutGroup> = [
     id: 'gestures',
     title: 'Trackpad Gestures',
     items: [
-      { id: 'gesture-back', action: 'Navigate back', note: 'Triggers Liquid Glass edge indicator', keys: ['Two-finger swipe right'], isGesture: true },
-      { id: 'gesture-forward', action: 'Navigate forward', note: 'Triggers Liquid Glass edge indicator', keys: ['Two-finger swipe left'], isGesture: true },
-      { id: 'gesture-pinch', action: 'Smart pinch zoom', keys: ['Two-finger pinch'], isGesture: true },
-      { id: 'gesture-scroll', action: 'Inertial pane scrolling', keys: ['Two-finger scroll'], isGesture: true },
+      { id: 'gesture-back', action: 'Navigate back', keys: ['Two-finger swipe right'], isGesture: true },
+      { id: 'gesture-forward', action: 'Navigate forward', keys: ['Two-finger swipe left'], isGesture: true },
+      { id: 'gesture-pinch', action: 'Smart zoom', keys: ['Two-finger pinch'], isGesture: true },
+      { id: 'gesture-scroll', action: 'Scroll pane', keys: ['Two-finger scroll'], isGesture: true },
     ],
   },
 ];
@@ -408,7 +361,6 @@ export function SettingsModal({
   // Shortcuts search state
   const [shortcutQuery, setShortcutQuery] = useState('');
 
-  const [lensRef, lens] = useLiquidGlassLens();
   const titleId = useId();
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const wasOpenRef = useRef(false);
@@ -422,7 +374,6 @@ export function SettingsModal({
     onSectionChange?.(next);
   };
 
-  // Sync section when modal opens and clear transient feedback
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       if (activeSection === undefined) {
@@ -448,7 +399,6 @@ export function SettingsModal({
     setNewPaneUrlSaved(false);
   }, [settings.newPaneUrl]);
 
-  // Escape key closes modal
   useEffect(() => {
     if (!open) {
       return;
@@ -508,12 +458,7 @@ export function SettingsModal({
     return SHORTCUT_GROUPS.map((group) => ({
       ...group,
       items: group.items.filter((item) => {
-        const haystack = [
-          group.title,
-          item.action,
-          item.note ?? '',
-          ...item.keys,
-        ]
+        const haystack = [group.title, item.action, item.note ?? '', ...item.keys]
           .join(' ')
           .toLowerCase();
         return haystack.includes(query);
@@ -535,7 +480,12 @@ export function SettingsModal({
   };
 
   const handleNavKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number): void => {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') {
+    if (
+      event.key !== 'ArrowDown' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
       return;
     }
     event.preventDefault();
@@ -605,7 +555,7 @@ export function SettingsModal({
     setClearedSiteNote(null);
     try {
       await onClearCurrentSiteData(currentSiteOrigin);
-      setClearedSiteNote(`Cleared data for ${currentSiteLabel || currentSiteOrigin}`);
+      setClearedSiteNote(`Cleared data for ${currentSiteLabel || currentSiteOrigin}.`);
     } catch (error) {
       console.error('[tilde] clear current site data failed', error);
     } finally {
@@ -678,7 +628,7 @@ export function SettingsModal({
     }
     const existing = settings.memorySaverNeverSleepHosts;
     if (existing.some((host) => host.toLowerCase() === parsed.host)) {
-      setHostError(`${parsed.host} is already in the allowlist.`);
+      setHostError(`${parsed.host} is already listed.`);
       return;
     }
     handlePatch({
@@ -715,40 +665,35 @@ export function SettingsModal({
   const renderGeneralSection = () => (
     <div className="tilde-settings-stack">
       <div className="tilde-settings-group">
-        <h3 className="tilde-settings-group-title">Default Search Engine</h3>
-        <div className="tilde-settings-card tilde-settings-card--padded">
-          <div
-            className="tilde-settings-engine-grid"
-            role="radiogroup"
-            aria-label="Default search engine"
-          >
-            {SEARCH_ENGINES.map((engine) => {
-              const active = settings.searchEngine === engine.id;
-              return (
-                <button
-                  key={engine.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`tilde-settings-engine-card${active ? ' is-active' : ''}`}
-                  onClick={() => handlePatch({ searchEngine: engine.id })}
-                >
-                  <span className="tilde-settings-engine-name">
-                    <span>{engine.label}</span>
-                    {active ? (
-                      <CheckIcon size={13} className="tilde-settings-engine-check" />
-                    ) : null}
-                  </span>
-                  <span className="tilde-settings-engine-host">{engine.hostHint}</span>
-                </button>
-              );
-            })}
+        <h3 className="tilde-settings-group-title">Search</h3>
+        <div className="tilde-settings-card">
+          <div className="tilde-settings-row">
+            <label className="tilde-settings-row-label" htmlFor="tilde-search-engine-select">
+              Search engine
+            </label>
+            <div className="tilde-settings-select-wrap">
+              <select
+                id="tilde-search-engine-select"
+                className="tilde-settings-select"
+                value={settings.searchEngine}
+                onChange={(event) =>
+                  handlePatch({ searchEngine: event.target.value as SearchEnginePreset })
+                }
+              >
+                {SEARCH_ENGINES.map((engine) => (
+                  <option key={engine.id} value={engine.id}>
+                    {engine.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronsUpDownIcon size={12} className="tilde-settings-select-chevron" />
+            </div>
           </div>
 
           {settings.searchEngine === 'custom' ? (
-            <div className="tilde-settings-group">
+            <div className="tilde-settings-row tilde-settings-row--stacked">
               <label className="tilde-settings-row-label" htmlFor="tilde-custom-search-url">
-                Custom search URL template
+                Search URL template
               </label>
               <div className="tilde-settings-field-row">
                 <div
@@ -756,7 +701,6 @@ export function SettingsModal({
                     !customUrlValidation.valid ? ' is-invalid' : ''
                   }`}
                 >
-                  <SearchIcon size={13} className="tilde-settings-input-icon" />
                   <input
                     id="tilde-custom-search-url"
                     type="url"
@@ -796,12 +740,11 @@ export function SettingsModal({
                 </p>
               ) : customUrlSaved ? (
                 <p className="tilde-settings-helper tilde-settings-helper--positive">
-                  Saved custom search template.
+                  Saved search template.
                 </p>
               ) : (
                 <p className="tilde-settings-helper">
-                  Use <code>%s</code> where Tilde inserts your query.
-                  {customUrlValidation.preview ? ` Preview: ${customUrlValidation.preview}` : ''}
+                  Use <code>%s</code> for the search query.
                 </p>
               )}
             </div>
@@ -813,12 +756,7 @@ export function SettingsModal({
         <h3 className="tilde-settings-group-title">Startup &amp; Panes</h3>
         <div className="tilde-settings-card">
           <div className="tilde-settings-row">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Restore session on startup</span>
-              <span className="tilde-settings-row-desc">
-                Reopen your previous tabs, split layouts, and floating panes when Tilde launches.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Restore session on startup</span>
             <button
               type="button"
               role="switch"
@@ -836,93 +774,82 @@ export function SettingsModal({
           </div>
 
           <div className="tilde-settings-row tilde-settings-row--stacked">
-            <div className="tilde-settings-row-info">
+            <div className="tilde-settings-field-row" style={{ justifyContent: 'space-between' }}>
               <label className="tilde-settings-row-label" htmlFor="tilde-new-pane-url">
-                Default new-pane URL
+                New pane URL
               </label>
-              <span className="tilde-settings-row-desc">
-                Loaded when you open a new tab or split an empty pane.
-              </span>
-            </div>
-            <div className="tilde-settings-field-row">
-              <div
-                className={`tilde-settings-input-wrap${
-                  !newPaneUrlValidation.valid ? ' is-invalid' : ''
-                }`}
-              >
-                <GlobeIcon size={13} className="tilde-settings-input-icon" />
-                <input
-                  id="tilde-new-pane-url"
-                  type="text"
-                  className="tilde-settings-input tilde-settings-input--mono"
-                  value={newPaneUrlDraft}
-                  placeholder="about:blank"
-                  aria-invalid={!newPaneUrlValidation.valid}
-                  onChange={(event) => {
-                    setNewPaneUrlDraft(event.target.value);
-                    setNewPaneUrlSaved(false);
-                  }}
-                  onBlur={() => {
-                    if (newPaneUrlDirty && newPaneUrlValidation.valid) {
-                      handleSaveNewPaneUrl();
-                    }
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      handleSaveNewPaneUrl();
-                    }
-                  }}
-                />
-                {newPaneUrlDraft && newPaneUrlDraft !== 'about:blank' ? (
+              <div className="tilde-settings-row-control">
+                <div
+                  className={`tilde-settings-input-wrap tilde-settings-input-wrap--inline${
+                    !newPaneUrlValidation.valid ? ' is-invalid' : ''
+                  }`}
+                >
+                  <input
+                    id="tilde-new-pane-url"
+                    type="text"
+                    className="tilde-settings-input tilde-settings-input--mono"
+                    value={newPaneUrlDraft}
+                    placeholder="about:blank"
+                    aria-invalid={!newPaneUrlValidation.valid}
+                    onChange={(event) => {
+                      setNewPaneUrlDraft(event.target.value);
+                      setNewPaneUrlSaved(false);
+                    }}
+                    onBlur={() => {
+                      if (newPaneUrlDirty && newPaneUrlValidation.valid) {
+                        handleSaveNewPaneUrl();
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        handleSaveNewPaneUrl();
+                      }
+                    }}
+                  />
+                  {newPaneUrlDraft && newPaneUrlDraft !== 'about:blank' ? (
+                    <button
+                      type="button"
+                      className="tilde-settings-input-clear"
+                      title="Reset to about:blank"
+                      aria-label="Reset new-pane URL to about:blank"
+                      onClick={() => {
+                        setNewPaneUrlDraft('about:blank');
+                        handlePatch({ newPaneUrl: 'about:blank' });
+                        setNewPaneUrlSaved(true);
+                      }}
+                    >
+                      <XIcon size={11} />
+                    </button>
+                  ) : null}
+                </div>
+                {newPaneUrlDirty ? (
                   <button
                     type="button"
-                    className="tilde-settings-input-clear"
-                    title="Reset to about:blank"
-                    aria-label="Reset new-pane URL to about:blank"
-                    onClick={() => {
-                      setNewPaneUrlDraft('about:blank');
-                      handlePatch({ newPaneUrl: 'about:blank' });
-                      setNewPaneUrlSaved(true);
-                    }}
+                    className="tilde-settings-btn tilde-settings-btn--accent"
+                    disabled={!newPaneUrlValidation.valid}
+                    onClick={handleSaveNewPaneUrl}
                   >
-                    <XIcon size={11} />
+                    Save
                   </button>
                 ) : null}
               </div>
-              <button
-                type="button"
-                className="tilde-settings-btn tilde-settings-btn--accent"
-                disabled={!newPaneUrlValidation.valid || !newPaneUrlDirty}
-                onClick={handleSaveNewPaneUrl}
-              >
-                Save
-              </button>
             </div>
             {!newPaneUrlValidation.valid ? (
               <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
                 {newPaneUrlValidation.error}
               </p>
             ) : newPaneUrlSaved ? (
-              <p className="tilde-settings-helper tilde-settings-helper--positive">
-                Default new-pane URL updated.
-              </p>
+              <p className="tilde-settings-helper tilde-settings-helper--positive">Saved.</p>
             ) : null}
           </div>
 
           <div className="tilde-settings-row">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">
-                Open <code>_blank</code> links in
-              </span>
-              <span className="tilde-settings-row-desc">
-                Choose whether links targeting a new window split beside the pane or open a tab.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Open new-window links in</span>
             <div
               className="tilde-settings-segmented"
               role="radiogroup"
-              aria-label="Open _blank links in"
+              aria-label="Open new-window links in"
             >
               {(
                 [
@@ -952,39 +879,28 @@ export function SettingsModal({
       <div className="tilde-settings-group">
         <h3 className="tilde-settings-group-title">Downloads</h3>
         <div className="tilde-settings-card">
-          <div className="tilde-settings-row tilde-settings-row--stacked">
+          <div className="tilde-settings-row">
             <div className="tilde-settings-row-info">
               <span className="tilde-settings-row-label">Download folder</span>
-              <span className="tilde-settings-row-desc">
-                Default destination where Tilde saves downloaded files.
+              <span
+                className="tilde-settings-row-desc tilde-settings-row-desc--mono"
+                title={settings.downloadDir || '~/Downloads'}
+              >
+                {settings.downloadDir || '~/Downloads'}
               </span>
             </div>
-            <div className="tilde-settings-field-row">
-              <div className="tilde-settings-path-box" title={settings.downloadDir || 'System Downloads'}>
-                <FolderIcon size={14} className="tilde-settings-input-icon" />
-                <span className="tilde-settings-path-text">
-                  {settings.downloadDir || '~/Downloads'}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="tilde-settings-btn"
-                disabled={!onPickDownloadDir || pickingDir}
-                onClick={() => void handlePickFolder()}
-              >
-                <FolderIcon size={13} />
-                <span>{pickingDir ? 'Choosing…' : 'Choose Folder…'}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="tilde-settings-btn"
+              disabled={!onPickDownloadDir || pickingDir}
+              onClick={() => void handlePickFolder()}
+            >
+              {pickingDir ? 'Choosing…' : 'Choose…'}
+            </button>
           </div>
 
           <div className="tilde-settings-row">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Ask where to save each file</span>
-              <span className="tilde-settings-row-desc">
-                Show a save dialog before starting every download.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Ask where to save each file</span>
             <button
               type="button"
               role="switch"
@@ -1004,31 +920,22 @@ export function SettingsModal({
   const renderAppearanceSection = () => (
     <div className="tilde-settings-stack">
       <div className="tilde-settings-group">
-        <h3 className="tilde-settings-group-title">Workspace Chrome</h3>
+        <h3 className="tilde-settings-group-title">Workspace</h3>
         <div className="tilde-settings-card">
-          <div className="tilde-settings-row tilde-settings-row--stacked">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Default tab bar mode</span>
-              <span className="tilde-settings-row-desc">
-                Preferred orientation for new windows. Toggle anytime with ⌘/ or ⌥⌘/.
-              </span>
-            </div>
+          <div className="tilde-settings-row">
+            <span className="tilde-settings-row-label">Tab bar</span>
             <div
-              className="tilde-settings-segmented tilde-settings-segmented--full tilde-settings-segmented--cols-3"
+              className="tilde-settings-segmented"
               role="radiogroup"
               aria-label="Default tab bar mode"
             >
               {(
                 [
-                  { id: 'top', label: 'Top', Icon: PanelTopIcon },
-                  { id: 'side', label: 'Side', Icon: PanelLeftIcon },
-                  { id: 'hidden', label: 'Hidden', Icon: PanelLeftCloseIcon },
-                ] as ReadonlyArray<{
-                  id: TabBarMode;
-                  label: string;
-                  Icon: ComponentType<IconProps>;
-                }>
-              ).map(({ id, label, Icon }) => {
+                  { id: 'top', label: 'Top' },
+                  { id: 'side', label: 'Side' },
+                  { id: 'hidden', label: 'Hidden' },
+                ] as ReadonlyArray<{ id: TabBarMode; label: string }>
+              ).map(({ id, label }) => {
                 const active = settings.defaultTabBarMode === id;
                 return (
                   <button
@@ -1039,8 +946,7 @@ export function SettingsModal({
                     className={`tilde-settings-segment${active ? ' is-active' : ''}`}
                     onClick={() => handlePatch({ defaultTabBarMode: id })}
                   >
-                    <Icon size={14} />
-                    <span>{label}</span>
+                    {label}
                   </button>
                 );
               })}
@@ -1048,12 +954,7 @@ export function SettingsModal({
           </div>
 
           <div className="tilde-settings-row">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Auto-hide pane titlebars</span>
-              <span className="tilde-settings-row-desc">
-                Let pages extend edge-to-edge and float Liquid Glass titlebars on hover.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Auto-hide pane titlebars</span>
             <button
               type="button"
               role="switch"
@@ -1069,78 +970,57 @@ export function SettingsModal({
       </div>
 
       <div className="tilde-settings-group">
-        <h3 className="tilde-settings-group-title">Reading &amp; Motion</h3>
+        <h3 className="tilde-settings-group-title">Display</h3>
         <div className="tilde-settings-card">
-          <div className="tilde-settings-row tilde-settings-row--stacked">
-            <div className="tilde-settings-field-row" style={{ justifyContent: 'space-between' }}>
-              <div className="tilde-settings-row-info">
-                <label className="tilde-settings-row-label" htmlFor="tilde-default-zoom-range">
-                  Default page zoom
-                </label>
-                <span className="tilde-settings-row-desc">
-                  Applied to newly opened pages between 75% and 150%.
-                </span>
-              </div>
+          <div className="tilde-settings-row">
+            <label className="tilde-settings-row-label" htmlFor="tilde-default-zoom-range">
+              Default page zoom
+            </label>
+            <div className="tilde-settings-zoom-controls">
               {zoomPercent !== 100 ? (
                 <button
                   type="button"
-                  className="tilde-settings-btn tilde-settings-btn--sm"
+                  className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--ghost"
                   onClick={() => handleSetZoomPercent(100)}
                 >
-                  Reset 100%
+                  Reset
                 </button>
               ) : null}
-            </div>
-
-            <div className="tilde-settings-zoom-wrap">
-              <div className="tilde-settings-zoom-controls">
-                <button
-                  type="button"
-                  className="tilde-settings-zoom-stepper"
-                  disabled={zoomPercent <= ZOOM_MIN_PCT}
-                  aria-label="Decrease default page zoom"
-                  onClick={() => handleSetZoomPercent(zoomPercent - ZOOM_STEP_PCT)}
-                >
-                  −
-                </button>
-                <input
-                  id="tilde-default-zoom-range"
-                  type="range"
-                  className="tilde-settings-range"
-                  min={ZOOM_MIN_PCT}
-                  max={ZOOM_MAX_PCT}
-                  step={ZOOM_STEP_PCT}
-                  value={zoomPercent}
-                  aria-valuetext={`${zoomPercent}%`}
-                  onChange={(event) => handleSetZoomPercent(Number(event.target.value))}
-                />
-                <button
-                  type="button"
-                  className="tilde-settings-zoom-stepper"
-                  disabled={zoomPercent >= ZOOM_MAX_PCT}
-                  aria-label="Increase default page zoom"
-                  onClick={() => handleSetZoomPercent(zoomPercent + ZOOM_STEP_PCT)}
-                >
-                  +
-                </button>
-                <span className="tilde-settings-zoom-value">{zoomPercent}%</span>
-              </div>
-              <div className="tilde-settings-zoom-ticks" aria-hidden="true">
-                <span>75%</span>
-                <span>100%</span>
-                <span>125%</span>
-                <span>150%</span>
-              </div>
+              <button
+                type="button"
+                className="tilde-settings-zoom-stepper"
+                disabled={zoomPercent <= ZOOM_MIN_PCT}
+                aria-label="Decrease default page zoom"
+                onClick={() => handleSetZoomPercent(zoomPercent - ZOOM_STEP_PCT)}
+              >
+                −
+              </button>
+              <input
+                id="tilde-default-zoom-range"
+                type="range"
+                className="tilde-settings-range"
+                min={ZOOM_MIN_PCT}
+                max={ZOOM_MAX_PCT}
+                step={ZOOM_STEP_PCT}
+                value={zoomPercent}
+                aria-valuetext={`${zoomPercent}%`}
+                onChange={(event) => handleSetZoomPercent(Number(event.target.value))}
+              />
+              <button
+                type="button"
+                className="tilde-settings-zoom-stepper"
+                disabled={zoomPercent >= ZOOM_MAX_PCT}
+                aria-label="Increase default page zoom"
+                onClick={() => handleSetZoomPercent(zoomPercent + ZOOM_STEP_PCT)}
+              >
+                +
+              </button>
+              <span className="tilde-settings-zoom-value">{zoomPercent}%</span>
             </div>
           </div>
 
           <div className="tilde-settings-row">
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Reduced motion</span>
-              <span className="tilde-settings-row-desc">
-                Minimize Liquid Glass transitions, spring animations, and hover movement.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Reduced motion</span>
             <button
               type="button"
               role="switch"
@@ -1164,36 +1044,24 @@ export function SettingsModal({
         <div className="tilde-settings-slot">
           {clearDataSlot ?? (
             <div className="tilde-settings-slot-fallback">
-              Browsing data clean-up controls appear here.
+              Browsing data controls appear here.
             </div>
           )}
         </div>
       </div>
 
       <div className="tilde-settings-group">
-        <h3 className="tilde-settings-group-title">Quick Actions</h3>
+        <h3 className="tilde-settings-group-title">Site Data &amp; Reset</h3>
         <div className="tilde-settings-card">
           <div className="tilde-settings-row">
             <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Clear current site data</span>
-              <span className="tilde-settings-row-desc">
-                {currentSiteOrigin ? (
-                  <>
-                    Remove cookies, storage, and cache for{' '}
-                    <span className="tilde-settings-origin-chip" title={currentSiteOrigin}>
-                      {currentSiteLabel || currentSiteOrigin}
-                    </span>
-                  </>
-                ) : (
-                  'Focus a website pane to clear its cookies, storage, and cache.'
-                )}
+              <span className="tilde-settings-row-label">Current site</span>
+              <span className="tilde-settings-row-desc" title={currentSiteOrigin ?? undefined}>
+                {clearedSiteNote ??
+                  (currentSiteOrigin
+                    ? currentSiteLabel || currentSiteOrigin
+                    : 'No active website pane')}
               </span>
-              {clearedSiteNote ? (
-                <span className="tilde-settings-status-pill" style={{ alignSelf: 'flex-start', marginTop: 6 }}>
-                  <CheckIcon size={12} />
-                  <span>{clearedSiteNote}</span>
-                </span>
-              ) : null}
             </div>
             <button
               type="button"
@@ -1201,24 +1069,15 @@ export function SettingsModal({
               disabled={!currentSiteOrigin || !onClearCurrentSiteData || clearingSite}
               onClick={() => void handleClearCurrentSite()}
             >
-              <Trash2Icon size={13} />
-              <span>{clearingSite ? 'Clearing…' : 'Clear Current Site Data'}</span>
+              {clearingSite ? 'Clearing…' : 'Clear Site Data'}
             </button>
           </div>
-        </div>
 
-        <div className="tilde-settings-card tilde-settings-card--danger">
           <div className="tilde-settings-row">
             <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Reset all settings to defaults</span>
-              <span className="tilde-settings-row-desc">
-                Restore search, appearance, download, and Memory Saver preferences. Bookmarks and history stay intact.
-              </span>
+              <span className="tilde-settings-row-label">Reset preferences</span>
               {resetDone ? (
-                <span className="tilde-settings-status-pill" style={{ alignSelf: 'flex-start', marginTop: 6 }}>
-                  <CheckIcon size={12} />
-                  <span>All settings restored to defaults.</span>
-                </span>
+                <span className="tilde-settings-inline-note">Settings restored to defaults.</span>
               ) : null}
             </div>
             <button
@@ -1230,14 +1089,13 @@ export function SettingsModal({
                 setConfirmingReset(true);
               }}
             >
-              <ReloadIcon size={13} />
-              <span>Reset All Settings to Defaults</span>
+              Reset to Defaults…
             </button>
           </div>
 
           {confirmingReset ? (
             <div className="tilde-settings-confirm-bar" role="alert">
-              <span>Reset every Tilde preference back to factory defaults?</span>
+              <span>Reset all preferences to their default values?</span>
               <div className="tilde-settings-confirm-actions">
                 <button
                   type="button"
@@ -1249,11 +1107,11 @@ export function SettingsModal({
                 </button>
                 <button
                   type="button"
-                  className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--danger"
+                  className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--danger-solid"
                   disabled={resetting}
                   onClick={() => void handleConfirmReset()}
                 >
-                  {resetting ? 'Resetting…' : 'Confirm Reset'}
+                  {resetting ? 'Resetting…' : 'Reset'}
                 </button>
               </div>
             </div>
@@ -1272,7 +1130,7 @@ export function SettingsModal({
             type="search"
             className="tilde-settings-input"
             value={permissionQuery}
-            placeholder="Search saved origins or permissions…"
+            placeholder="Filter sites or permissions…"
             aria-label="Search site permissions"
             onChange={(event) => setPermissionQuery(event.target.value)}
           />
@@ -1290,59 +1148,56 @@ export function SettingsModal({
         <button
           type="button"
           className="tilde-settings-btn tilde-settings-btn--danger"
-          disabled={permissions.length === 0 || !onClearAllPermissions || clearingPerms || confirmingClearPerms}
+          disabled={
+            permissions.length === 0 ||
+            !onClearAllPermissions ||
+            clearingPerms ||
+            confirmingClearPerms
+          }
           onClick={() => setConfirmingClearPerms(true)}
         >
-          <Trash2Icon size={13} />
-          <span>Clear All Permissions</span>
+          Clear All…
         </button>
       </div>
 
       {confirmingClearPerms ? (
-        <div className="tilde-settings-card tilde-settings-card--danger">
-          <div className="tilde-settings-confirm-bar" role="alert" style={{ borderTop: 0 }}>
-            <span>
-              Remove all {permissions.length} saved site{' '}
-              {permissions.length === 1 ? 'permission' : 'permissions'}? Sites will ask again next time.
-            </span>
-            <div className="tilde-settings-confirm-actions">
-              <button
-                type="button"
-                className="tilde-settings-btn tilde-settings-btn--sm"
-                disabled={clearingPerms}
-                onClick={() => setConfirmingClearPerms(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--danger"
-                disabled={clearingPerms}
-                onClick={() => void handleConfirmClearAllPermissions()}
-              >
-                {clearingPerms ? 'Clearing…' : 'Clear All'}
-              </button>
-            </div>
+        <div
+          className="tilde-settings-confirm-bar tilde-settings-confirm-bar--standalone"
+          role="alert"
+        >
+          <span>
+            Remove all {permissions.length} saved site{' '}
+            {permissions.length === 1 ? 'permission' : 'permissions'}?
+          </span>
+          <div className="tilde-settings-confirm-actions">
+            <button
+              type="button"
+              className="tilde-settings-btn tilde-settings-btn--sm"
+              disabled={clearingPerms}
+              onClick={() => setConfirmingClearPerms(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--danger-solid"
+              disabled={clearingPerms}
+              onClick={() => void handleConfirmClearAllPermissions()}
+            >
+              {clearingPerms ? 'Clearing…' : 'Clear All'}
+            </button>
           </div>
         </div>
       ) : null}
 
       {filteredPermissions.length === 0 ? (
         <div className="tilde-settings-empty">
-          <div className="tilde-settings-empty-icon">
-            <GlobeIcon size={18} />
-          </div>
-          <div className="tilde-settings-empty-title">
-            {permissions.length === 0 ? 'No saved site permissions' : 'No matching permissions'}
-          </div>
-          <div className="tilde-settings-empty-desc">
-            {permissions.length === 0
-              ? 'When you allow or deny camera, microphone, location, or notification requests, your saved decisions appear here.'
-              : `No saved permission entries match “${permissionQuery.trim()}”.`}
-          </div>
+          {permissions.length === 0
+            ? 'No saved site permissions.'
+            : `No permissions match “${permissionQuery.trim()}”.`}
         </div>
       ) : (
-        <div className="tilde-settings-perm-list" role="list" aria-label="Saved site permissions">
+        <div className="tilde-settings-card" role="list" aria-label="Saved site permissions">
           {filteredPermissions.map((entry) => {
             const key = `${entry.origin}::${entry.permission}`;
             const kindLabel = PERMISSION_LABELS[entry.permission] ?? entry.permission;
@@ -1354,10 +1209,8 @@ export function SettingsModal({
                     {entry.origin}
                   </span>
                   <div className="tilde-settings-perm-meta">
-                    <span className="tilde-settings-perm-kind">{kindLabel}</span>
-                    {updatedLabel ? (
-                      <span className="tilde-settings-perm-date">Updated {updatedLabel}</span>
-                    ) : null}
+                    <span>{kindLabel}</span>
+                    {updatedLabel ? <span>Updated {updatedLabel}</span> : null}
                   </div>
                 </div>
 
@@ -1369,13 +1222,12 @@ export function SettingsModal({
                   >
                     {(
                       [
-                        { id: 'allow', label: 'Allow', tone: 'is-positive' },
-                        { id: 'deny', label: 'Deny', tone: 'is-danger' },
-                        { id: 'ask', label: 'Ask', tone: '' },
+                        { id: 'allow', label: 'Allow' },
+                        { id: 'deny', label: 'Deny' },
+                        { id: 'ask', label: 'Ask' },
                       ] as ReadonlyArray<{
                         id: PermissionDecision;
                         label: string;
-                        tone: string;
                       }>
                     ).map((opt) => {
                       const active = entry.decision === opt.id;
@@ -1386,7 +1238,7 @@ export function SettingsModal({
                           role="radio"
                           aria-checked={active}
                           disabled={!onSetSitePermission}
-                          className={`tilde-settings-segment${active ? ` is-active ${opt.tone}` : ''}`}
+                          className={`tilde-settings-segment${active ? ' is-active' : ''}`}
                           onClick={() => handlePermissionDecision(entry, opt.id)}
                         >
                           {opt.label}
@@ -1397,14 +1249,13 @@ export function SettingsModal({
 
                   <button
                     type="button"
-                    className="tilde-settings-btn tilde-settings-btn--sm"
+                    className="tilde-settings-btn tilde-settings-btn--sm tilde-settings-btn--ghost"
                     disabled={!onRevokeSitePermission && !onSetSitePermission}
                     title={`Revoke ${kindLabel.toLowerCase()} grant for ${entry.origin}`}
                     aria-label={`Revoke ${kindLabel} permission for ${entry.origin}`}
                     onClick={() => handleRevokePermission(entry)}
                   >
-                    <Trash2Icon size={12} />
-                    <span>Revoke</span>
+                    Revoke
                   </button>
                 </div>
               </div>
@@ -1422,10 +1273,8 @@ export function SettingsModal({
         <div className="tilde-settings-card">
           <div className="tilde-settings-row">
             <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Enable Memory Saver</span>
-              <span className="tilde-settings-row-desc">
-                Automatically put idle background panes to sleep and wake them seamlessly on click.
-              </span>
+              <span className="tilde-settings-row-label">Memory Saver</span>
+              <span className="tilde-settings-row-desc">Sleep idle background panes</span>
             </div>
             <button
               type="button"
@@ -1440,18 +1289,11 @@ export function SettingsModal({
           </div>
 
           <div
-            className={`tilde-settings-row tilde-settings-row--stacked${
-              !settings.memorySaverEnabled ? ' is-dimmed' : ''
-            }`}
+            className={`tilde-settings-row${!settings.memorySaverEnabled ? ' is-dimmed' : ''}`}
           >
-            <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Idle timeout</span>
-              <span className="tilde-settings-row-desc">
-                Sleep inactive non-audible panes after they sit unused for this duration.
-              </span>
-            </div>
+            <span className="tilde-settings-row-label">Sleep after</span>
             <div
-              className="tilde-settings-segmented tilde-settings-segmented--full tilde-settings-segmented--cols-4"
+              className="tilde-settings-segmented"
               role="radiogroup"
               aria-label="Memory Saver idle timeout"
             >
@@ -1476,97 +1318,84 @@ export function SettingsModal({
 
           <div className="tilde-settings-row">
             <div className="tilde-settings-row-info">
-              <span className="tilde-settings-row-label">Reclaim memory right now</span>
-              <span className="tilde-settings-row-desc">
-                Put all inactive background panes to sleep immediately, respecting your allowlist.
-                {typeof sleepingPaneCount === 'number' && sleepingPaneCount > 0
-                  ? ` (${sleepingPaneCount} currently sleeping)`
-                  : ''}
-              </span>
+              <span className="tilde-settings-row-label">Inactive panes</span>
               {sleepDone ? (
-                <span className="tilde-settings-status-pill" style={{ alignSelf: 'flex-start', marginTop: 6 }}>
-                  <CheckIcon size={12} />
-                  <span>Inactive panes put to sleep.</span>
+                <span className="tilde-settings-inline-note">Inactive panes put to sleep.</span>
+              ) : typeof sleepingPaneCount === 'number' && sleepingPaneCount > 0 ? (
+                <span className="tilde-settings-row-desc">
+                  {sleepingPaneCount} currently sleeping
                 </span>
               ) : null}
             </div>
             <button
               type="button"
-              className="tilde-settings-btn tilde-settings-btn--accent"
+              className="tilde-settings-btn"
               disabled={!onSleepInactivePanesNow || sleepingNow}
               onClick={() => void handleSleepInactiveNow()}
             >
-              <BoltGaugeIcon size={13} />
-              <span>{sleepingNow ? 'Sleeping…' : 'Sleep Inactive Panes Now'}</span>
+              {sleepingNow ? 'Sleeping…' : 'Sleep Now'}
             </button>
           </div>
         </div>
       </div>
 
       <div className="tilde-settings-group">
-        <h3 className="tilde-settings-group-title">Never-Sleep Host Allowlist</h3>
-        <div className="tilde-settings-card tilde-settings-card--padded">
-          <div className="tilde-settings-row-info">
-            <span className="tilde-settings-row-label">Always keep these hosts awake</span>
-            <span className="tilde-settings-row-desc">
-              Panes visiting matching domains stay active even when idle (e.g. music, chat, or dashboards).
-            </span>
+        <h3 className="tilde-settings-group-title">Never Sleep These Sites</h3>
+        <div className="tilde-settings-card">
+          <div className="tilde-settings-row tilde-settings-row--stacked">
+            <form className="tilde-settings-field-row" onSubmit={handleAddNeverSleepHost}>
+              <div className={`tilde-settings-input-wrap${hostError ? ' is-invalid' : ''}`}>
+                <input
+                  type="text"
+                  className="tilde-settings-input tilde-settings-input--mono"
+                  value={hostInput}
+                  placeholder="meet.google.com"
+                  aria-label="Add host to never-sleep allowlist"
+                  aria-invalid={Boolean(hostError)}
+                  onChange={(event) => {
+                    setHostInput(event.target.value);
+                    if (hostError) setHostError(null);
+                  }}
+                />
+              </div>
+              <button
+                type="submit"
+                className="tilde-settings-btn"
+                disabled={!hostInput.trim()}
+              >
+                Add
+              </button>
+            </form>
+
+            {hostError ? (
+              <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                {hostError}
+              </p>
+            ) : null}
+
+            {settings.memorySaverNeverSleepHosts.length > 0 ? (
+              <div
+                className="tilde-settings-host-chips"
+                role="list"
+                aria-label="Never-sleep hosts"
+              >
+                {settings.memorySaverNeverSleepHosts.map((host) => (
+                  <span key={host} className="tilde-settings-host-chip" role="listitem">
+                    <span>{host}</span>
+                    <button
+                      type="button"
+                      className="tilde-settings-host-chip-remove"
+                      aria-label={`Remove ${host} from allowlist`}
+                      title={`Remove ${host}`}
+                      onClick={() => handleRemoveNeverSleepHost(host)}
+                    >
+                      <XIcon size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
           </div>
-
-          <form className="tilde-settings-field-row" onSubmit={handleAddNeverSleepHost}>
-            <div className={`tilde-settings-input-wrap${hostError ? ' is-invalid' : ''}`}>
-              <GlobeIcon size={13} className="tilde-settings-input-icon" />
-              <input
-                type="text"
-                className="tilde-settings-input tilde-settings-input--mono"
-                value={hostInput}
-                placeholder="meet.google.com"
-                aria-label="Add host to never-sleep allowlist"
-                aria-invalid={Boolean(hostError)}
-                onChange={(event) => {
-                  setHostInput(event.target.value);
-                  if (hostError) setHostError(null);
-                }}
-              />
-            </div>
-            <button
-              type="submit"
-              className="tilde-settings-btn tilde-settings-btn--accent"
-              disabled={!hostInput.trim()}
-            >
-              <PlusIcon size={13} />
-              <span>Add Host</span>
-            </button>
-          </form>
-
-          {hostError ? (
-            <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
-              {hostError}
-            </p>
-          ) : null}
-
-          {settings.memorySaverNeverSleepHosts.length === 0 ? (
-            <p className="tilde-settings-helper">
-              No hosts pinned yet. Add a domain above to exempt it from Memory Saver.
-            </p>
-          ) : (
-            <div className="tilde-settings-host-chips" role="list" aria-label="Never-sleep hosts">
-              {settings.memorySaverNeverSleepHosts.map((host) => (
-                <span key={host} className="tilde-settings-host-chip" role="listitem">
-                  <span>{host}</span>
-                  <button
-                    type="button"
-                    className="tilde-settings-host-chip-remove"
-                    aria-label={`Remove ${host} from allowlist`}
-                    title={`Remove ${host}`}
-                    onClick={() => handleRemoveNeverSleepHost(host)}
-                  >
-                    <XIcon size={11} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -1581,7 +1410,7 @@ export function SettingsModal({
             type="search"
             className="tilde-settings-input"
             value={shortcutQuery}
-            placeholder="Filter shortcuts, actions, or gestures (e.g. ⌘K, split, swipe)…"
+            placeholder="Filter shortcuts…"
             aria-label="Filter shortcuts and gestures"
             onChange={(event) => setShortcutQuery(event.target.value)}
           />
@@ -1600,13 +1429,7 @@ export function SettingsModal({
 
       {filteredShortcutGroups.length === 0 ? (
         <div className="tilde-settings-empty">
-          <div className="tilde-settings-empty-icon">
-            <CommandIcon size={18} />
-          </div>
-          <div className="tilde-settings-empty-title">No matching shortcuts</div>
-          <div className="tilde-settings-empty-desc">
-            No keyboard shortcuts or gestures match “{shortcutQuery.trim()}”.
-          </div>
+          No shortcuts match “{shortcutQuery.trim()}”.
         </div>
       ) : (
         filteredShortcutGroups.map((group) => (
@@ -1675,30 +1498,17 @@ export function SettingsModal({
       }}
     >
       <div
-        ref={lensRef}
-        className={`tilde-settings-dialog${lens ? ' has-lens' : ''}`}
-        style={lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined}
+        className="tilde-settings-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         onPointerDown={(event) => event.stopPropagation()}
-        onPointerMove={trackGlassPointer}
       >
-        {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
         <aside className="tilde-settings-rail">
           <div className="tilde-settings-rail-header">
-            <div className="tilde-settings-brand">
-              <span className="tilde-settings-brand-mark" aria-hidden="true">
-                ~
-              </span>
-              <div className="tilde-settings-brand-text">
-                <h2 id={titleId} className="tilde-settings-brand-title">
-                  Settings
-                </h2>
-                <span className="tilde-settings-brand-sub">Tilde Preferences</span>
-              </div>
-            </div>
+            <h2 id={titleId} className="tilde-settings-brand-title">
+              Settings
+            </h2>
           </div>
 
           <nav
@@ -1735,17 +1545,12 @@ export function SettingsModal({
                   </span>
                   <span className="tilde-settings-nav-label">{section.label}</span>
                   {badgeCount !== null ? (
-                    <span className="tilde-settings-nav-badge">{badgeCount}</span>
+                    <span className="tilde-settings-nav-count">{badgeCount}</span>
                   ) : null}
                 </button>
               );
             })}
           </nav>
-
-          <div className="tilde-settings-rail-footer">
-            <span>Close</span>
-            <kbd className="tilde-settings-kbd">Esc</kbd>
-          </div>
         </aside>
 
         <section
@@ -1755,10 +1560,7 @@ export function SettingsModal({
           aria-labelledby={`tilde-settings-tab-${currentSection}`}
         >
           <header className="tilde-settings-header">
-            <div className="tilde-settings-header-text">
-              <h2 className="tilde-settings-section-title">{activeSectionMeta.title}</h2>
-              <p className="tilde-settings-section-desc">{activeSectionMeta.description}</p>
-            </div>
+            <h2 className="tilde-settings-section-title">{activeSectionMeta.title}</h2>
             <button
               type="button"
               className="tilde-settings-close-btn"
@@ -1766,7 +1568,7 @@ export function SettingsModal({
               aria-label="Close Settings"
               onClick={onClose}
             >
-              <XIcon size={15} />
+              <XIcon size={14} />
             </button>
           </header>
 

@@ -1,301 +1,178 @@
+/*
+ * Tilde Clear Browsing Data Panel
+ * Native macOS inset grouped preference rows anchored to packages/ui/src/tokens.css.
+ * Renders seamlessly inside SettingsModal (.tilde-settings-slot) with zero nested glass,
+ * or as a single restrained native macOS surface when rendered standalone.
+ */
+
 .tilde-clear-data-panel {
-  --gx: 50%;
-  --gy: 0%;
   position: relative;
-  isolation: isolate;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   width: 100%;
-  max-width: 560px;
+  max-width: 520px;
   padding: 20px;
-  overflow: hidden;
-  border-radius: var(--radius-window);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.025) 100%),
-    rgba(22, 23, 28, 0.86);
+  border-radius: var(--radius-island);
+  background: var(--color-surface-window);
   box-shadow:
-    inset 0 0 0 1px var(--color-rim-strong),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    inset 0 -1px 0 rgba(190, 215, 255, 0.08),
-    var(--overlay-shadow);
-  -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
-  backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+    inset 0 0 0 1px var(--color-hairline-strong),
+    var(--shadow-sheet);
   color: var(--color-text);
   font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
 }
 
-.tilde-clear-data-panel.has-lens {
-  backdrop-filter: var(--lens) blur(22px) saturate(1.75) brightness(1.08);
+/* Seamless embedded mode inside SettingsModal: zero nested card/glass/shadow/duplicate heading */
+.tilde-settings-slot .tilde-clear-data-panel {
+  max-width: none;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
-.tilde-clear-data-panel .liquid-glass-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-
-/* Specular Liquid Glass rim matching Tilde's floating surfaces. */
-.tilde-clear-data-panel::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  padding: 1px;
-  border-radius: inherit;
-  pointer-events: none;
-  background:
-    radial-gradient(
-      110% 130% at 6% -12%,
-      rgba(246, 250, 255, 0.58) 0%,
-      rgba(212, 230, 255, 0.24) 28%,
-      rgba(212, 230, 255, 0) 58%
-    ),
-    radial-gradient(
-      100% 120% at 95% 112%,
-      rgba(214, 230, 255, 0.34) 0%,
-      rgba(214, 230, 255, 0.12) 26%,
-      rgba(214, 230, 255, 0) 54%
-    ),
-    linear-gradient(
-      180deg,
-      rgba(255, 255, 255, 0.2),
-      rgba(255, 255, 255, 0.04) 48%,
-      rgba(255, 255, 255, 0.09)
-    );
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-}
-
-/* Subtle catchlight sheen tracking the pointer inside the glass panel. */
-.tilde-clear-data-panel::after {
-  content: '';
-  position: absolute;
-  inset: 1px;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  background: radial-gradient(
-    280px 160px at var(--gx) var(--gy),
-    rgba(255, 255, 255, 0.075),
-    rgba(255, 255, 255, 0.02) 45%,
-    rgba(255, 255, 255, 0) 72%
-  );
-}
-
-.tilde-clear-data-form {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+.tilde-settings-slot .tilde-clear-data-header {
+  display: none;
 }
 
 .tilde-clear-data-header {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.tilde-clear-data-header-icon {
-  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-control);
-  background: rgba(255, 107, 107, 0.14);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 107, 107, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  color: var(--color-danger);
-}
-
-.tilde-clear-data-header-text {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
+  justify-content: space-between;
 }
 
 .tilde-clear-data-title {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.25;
   letter-spacing: -0.01em;
   color: var(--color-text);
 }
 
-.tilde-clear-data-subtitle {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--color-text-muted);
-}
-
-.tilde-clear-data-section {
+.tilde-clear-data-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
 }
 
-.tilde-clear-data-section-head {
+/* Grouped preference container */
+.tilde-clear-data-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--color-surface-grouped);
+  box-shadow: inset 0 0 0 1px var(--color-hairline);
+  overflow: hidden;
+}
+
+.tilde-clear-data-pref-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 16px;
+  min-height: 44px;
+  padding: 8px 14px;
 }
 
-.tilde-clear-data-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--color-text-muted);
+.tilde-clear-data-pref-row + .tilde-clear-data-pref-row::before,
+.tilde-clear-data-row + .tilde-clear-data-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  background: var(--color-hairline);
+  pointer-events: none;
 }
 
-.tilde-clear-data-badge {
+.tilde-clear-data-pref-label {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+
+/* Native macOS pop-up select */
+.tilde-clear-data-select-wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: var(--radius-tab);
-  background: rgba(255, 255, 255, 0.055);
-  box-shadow: inset 0 0 0 1px var(--color-rim);
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--color-text-faint);
+  flex: 0 0 auto;
 }
 
-.tilde-clear-data-link-btn {
-  padding: 2px 7px;
+.tilde-clear-data-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 28px;
+  min-width: 152px;
+  padding: 0 28px 0 10px;
   border: 0;
-  border-radius: var(--radius-tab);
-  background: transparent;
-  color: var(--color-accent);
+  border-radius: 6px;
+  background: var(--color-control-bg);
+  box-shadow:
+    inset 0 0 0 1px var(--color-control-border),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  color: var(--color-text);
   font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 450;
   cursor: pointer;
-  transition:
-    background 120ms ease,
-    color 120ms ease;
+  transition: background-color 110ms ease, box-shadow 110ms ease;
 }
 
-.tilde-clear-data-link-btn:hover:not(:disabled) {
-  background: var(--color-accent-wash);
-  color: #dbe7ff;
+.tilde-clear-data-select:hover:not(:disabled) {
+  background: var(--color-control-hover);
 }
 
-.tilde-clear-data-link-btn:disabled {
+.tilde-clear-data-select:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tilde-clear-data-select:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
-/* Segmented time-range control */
-.tilde-clear-data-segmented {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 4px;
-  padding: 4px;
-  border-radius: var(--radius-island);
-  background: rgba(8, 9, 11, 0.48);
-  box-shadow:
-    inset 0 0 0 1px var(--color-rim),
-    inset 0 1px 2px rgba(0, 0, 0, 0.35);
+.tilde-clear-data-select option {
+  background: var(--color-surface-window);
+  color: var(--color-text);
 }
 
-.tilde-clear-data-segment {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 30px;
-  padding: 5px 6px;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: transparent;
+.tilde-clear-data-select-chevron {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
   color: var(--color-text-muted);
-  font-family: var(--font-ui);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1.2;
-  text-align: center;
-  cursor: pointer;
-  transition:
-    background 140ms var(--ease-glass),
-    box-shadow 140ms var(--ease-glass),
-    color 140ms ease,
-    transform 120ms var(--ease-glass);
 }
 
-.tilde-clear-data-segment:hover:not(:disabled):not(.is-active) {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--color-text);
-}
-
-.tilde-clear-data-segment.is-active {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.05) 100%),
-    rgba(122, 162, 255, 0.16);
-  box-shadow:
-    inset 0 0 0 1px rgba(122, 162, 255, 0.42),
-    var(--glass-shadow-active);
-  color: var(--color-text);
-  font-weight: 600;
-}
-
-.tilde-clear-data-segment.is-active.is-danger-range {
-  background:
-    linear-gradient(180deg, rgba(255, 107, 107, 0.22) 0%, rgba(255, 107, 107, 0.09) 100%),
-    rgba(255, 107, 107, 0.12);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 107, 107, 0.48),
-    var(--glass-shadow-active);
-  color: #ffe5e5;
-}
-
-.tilde-clear-data-segment:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.tilde-clear-data-segment:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-/* Host filter input */
+/* Site host filter field */
 .tilde-clear-data-host-field {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 4px 6px 4px 11px;
-  border-radius: var(--radius-control);
-  background: rgba(8, 9, 11, 0.5);
+  gap: 6px;
+  width: min(240px, 60%);
+  height: 28px;
+  padding: 0 6px 0 9px;
+  border-radius: 6px;
+  background: var(--color-control-well);
   box-shadow:
-    inset 0 0 0 1px var(--color-rim),
-    inset 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition:
-    box-shadow 140ms ease,
-    background 140ms ease;
+    inset 0 0 0 1px var(--color-hairline-strong),
+    inset 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: box-shadow 120ms ease, background-color 120ms ease;
 }
 
 .tilde-clear-data-host-field:focus-within {
-  background: rgba(12, 14, 19, 0.72);
+  background: rgba(8, 9, 11, 0.62);
   box-shadow:
-    inset 0 0 0 1px rgba(122, 162, 255, 0.65),
+    inset 0 0 0 1px var(--color-accent),
     0 0 0 3px var(--color-accent-wash);
-}
-
-.tilde-clear-data-host-icon {
-  flex: 0 0 auto;
-  color: var(--color-text-faint);
-}
-
-.tilde-clear-data-host-field:focus-within .tilde-clear-data-host-icon {
-  color: var(--color-accent);
 }
 
 .tilde-clear-data-host-input {
@@ -305,9 +182,9 @@
   outline: none;
   background: transparent;
   color: var(--color-text);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.4;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.3;
 }
 
 .tilde-clear-data-host-input::placeholder {
@@ -315,41 +192,29 @@
 }
 
 .tilde-clear-data-host-input:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 
 .tilde-clear-data-clear-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
   flex: 0 0 auto;
-  height: 24px;
-  padding: 0 8px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-tab);
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
   color: var(--color-text-muted);
-  font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 500;
   cursor: pointer;
-  transition:
-    background 120ms ease,
-    color 120ms ease,
-    box-shadow 120ms ease,
-    transform 120ms var(--ease-glass);
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
 .tilde-clear-data-clear-pill:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14);
-  box-shadow: inset 0 0 0 1px var(--color-glass-edge);
+  background: rgba(255, 255, 255, 0.18);
   color: var(--color-text);
-}
-
-.tilde-clear-data-clear-pill:active:not(:disabled) {
-  transform: scale(0.96);
 }
 
 .tilde-clear-data-clear-pill:disabled {
@@ -357,71 +222,74 @@
   cursor: default;
 }
 
-.tilde-clear-data-host-hint {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--color-text-faint);
-}
-
-.tilde-clear-data-host-token {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--color-accent);
-}
-
-/* Category checkboxes */
-.tilde-clear-data-categories {
+/* Section header above data categories */
+.tilde-clear-data-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.tilde-clear-data-row {
-  position: relative;
+.tilde-clear-data-section-head {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.032);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.tilde-clear-data-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--color-text-muted);
+}
+
+.tilde-clear-data-link-btn {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-accent);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  user-select: none;
-  transition:
-    background 130ms ease,
-    box-shadow 130ms ease,
-    opacity 130ms ease;
+  transition: color 110ms ease, opacity 110ms ease;
 }
 
-.tilde-clear-data-row:hover {
-  background: rgba(255, 255, 255, 0.058);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13);
+.tilde-clear-data-link-btn:hover:not(:disabled) {
+  color: var(--color-accent-hover);
 }
 
-.tilde-clear-data-row.is-checked {
-  background:
-    linear-gradient(180deg, rgba(122, 162, 255, 0.1) 0%, rgba(122, 162, 255, 0.04) 100%),
-    rgba(255, 255, 255, 0.03);
-  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.36);
-}
-
-.tilde-clear-data-row.is-checked.is-caution {
-  background:
-    linear-gradient(180deg, rgba(255, 107, 107, 0.12) 0%, rgba(255, 107, 107, 0.04) 100%),
-    rgba(255, 255, 255, 0.03);
-  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.38);
-}
-
-.tilde-clear-data-row.is-disabled {
-  opacity: 0.55;
+.tilde-clear-data-link-btn:disabled {
+  opacity: 0.45;
   cursor: default;
 }
 
-.tilde-clear-data-row:focus-within {
-  box-shadow:
-    inset 0 0 0 1px rgba(122, 162, 255, 0.7),
-    0 0 0 2px var(--color-accent-wash);
+/* Grouped checkbox rows */
+.tilde-clear-data-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 9px 14px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 110ms ease, opacity 110ms ease;
+}
+
+.tilde-clear-data-row:hover:not(.is-disabled) {
+  background: var(--color-surface-grouped-hover);
+}
+
+.tilde-clear-data-row.is-disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tilde-clear-data-row:focus-within .tilde-clear-data-checkbox-box {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 
 .tilde-clear-data-checkbox-native {
@@ -438,155 +306,62 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 17px;
-  height: 17px;
-  margin-top: 1px;
-  border-radius: 5px;
-  background: rgba(8, 9, 11, 0.55);
-  box-shadow: inset 0 0 0 1px var(--color-rim-strong);
+  width: 16px;
+  height: 16px;
+  border-radius: 4.5px;
+  background: var(--color-control-well);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
   color: transparent;
   transition:
-    background 130ms ease,
-    box-shadow 130ms ease,
-    color 130ms ease,
-    transform 120ms var(--ease-glass);
+    background-color 110ms ease,
+    box-shadow 110ms ease,
+    color 110ms ease;
 }
 
 .tilde-clear-data-row.is-checked .tilde-clear-data-checkbox-box {
   background: var(--color-accent);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.35),
-    0 1px 4px rgba(122, 162, 255, 0.35);
-  color: #0b1020;
-}
-
-.tilde-clear-data-row.is-checked.is-caution .tilde-clear-data-checkbox-box {
-  background: var(--color-danger);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    0 1px 4px rgba(255, 107, 107, 0.35);
-  color: #210909;
-}
-
-.tilde-clear-data-row-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.055);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  color: var(--color-text-muted);
-}
-
-.tilde-clear-data-row.is-checked .tilde-clear-data-row-icon {
-  color: var(--color-accent);
-}
-
-.tilde-clear-data-row.is-checked.is-caution .tilde-clear-data-row-icon {
-  color: var(--color-danger);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
+  color: #08090b;
 }
 
 .tilde-clear-data-row-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
   flex: 1 1 auto;
 }
 
-.tilde-clear-data-row-title-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .tilde-clear-data-row-title {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 450;
   line-height: 1.3;
   color: var(--color-text);
 }
 
-.tilde-clear-data-warning-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: var(--radius-tab);
-  background: rgba(255, 107, 107, 0.14);
-  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.32);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: #ff9c9c;
+.tilde-clear-data-row-desc {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--color-text-faint);
 }
 
-.tilde-clear-data-row-desc {
-  font-size: 11.5px;
+/* Inline status result */
+.tilde-clear-data-result {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--color-text-muted);
 }
 
-/* Reassurance banner */
-.tilde-clear-data-reassurance {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background:
-    linear-gradient(180deg, rgba(76, 195, 138, 0.09) 0%, rgba(76, 195, 138, 0.03) 100%),
-    rgba(255, 255, 255, 0.025);
-  box-shadow: inset 0 0 0 1px rgba(76, 195, 138, 0.24);
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: #cdeede;
-}
-
-.tilde-clear-data-reassurance-icon {
-  flex: 0 0 auto;
-  margin-top: 1px;
-  color: var(--color-positive);
-}
-
-/* Result feedback banner */
-.tilde-clear-data-result {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  font-size: 12px;
-  line-height: 1.45;
-  animation: tilde-clear-data-fade-in 150ms var(--ease-glass) both;
-}
-
-.tilde-clear-data-result.is-ok {
-  background: rgba(76, 195, 138, 0.13);
-  box-shadow: inset 0 0 0 1px rgba(76, 195, 138, 0.36);
-  color: #d7f5e5;
-}
-
 .tilde-clear-data-result.is-error {
-  background: rgba(255, 107, 107, 0.14);
-  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.4);
-  color: #ffd6d6;
+  color: var(--color-danger);
 }
 
 .tilde-clear-data-result-icon {
   flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-.tilde-clear-data-result.is-ok .tilde-clear-data-result-icon {
-  color: var(--color-positive);
-}
-
-.tilde-clear-data-result.is-error .tilde-clear-data-result-icon {
-  color: var(--color-danger);
 }
 
 .tilde-clear-data-result-text {
@@ -599,22 +374,17 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
-  border-radius: var(--radius-island);
-  background:
-    linear-gradient(180deg, rgba(255, 107, 107, 0.15) 0%, rgba(255, 107, 107, 0.06) 100%),
-    rgba(28, 18, 20, 0.72);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 107, 107, 0.44),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  animation: tilde-clear-data-fade-in 150ms var(--ease-glass) both;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--color-surface-grouped);
+  box-shadow: inset 0 0 0 1px var(--color-hairline-strong);
 }
 
 .tilde-clear-data-confirm-text {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: #ffe3e3;
+  font-size: 12.5px;
+  line-height: 1.42;
+  color: var(--color-text);
 }
 
 .tilde-clear-data-confirm-actions {
@@ -630,12 +400,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-top: 4px;
-  border-top: 1px solid var(--color-rim);
+  padding: 0 2px;
 }
 
 .tilde-clear-data-summary {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: var(--color-text-faint);
   min-width: 0;
@@ -647,70 +416,67 @@
   justify-content: center;
   gap: 6px;
   flex: 0 0 auto;
-  height: 32px;
-  padding: 0 14px;
+  height: 28px;
+  padding: 0 12px;
   border: 0;
-  border-radius: var(--radius-control);
+  border-radius: 6px;
   font-family: var(--font-ui);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background 140ms var(--ease-glass),
-    box-shadow 140ms var(--ease-glass),
-    color 140ms ease,
-    transform 120ms var(--ease-glass),
-    opacity 120ms ease;
+    background-color 110ms ease,
+    box-shadow 110ms ease,
+    color 110ms ease,
+    transform 100ms var(--ease-glass),
+    opacity 110ms ease;
 }
 
 .tilde-clear-data-btn:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(0.98);
 }
 
 .tilde-clear-data-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.4;
   cursor: default;
 }
 
 .tilde-clear-data-btn--secondary {
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--color-control-bg);
   box-shadow:
-    inset 0 0 0 1px var(--color-rim-strong),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    inset 0 0 0 1px var(--color-control-border),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
   color: var(--color-text);
 }
 
 .tilde-clear-data-btn--secondary:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-  box-shadow:
-    inset 0 0 0 1px var(--color-glass-edge),
-    var(--glass-shadow-hover);
+  background: var(--color-control-hover);
 }
 
 .tilde-clear-data-btn--danger {
-  background:
-    linear-gradient(180deg, rgba(255, 120, 120, 0.34) 0%, rgba(255, 92, 92, 0.22) 100%),
-    rgba(255, 107, 107, 0.2);
+  background: var(--color-control-bg);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 128, 128, 0.56),
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 4px 14px -4px rgba(255, 107, 107, 0.38);
-  color: #fff2f2;
+    inset 0 0 0 1px var(--color-control-border),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+  color: var(--color-danger);
 }
 
 .tilde-clear-data-btn--danger:hover:not(:disabled) {
-  background:
-    linear-gradient(180deg, rgba(255, 126, 126, 0.44) 0%, rgba(255, 92, 92, 0.32) 100%),
-    rgba(255, 107, 107, 0.28);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 150, 150, 0.72),
-    inset 0 1px 0 rgba(255, 255, 255, 0.3),
-    0 6px 18px -4px rgba(255, 107, 107, 0.48);
-  color: #ffffff;
+  background: var(--color-danger-soft);
+  box-shadow: inset 0 0 0 1px var(--color-danger-border);
 }
 
-.tilde-clear-data-segment:focus-visible,
+.tilde-clear-data-btn--danger-solid {
+  background: var(--color-danger);
+  color: #ffffff;
+  font-weight: 550;
+}
+
+.tilde-clear-data-btn--danger-solid:hover:not(:disabled) {
+  background: #ff7e7e;
+}
+
 .tilde-clear-data-clear-pill:focus-visible,
 .tilde-clear-data-link-btn:focus-visible,
 .tilde-clear-data-btn:focus-visible {
@@ -718,20 +484,16 @@
   outline-offset: 2px;
 }
 
-@keyframes tilde-clear-data-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
 @media (max-width: 480px) {
-  .tilde-clear-data-segmented {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .tilde-clear-data-pref-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .tilde-clear-data-host-field,
+  .tilde-clear-data-select {
+    width: 100%;
   }
 
   .tilde-clear-data-footer {
@@ -741,9 +503,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tilde-clear-data-panel *,
-  .tilde-clear-data-result,
-  .tilde-clear-data-confirm {
+  .tilde-clear-data-panel * {
     animation: none !important;
     transition: none !important;
   }
