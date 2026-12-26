@@ -3,6 +3,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ExtensionItemSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { Button, IconButton, PopoverSurface, Switch } from '../primitives';
 import {
   FolderPlusIcon,
   PinIcon,
@@ -12,21 +13,13 @@ import {
   SlidersHorizontalIcon,
   Trash2Icon,
 } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
+import './top-popover-host.css';
 
 export interface ExtensionsControlProps {
   extensions?: ExtensionItemSnapshot[];
   bridge: TildeShellBridge;
   placement: 'top' | 'side';
   managerOpen?: boolean;
-}
-
-function monogramForExtension(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
-  if (words.length >= 2) {
-    return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  }
-  return (words[0]?.slice(0, 2) || 'EX').toUpperCase();
 }
 
 function ExtensionGlyph({
@@ -42,7 +35,7 @@ function ExtensionGlyph({
   if (showImage && ext.iconUrl) {
     return (
       <img
-        className="ext-glyph__img"
+        className="tilde-ext-glyph__img"
         src={ext.iconUrl}
         alt=""
         width={size}
@@ -55,11 +48,11 @@ function ExtensionGlyph({
 
   return (
     <span
-      className="ext-glyph__fallback"
-      style={{ width: size, height: size, fontSize: Math.max(8, Math.round(size * 0.5)) }}
+      className="tilde-ext-glyph__fallback"
+      style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      {monogramForExtension(ext.name)}
+      <PuzzleIcon size={Math.min(size, 14)} />
     </span>
   );
 }
@@ -125,9 +118,6 @@ function ExtensionsManagerPopover({
   const [installing, setInstalling] = useState(false);
   const [reloadingId, setReloadingId] = useState<string | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
-  const [lensRef, lens] = useLiquidGlassLens();
-  const lensRefLatest = useRef(lensRef);
-  lensRefLatest.current = lensRef;
   const popoverRefLatest = useRef(popoverRef);
   popoverRefLatest.current = popoverRef;
 
@@ -188,121 +178,79 @@ function ExtensionsManagerPopover({
 
   const setNode = useCallback((node: HTMLDivElement | null): void => {
     popoverRefLatest.current?.(node);
-    lensRefLatest.current(node);
   }, []);
 
   return (
-    <div
+    <PopoverSurface
       ref={setNode}
-      className={`ext-popover${lens ? ' has-lens' : ''}`}
-      style={{
-        ...popoverStyle,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
+      className="tilde-ext-popover"
+      style={popoverStyle}
       role="dialog"
-      aria-label="Extensions manager"
+      aria-label="Extensions"
+      data-no-drag
       onPointerDown={(event) => event.stopPropagation()}
-      onPointerMove={trackGlassPointer}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
-      <div className="ext-popover__header">
-        <div className="ext-popover__title-group">
-          <PuzzleIcon size={14} className="ext-popover__title-icon" />
-          <span className="ext-popover__title">Extensions</span>
-          <span className="ext-popover__subtitle">
+      <div className="tilde-ext-header">
+        <div className="tilde-ext-title-group">
+          <span className="tilde-ext-title">Extensions</span>
+          <span className="tilde-ext-subtitle">
             {items.length > 0
               ? `${enabledCount} of ${items.length} enabled`
               : 'None installed'}
           </span>
         </div>
-        <button
-          type="button"
-          className="ext-popover__load-btn"
+        <Button
+          variant="secondary"
+          size="sm"
+          leadingIcon={<FolderPlusIcon size={14} />}
           disabled={installing || !bridge.installUnpackedExtension}
           onClick={() => void handleLoadUnpacked()}
         >
-          <FolderPlusIcon size={13} />
-          <span>{installing ? 'Loading…' : 'Load Unpacked…'}</span>
-        </button>
+          {installing ? 'Loading…' : 'Load Unpacked…'}
+        </Button>
       </div>
 
-      <div className="ext-popover__list">
+      <div className="tilde-ext-list">
         {items.length === 0 ? (
-          <div className="ext-popover__empty">
-            <div className="ext-popover__empty-icon">
-              <PuzzleIcon size={20} />
+          <div className="tilde-ext-empty">
+            <div className="tilde-ext-empty__icon">
+              <PuzzleIcon size={16} />
             </div>
-            <div className="ext-popover__empty-title">No extensions installed</div>
-            <div className="ext-popover__empty-hint">
+            <div className="tilde-ext-empty__title">No extensions installed</div>
+            <div className="tilde-ext-empty__hint">
               Load an unpacked Chrome extension folder to pin actions to your toolbar.
             </div>
           </div>
         ) : (
           items.map((ext) => {
-            const badgeText = ext.badge?.text?.trim();
             const optionsDisabled = ext.hasOptionsPage === false || !ext.enabled;
             return (
               <div
                 key={ext.id}
-                className={`ext-row${ext.enabled ? '' : ' ext-row--disabled'}`}
+                className={`tilde-ext-row${ext.enabled ? '' : ' is-disabled'}`}
               >
-                <div className="ext-row__top">
-                  <div className="ext-row__icon-wrap">
-                    <ExtensionGlyph ext={ext} size={22} />
-                    {ext.enabled && badgeText ? (
-                      <span
-                        className="ext-row__badge"
-                        style={{
-                          backgroundColor:
-                            ext.badge?.backgroundColor || 'var(--color-accent)',
-                          color: ext.badge?.textColor || '#ffffff',
-                        }}
-                      >
-                        {badgeText.slice(0, 4)}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <div className="ext-row__info">
-                    <div className="ext-row__name-line">
-                      <span className="ext-row__name" title={ext.name}>
-                        {ext.name}
-                      </span>
-                      <span className="ext-row__version">v{ext.version}</span>
-                    </div>
-                    {ext.description ? (
-                      <div className="ext-row__desc" title={ext.description}>
-                        {ext.description}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={ext.enabled}
-                    aria-label={`${ext.enabled ? 'Disable' : 'Enable'} ${ext.name}`}
-                    title={ext.enabled ? 'Disable extension' : 'Enable extension'}
-                    className={`ext-switch${ext.enabled ? ' is-on' : ''}`}
-                    onClick={() =>
-                      void runExtensionMutation(
-                        bridge.setExtensionEnabled
-                          ? () => bridge.setExtensionEnabled!(ext.id, !ext.enabled)
-                          : undefined,
-                      )
-                    }
-                  >
-                    <span className="ext-switch__thumb" />
-                  </button>
+                <div className="tilde-ext-row__icon">
+                  <ExtensionGlyph ext={ext} size={20} />
                 </div>
 
-                <div className="ext-row__actions">
-                  <button
-                    type="button"
-                    className={`ext-row__action${ext.pinned ? ' is-pinned' : ''}`}
-                    aria-pressed={ext.pinned}
-                    title={ext.pinned ? 'Unpin from toolbar' : 'Pin to toolbar'}
+                <div className="tilde-ext-row__info">
+                  <div className="tilde-ext-row__name-line">
+                    <span className="tilde-ext-row__name" title={ext.name}>
+                      {ext.name}
+                    </span>
+                    <span className="tilde-ext-row__version">v{ext.version}</span>
+                  </div>
+                  {ext.description ? (
+                    <div className="tilde-ext-row__desc" title={ext.description}>
+                      {ext.description}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="tilde-ext-row__actions">
+                  <IconButton
+                    label={ext.pinned ? 'Unpin from Toolbar' : 'Pin to Toolbar'}
+                    active={ext.pinned}
                     aria-label={
                       ext.pinned
                         ? `Unpin ${ext.name} from toolbar`
@@ -316,24 +264,20 @@ function ExtensionsManagerPopover({
                       )
                     }
                   >
-                    {ext.pinned ? <PinIcon size={12} /> : <PinOffIcon size={12} />}
-                    <span>{ext.pinned ? 'Pinned' : 'Pin'}</span>
-                  </button>
+                    {ext.pinned ? <PinIcon size={14} /> : <PinOffIcon size={14} />}
+                  </IconButton>
 
-                  <button
-                    type="button"
-                    className={`ext-row__action${reloadingId === ext.id ? ' is-spinning' : ''}`}
-                    title="Reload extension"
+                  <IconButton
+                    label="Reload Extension"
                     aria-label={`Reload ${ext.name}`}
+                    className={reloadingId === ext.id ? 'tilde-ext-spin' : undefined}
                     onClick={() => handleReload(ext)}
                   >
-                    <ReloadIcon size={12} />
-                    <span>Reload</span>
-                  </button>
+                    <ReloadIcon size={14} />
+                  </IconButton>
 
-                  <button
-                    type="button"
-                    className="ext-row__action"
+                  <IconButton
+                    label="Extension Options"
                     disabled={optionsDisabled}
                     title={
                       ext.hasOptionsPage === false
@@ -348,15 +292,13 @@ function ExtensionsManagerPopover({
                       invoke(bridge.openExtensionOptions?.(ext.id));
                     }}
                   >
-                    <SlidersHorizontalIcon size={12} />
-                    <span>Options</span>
-                  </button>
+                    <SlidersHorizontalIcon size={14} />
+                  </IconButton>
 
-                  <button
-                    type="button"
-                    className="ext-row__action ext-row__action--danger"
-                    title="Remove extension"
+                  <IconButton
+                    label="Remove Extension"
                     aria-label={`Remove ${ext.name}`}
+                    tone="destructive"
                     onClick={() =>
                       void runExtensionMutation(
                         bridge.removeExtension
@@ -365,16 +307,28 @@ function ExtensionsManagerPopover({
                       )
                     }
                   >
-                    <Trash2Icon size={12} />
-                    <span>Remove</span>
-                  </button>
+                    <Trash2Icon size={14} />
+                  </IconButton>
+
+                  <Switch
+                    checked={ext.enabled}
+                    aria-label={`${ext.enabled ? 'Disable' : 'Enable'} ${ext.name}`}
+                    title={ext.enabled ? 'Disable extension' : 'Enable extension'}
+                    onCheckedChange={(checked) =>
+                      void runExtensionMutation(
+                        bridge.setExtensionEnabled
+                          ? () => bridge.setExtensionEnabled!(ext.id, checked)
+                          : undefined,
+                      )
+                    }
+                  />
                 </div>
               </div>
             );
           })
         )}
       </div>
-    </div>
+    </PopoverSurface>
   );
 }
 
@@ -543,30 +497,22 @@ export function ExtensionsControl({
               const badgeText = ext.badge?.text?.trim();
               const label = ext.actionTitle || ext.name;
               return (
-                <button
+                <IconButton
                   key={ext.id}
-                  type="button"
-                  className="icon-button ext-action-btn"
+                  className="tilde-ext-action-btn"
+                  label={label}
                   title={label}
-                  aria-label={label}
-                  onPointerMove={trackGlassPointer}
                   onClick={(event) => handleOpenPopup(ext, event)}
                 >
-                  <span className="ext-action-btn__icon">
+                  <span className="tilde-ext-action-btn__icon">
                     <ExtensionGlyph ext={ext} size={iconSize} />
                   </span>
                   {badgeText ? (
-                    <span
-                      className="ext-action-btn__badge"
-                      style={{
-                        backgroundColor: ext.badge?.backgroundColor || 'var(--color-accent)',
-                        color: ext.badge?.textColor || '#ffffff',
-                      }}
-                    >
+                    <span className="tilde-ext-badge">
                       {badgeText.slice(0, 4)}
                     </span>
                   ) : null}
-                </button>
+                </IconButton>
               );
             })}
           </div>
@@ -576,23 +522,22 @@ export function ExtensionsControl({
 
         {placement === 'side' ? <div className="extensions-toolbar__spacer" /> : null}
 
-        <button
+        <IconButton
           ref={triggerRef}
-          type="button"
-          className={`icon-button ext-overflow-btn${open ? ' is-open is-active' : ''}`}
+          className="tilde-ext-overflow-btn"
+          active={open}
+          label="Extensions"
           title={
             items.length > 0
               ? `Extensions (${enabledCount} enabled)`
               : 'Extensions'
           }
-          aria-label="Extensions"
           aria-expanded={open}
           aria-haspopup="dialog"
-          onPointerMove={trackGlassPointer}
           onClick={handleToggleManager}
         >
-          <PuzzleIcon size={placement === 'top' ? 15 : 14} />
-        </button>
+          <PuzzleIcon size={16} />
+        </IconButton>
 
         {placement === 'top' ? (
           <span className="extensions-toolbar__divider" aria-hidden="true" />

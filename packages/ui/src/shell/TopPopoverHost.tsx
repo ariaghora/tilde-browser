@@ -21,6 +21,14 @@ import type {
 } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import { fuzzyMatch, splitHighlightSegments } from '../command/fuzzy';
+import {
+  Button,
+  IconButton,
+  Menu,
+  MenuItem,
+  MenuSeparator,
+  PopoverSurface,
+} from '../primitives';
 import { Favicon } from '../shared/Favicon';
 import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '../shared/format';
 import {
@@ -28,20 +36,33 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  Code2Icon,
   Columns2Icon,
+  CommandIcon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
   FolderIcon,
   GlobeIcon,
   HistoryIcon,
+  LayersIcon,
+  LayoutGridIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  PanelBottomCloseIcon,
+  PanelLeftIcon,
+  PanelTopIcon,
   PauseIcon,
   PencilIcon,
+  PictureInPicture2Icon,
   PinIcon,
   PinOffIcon,
   PlayIcon,
   PlusIcon,
+  PrinterIcon,
   RefreshCwIcon,
+  RotateCwIcon,
+  Rows2Icon,
   SearchIcon,
   StarIcon,
   Trash2Icon,
@@ -55,7 +76,6 @@ import type {
   HttpAuthPromptSnapshot as UiHttpAuthPromptSnapshot,
 } from './HttpAuthPrompt';
 import { LinkHoverPill } from './LinkHoverPill';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 import { PermissionPromptPill } from './PermissionPromptPill';
 import type { PermissionPromptSnapshot } from './PermissionPromptPill';
 import { SiteInfoPopover } from './SiteInfoPopover';
@@ -68,7 +88,6 @@ import type {
 import { ToastStack } from './ToastStack';
 import type { ToastItem, ToastTone } from './ToastStack';
 import { buildLocalUrlSuggestions } from './UrlAutocompletePopover';
-import './tabbar-milestone.css';
 import './top-popover-host.css';
 
 export interface TopPopoverHostProps {
@@ -230,8 +249,9 @@ function mapToastTone(tone?: ToastSnapshot['tone']): ToastTone {
     case 'success':
       return 'success';
     case 'warning':
-    case 'error':
       return 'warning';
+    case 'error':
+      return 'error';
     default:
       return 'info';
   }
@@ -255,28 +275,34 @@ function formatSearchEngineLabel(preset?: SearchEnginePreset): string {
   }
 }
 
-function describeDownload(item: DownloadItemSnapshot): string {
+interface DownloadMetaParts {
+  status?: string;
+  detail?: string;
+  speed?: string;
+}
+
+function describeDownload(item: DownloadItemSnapshot): DownloadMetaParts {
   if (item.state === 'in_progress') {
     const received = formatBytes(item.receivedBytes);
     const total = item.totalBytes > 0 ? ` / ${formatBytes(item.totalBytes)}` : '';
     const speed =
       item.speedBytesPerSec && item.speedBytesPerSec > 0
-        ? ` · ${formatBytes(item.speedBytesPerSec)}/s`
-        : '';
-    return `${received}${total}${speed}`;
+        ? `${formatBytes(item.speedBytesPerSec)}/s`
+        : undefined;
+    return { detail: `${received}${total}`, speed };
   }
   if (item.state === 'paused') {
     const total = item.totalBytes > 0 ? ` / ${formatBytes(item.totalBytes)}` : '';
-    return `Paused · ${formatBytes(item.receivedBytes)}${total}`;
+    return { status: 'Paused', detail: `${formatBytes(item.receivedBytes)}${total}` };
   }
   if (item.state === 'completed') {
     const size = item.totalBytes > 0 ? item.totalBytes : item.receivedBytes;
-    return size > 0 ? `Completed · ${formatBytes(size)}` : 'Completed';
+    return { status: 'Completed', detail: size > 0 ? formatBytes(size) : undefined };
   }
   if (item.state === 'cancelled') {
-    return 'Cancelled';
+    return { status: 'Cancelled' };
   }
-  return 'Interrupted';
+  return { status: 'Interrupted' };
 }
 
 function computeDownloadsStyle(
@@ -465,8 +491,6 @@ function TopDownloadsPopover({
   bridge,
   onClose,
 }: TopDownloadsPopoverProps) {
-  const [lensRef, lens] = useLiquidGlassLens();
-
   const activeCount = downloads.filter((item) => item.state === 'in_progress').length;
   const hasClearable = downloads.some(
     (item) =>
@@ -487,24 +511,18 @@ function TopDownloadsPopover({
   );
 
   return (
-    <div
-      ref={lensRef}
-      className={`downloads-popover tilde-top-popover-downloads${lens ? ' has-lens' : ''}`}
-      style={{
-        ...positionStyle,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
+    <PopoverSurface
+      className="tilde-top-popover-downloads"
+      style={positionStyle}
       role="dialog"
       aria-label="Downloads"
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <div className="downloads-popover__header">
-        <div className="downloads-popover__title-group">
-          <span className="downloads-popover__title">Downloads</span>
-          <span className="downloads-popover__subtitle">
+      <div className="tilde-dl-header">
+        <div className="tilde-dl-title-group">
+          <span className="tilde-dl-title">Downloads</span>
+          <span className="tilde-dl-subtitle">
             {activeCount > 0
               ? `${activeCount} downloading`
               : downloads.length > 0
@@ -513,24 +531,22 @@ function TopDownloadsPopover({
           </span>
         </div>
         <div className="tilde-top-popover-downloads__header-actions">
-          <button
-            type="button"
-            className="downloads-popover__clear"
+          <Button
+            variant="quiet"
+            size="sm"
             disabled={!hasClearable}
             title="Clear completed downloads"
             onClick={() => invoke(bridge.clearCompletedDownloads?.())}
           >
             Clear Completed
-          </button>
-          <button
-            type="button"
-            className="tilde-top-popover-downloads__close"
-            title="Close downloads (Esc)"
-            aria-label="Close downloads"
+          </Button>
+          <IconButton
+            label="Close Downloads"
+            title="Close Downloads (Esc)"
             onClick={onClose}
           >
-            <XIcon size={12} />
-          </button>
+            <XIcon size={14} />
+          </IconButton>
         </div>
       </div>
 
@@ -540,134 +556,123 @@ function TopDownloadsPopover({
           <span>No active or recent downloads</span>
         </div>
       ) : (
-        <div className="downloads-popover__list">
+        <div className="tilde-dl-list">
           {downloads.map((item) => {
             const pct =
               item.totalBytes > 0
                 ? Math.max(0, Math.min(100, (item.receivedBytes / item.totalBytes) * 100))
                 : 0;
             const showBar = item.state === 'in_progress' || item.state === 'paused';
+            const meta = describeDownload(item);
             return (
-              <div key={item.id} className={`download-row download-row--${item.state}`}>
-                <div className="download-row__main">
-                  <div className="download-row__top">
-                    <span className="download-row__name" title={item.filename}>
+              <div key={item.id} className={`tilde-dl-row tilde-dl-row--${item.state}`}>
+                <div className="tilde-dl-row__main">
+                  <div className="tilde-dl-row__top">
+                    <span className="tilde-dl-row__name" title={item.filename}>
                       {item.filename}
                     </span>
-                    <div className="download-row__actions">
+                    <div className="tilde-dl-row__actions">
                       {item.state === 'in_progress' ? (
                         <>
-                          <button
-                            type="button"
-                            className="download-row__btn"
-                            title="Pause download"
+                          <IconButton
+                            label="Pause Download"
                             aria-label={`Pause ${item.filename}`}
                             onClick={() => invoke(bridge.pauseDownload?.(item.id))}
                           >
-                            <PauseIcon size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="download-row__btn download-row__btn--danger"
-                            title="Cancel download"
+                            <PauseIcon size={14} />
+                          </IconButton>
+                          <IconButton
+                            label="Cancel Download"
                             aria-label={`Cancel ${item.filename}`}
+                            tone="destructive"
                             onClick={() => invoke(bridge.cancelDownload?.(item.id))}
                           >
-                            <XIcon size={12} />
-                          </button>
+                            <XIcon size={14} />
+                          </IconButton>
                         </>
                       ) : null}
 
                       {item.state === 'paused' ? (
                         <>
-                          <button
-                            type="button"
-                            className="download-row__btn"
-                            title="Resume download"
+                          <IconButton
+                            label="Resume Download"
                             aria-label={`Resume ${item.filename}`}
                             onClick={() => invoke(bridge.resumeDownload?.(item.id))}
                           >
-                            <PlayIcon size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="download-row__btn download-row__btn--danger"
-                            title="Cancel download"
+                            <PlayIcon size={14} />
+                          </IconButton>
+                          <IconButton
+                            label="Cancel Download"
                             aria-label={`Cancel ${item.filename}`}
+                            tone="destructive"
                             onClick={() => invoke(bridge.cancelDownload?.(item.id))}
                           >
-                            <XIcon size={12} />
-                          </button>
+                            <XIcon size={14} />
+                          </IconButton>
                         </>
                       ) : null}
 
                       {item.state === 'completed' ? (
                         <>
-                          <button
-                            type="button"
-                            className="download-row__btn"
-                            title="Open file"
+                          <IconButton
+                            label="Open File"
                             aria-label={`Open ${item.filename}`}
                             onClick={() => invoke(bridge.openDownload?.(item.id))}
                           >
-                            <ArrowUpRightIcon size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="download-row__btn"
-                            title="Reveal in Finder"
+                            <ArrowUpRightIcon size={14} />
+                          </IconButton>
+                          <IconButton
+                            label="Reveal in Finder"
                             aria-label={`Reveal ${item.filename} in Finder`}
                             onClick={() => invoke(bridge.revealDownload?.(item.id))}
                           >
-                            <FolderIcon size={13} />
-                          </button>
+                            <FolderIcon size={14} />
+                          </IconButton>
                         </>
                       ) : null}
 
                       {item.state === 'cancelled' || item.state === 'interrupted' ? (
                         <>
                           {item.canResume ? (
-                            <button
-                              type="button"
-                              className="download-row__btn"
-                              title="Resume download"
+                            <IconButton
+                              label="Resume Download"
                               aria-label={`Resume ${item.filename}`}
                               onClick={() => invoke(bridge.resumeDownload?.(item.id))}
                             >
-                              <PlayIcon size={12} />
-                            </button>
+                              <PlayIcon size={14} />
+                            </IconButton>
                           ) : null}
-                          <button
-                            type="button"
-                            className="download-row__btn"
-                            title="Remove from list"
+                          <IconButton
+                            label="Remove from List"
                             aria-label={`Remove ${item.filename}`}
                             onClick={() => invoke(bridge.removeDownload?.(item.id))}
                           >
-                            <XIcon size={12} />
-                          </button>
+                            <XIcon size={14} />
+                          </IconButton>
                         </>
                       ) : null}
                     </div>
                   </div>
 
-                  <div className="download-row__meta">
+                  <div className="tilde-dl-row__meta">
                     {item.state === 'completed' ? (
-                      <CheckIcon size={11} className="download-row__check" />
+                      <CheckIcon size={12} className="tilde-dl-row__check" />
                     ) : null}
-                    <span>{describeDownload(item)}</span>
+                    {meta.status ? <span>{meta.status}</span> : null}
+                    {meta.detail ? <span>{meta.detail}</span> : null}
+                    {meta.speed ? <span>{meta.speed}</span> : null}
                   </div>
 
                   {showBar ? (
                     <div
-                      className={`download-row__progress${item.totalBytes <= 0 ? ' is-indeterminate' : ''}`}
+                      className={`tilde-dl-row__progress${item.totalBytes <= 0 ? ' is-indeterminate' : ''}`}
                       role="progressbar"
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={item.totalBytes > 0 ? Math.round(pct) : undefined}
                     >
                       <div
-                        className="download-row__progress-fill"
+                        className="tilde-dl-row__progress-fill"
                         style={item.totalBytes > 0 ? { width: `${pct}%` } : undefined}
                       />
                     </div>
@@ -678,7 +683,7 @@ function TopDownloadsPopover({
           })}
         </div>
       )}
-    </div>
+    </PopoverSurface>
   );
 }
 
@@ -856,8 +861,8 @@ function TopUrlAutocompletePopover({
   const searchEngineLabel = formatSearchEngineLabel(workspace.settings?.searchEngine);
 
   return (
-    <div
-      className="url-ac tilde-top-popover-ac"
+    <PopoverSurface
+      className="tilde-top-popover-ac"
       style={boxStyle}
       role="listbox"
       aria-label="URL suggestions"
@@ -867,7 +872,7 @@ function TopUrlAutocompletePopover({
         event.stopPropagation();
       }}
     >
-      <div className="url-ac__list">
+      <div className="tilde-top-popover-ac__list">
         {suggestions.map((item, index) => {
           const isSelected = index === selectedIndex;
           const displayUrl =
@@ -955,7 +960,7 @@ function TopUrlAutocompletePopover({
           );
         })}
       </div>
-    </div>
+    </PopoverSurface>
   );
 }
 
@@ -1017,7 +1022,6 @@ function TopTabContextMenu({
   bridge,
   onClose,
 }: TopTabContextMenuProps) {
-  const [lensRef, lens] = useLiquidGlassLens();
   const title = tab.title.trim() || 'Untitled';
   const isPinned = Boolean(tab.pinned);
   const showAudio = Boolean(tab.isAudible || tab.isMuted);
@@ -1029,7 +1033,7 @@ function TopTabContextMenu({
       computeAnchoredMenuStyle(
         topPopover.anchorRect,
         viewport,
-        184,
+        200,
         estimatedHeight,
         'left',
       ),
@@ -1037,26 +1041,17 @@ function TopTabContextMenu({
   );
 
   return (
-    <div
-      ref={lensRef}
-      className={`tab-context-menu tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
-      style={{
-        ...style,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
-      role="menu"
+    <Menu
+      className="tilde-top-popover-menu"
+      style={style}
       aria-label={`${title} tab menu`}
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <button
-        type="button"
-        role="menuitem"
-        className="tab-context-menu__item"
+      <MenuItem
+        icon={<PencilIcon size={16} />}
         onClick={() => {
           if (bridge.requestTabRename) {
             invoke(bridge.requestTabRename(tab.id));
@@ -1065,76 +1060,61 @@ function TopTabContextMenu({
           }
         }}
       >
-        <PencilIcon size={12} />
-        <span>Rename Tab…</span>
-      </button>
+        Rename Tab…
+      </MenuItem>
       {tab.hasCustomTitle ? (
-        <button
-          type="button"
-          role="menuitem"
-          className="tab-context-menu__item"
+        <MenuItem
+          icon={<RefreshCwIcon size={16} />}
           onClick={() => {
             invoke(bridge.renameTab?.(tab.id, ''));
             onClose();
           }}
         >
-          <RefreshCwIcon size={12} />
-          <span>Reset Tab Name</span>
-        </button>
+          Reset Tab Name
+        </MenuItem>
       ) : null}
-      <div className="tab-context-menu__divider" role="separator" />
-      <button
-        type="button"
-        role="menuitem"
-        className="tab-context-menu__item"
+      <MenuSeparator />
+      <MenuItem
+        icon={isPinned ? <PinOffIcon size={16} /> : <PinIcon size={16} />}
         onClick={() => {
           invoke(bridge.setTabPinned?.(tab.id, !isPinned));
           onClose();
         }}
       >
-        {isPinned ? <PinOffIcon size={12} /> : <PinIcon size={12} />}
-        <span>{isPinned ? 'Unpin Tab' : 'Pin Tab'}</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="tab-context-menu__item"
+        {isPinned ? 'Unpin Tab' : 'Pin Tab'}
+      </MenuItem>
+      <MenuItem
+        icon={<CopyIcon size={16} />}
         onClick={() => {
           invoke(bridge.duplicateTab?.(tab.id));
           onClose();
         }}
       >
-        <CopyIcon size={12} />
-        <span>Duplicate Tab</span>
-      </button>
+        Duplicate Tab
+      </MenuItem>
       {showAudio ? (
-        <button
-          type="button"
-          role="menuitem"
-          className="tab-context-menu__item"
+        <MenuItem
+          icon={tab.isMuted ? <Volume2Icon size={16} /> : <VolumeXIcon size={16} />}
           onClick={() => {
             invoke(bridge.toggleTabMute?.(tab.id));
             onClose();
           }}
         >
-          {tab.isMuted ? <Volume2Icon size={12} /> : <VolumeXIcon size={12} />}
-          <span>{tab.isMuted ? 'Unmute Tab' : 'Mute Tab'}</span>
-        </button>
+          {tab.isMuted ? 'Unmute Tab' : 'Mute Tab'}
+        </MenuItem>
       ) : null}
-      <div className="tab-context-menu__divider" role="separator" />
-      <button
-        type="button"
-        role="menuitem"
-        className="tab-context-menu__item tab-context-menu__item--danger"
+      <MenuSeparator />
+      <MenuItem
+        icon={<XIcon size={16} />}
+        destructive
         onClick={() => {
           invoke(bridge.closeTab(tab.id));
           onClose();
         }}
       >
-        <XIcon size={12} />
-        <span>Close Tab</span>
-      </button>
-    </div>
+        Close Tab
+      </MenuItem>
+    </Menu>
   );
 }
 
@@ -1153,7 +1133,6 @@ function TopTabGroupMenu({
   bridge,
   onClose,
 }: TopTabGroupMenuProps) {
-  const [lensRef, lens] = useLiquidGlassLens();
   const rawGroupId = topPopover.groupId?.trim() ?? '';
   const normalized = rawGroupId.toLowerCase();
   const matchedGroup = (workspace.tabGroups ?? []).find(
@@ -1169,7 +1148,7 @@ function TopTabGroupMenu({
   const collapsed = Boolean(matchedGroup?.collapsed);
 
   const style = useMemo(
-    () => computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 176, 132, 'left'),
+    () => computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 196, 132, 'left'),
     [topPopover.anchorRect, viewport],
   );
 
@@ -1178,26 +1157,17 @@ function TopTabGroupMenu({
   }
 
   return (
-    <div
-      ref={lensRef}
-      className={`side-group__menu tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
-      style={{
-        ...style,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
-      role="menu"
+    <Menu
+      className="tilde-top-popover-menu"
+      style={style}
       aria-label={`${groupName} group menu`}
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <button
-        type="button"
-        role="menuitem"
-        className="side-group__menu-item"
+      <MenuItem
+        icon={<PencilIcon size={16} />}
         onClick={() => {
           if (bridge.requestGroupRename) {
             invoke(bridge.requestGroupRename(groupName));
@@ -1206,47 +1176,38 @@ function TopTabGroupMenu({
           }
         }}
       >
-        <PencilIcon size={12} />
-        <span>Rename Group…</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="side-group__menu-item"
+        Rename Group…
+      </MenuItem>
+      <MenuItem
+        icon={<PlusIcon size={16} />}
         onClick={() => {
           invoke(bridge.createTab({ group: groupName }));
           onClose();
         }}
       >
-        <PlusIcon size={12} />
-        <span>New tab in group</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="side-group__menu-item"
+        New Tab in Group
+      </MenuItem>
+      <MenuItem
+        icon={collapsed ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}
         onClick={() => {
           invoke(bridge.toggleTabGroupCollapsed?.(groupName, !collapsed));
           onClose();
         }}
       >
-        {collapsed ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-        <span>{collapsed ? 'Expand group' : 'Collapse group'}</span>
-      </button>
-      <div className="tab-context-menu__divider" role="separator" />
-      <button
-        type="button"
-        role="menuitem"
-        className="side-group__menu-item side-group__menu-item--danger"
+        {collapsed ? 'Expand Group' : 'Collapse Group'}
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<Trash2Icon size={16} />}
+        destructive
         onClick={() => {
           invoke(bridge.deleteTabGroup?.(groupName));
           onClose();
         }}
       >
-        <Trash2Icon size={12} />
-        <span>Delete Group</span>
-      </button>
-    </div>
+        Delete Group
+      </MenuItem>
+    </Menu>
   );
 }
 
@@ -1265,7 +1226,6 @@ function TopPaneDevToolsMenu({
   bridge,
   onClose,
 }: TopPaneDevToolsMenuProps) {
-  const [lensRef, lens] = useLiquidGlassLens();
   const estimatedHeight = pane.devToolsOpen ? 124 : 88;
 
   const style = useMemo(
@@ -1273,7 +1233,7 @@ function TopPaneDevToolsMenu({
       computeAnchoredMenuStyle(
         topPopover.anchorRect,
         viewport,
-        248,
+        268,
         estimatedHeight,
         'right',
       ),
@@ -1297,68 +1257,334 @@ function TopPaneDevToolsMenu({
     onClose();
   };
 
+  const isCompanionActive = Boolean(
+    pane.devToolsOpen && pane.devToolsMode === 'companion-split',
+  );
+  const isDetachedActive = Boolean(
+    pane.devToolsOpen && pane.devToolsMode === 'detached',
+  );
+
   return (
-    <div
-      ref={lensRef}
-      className={`devtools-popover tilde-top-popover-menu${lens ? ' has-lens' : ''}`}
-      style={{
-        ...style,
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-      }}
-      role="menu"
+    <Menu
+      className="tilde-top-popover-menu"
+      style={style}
       aria-label="DevTools options"
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <div className="devtools-popover__list">
-        <button
-          type="button"
-          role="menuitem"
-          className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? ' is-active' : ''}`}
-          onClick={() => launchDevTools('companion-split')}
-        >
-          <Columns2Icon size={13} className="devtools-popover__icon" />
-          <span className="devtools-popover__label">Inspect in Companion Split</span>
-          {pane.devToolsOpen && pane.devToolsMode === 'companion-split' ? (
-            <CheckIcon size={12} className="devtools-popover__check" />
-          ) : null}
-          <kbd className="devtools-popover__kbd">⌥⌘I</kbd>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          className={`devtools-popover__item${pane.devToolsOpen && pane.devToolsMode === 'detached' ? ' is-active' : ''}`}
-          onClick={() => launchDevTools('detached')}
-        >
-          <ExternalLinkIcon size={13} className="devtools-popover__icon" />
-          <span className="devtools-popover__label">Detached DevTools</span>
-          {pane.devToolsOpen && pane.devToolsMode === 'detached' ? (
-            <CheckIcon size={12} className="devtools-popover__check" />
-          ) : null}
-        </button>
-        {pane.devToolsOpen ? (
-          <>
-            <div className="devtools-popover__divider" role="separator" />
-            <button
-              type="button"
-              role="menuitem"
-              className="devtools-popover__item devtools-popover__item--danger"
-              onClick={() => {
-                invoke(bridge.closeDevTools?.(pane.id));
-                onClose();
-              }}
-            >
-              <XIcon size={13} className="devtools-popover__icon" />
-              <span className="devtools-popover__label">Close DevTools</span>
-            </button>
-          </>
-        ) : null}
-      </div>
-    </div>
+      <MenuItem
+        icon={<Columns2Icon size={16} />}
+        shortcut="⌥⌘I"
+        trailing={isCompanionActive ? <CheckIcon size={14} className="tilde-menu-check" /> : undefined}
+        onClick={() => launchDevTools('companion-split')}
+      >
+        Inspect in Companion Split
+      </MenuItem>
+      <MenuItem
+        icon={<ExternalLinkIcon size={16} />}
+        shortcut="⇧⌥⌘I"
+        trailing={isDetachedActive ? <CheckIcon size={14} className="tilde-menu-check" /> : undefined}
+        onClick={() => launchDevTools('detached')}
+      >
+        Detached DevTools
+      </MenuItem>
+      {pane.devToolsOpen ? (
+        <>
+          <MenuSeparator />
+          <MenuItem
+            icon={<XIcon size={16} />}
+            destructive
+            onClick={() => {
+              invoke(bridge.closeDevTools?.(pane.id));
+              onClose();
+            }}
+          >
+            Close DevTools
+          </MenuItem>
+        </>
+      ) : null}
+    </Menu>
+  );
+}
+
+interface TopPaneOverflowMenuProps {
+  pane: PaneSnapshot;
+  workspace: WorkspaceSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopPaneOverflowMenu({
+  pane,
+  workspace,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopPaneOverflowMenuProps) {
+  const isFloating = Boolean(
+    (workspace.floatingPanes ?? []).some((candidate) => candidate.id === pane.id),
+  );
+  const isZoomed = Boolean(pane.isZoomed || workspace.zoomedPaneId === pane.id);
+  const isCompanionDevTools = Boolean(
+    pane.devToolsOpen && pane.devToolsMode === 'companion-split',
+  );
+  const isDetachedDevTools = Boolean(
+    pane.devToolsOpen && pane.devToolsMode === 'detached',
+  );
+
+  const style = useMemo(
+    () =>
+      computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 272, 340, 'right'),
+    [topPopover.anchorRect, viewport],
+  );
+
+  const launchDevTools = (mode: DevToolsMode): void => {
+    if (mode === 'companion-split') {
+      invoke(
+        bridge.toggleDevTools
+          ? bridge.toggleDevTools(pane.id, 'companion-split')
+          : bridge.openDevTools?.(pane.id, 'companion-split'),
+      );
+    } else {
+      invoke(
+        bridge.openDevTools
+          ? bridge.openDevTools(pane.id, 'detached')
+          : bridge.toggleDevTools?.(pane.id, 'detached'),
+      );
+    }
+    onClose();
+  };
+
+  return (
+    <Menu
+      className="tilde-top-popover-menu"
+      style={style}
+      aria-label="Pane Actions"
+      data-no-drag
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <MenuItem
+        icon={<Columns2Icon size={16} />}
+        shortcut="⌘D"
+        onClick={() => {
+          invoke(bridge.splitPane(pane.id, 'right'));
+          onClose();
+        }}
+      >
+        Split Right
+      </MenuItem>
+      <MenuItem
+        icon={<Rows2Icon size={16} />}
+        shortcut="⇧⌘D"
+        onClick={() => {
+          invoke(bridge.splitPane(pane.id, 'bottom'));
+          onClose();
+        }}
+      >
+        Split Down
+      </MenuItem>
+      <MenuItem
+        icon={<CopyIcon size={16} />}
+        onClick={() => {
+          invoke(bridge.duplicatePane?.(pane.id));
+          onClose();
+        }}
+      >
+        Duplicate Pane
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={isFloating ? <PanelBottomCloseIcon size={16} /> : <PictureInPicture2Icon size={16} />}
+        shortcut="⇧⌘F"
+        onClick={() => {
+          if (isFloating) {
+            invoke(bridge.dockFloatingPane(pane.id));
+          } else {
+            invoke(bridge.floatPane(pane.id));
+          }
+          onClose();
+        }}
+      >
+        {isFloating ? 'Dock Pane' : 'Float Pane'}
+      </MenuItem>
+      <MenuItem
+        icon={isZoomed ? <Minimize2Icon size={16} /> : <Maximize2Icon size={16} />}
+        shortcut="⇧⌘↩"
+        disabled={isFloating}
+        onClick={() => {
+          invoke(bridge.toggleZoomPane?.(pane.id));
+          onClose();
+        }}
+      >
+        {isZoomed ? 'Restore Pane Size' : 'Zoom Pane'}
+      </MenuItem>
+      <MenuItem
+        icon={<StarIcon size={16} filled={Boolean(pane.isBookmarked)} />}
+        shortcut="⌘B"
+        onClick={() => {
+          invoke(bridge.toggleBookmark?.(pane.id));
+          onClose();
+        }}
+      >
+        {pane.isBookmarked ? 'Remove Bookmark' : 'Bookmark Page'}
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<Columns2Icon size={16} />}
+        shortcut="⌥⌘I"
+        trailing={isCompanionDevTools ? <CheckIcon size={14} className="tilde-menu-check" /> : undefined}
+        onClick={() => launchDevTools('companion-split')}
+      >
+        DevTools in Companion Split
+      </MenuItem>
+      <MenuItem
+        icon={<ExternalLinkIcon size={16} />}
+        shortcut="⇧⌥⌘I"
+        trailing={isDetachedDevTools ? <CheckIcon size={14} className="tilde-menu-check" /> : undefined}
+        onClick={() => launchDevTools('detached')}
+      >
+        Detached DevTools
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<PrinterIcon size={16} />}
+        shortcut="⌘P"
+        onClick={() => {
+          invoke(bridge.printPane?.(pane.id));
+          onClose();
+        }}
+      >
+        Print…
+      </MenuItem>
+      <MenuItem
+        icon={<Code2Icon size={16} />}
+        shortcut="⌥⌘U"
+        onClick={() => {
+          invoke(bridge.viewPaneSource?.(pane.id));
+          onClose();
+        }}
+      >
+        View Page Source
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<XIcon size={16} />}
+        shortcut="⌘W"
+        destructive
+        onClick={() => {
+          invoke(bridge.closePane(pane.id));
+          onClose();
+        }}
+      >
+        Close Pane
+      </MenuItem>
+    </Menu>
+  );
+}
+
+interface TopTabBarOverflowMenuProps {
+  workspace: WorkspaceSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopTabBarOverflowMenu({
+  workspace,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopTabBarOverflowMenuProps) {
+  const isSidebar = workspace.tabBarMode === 'side';
+  const style = useMemo(
+    () =>
+      computeAnchoredMenuStyle(
+        topPopover.anchorRect,
+        viewport,
+        252,
+        176,
+        topPopover.placement === 'side' ? 'left' : 'right',
+      ),
+    [topPopover.anchorRect, topPopover.placement, viewport],
+  );
+
+  return (
+    <Menu
+      className="tilde-top-popover-menu"
+      style={style}
+      aria-label="Workspace Layout"
+      data-no-drag
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <MenuItem
+        icon={isSidebar ? <PanelTopIcon size={16} /> : <PanelLeftIcon size={16} />}
+        shortcut="⌥⌘/"
+        onClick={() => {
+          invoke(bridge.toggleTabBarOrientation());
+          onClose();
+        }}
+      >
+        {isSidebar ? 'Switch to Top Bar' : 'Switch to Sidebar'}
+      </MenuItem>
+      <MenuItem
+        icon={<LayersIcon size={16} />}
+        shortcut="⇧⌘H"
+        trailing={
+          workspace.paneHeaderAutoHide ? (
+            <CheckIcon size={14} className="tilde-menu-check" />
+          ) : undefined
+        }
+        onClick={() => {
+          invoke(bridge.togglePaneHeaderAutoHide());
+          onClose();
+        }}
+      >
+        Auto-Hide Pane Headers
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<LayoutGridIcon size={16} />}
+        shortcut="⇧⌘="
+        onClick={() => {
+          invoke(bridge.equalizeSplits?.());
+          onClose();
+        }}
+      >
+        Equalize Splits
+      </MenuItem>
+      <MenuItem
+        icon={<RotateCwIcon size={16} />}
+        shortcut="⌥⌘R"
+        onClick={() => {
+          invoke(bridge.rotateSplit?.(workspace.activePaneId));
+          onClose();
+        }}
+      >
+        Rotate Split
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem
+        icon={<CommandIcon size={16} />}
+        shortcut="⌘K"
+        onClick={() => {
+          onClose();
+          invoke(bridge.openCommandBar());
+        }}
+      >
+        Command Bar…
+      </MenuItem>
+    </Menu>
   );
 }
 
@@ -1431,7 +1657,9 @@ export function TopPopoverHost({
     popoverKind === 'site-info' ||
     popoverKind === 'tab-context-menu' ||
     popoverKind === 'tab-group-menu' ||
-    popoverKind === 'pane-devtools-menu';
+    popoverKind === 'pane-devtools-menu' ||
+    popoverKind === 'pane-overflow-menu' ||
+    popoverKind === 'tabbar-overflow-menu';
 
   const contextMenuTab =
     popoverKind === 'tab-context-menu' && topPopover?.tabId
@@ -1440,6 +1668,11 @@ export function TopPopoverHost({
 
   const devToolsPane =
     popoverKind === 'pane-devtools-menu'
+      ? findPaneById(state, topPopover?.paneId || state?.activePaneId)
+      : null;
+
+  const overflowPane =
+    popoverKind === 'pane-overflow-menu'
       ? findPaneById(state, topPopover?.paneId || state?.activePaneId)
       : null;
 
@@ -1502,7 +1735,9 @@ export function TopPopoverHost({
       popoverKind === 'downloads' ||
       popoverKind === 'tab-context-menu' ||
       popoverKind === 'tab-group-menu' ||
-      popoverKind === 'pane-devtools-menu';
+      popoverKind === 'pane-devtools-menu' ||
+      popoverKind === 'pane-overflow-menu' ||
+      popoverKind === 'tabbar-overflow-menu';
     if (!handlesGlobalEsc || state?.pendingHttpAuth) {
       return undefined;
     }
@@ -1733,6 +1968,27 @@ export function TopPopoverHost({
       {popoverKind === 'pane-devtools-menu' && topPopover && devToolsPane ? (
         <TopPaneDevToolsMenu
           pane={devToolsPane}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'pane-overflow-menu' && topPopover && overflowPane && state ? (
+        <TopPaneOverflowMenu
+          pane={overflowPane}
+          workspace={state}
+          topPopover={topPopover}
+          viewport={viewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'tabbar-overflow-menu' && topPopover && state ? (
+        <TopTabBarOverflowMenu
+          workspace={state}
           topPopover={topPopover}
           viewport={viewport}
           bridge={bridge}

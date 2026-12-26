@@ -6,6 +6,7 @@ import type {
 } from '../bridge-types';
 import { invoke } from '../bridge';
 import { DownloadIcon } from '../shared/icons';
+import './top-popover-host.css';
 
 export interface DownloadsControlProps {
   downloads?: DownloadItemSnapshot[];
@@ -86,7 +87,7 @@ export function DownloadsControl({
 
   const triggerTitle =
     summary.activeCount > 0
-      ? `Downloads (${summary.activeCount} active · ${percentText})`
+      ? `Downloads (${summary.activeCount} active, ${percentText})`
       : `Downloads (${items.length} recent)`;
 
   const handleToggle = (): void => {
@@ -115,29 +116,29 @@ export function DownloadsControl({
     <button
       ref={triggerRef}
       type="button"
-      className={`downloads-pill${placement === 'side' ? ' downloads-pill--side' : ''}${summary.activeCount > 0 ? ' is-active' : ''}${open ? ' is-open' : ''}`}
+      className={`tilde-downloads-pill${placement === 'side' ? ' tilde-downloads-pill--side' : ''}${summary.activeCount > 0 ? ' is-active' : ''}${open ? ' is-open' : ''}`}
       title={triggerTitle}
       aria-label={triggerTitle}
       aria-expanded={open}
       aria-haspopup="dialog"
       onClick={handleToggle}
     >
-      <span className="downloads-pill__ring" aria-hidden="true">
+      <span className="tilde-downloads-pill__ring" aria-hidden="true">
         {summary.activeCount > 0 ? (
           <svg
-            className={`downloads-ring-svg${summary.indeterminate ? ' is-indeterminate' : ''}`}
+            className={`tilde-downloads-ring-svg${summary.indeterminate ? ' is-indeterminate' : ''}`}
             width="20"
             height="20"
             viewBox="0 0 20 20"
           >
             <circle
-              className="downloads-ring-svg__track"
+              className="tilde-downloads-ring-svg__track"
               cx="10"
               cy="10"
               r={ringRadius}
             />
             <circle
-              className="downloads-ring-svg__fill"
+              className="tilde-downloads-ring-svg__fill"
               cx="10"
               cy="10"
               r={ringRadius}
@@ -146,13 +147,13 @@ export function DownloadsControl({
             />
           </svg>
         ) : null}
-        <DownloadIcon size={13} className="downloads-pill__icon" />
+        <DownloadIcon size={14} className="tilde-downloads-pill__icon" />
         {summary.activeCount === 0 && summary.completedCount > 0 ? (
-          <span className="downloads-pill__done-dot" />
+          <span className="tilde-downloads-pill__done-dot" />
         ) : null}
       </span>
       {placement === 'top' && summary.activeCount > 0 && !summary.indeterminate ? (
-        <span className="downloads-pill__pct">{percentText}</span>
+        <span className="tilde-downloads-pill__pct">{percentText}</span>
       ) : null}
     </button>
   );

@@ -1,7 +1,7 @@
 /*
  * Tilde Unified Top-Layer Transparent Overlay Host
- * Scoped styles for `#top-popover` WebContentsView rendered strictly above
- * tiled and floating native web panes.
+ * Scoped styles for `#top-popover` and `#extensions-manager` surfaces.
+ * Consumes strictly canonical tokens from packages/ui/src/tokens.css.
  */
 
 :root[data-surface='top-popover'],
@@ -19,8 +19,7 @@
   pointer-events: none;
 }
 
-/* Transparent full-window dismiss backdrop for modal popovers
-   (downloads, url-autocomplete, site-info). */
+/* Transparent full-window dismiss backdrop for modal popovers and menus */
 .tilde-top-popover-backdrop {
   position: fixed;
   inset: 0;
@@ -56,33 +55,57 @@
   position: fixed;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
-  font-family: var(--font-ui);
+  font-family: var(--font-sans);
 }
 
 .tilde-top-popover-menu {
   z-index: 95;
 }
 
-.tilde-top-popover-menu .liquid-glass-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  pointer-events: none;
+.tilde-menu-check {
+  color: var(--color-accent);
 }
 
-/* Downloads popover additions scoped to the top-layer host */
+/* -------------------------------------------------------------------------- */
+/* Downloads Popover (.tilde-top-popover-downloads, .tilde-dl-*)              */
+/* -------------------------------------------------------------------------- */
+
 .tilde-top-popover-downloads {
   z-index: 92;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-.tilde-top-popover-downloads .liquid-glass-defs,
-.tilde-top-popover-ac .liquid-glass-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
+.tilde-dl-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline-divider);
+}
+
+.tilde-dl-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-dl-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.tilde-dl-subtitle {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  white-space: nowrap;
   overflow: hidden;
-  pointer-events: none;
+  text-overflow: ellipsis;
 }
 
 .tilde-top-popover-downloads__header-actions {
@@ -92,52 +115,633 @@
   flex: 0 0 auto;
 }
 
-.tilde-top-popover-downloads__close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  color: var(--color-text-muted);
-  transition:
-    background-color var(--dur-hover) var(--ease-fast-out),
-    color var(--dur-hover) var(--ease-fast-out);
-}
-
-.tilde-top-popover-downloads__close:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--color-text);
-}
-
 .tilde-top-popover-downloads__empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 22px 16px;
-  color: var(--color-text-faint);
-  font-size: 12px;
+  padding: 24px 16px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
   text-align: center;
 }
 
-/* URL autocomplete popover additions scoped to the top-layer host */
+.tilde-dl-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.tilde-dl-list::-webkit-scrollbar,
+.tilde-ext-list::-webkit-scrollbar,
+.tilde-top-popover-ac__list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tilde-dl-list::-webkit-scrollbar-thumb,
+.tilde-ext-list::-webkit-scrollbar-thumb,
+.tilde-top-popover-ac__list::-webkit-scrollbar-thumb {
+  background: var(--hairline-pane);
+  border-radius: var(--radius-pill);
+}
+
+.tilde-dl-row {
+  display: flex;
+  align-items: center;
+  min-height: var(--size-settings-row);
+  padding: 8px 12px;
+  border-top: 1px solid var(--hairline-divider);
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-dl-row:first-child {
+  border-top: none;
+}
+
+.tilde-dl-row:hover {
+  background: var(--color-hover);
+}
+
+.tilde-dl-row--cancelled,
+.tilde-dl-row--interrupted {
+  opacity: 0.68;
+}
+
+.tilde-dl-row__main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-dl-row__top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-dl-row__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-dl-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.tilde-dl-row__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.tilde-dl-row__check {
+  color: var(--color-success);
+  flex: 0 0 auto;
+}
+
+.tilde-dl-row__progress {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  margin-top: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--color-pressed);
+  overflow: hidden;
+}
+
+.tilde-dl-row__progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  transition: width var(--dur-layout) var(--ease-fast-out);
+}
+
+.tilde-dl-row--paused .tilde-dl-row__progress-fill {
+  background: var(--color-text-muted);
+}
+
+.tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 36%;
+  animation: tilde-dl-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Downloads toolbar status pill (.tilde-downloads-pill*) */
+.tilde-downloads-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--size-btn);
+  padding: 0 6px 0 3px;
+  border: none;
+  border-radius: var(--radius-pill);
+  color: var(--color-text-secondary);
+  background: var(--color-hover);
+  box-shadow: inset 0 0 0 1px var(--hairline-surface);
+  cursor: default;
+  outline: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-downloads-pill--side {
+  width: var(--size-btn);
+  height: var(--size-btn);
+  padding: 0;
+  justify-content: center;
+}
+
+.tilde-downloads-pill:hover,
+.tilde-downloads-pill.is-open {
+  background: var(--color-pressed);
+  color: var(--color-text);
+}
+
+.tilde-downloads-pill.is-active {
+  color: var(--color-text);
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.tilde-downloads-pill:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: 1px;
+}
+
+.tilde-downloads-pill__ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.tilde-downloads-ring-svg {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+}
+
+.tilde-downloads-ring-svg.is-indeterminate {
+  animation: tilde-dl-spin 1.1s linear infinite;
+}
+
+.tilde-downloads-ring-svg__track {
+  fill: none;
+  stroke: var(--hairline-pane);
+  stroke-width: 1.8;
+}
+
+.tilde-downloads-ring-svg__fill {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--dur-layout) var(--ease-fast-out);
+}
+
+.tilde-downloads-pill__icon {
+  position: relative;
+  z-index: 1;
+}
+
+.tilde-downloads-pill__done-dot {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--color-success);
+  box-shadow: 0 0 0 1.5px var(--color-island);
+}
+
+.tilde-downloads-pill__pct {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Extensions Manager & Toolbar (.tilde-ext-*)                                */
+/* -------------------------------------------------------------------------- */
+
+.tilde-ext-popover {
+  z-index: 94;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tilde-ext-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline-divider);
+}
+
+.tilde-ext-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-ext-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.tilde-ext-subtitle {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-ext-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.tilde-ext-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.tilde-ext-empty__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-group);
+  background: var(--color-hover);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  color: var(--color-text-muted);
+}
+
+.tilde-ext-empty__title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.tilde-ext-empty__hint {
+  max-width: 240px;
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--color-text-muted);
+}
+
+.tilde-ext-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--size-settings-row);
+  padding: 6px 12px;
+  border-top: 1px solid var(--hairline-divider);
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    opacity var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-ext-row:first-child {
+  border-top: none;
+}
+
+.tilde-ext-row:hover {
+  background: var(--color-hover);
+}
+
+.tilde-ext-row.is-disabled {
+  opacity: 0.62;
+}
+
+.tilde-ext-row__icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+}
+
+.tilde-ext-glyph__img {
+  display: block;
+  object-fit: cover;
+  border-radius: var(--radius-keycap);
+}
+
+.tilde-ext-glyph__fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-keycap);
+  background: var(--color-hover);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  color: var(--color-text-secondary);
+}
+
+.tilde-ext-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-ext-row__name-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tilde-ext-row__name {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-ext-row__version {
+  flex: 0 0 auto;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.tilde-ext-row__desc {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-ext-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.tilde-ext-row__actions .tilde-switch {
+  margin-left: 6px;
+}
+
+.tilde-ext-spin svg {
+  animation: tilde-ext-reload-spin 360ms var(--ease-fast-out);
+}
+
+.tilde-ext-action-btn,
+.tilde-ext-overflow-btn {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.tilde-ext-action-btn__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-keycap);
+  overflow: hidden;
+}
+
+/* Tokenized 11px extension toolbar badge */
+.tilde-ext-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--color-island);
+  pointer-events: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* URL Autocomplete Popover (.tilde-top-popover-ac)                           */
+/* -------------------------------------------------------------------------- */
+
 .tilde-top-popover-ac {
   z-index: 95;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tilde-top-popover-ac__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  overflow-y: auto;
+}
+
+.tilde-top-popover-ac .url-ac__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: var(--size-list-row);
+  min-height: var(--size-list-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  text-align: left;
+  color: var(--color-text);
+  cursor: default;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-top-popover-ac .url-ac__item:hover {
+  background: var(--color-hover);
+}
+
+.tilde-top-popover-ac .url-ac__item.is-selected {
+  background: var(--color-accent-fill);
+  box-shadow: none;
+}
+
+.tilde-top-popover-ac .url-ac__item.is-selected .url-ac__title {
+  color: var(--color-text);
+}
+
+.tilde-top-popover-ac .url-ac__item.is-selected .url-ac__url,
+.tilde-top-popover-ac .url-ac__item.is-selected .url-ac__meta {
+  color: var(--color-text-secondary);
+}
+
+.tilde-top-popover-ac .url-ac__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-secondary);
+}
+
+.tilde-top-popover-ac .url-ac__icon--bookmark,
+.tilde-top-popover-ac .url-ac__meta--bookmark {
+  color: var(--color-warning);
+}
+
+.tilde-top-popover-ac .url-ac__icon--url,
+.tilde-top-popover-ac .url-ac__icon--search {
+  color: var(--color-accent);
+}
+
+.tilde-top-popover-ac .url-ac__body {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tilde-top-popover-ac .url-ac__title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.25;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-top-popover-ac .url-ac__url {
+  flex: 0 2 auto;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-regular);
+  line-height: 1.25;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-top-popover-ac .url-ac__match {
+  background: transparent;
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold);
+}
+
+.tilde-top-popover-ac .url-ac__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  margin-left: 4px;
+  color: var(--color-text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .tilde-top-popover-ac__empty {
   padding: 14px 12px;
-  color: var(--color-text-faint);
-  font-size: 12px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
   text-align: center;
+}
+
+@keyframes tilde-dl-indeterminate {
+  0% {
+    left: -36%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+@keyframes tilde-dl-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
+
+@keyframes tilde-ext-reload-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .tilde-top-popover-downloads,
   .tilde-top-popover-ac,
-  .tilde-top-popover-menu {
+  .tilde-top-popover-menu,
+  .tilde-ext-popover,
+  .tilde-ext-spin svg,
+  .tilde-downloads-ring-svg.is-indeterminate,
+  .tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill {
     animation: none;
   }
 }
