@@ -33,7 +33,30 @@ REQUIRE_VMP=0
 REQUIRE_SIGNED=0
 REQUIRE_NOTARIZED=0
 PRINT_JSON=0
-EVS_PYTHON="${CASTLABS_EVS_PYTHON:-python3}"
+EVS_CMD=()
+EVS_CMD_DISPLAY=""
+
+resolve_evs_cmd() {
+  if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
+    if command -v "${CASTLABS_EVS_PYTHON}" >/dev/null 2>&1 && "${CASTLABS_EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
+      EVS_CMD=("${CASTLABS_EVS_PYTHON}")
+      EVS_CMD_DISPLAY="${CASTLABS_EVS_PYTHON}"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_CMD=(python3)
+    EVS_CMD_DISPLAY="python3"
+    return 0
+  fi
+  if command -v uv >/dev/null 2>&1 && uv run --with castlabs-evs python -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_CMD=(uv run --with castlabs-evs python)
+    EVS_CMD_DISPLAY="uv run --with castlabs-evs python"
+    return 0
+  fi
+  return 1
+}
 
 usage() {
   sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -139,10 +162,10 @@ if [[ "${DEV_MODE}" -eq 0 ]]; then
   echo ""
   echo "2) castLabs EVS VMP Signature"
   SIG_COUNT="$(find "${APP_PATH}" -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
-  if command -v "${EVS_PYTHON}" >/dev/null 2>&1 && "${EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
-    if "${EVS_PYTHON}" -m castlabs_evs.vmp verify-pkg "${APP_PATH}" >/dev/null 2>&1; then
+  if resolve_evs_cmd; then
+    if "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${APP_PATH}" >/dev/null 2>&1; then
       VMP_STATUS="verified"
-      pass "castLabs EVS VMP signature verified (${SIG_COUNT} .sig files)"
+      pass "castLabs EVS VMP signature verified (${SIG_COUNT} .sig files, via ${EVS_CMD_DISPLAY})"
     else
       VMP_STATUS="unsigned-or-invalid"
       if [[ "${REQUIRE_VMP}" -eq 1 ]]; then
@@ -157,7 +180,7 @@ if [[ "${DEV_MODE}" -eq 0 ]]; then
       if [[ "${REQUIRE_VMP}" -eq 1 ]]; then
         fail "Found ${SIG_COUNT} .sig files, but castlabs_evs CLI is not installed to cryptographically verify them"
       else
-        warn "Found ${SIG_COUNT} VMP .sig files, but castlabs_evs CLI is not installed (${EVS_PYTHON} -m pip install --user castlabs-evs)"
+        warn "Found ${SIG_COUNT} VMP .sig files, but castlabs_evs CLI is not available via python3 or uv"
       fi
     else
       VMP_STATUS="unsigned"

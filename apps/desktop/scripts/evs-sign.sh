@@ -11,18 +11,20 @@
 #   bash apps/desktop/scripts/evs-sign.sh --dry-run /path/to/Tilde.app
 #
 # Environment variables:
-#   CASTLABS_EVS_PYTHON   Python 3 executable with castlabs_evs installed (default: python3)
+#   CASTLABS_EVS_PYTHON   Explicit Python 3 executable with castlabs_evs installed
+#                         (overrides automatic python3 -> uv fallback)
 #   EVS_ACCOUNT_NAME      Optional castLabs EVS account name (if not saved via account signup)
 #   EVS_PASSWD            Optional castLabs EVS account password
 #
 # Prerequisites:
 #   python3 -m pip install --user castlabs-evs
 #   python3 -m castlabs_evs.account signup     # one-time free EVS account
+#   # Or via uv:
+#   uv run --with castlabs-evs python -m castlabs_evs.account signup
 #
 # Re-run VMP signing whenever the contents of the signed app bundle change.
 set -euo pipefail
 
-PYTHON_BIN="${CASTLABS_EVS_PYTHON:-python3}"
 VERIFY_ONLY=0
 DRY_RUN=0
 SKIP_VERIFY=0
@@ -80,13 +82,72 @@ if [[ -n "${EVS_PASSWD:-}" ]]; then
   EVS_AUTH_ARGS+=(-P "${EVS_PASSWD}")
 fi
 
+EVS_CMD=()
+EVS_CMD_DISPLAY=""
+
+resolve_evs_cmd_dry_run() {
+  if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
+    EVS_CMD=("${CASTLABS_EVS_PYTHON}")
+    EVS_CMD_DISPLAY="${CASTLABS_EVS_PYTHON}"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_CMD=(python3)
+    EVS_CMD_DISPLAY="python3"
+    return 0
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    EVS_CMD=(uv run --with castlabs-evs python)
+    EVS_CMD_DISPLAY="uv run --with castlabs-evs python"
+    return 0
+  fi
+  EVS_CMD=(python3)
+  EVS_CMD_DISPLAY="python3"
+}
+
+resolve_evs_cmd() {
+  if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
+    if ! command -v "${CASTLABS_EVS_PYTHON}" >/dev/null 2>&1; then
+      echo "error: CASTLABS_EVS_PYTHON executable not found: ${CASTLABS_EVS_PYTHON}" >&2
+      exit 1
+    fi
+    if ! "${CASTLABS_EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
+      echo "error: castlabs-evs Python package is not installed for ${CASTLABS_EVS_PYTHON}." >&2
+      echo "       install:  ${CASTLABS_EVS_PYTHON} -m pip install --user castlabs-evs" >&2
+      echo "       account:  ${CASTLABS_EVS_PYTHON} -m castlabs_evs.account signup" >&2
+      exit 1
+    fi
+    EVS_CMD=("${CASTLABS_EVS_PYTHON}")
+    EVS_CMD_DISPLAY="${CASTLABS_EVS_PYTHON}"
+    return 0
+  fi
+
+  if command -v python3 >/dev/null 2>&1 && python3 -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_CMD=(python3)
+    EVS_CMD_DISPLAY="python3"
+    return 0
+  fi
+
+  if command -v uv >/dev/null 2>&1 && uv run --with castlabs-evs python -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_CMD=(uv run --with castlabs-evs python)
+    EVS_CMD_DISPLAY="uv run --with castlabs-evs python"
+    return 0
+  fi
+
+  echo "error: castlabs-evs Python package is not available via python3 or uv." >&2
+  echo "       install:  python3 -m pip install --user castlabs-evs" >&2
+  echo "       or uv:    uv run --with castlabs-evs python -m castlabs_evs.account signup" >&2
+  exit 1
+}
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+  resolve_evs_cmd_dry_run
   if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
-    echo "[dry-run] ${PYTHON_BIN} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
+    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
   else
-    echo "[dry-run] ${PYTHON_BIN} -m castlabs_evs.vmp sign-pkg ${EVS_AUTH_ARGS[*]:+<auth-args> }\"${TARGET}\""
+    echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp sign-pkg ${EVS_AUTH_ARGS[*]:+<auth-args> }\"${TARGET}\""
     if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
-      echo "[dry-run] ${PYTHON_BIN} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
+      echo "[dry-run] ${EVS_CMD_DISPLAY} -m castlabs_evs.vmp verify-pkg \"${TARGET}\""
     fi
   fi
   exit 0
@@ -97,34 +158,24 @@ if [[ ! -e "${TARGET}" ]]; then
   exit 1
 fi
 
-if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  echo "error: python3 executable not found: ${PYTHON_BIN}" >&2
-  exit 1
-fi
-
-if ! "${PYTHON_BIN}" -c "import castlabs_evs" >/dev/null 2>&1; then
-  echo "error: castlabs-evs Python package is not installed for ${PYTHON_BIN}." >&2
-  echo "       install:  ${PYTHON_BIN} -m pip install --user castlabs-evs" >&2
-  echo "       account:  ${PYTHON_BIN} -m castlabs_evs.account signup" >&2
-  exit 1
-fi
+resolve_evs_cmd
 
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
-  echo "==> Verifying VMP signature: ${TARGET}"
-  "${PYTHON_BIN}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
+  echo "==> Verifying VMP signature (${EVS_CMD_DISPLAY}): ${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
   exit 0
 fi
 
-echo "==> VMP-signing (BEFORE Apple codesign): ${TARGET}"
+echo "==> VMP-signing (BEFORE Apple codesign, via ${EVS_CMD_DISPLAY}): ${TARGET}"
 if [[ "${#EVS_AUTH_ARGS[@]}" -gt 0 ]]; then
-  "${PYTHON_BIN}" -m castlabs_evs.vmp sign-pkg "${EVS_AUTH_ARGS[@]}" "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${EVS_AUTH_ARGS[@]}" "${TARGET}"
 else
-  "${PYTHON_BIN}" -m castlabs_evs.vmp sign-pkg "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp sign-pkg "${TARGET}"
 fi
 
 if [[ "${SKIP_VERIFY}" -eq 0 ]]; then
   echo "==> Verifying VMP signature"
-  "${PYTHON_BIN}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
+  "${EVS_CMD[@]}" -m castlabs_evs.vmp verify-pkg "${TARGET}"
 fi
 
 echo "==> EVS VMP signing complete. Continue with Apple codesign + notarization."

@@ -184,7 +184,42 @@ fi
 APP_PATH="${OUT_DIR}/${PRODUCT_NAME}.app"
 DMG_PATH="${OUT_DIR}/${PRODUCT_NAME}-${VERSION}-${ARCH}.dmg"
 SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-${CODESIGN_IDENTITY:-}}"
-EVS_PYTHON="${CASTLABS_EVS_PYTHON:-python3}"
+EVS_RUNNER_DISPLAY=""
+
+has_evs_cli() {
+  if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
+    if command -v "${CASTLABS_EVS_PYTHON}" >/dev/null 2>&1 && "${CASTLABS_EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
+      EVS_RUNNER_DISPLAY="${CASTLABS_EVS_PYTHON}"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1 && python3 -c "import castlabs_evs" >/dev/null 2>&1; then
+    EVS_RUNNER_DISPLAY="python3"
+    return 0
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      EVS_RUNNER_DISPLAY="uv run --with castlabs-evs python"
+      return 0
+    fi
+    if uv run --with castlabs-evs python -c "import castlabs_evs" >/dev/null 2>&1; then
+      EVS_RUNNER_DISPLAY="uv run --with castlabs-evs python"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+autodetect_developer_id_identity() {
+  local matches
+  matches="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' || true)"
+  local count
+  count="$(printf '%s\n' "${matches}" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if [[ "${count}" -eq 1 ]]; then
+    printf '%s\n' "${matches}" | sed '/^$/d'
+  fi
+}
 
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -229,13 +264,17 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
   PREFLIGHT_ERRORS=0
 
   if [[ "${SKIP_EVS}" -eq 0 ]]; then
-    if ! command -v "${EVS_PYTHON}" >/dev/null 2>&1 || ! "${EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
+    if ! has_evs_cli; then
       if [[ "${DRY_RUN}" -eq 1 ]]; then
-        echo "[dry-run][warn] castlabs_evs Python package not installed for ${EVS_PYTHON} (required for real VMP signing)."
+        echo "[dry-run][warn] castlabs_evs Python package not installed for ${CASTLABS_EVS_PYTHON:-python3/uv} (required for real VMP signing)."
       else
-        echo "error: castlabs_evs is required for VMP signing (install: ${EVS_PYTHON} -m pip install --user castlabs-evs)" >&2
+        echo "error: castlabs_evs is required for VMP signing." >&2
+        echo "       install: python3 -m pip install --user castlabs-evs" >&2
+        echo "       or uv:   uv run --with castlabs-evs python -m castlabs_evs.account signup" >&2
         PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
       fi
+    elif [[ "${DRY_RUN}" -eq 0 ]]; then
+      echo "==> Using castLabs EVS runner: ${EVS_RUNNER_DISPLAY}"
     fi
   fi
 
@@ -244,10 +283,16 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
       echo "[dry-run][warn] APPLE_SIGNING_IDENTITY is not set (placeholder will be shown in dry-run plan)."
       SIGNING_IDENTITY="<APPLE_SIGNING_IDENTITY>"
     else
-      echo "error: APPLE_SIGNING_IDENTITY is required for signed releases." >&2
-      echo "       available Developer ID identities:" >&2
-      security find-identity -v -p codesigning | grep "Developer ID Application" >&2 || true
-      PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+      DETECTED_IDENTITY="$(autodetect_developer_id_identity)"
+      if [[ -n "${DETECTED_IDENTITY}" ]]; then
+        SIGNING_IDENTITY="${DETECTED_IDENTITY}"
+        echo "==> Auto-detected Developer ID signing identity: ${SIGNING_IDENTITY}"
+      else
+        echo "error: APPLE_SIGNING_IDENTITY is required for signed releases." >&2
+        echo "       available Developer ID identities:" >&2
+        security find-identity -v -p codesigning | grep "Developer ID Application" >&2 || true
+        PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+      fi
     fi
   fi
 

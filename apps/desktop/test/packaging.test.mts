@@ -319,3 +319,83 @@ test('install-mac.sh installs and atomically replaces mock Tilde.app while prese
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('evs-sign.sh resolves CASTLABS_EVS_PYTHON, python3, and uv fallback cleanly', () => {
+  const evsScript = path.join(scriptsDir, 'evs-sign.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-evs-fallback-test-'));
+  const binDir = path.join(tempRoot, 'bin');
+  const targetApp = path.join(tempRoot, 'Tilde.app');
+  const logFile = path.join(tempRoot, 'invocations.log');
+
+  try {
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(targetApp, { recursive: true });
+
+    // Stub python3 without castlabs_evs
+    const stubPython = path.join(binDir, 'python3');
+    writeFileSync(stubPython, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+    // Stub uv that succeeds for `uv run --with castlabs-evs python ...` and logs calls
+    const stubUv = path.join(binDir, 'uv');
+    writeFileSync(
+      stubUv,
+      `#!/bin/sh
+echo "uv:$*" >> ${JSON.stringify(logFile)}
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    // Stub explicit CASTLABS_EVS_PYTHON that succeeds and logs calls
+    const customPy = path.join(binDir, 'custom-python');
+    writeFileSync(
+      customPy,
+      `#!/bin/sh
+echo "custom:$*" >> ${JSON.stringify(logFile)}
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const baseEnv = { ...process.env, PATH: `${binDir}:/usr/bin:/bin` };
+    delete baseEnv.CASTLABS_EVS_PYTHON;
+
+    // 1. Dry-run falls back to uv when python3 lacks castlabs_evs
+    const dryOut = execFileSync('bash', [evsScript, '--dry-run', targetApp], {
+      encoding: 'utf8',
+      env: baseEnv,
+    });
+    assert.ok(
+      dryOut.includes('uv run --with castlabs-evs python -m castlabs_evs.vmp sign-pkg'),
+      `expected uv fallback in dry-run output, got: ${dryOut}`,
+    );
+
+    // 2. Real sign + verify invokes uv fallback
+    execFileSync('bash', [evsScript, targetApp], {
+      encoding: 'utf8',
+      env: baseEnv,
+    });
+    const uvLog = readFileSync(logFile, 'utf8');
+    assert.ok(
+      uvLog.includes('uv:run --with castlabs-evs python -m castlabs_evs.vmp sign-pkg'),
+      `expected uv sign-pkg call, got: ${uvLog}`,
+    );
+    assert.ok(
+      uvLog.includes('uv:run --with castlabs-evs python -m castlabs_evs.vmp verify-pkg'),
+      `expected uv verify-pkg call, got: ${uvLog}`,
+    );
+
+    // 3. Explicit CASTLABS_EVS_PYTHON takes precedence over uv
+    execFileSync('bash', [evsScript, '--verify-only', targetApp], {
+      encoding: 'utf8',
+      env: { ...baseEnv, CASTLABS_EVS_PYTHON: customPy },
+    });
+    const combinedLog = readFileSync(logFile, 'utf8');
+    assert.ok(
+      combinedLog.includes(`custom:-m castlabs_evs.vmp verify-pkg ${targetApp}`),
+      `expected explicit CASTLABS_EVS_PYTHON to override uv, got: ${combinedLog}`,
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

@@ -26,6 +26,7 @@ NOTARIZE=0
 SKIP_BUILD=0
 SKIP_EVS=0
 SKIP_VERIFY=0
+NO_SANDBOX=0
 OPEN_APP=0
 NO_QUIT=0
 DRY_RUN=0
@@ -49,6 +50,7 @@ Options:
   --skip-evs                     Forward --skip-evs to release-mac.sh (with --signed)
   --skip-verify                  Forward --skip-verify to release-mac.sh (with --signed)
   --skip-build                   Forward --skip-build to package-mac.sh / release-mac.sh
+  --no-sandbox                   Forward --no-sandbox to release-mac.sh (for CI/sandboxed verification)
   --app <path>                   Install an existing .app bundle directly without rebuilding
   --open, --launch               Open the installed Tilde.app after installation completes
   --no-quit                      Do not quit a running target Tilde.app before replacing it
@@ -126,6 +128,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-verify)
       SKIP_VERIFY=1
+      shift
+      ;;
+    --no-sandbox)
+      NO_SANDBOX=1
       shift
       ;;
     --app)
@@ -380,6 +386,9 @@ if [[ -z "${APP_OVERRIDE}" ]]; then
     fi
     if [[ "${SKIP_VERIFY}" -eq 1 ]]; then
       RELEASE_ARGS+=(--skip-verify)
+    fi
+    if [[ "${NO_SANDBOX}" -eq 1 ]]; then
+      RELEASE_ARGS+=(--no-sandbox)
     fi
     run_cmd bash "${SCRIPT_DIR}/release-mac.sh" "${RELEASE_ARGS[@]}"
   else
