@@ -2924,13 +2924,27 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               siblingWcIdDuringFs === siblingWcIdBefore;
 
             // Exit HTML5 fullscreen via document.exitFullscreen()
-            const exitedDom = await withTimeout(
-              evaluate<boolean>(
+            let exitError: string | null = null;
+            try {
+              await withTimeout(
+                evaluate<void>(
+                  fsPaneWc,
+                  'if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }',
+                ),
+                2000,
+                undefined,
+              );
+            } catch (error) {
+              exitError = String(error);
+            }
+            const exitedDom = await waitForAsync(
+              async () =>
+                evaluate<boolean>(
                 fsPaneWc,
-                '(async () => { if (document.fullscreenElement) await document.exitFullscreen(); return document.fullscreenElement === null; })()',
+                  'document.fullscreenElement === null',
               ),
               5000,
-              false,
+              50,
             );
             const fsCleared = await waitFor(
               () => mainWindow?.getHtmlFullScreenPaneId() === null,
@@ -2972,6 +2986,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 exitedDom &&
                 fsCleared &&
                 afterFsSnap.htmlFullScreenPaneId === undefined &&
+                afterFsSnap.isFullScreen === false &&
                 boundsRestoredOk &&
                 radiusRestoredOk,
             );
@@ -2991,6 +3006,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               overlaysSuppressedDuringFs,
               siblingHiddenButAlive,
               exitedDom,
+              exitError,
+              isFullScreenAfter: afterFsSnap.isFullScreen,
               fsCleared,
               boundsRestoredOk,
               radiusRestoredOk,
