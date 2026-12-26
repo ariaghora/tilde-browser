@@ -49,6 +49,7 @@ import {
   type SleepEligibilityOptions,
 } from './memory-saver';
 import {
+  classifySecurityState,
   isCertificateErrorCode,
   PaneResilienceManager,
   type CertificateInfo,
@@ -946,25 +947,30 @@ export class PaneViewManager {
     const sleeping = this.sleepingPanes.get(paneId);
     const wc = this.getWebContents(paneId);
     const liveUrl = wc ? safeWebContentsUrl(wc) : '';
-    const currentState = this.resilience.getPaneState(paneId);
-    const url = liveUrl || record?.requestedUrl || sleeping?.url || currentState.url || '';
+    const hasResilienceState = this.resilience.hasPane(paneId);
+    const resilienceState = this.resilience.getPaneState(paneId);
+    const url =
+      (hasResilienceState && resilienceState.url) ||
+      liveUrl ||
+      record?.requestedUrl ||
+      sleeping?.url ||
+      '';
 
     const certError =
       record?.lastCertificateError &&
       (!record.lastCertificateErrorUrl || !url || sameOrigin(record.lastCertificateErrorUrl, url))
         ? record.lastCertificateError
         : undefined;
-
-    if (url && (url !== currentState.url || Boolean(certError))) {
-      this.resilience.setSecurityState(paneId, url, certError ?? false);
-    }
-
-    const refreshed = this.resilience.getPaneState(paneId);
+    const effectiveResilienceSecurity: ResilienceSiteSecurityState =
+      hasResilienceState && resilienceState.url === url && !certError
+        ? resilienceState.securityState
+        : classifySecurityState(url, certError ?? false);
+    const refreshed = resilienceState;
     const cert = refreshed.certificateInfo;
     const effectiveCertError =
       certError ??
       (refreshed.loadError?.kind === 'ssl' ? refreshed.loadError.errorDescription : undefined);
-    const hasCertError = Boolean(effectiveCertError) || refreshed.securityState === 'warning';
+    const hasCertError = Boolean(effectiveCertError) || effectiveResilienceSecurity === 'warning';
     const validToMs = parseCertificateValidToMs(cert?.validTo);
 
     return {
@@ -972,8 +978,8 @@ export class PaneViewManager {
       url,
       origin: safeOriginOf(url),
       host: hostnameOf(url),
-      securityState: mapResilienceSecurityToContract(refreshed.securityState, hasCertError),
-      resilienceSecurityState: refreshed.securityState,
+      securityState: mapResilienceSecurityToContract(effectiveResilienceSecurity, hasCertError),
+      resilienceSecurityState: effectiveResilienceSecurity,
       certificate: cert,
       ...(cert?.issuer ? { certificateIssuer: cert.issuer } : {}),
       ...(cert?.subject ? { certificateSubject: cert.subject } : {}),
@@ -1577,6 +1583,14 @@ export class PaneViewManager {
    * in the current workspace snapshot.
    */
   wakePaneView(paneId: string, overrideUrl?: string): boolean {
+    return this.wakePaneViewInternal(paneId, overrideUrl, true);
+  }
+
+  private wakePaneViewInternal(
+    paneId: string,
+    overrideUrl: string | undefined,
+    mountImmediately: boolean,
+  ): boolean {
     const sleeping = this.sleepingPanes.get(paneId);
     if (!sleeping) {
       return false;
@@ -1602,7 +1616,9 @@ export class PaneViewManager {
     state.lastActiveAt = this.now();
     this.callbacks.onPaneActivityChange?.(paneId, { ...state });
 
-    this.mountWokenOrRecreatedRecord(paneId);
+    if (mountImmediately) {
+      this.mountWokenOrRecreatedRecord(paneId);
+    }
     this.callbacks.onPaneSleepChange?.(paneId, false, null);
     return true;
   }
@@ -1740,7 +1756,7 @@ export class PaneViewManager {
           });
           continue;
         }
-        this.wakePaneView(pane.id, pane.url || undefined);
+        this.wakePaneViewInternal(pane.id, pane.url || undefined, false);
       }
 
       const record = this.ensureRecord(pane.id, pane.url, pane.isMuted);
@@ -2249,7 +2265,9 @@ export class PaneViewManager {
 
     wc.on('did-start-loading', () => {
       const currentUrl = safeWebContentsUrl(wc) || record.requestedUrl || undefined;
-      this.resilience.handleNavigationStart(paneId, currentUrl, { initialProgress: 0.12 });
+      if (this.resilience.getPaneState(paneId).loadProgress === 0) {
+        this.resilience.handleNavigationStart(paneId, currentUrl, { initialProgress: 0.12 });
+      }
       const activity = this.ensureActivityState(paneId);
       activity.isLoading = true;
       this.callbacks.onPaneActivityChange?.(paneId, { ...activity });
