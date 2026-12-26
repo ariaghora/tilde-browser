@@ -571,6 +571,16 @@ test('strict per-profile isolation across stores, permissions, downloads, site d
     const work = manager.getOrCreateRuntime('work');
     const workSession = partitions.get('persist:profile-work')!;
 
+    // 0. WorkspaceStore path isolation
+    assert.equal(personal.workspaceStore.filePath, path.join(path.resolve(rootDir), 'workspace.json'));
+    assert.equal(
+      work.workspaceStore.filePath,
+      path.join(path.resolve(rootDir), 'profiles', 'work', 'workspace.json'),
+    );
+    assert.notEqual(personal.workspaceStore, work.workspaceStore);
+    assert.equal(personal.workspaceStore.loadWindows().length, 0);
+    assert.equal(work.workspaceStore.loadWindows().length, 0);
+
     // 1. BrowsingStore (bookmarks & history) isolation
     personal.browsingStore.addBookmark({ url: 'https://netflix.com', title: 'Netflix' });
     personal.browsingStore.recordVisit({ url: 'https://netflix.com/browse', title: 'Netflix' });
@@ -666,7 +676,7 @@ test('strict per-profile isolation across stores, permissions, downloads, site d
     assert.equal(clearResult.cleared.downloads, true);
     assert.equal(workSession.cookieJar.length, 0);
     assert.equal(workSession.clearCacheCalls, 1);
-    assert.equal(work.browsingStore.listHistory().length, 0);
+    assert.equal(work.browsingStore.getHistory().length, 0);
     assert.equal(work.downloadManager.getSnapshots().length, 0);
     // Bookmarks in work remain untouched by clearBrowsingData.
     assert.equal(work.browsingStore.listBookmarks().length, 1);
@@ -674,7 +684,7 @@ test('strict per-profile isolation across stores, permissions, downloads, site d
     assert.equal(defaultSession.cookieJar.length, 1);
     assert.equal(defaultSession.clearCacheCalls, 0);
     assert.equal(defaultSession.clearStorageCalls.length, 0);
-    assert.equal(personal.browsingStore.listHistory().length, 1);
+    assert.equal(personal.browsingStore.getHistory().length, 1);
     assert.equal(personal.browsingStore.listBookmarks().length, 1);
 
     // 5. ExtensionManager isolation
