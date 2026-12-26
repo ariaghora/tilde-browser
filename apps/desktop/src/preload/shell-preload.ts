@@ -8,21 +8,32 @@
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
+  ClearBrowsingDataRequest,
+  ClearBrowsingDataResult,
   DevToolsMode,
   DockDirection,
   ExtensionLoadResult,
   ExtensionSnapshot,
+  IPC_CHANNELS,
   LinkDragStartPayload,
   LinkDropPayload,
+  PermissionDecision,
   Rect,
+  SiteInfoSnapshot,
+  SitePermissionEntry,
+  SitePermissionKind,
+  SwapDirection,
   TabBarMode,
   SwipeGestureSnapshot,
+  TildeSettings,
+  TildeSettingsPatch,
   TildeShellBridge,
+  TopPopoverState,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
 
-const CH = {
+const CH: typeof IPC_CHANNELS.shell = {
   getState: 'tilde:get-state',
   stateChanged: 'tilde:state-changed',
   createTab: 'tilde:create-tab',
@@ -103,6 +114,37 @@ const CH = {
   detachPaneToNewWindow: 'tilde:detach-pane-to-new-window',
   getSwipeGestureState: 'tilde:get-swipe-gesture-state',
   swipeGestureChanged: 'tilde:swipe-gesture-changed',
+  getSettings: 'tilde:get-settings',
+  updateSettings: 'tilde:update-settings',
+  resetSettings: 'tilde:reset-settings',
+  openSettings: 'tilde:open-settings',
+  closeSettings: 'tilde:close-settings',
+  pickDownloadDirectory: 'tilde:pick-download-directory',
+  clearBrowsingData: 'tilde:clear-browsing-data',
+  clearSiteData: 'tilde:clear-site-data',
+  getSiteInfo: 'tilde:get-site-info',
+  listSitePermissions: 'tilde:list-site-permissions',
+  setSitePermission: 'tilde:set-site-permission',
+  clearSitePermissions: 'tilde:clear-site-permissions',
+  respondPermissionPrompt: 'tilde:respond-permission-prompt',
+  retryPane: 'tilde:retry-pane',
+  printPane: 'tilde:print-pane',
+  viewPaneSource: 'tilde:view-pane-source',
+  copyPaneUrl: 'tilde:copy-pane-url',
+  respondHttpAuth: 'tilde:respond-http-auth',
+  dismissToast: 'tilde:dismiss-toast',
+  toggleZoomPane: 'tilde:toggle-zoom-pane',
+  equalizeSplits: 'tilde:equalize-splits',
+  rotateSplit: 'tilde:rotate-split',
+  swapPane: 'tilde:swap-pane',
+  setTabPinned: 'tilde:set-tab-pinned',
+  duplicateTab: 'tilde:duplicate-tab',
+  duplicatePane: 'tilde:duplicate-pane',
+  sleepPane: 'tilde:sleep-pane',
+  wakePane: 'tilde:wake-pane',
+  sleepInactivePanesNow: 'tilde:sleep-inactive-panes-now',
+  openTopPopover: 'tilde:open-top-popover',
+  closeTopPopover: 'tilde:close-top-popover',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -113,7 +155,7 @@ function invokeVoid(channel: string, ...args: unknown[]): Promise<void> {
   return ipcRenderer.invoke(channel, ...args) as Promise<void>;
 }
 
-const bridge: TildeShellBridge = {
+const bridge: Required<TildeShellBridge> = {
   getState(): Promise<WorkspaceSnapshot> {
     return invokeState(CH.getState);
   },
@@ -493,6 +535,147 @@ const bridge: TildeShellBridge = {
     return () => {
       ipcRenderer.removeListener(CH.swipeGestureChanged, handler);
     };
+  },
+
+  getSettings(): Promise<TildeSettings> {
+    return ipcRenderer.invoke(CH.getSettings) as Promise<TildeSettings>;
+  },
+
+  updateSettings(patch: TildeSettingsPatch): Promise<TildeSettings> {
+    return ipcRenderer.invoke(CH.updateSettings, patch) as Promise<TildeSettings>;
+  },
+
+  resetSettings(): Promise<TildeSettings> {
+    return ipcRenderer.invoke(CH.resetSettings) as Promise<TildeSettings>;
+  },
+
+  openSettings(section?: string): Promise<void> {
+    return invokeVoid(CH.openSettings, section);
+  },
+
+  closeSettings(): Promise<void> {
+    return invokeVoid(CH.closeSettings);
+  },
+
+  pickDownloadDirectory(): Promise<string | null> {
+    return ipcRenderer.invoke(CH.pickDownloadDirectory) as Promise<string | null>;
+  },
+
+  clearBrowsingData(req: ClearBrowsingDataRequest): Promise<ClearBrowsingDataResult> {
+    return ipcRenderer.invoke(CH.clearBrowsingData, req) as Promise<ClearBrowsingDataResult>;
+  },
+
+  clearSiteData(originOrUrl: string, reloadPaneId?: string): Promise<ClearBrowsingDataResult> {
+    return ipcRenderer.invoke(
+      CH.clearSiteData,
+      originOrUrl,
+      reloadPaneId,
+    ) as Promise<ClearBrowsingDataResult>;
+  },
+
+  getSiteInfo(paneId: string): Promise<SiteInfoSnapshot | null> {
+    return ipcRenderer.invoke(CH.getSiteInfo, paneId) as Promise<SiteInfoSnapshot | null>;
+  },
+
+  listSitePermissions(): Promise<SitePermissionEntry[]> {
+    return ipcRenderer.invoke(CH.listSitePermissions) as Promise<SitePermissionEntry[]>;
+  },
+
+  setSitePermission(
+    origin: string,
+    permission: SitePermissionKind,
+    decision: PermissionDecision,
+  ): Promise<void> {
+    return invokeVoid(CH.setSitePermission, origin, permission, decision);
+  },
+
+  clearSitePermissions(origin?: string): Promise<void> {
+    return invokeVoid(CH.clearSitePermissions, origin);
+  },
+
+  respondPermissionPrompt(
+    promptId: string,
+    decision: PermissionDecision,
+    remember: boolean,
+  ): Promise<void> {
+    return invokeVoid(CH.respondPermissionPrompt, promptId, decision, remember === true);
+  },
+
+  retryPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.retryPane, paneId);
+  },
+
+  printPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.printPane, paneId);
+  },
+
+  viewPaneSource(paneId: string): Promise<void> {
+    return invokeVoid(CH.viewPaneSource, paneId);
+  },
+
+  copyPaneUrl(paneId: string): Promise<void> {
+    return invokeVoid(CH.copyPaneUrl, paneId);
+  },
+
+  respondHttpAuth(
+    promptId: string,
+    username: string,
+    password: string,
+    cancelled?: boolean,
+  ): Promise<void> {
+    return invokeVoid(CH.respondHttpAuth, promptId, username, password, cancelled === true);
+  },
+
+  dismissToast(toastId: string): Promise<void> {
+    return invokeVoid(CH.dismissToast, toastId);
+  },
+
+  toggleZoomPane(paneId?: string): Promise<void> {
+    return invokeVoid(CH.toggleZoomPane, paneId);
+  },
+
+  equalizeSplits(): Promise<void> {
+    return invokeVoid(CH.equalizeSplits);
+  },
+
+  rotateSplit(paneId?: string): Promise<void> {
+    return invokeVoid(CH.rotateSplit, paneId);
+  },
+
+  swapPane(direction: SwapDirection, paneId?: string): Promise<void> {
+    return invokeVoid(CH.swapPane, direction, paneId);
+  },
+
+  setTabPinned(tabId: string, pinned: boolean): Promise<void> {
+    return invokeVoid(CH.setTabPinned, tabId, pinned === true);
+  },
+
+  duplicateTab(tabId?: string): Promise<void> {
+    return invokeVoid(CH.duplicateTab, tabId);
+  },
+
+  duplicatePane(paneId?: string): Promise<void> {
+    return invokeVoid(CH.duplicatePane, paneId);
+  },
+
+  sleepPane(paneId: string): Promise<void> {
+    return invokeVoid(CH.sleepPane, paneId);
+  },
+
+  wakePane(paneId: string): Promise<void> {
+    return invokeVoid(CH.wakePane, paneId);
+  },
+
+  sleepInactivePanesNow(): Promise<void> {
+    return invokeVoid(CH.sleepInactivePanesNow);
+  },
+
+  openTopPopover(state: TopPopoverState): Promise<void> {
+    return invokeVoid(CH.openTopPopover, state);
+  },
+
+  closeTopPopover(): Promise<void> {
+    return invokeVoid(CH.closeTopPopover);
   },
 };
 
