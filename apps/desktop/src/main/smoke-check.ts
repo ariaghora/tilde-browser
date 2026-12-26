@@ -3633,6 +3633,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           // and that passive toasts never mount full-window #top-popover.
           let newSplitPaneFocusedOk = false;
           let clickToFocusWithoutNativeEventOk = false;
+          let clickToFocusAboutBlankOk = false;
+          let clickToFocusIframeOk = false;
+          let backgroundFocusStealBlockedOk = false;
           let toastNoTopPopoverMountOk = false;
           {
             const toastId = mainWindow.pushToast('Click-through toast check', 'neutral', 4000);
@@ -3660,21 +3663,102 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 mainWindow.paneViews.isMounted(openedSplitPane.id),
             );
             if (openedSplitPane) {
-              // Move focus away to ddPaneA, then trigger pointerdown IPC path directly
-              // (verifies click-to-focus even when Chromium's wc.on('focus') does not re-fire).
+              const sendRealClick = (targetWc: WebContents): void => {
+                targetWc.sendInputEvent({ type: 'mouseMove', x: 60, y: 60 });
+                targetWc.sendInputEvent({
+                  type: 'mouseDown',
+                  x: 60,
+                  y: 60,
+                  button: 'left',
+                  clickCount: 1,
+                });
+                targetWc.sendInputEvent({
+                  type: 'mouseUp',
+                  x: 60,
+                  y: 60,
+                  button: 'left',
+                  clickCount: 1,
+                });
+              };
+
+              // Move focus away to ddPaneA, then send a real Chromium mouseDown/mouseUp
+              // click directly into the newly opened split pane's WebContentsView.
               await evaluate<void>(
                 chromeWc,
                 `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
               );
-              await delay(40);
+              await delay(60);
               const focusedBackSnap = await getShellState();
-              mainWindow.handlePanePointerDown(openedSplitPane.id);
-              await delay(40);
+              const openedWc = mainWindow.paneViews.getWebContents(openedSplitPane.id);
+              if (openedWc) {
+                sendRealClick(openedWc);
+              }
+              await delay(80);
               const afterPointerDownSnap = await getShellState();
               clickToFocusWithoutNativeEventOk = Boolean(
                 focusedBackSnap.activePaneId === ddPaneA.id &&
                   afterPointerDownSnap.activePaneId === openedSplitPane.id,
               );
+
+              // Simulate an unsolicited background wc.on('focus') from ddPaneA right after
+              // clicking openedSplitPane: it must NOT steal activePaneId back.
+              const ddPaneAWc = mainWindow.paneViews.getWebContents(ddPaneA.id);
+              if (ddPaneAWc) {
+                (ddPaneAWc as unknown as { emit(event: string): void }).emit('focus');
+              }
+              await delay(40);
+              backgroundFocusStealBlockedOk =
+                (await getShellState()).activePaneId === openedSplitPane.id;
+
+              // Verify real mouseDown click focuses a newly created `about:blank` pane.
+              const beforeBlankIds = new Set((await getShellState()).panes.map((p) => p.id));
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.splitPane(${JSON.stringify(openedSplitPane.id)}, 'down', 'about:blank')`,
+              );
+              await delay(140);
+              const blankPane = (await getShellState()).panes.find(
+                (p) => !beforeBlankIds.has(p.id),
+              );
+              if (blankPane) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+                );
+                await delay(60);
+                const blankWc = mainWindow.paneViews.getWebContents(blankPane.id);
+                if (blankWc) sendRealClick(blankWc);
+                await delay(80);
+                clickToFocusAboutBlankOk = Boolean(
+                  blankWc &&
+                    blankWc.getURL() === 'about:blank' &&
+                    (await getShellState()).activePaneId === blankPane.id,
+                );
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.closePane(${JSON.stringify(blankPane.id)})`,
+                );
+                await delay(60);
+              }
+
+              // Verify real mouseDown click inside an <iframe> focuses the owning pane.
+              const iframeUrl =
+                'data:text/html;charset=utf-8,' +
+                encodeURIComponent(
+                  '<html><body style="margin:0"><iframe srcdoc="<div style=\'width:100vw;height:100vh\'>frame</div>" style="width:100vw;height:100vh;border:0"></iframe></body></html>',
+                );
+              await navigateAndWait(openedSplitPane.id, iframeUrl, '');
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+              );
+              await delay(60);
+              const iframeWc = mainWindow.paneViews.getWebContents(openedSplitPane.id);
+              if (iframeWc) sendRealClick(iframeWc);
+              await delay(80);
+              clickToFocusIframeOk =
+                (await getShellState()).activePaneId === openedSplitPane.id;
+
               await evaluate<void>(
                 chromeWc,
                 `window.tilde.closePane(${JSON.stringify(openedSplitPane.id)})`,
@@ -3688,7 +3772,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               hoverPassiveHudCleared &&
               toastNoTopPopoverMountOk &&
               newSplitPaneFocusedOk &&
-              clickToFocusWithoutNativeEventOk,
+              clickToFocusWithoutNativeEventOk &&
+              clickToFocusAboutBlankOk &&
+              clickToFocusIframeOk &&
+              backgroundFocusStealBlockedOk,
           );
 
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,

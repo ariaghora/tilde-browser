@@ -733,3 +733,89 @@ test('click-to-focus IPC channel is wired end-to-end across contract, pane-prelo
 
   paneViews.disposeAll();
 });
+
+test('PaneViewManager fires onPointerDown from main-process input-event for web, about:blank, and DevTools panes and blocks background focus steals', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  let clock = 10_000;
+  const pointerDowns: string[] = [];
+  const focusEvents: string[] = [];
+
+  const paneViews = new paneViewMod.PaneViewManager({
+    contentView: hostWin.contentView as unknown as import('electron').BaseWindow['contentView'],
+    userAgent: 'TestChrome/130',
+    now: () => clock,
+    callbacks: {
+      onMetadata: () => {},
+      onRequestNewTab: () => {},
+      onFocus: (paneId) => focusEvents.push(paneId),
+      onPointerDown: (paneId) => pointerDowns.push(paneId),
+    },
+    log: () => {},
+  });
+
+  const basePane = makeBaseSnapshot().panes[0]!;
+  const blankPane: ContractModule.PaneSnapshot = {
+    ...basePane,
+    id: 'pane-blank',
+    url: 'about:blank',
+    isActive: false,
+    rect: { x: 480, y: 48, width: 460, height: 840 },
+    contentRect: { x: 480, y: 80, width: 460, height: 808 },
+  };
+  const dtPane: ContractModule.PaneSnapshot = {
+    ...basePane,
+    id: 'pane-dt',
+    url: paneViewMod.makeDevToolsPaneUrl('pane-1'),
+    isActive: false,
+    rect: { x: 950, y: 48, width: 480, height: 840 },
+    contentRect: { x: 950, y: 80, width: 480, height: 808 },
+  };
+  const snap = makeBaseSnapshot({
+    activePaneId: 'pane-1',
+    panes: [
+      { ...basePane, rect: { x: 8, y: 48, width: 460, height: 840 }, contentRect: { x: 8, y: 80, width: 460, height: 808 } },
+      blankPane,
+      dtPane,
+    ],
+  });
+
+  paneViews.sync(snap, { openPaneIds: new Set(['pane-1', 'pane-blank', 'pane-dt']) });
+
+  // 1. about:blank pane explicitly loads about:blank so Chromium initializes input handling
+  const blankWc = paneViews.getWebContents('pane-blank') as unknown as FakeWebContents;
+  assert.equal(blankWc.lastUrl, 'about:blank');
+
+  // 2. Non-activating input-events (hover/wheel) must NOT trigger onPointerDown
+  blankWc.emit('input-event', {}, { type: 'mouseMove' });
+  blankWc.emit('input-event', {}, { type: 'mouseWheel' });
+  assert.deepEqual(pointerDowns, []);
+
+  // 3. mouseDown on about:blank and DevTools panes fires onPointerDown directly from main
+  blankWc.emit('input-event', {}, { type: 'mouseDown' });
+  const dtWc = paneViews.getWebContents('pane-dt') as unknown as FakeWebContents;
+  dtWc.emit('input-event', {}, { type: 'mouseDown' });
+  assert.deepEqual(pointerDowns, ['pane-blank', 'pane-dt']);
+
+  // 4. Unsolicited background wc.on('focus') from pane-1 right after focusing pane-blank
+  // is suppressed and focus is re-asserted on pane-blank.
+  focusEvents.length = 0;
+  paneViews.focusPaneView('pane-blank');
+  assert.equal(paneViews.isPaneFocused('pane-blank'), true);
+
+  clock += 50;
+  const pane1Wc = paneViews.getWebContents('pane-1') as unknown as FakeWebContents;
+  blankWc.focused = false;
+  pane1Wc.focused = true;
+  pane1Wc.emit('focus');
+
+  assert.ok(!focusEvents.includes('pane-1'), 'background pane must not steal focus right after explicit focus');
+  assert.equal(paneViews.isPaneFocused('pane-blank'), true, 'explicitly focused pane should be re-focused');
+
+  // 5. Once the user explicitly clicks pane-1 (input-event mouseDown), pane-1 focuses normally
+  clock += 50;
+  pane1Wc.emit('input-event', {}, { type: 'mouseDown' });
+  pane1Wc.emit('focus');
+  assert.ok(focusEvents.includes('pane-1'));
+
+  paneViews.disposeAll();
+});
