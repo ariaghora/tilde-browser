@@ -79,7 +79,6 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  margin-right: -4px;
   border-radius: 6px;
   color: var(--color-text-muted);
   transition: background-color 110ms ease, color 110ms ease;

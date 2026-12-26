@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../tokens.css';
 import '../shared/shared.css';
@@ -83,6 +83,7 @@ function SettingsHostApp() {
   const [clearBusy, setClearBusy] = useState(false);
   const [clearResult, setClearResult] = useState<ClearBrowsingDataResult | null>(null);
   const [mockOpen, setMockOpen] = useState(true);
+  const lastRemoteSectionRef = useRef<string | undefined>(undefined);
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
@@ -108,7 +109,8 @@ function SettingsHostApp() {
       .then((next) => {
         if (!alive) return;
         setState(next);
-        if (next.settingsSection) {
+        if (next.settingsSection && next.settingsSection !== lastRemoteSectionRef.current) {
+          lastRemoteSectionRef.current = next.settingsSection;
           setActiveSection(normalizeSettingsSection(next.settingsSection));
         }
       })
@@ -130,7 +132,8 @@ function SettingsHostApp() {
     const unsubscribe = bridge.onStateChange((next) => {
       if (!alive) return;
       setState(next);
-      if (next.settingsSection) {
+      if (next.settingsSection && next.settingsSection !== lastRemoteSectionRef.current) {
+        lastRemoteSectionRef.current = next.settingsSection;
         setActiveSection(normalizeSettingsSection(next.settingsSection));
       }
     });
