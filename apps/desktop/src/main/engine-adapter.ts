@@ -12,6 +12,7 @@
  */
 
 import {
+  BlankLinkTarget,
   DockTargetOption,
   DockDirection,
   DragActiveDrop,
@@ -23,7 +24,9 @@ import {
   PaneSnapshot,
   Point,
   Rect,
+  SearchEnginePreset,
   SplitDirection,
+  SwapDirection,
   TabBarMode,
   TabSummary,
   WorkspaceSnapshot,
@@ -44,7 +47,7 @@ import {
   type SplitTreeNode,
   type WorkspaceState,
 } from '@tilde/tiling-core';
-import { hostnameOf, normalizeAddressInput } from './url';
+import { hostnameOf, normalizeAddressInput, type SearchUrlOptions } from './url';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 
 /** Visual metrics from design/browser-visuals.design.json. */
@@ -117,6 +120,20 @@ export interface TransferredTabPayload {
   floatingPanes: TransferredFloatingPaneEntry[];
 }
 
+export interface WorkspaceSearchSettings {
+  searchEngine?: SearchEnginePreset;
+  customSearchUrl?: string;
+  newPaneUrl?: string;
+  blankLinkTarget?: BlankLinkTarget;
+}
+
+export interface ResolvedWorkspaceSearchSettings {
+  searchEngine: SearchEnginePreset;
+  customSearchUrl: string;
+  newPaneUrl: string;
+  blankLinkTarget: BlankLinkTarget;
+}
+
 export interface WorkspaceControllerOptions {
   /** URL used by a fresh tab when none is supplied. */
   initialUrl?: string;
@@ -124,6 +141,8 @@ export interface WorkspaceControllerOptions {
   initialState?: WorkspaceState;
   /** Invoked whenever persisted workspace state mutates (drives debounced saves). */
   onStatePersist?: (state: WorkspaceState) => void;
+  /** Optional initial search/navigation defaults from `SettingsStore`. */
+  searchSettings?: WorkspaceSearchSettings;
 }
 
 /**
@@ -148,8 +167,10 @@ export interface WorkspaceController {
 
   createTab(options?: { url?: string; group?: string }): string;
   selectTab(tabId: string): void;
-  closeTab(tabId?: string): void;
+  closeTab(tabId?: string, options?: { force?: boolean } | boolean): void;
   reopenLastClosed(): boolean;
+  setTabPinned(tabId: string, pinned: boolean): void;
+  duplicateTab(tabId?: string): string | null;
   toggleTabBar(): void;
   toggleTabBarOrientation(): void;
   setTabBarMode(mode: TabBarMode): void;
@@ -167,9 +188,18 @@ export interface WorkspaceController {
   focusPane(paneId: string): void;
   navigatePane(paneId: string, input: string): void;
   splitPane(paneId: string, direction: DockDirection, url?: string): string | null;
+  duplicatePane(paneId?: string): string | null;
   closePane(paneId: string): void;
   resizeGutter(splitPath: string, deltaPx: number): void;
   requestUrlBarFocus(paneId: string): void;
+  toggleZoomPane(paneId?: string): void;
+  equalizeSplits(tabId?: string): void;
+  rotateSplit(paneId?: string): void;
+  swapPane(direction: SwapDirection, paneId?: string): void;
+  sleepPane(paneId: string): void;
+  wakePane(paneId: string): void;
+  setSearchSettings(settings: WorkspaceSearchSettings): void;
+  getSearchSettings?(): ResolvedWorkspaceSearchSettings;
 
   updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void;
 
@@ -241,6 +271,8 @@ interface PaneState {
   canGoForward: boolean;
   isAudible: boolean;
   isMuted: boolean;
+  isSleeping: boolean;
+  sleptAt?: number;
 }
 
 type LayoutNode =
@@ -259,6 +291,7 @@ interface TabState {
   group: string;
   layout: LayoutNode;
   activePaneId: string;
+  pinned: boolean;
 }
 
 interface ComputedLayout {
@@ -400,6 +433,66 @@ function updateSplitRatio(node: LayoutNode, splitId: string, ratio: number): { n
   return { node, found: false };
 }
 
+function axisLeafWeight(node: LayoutNode, axis: SplitDirection): number {
+  if (node.kind === 'pane') return 1;
+  if (node.direction === axis) {
+    return axisLeafWeight(node.first, axis) + axisLeafWeight(node.second, axis);
+  }
+  return 1;
+}
+
+function equalizeLayout(node: LayoutNode): LayoutNode {
+  if (node.kind === 'pane') return node;
+  const first = equalizeLayout(node.first);
+  const second = equalizeLayout(node.second);
+  const firstWeight = axisLeafWeight(first, node.direction);
+  const secondWeight = axisLeafWeight(second, node.direction);
+  return {
+    ...node,
+    ratio: firstWeight / (firstWeight + secondWeight),
+    first,
+    second,
+  };
+}
+
+function rotateParentSplit(
+  node: LayoutNode,
+  paneId: string,
+): { node: LayoutNode; found: boolean } {
+  if (node.kind === 'pane') return { node, found: false };
+  if (
+    (node.first.kind === 'pane' && node.first.paneId === paneId) ||
+    (node.second.kind === 'pane' && node.second.paneId === paneId)
+  ) {
+    const nextDirection: SplitDirection =
+      node.direction === 'horizontal' ? 'vertical' : 'horizontal';
+    return { node: { ...node, direction: nextDirection }, found: true };
+  }
+  const inFirst = rotateParentSplit(node.first, paneId);
+  if (inFirst.found) return { node: { ...node, first: inFirst.node }, found: true };
+  const inSecond = rotateParentSplit(node.second, paneId);
+  if (inSecond.found) return { node: { ...node, second: inSecond.node }, found: true };
+  return { node, found: false };
+}
+
+function cloneLayoutWithMap(
+  node: LayoutNode,
+  idMap: ReadonlyMap<string, string>,
+  makeSplitId: () => string,
+): LayoutNode {
+  if (node.kind === 'pane') {
+    return leaf(idMap.get(node.paneId) ?? node.paneId);
+  }
+  return {
+    kind: 'split',
+    id: makeSplitId(),
+    direction: node.direction,
+    ratio: node.ratio,
+    first: cloneLayoutWithMap(node.first, idMap, makeSplitId),
+    second: cloneLayoutWithMap(node.second, idMap, makeSplitId),
+  };
+}
+
 function computeLayout(root: LayoutNode, area: Rect, gutter: number): ComputedLayout {
   const result: ComputedLayout = { order: [], rects: new Map(), gutters: [] };
 
@@ -502,6 +595,13 @@ class FallbackWorkspaceController implements WorkspaceController {
   private activeTabId = '';
   private readonly panes = new Map<string, PaneState>();
   private urlFocusRequestId: string | undefined;
+  private zoomedPaneId: string | null = null;
+  private searchSettings: ResolvedWorkspaceSearchSettings = {
+    searchEngine: 'google',
+    customSearchUrl: '',
+    newPaneUrl: '',
+    blankLinkTarget: 'split',
+  };
 
   private tabCounter = 0;
   private paneCounter = 0;
@@ -515,11 +615,33 @@ class FallbackWorkspaceController implements WorkspaceController {
   private dragSnapshot: DragOverlaySnapshot | null = null;
 
   constructor(options: WorkspaceControllerOptions = {}) {
+    if (options.searchSettings) {
+      this.setSearchSettings(options.searchSettings);
+    }
     this.initialUrl = options.initialUrl ?? DEFAULT_HOME_URL;
     this.createTabInternal(this.initialUrl);
   }
 
   // ---------------------------------------------------------------- ids/util
+
+  private searchUrlOptions(): SearchUrlOptions {
+    return {
+      searchEngine: this.searchSettings.searchEngine,
+      customSearchUrl: this.searchSettings.customSearchUrl,
+    };
+  }
+
+  private normalizeInput(input: string): string {
+    return normalizeAddressInput(input, this.searchUrlOptions());
+  }
+
+  private defaultNewPaneUrl(): string {
+    const configured = this.searchSettings.newPaneUrl.trim();
+    if (configured) {
+      return this.normalizeInput(configured);
+    }
+    return this.initialUrl;
+  }
 
   private nextTabId(): string {
     this.tabCounter += 1;
@@ -556,22 +678,25 @@ class FallbackWorkspaceController implements WorkspaceController {
       canGoForward: false,
       isAudible: false,
       isMuted: false,
+      isSleeping: false,
     };
     this.panes.set(id, state);
     return state;
   }
 
   private createTabInternal(url: string): TabState {
-    const payload = url.trim() ? normalizeAddressInput(url) : this.initialUrl;
+    const payload = url.trim() ? this.normalizeInput(url) : this.defaultNewPaneUrl();
     const pane = this.makePane(payload);
     const tab: TabState = {
       id: this.nextTabId(),
       group: 'default',
       layout: leaf(pane.id),
       activePaneId: pane.id,
+      pinned: false,
     };
     this.tabs.push(tab);
     this.activeTabId = tab.id;
+    this.zoomedPaneId = null;
     return tab;
   }
 
@@ -635,6 +760,10 @@ class FallbackWorkspaceController implements WorkspaceController {
       const ids = collectLeafIds(tab.layout);
       const activePane = this.panes.get(tab.activePaneId) ?? this.panes.get(ids[0] ?? '');
       const isAudible = ids.some((id) => this.panes.get(id)?.isAudible === true);
+      const sleepingPaneCount = ids.reduce(
+        (count, id) => count + (this.panes.get(id)?.isSleeping === true ? 1 : 0),
+        0,
+      );
       const summary: TabSummary = {
         id: tab.id,
         title: activePane?.title ?? 'New Tab',
@@ -642,6 +771,8 @@ class FallbackWorkspaceController implements WorkspaceController {
         paneCount: ids.length,
         isActive: tab.id === this.activeTabId,
         isAudible,
+        pinned: tab.pinned,
+        sleepingPaneCount,
       };
       if (activePane?.faviconUrl) summary.faviconUrl = activePane.faviconUrl;
       return summary;
@@ -650,19 +781,27 @@ class FallbackWorkspaceController implements WorkspaceController {
     const panes: PaneSnapshot[] = [];
     let gutters: GutterSnapshot[] = [];
     let activePaneId = '';
+    let effectiveZoomedPaneId: string | null = null;
 
     if (activeTab) {
       const computed = computeLayout(activeTab.layout, contentArea, LAYOUT.gutter);
-      gutters = computed.gutters;
       const ids = computed.order.length > 0 ? computed.order : collectLeafIds(activeTab.layout);
       const fallbackActive = ids[0] ?? activeTab.activePaneId;
       activePaneId = ids.includes(activeTab.activePaneId) ? activeTab.activePaneId : fallbackActive;
       activeTab.activePaneId = activePaneId;
+      if (this.zoomedPaneId && ids.includes(this.zoomedPaneId)) {
+        effectiveZoomedPaneId = this.zoomedPaneId;
+      }
+      gutters = effectiveZoomedPaneId ? [] : computed.gutters;
+      const renderOrder = effectiveZoomedPaneId ? [effectiveZoomedPaneId] : computed.order;
 
-      for (const paneId of computed.order) {
+      for (const paneId of renderOrder) {
         const pane = this.panes.get(paneId);
         if (!pane) continue;
-        const rect = computed.rects.get(paneId) ?? zeroRectAt(contentArea.x, contentArea.y);
+        const rect =
+          effectiveZoomedPaneId === paneId
+            ? { ...contentArea }
+            : (computed.rects.get(paneId) ?? zeroRectAt(contentArea.x, contentArea.y));
         const headerHeight = Math.min(LAYOUT.headerHeight, rect.height);
         const headerRect: Rect = { x: rect.x, y: rect.y, width: rect.width, height: headerHeight };
         const contentRect: Rect = {
@@ -681,6 +820,9 @@ class FallbackWorkspaceController implements WorkspaceController {
           canGoForward: pane.canGoForward,
           isAudible: pane.isAudible,
           isMuted: pane.isMuted,
+          isSleeping: pane.isSleeping,
+          ...(pane.isSleeping && pane.sleptAt !== undefined ? { sleptAt: pane.sleptAt } : {}),
+          isZoomed: effectiveZoomedPaneId !== null && paneId === effectiveZoomedPaneId,
           isActive: paneId === activePaneId,
           rect,
           headerRect,
@@ -706,6 +848,7 @@ class FallbackWorkspaceController implements WorkspaceController {
       floatingPanes: [],
       gutters,
       activePaneId,
+      zoomedPaneId: effectiveZoomedPaneId,
     };
     if (this.urlFocusRequestId) snapshot.urlFocusRequestId = this.urlFocusRequestId;
     return snapshot;
@@ -806,7 +949,7 @@ class FallbackWorkspaceController implements WorkspaceController {
   // --------------------------------------------------------------------- tabs
 
   createTab(options: { url?: string; group?: string } = {}): string {
-    const tab = this.createTabInternal(options.url ?? this.initialUrl);
+    const tab = this.createTabInternal(options.url ?? this.defaultNewPaneUrl());
     this.emit();
     return tab.id;
   }
@@ -815,24 +958,77 @@ class FallbackWorkspaceController implements WorkspaceController {
     if (tabId === this.activeTabId) return;
     if (!this.tabs.some((tab) => tab.id === tabId)) return;
     this.activeTabId = tabId;
+    this.zoomedPaneId = null;
     this.emit();
   }
 
-  closeTab(tabId?: string): void {
+  closeTab(tabId?: string, options?: { force?: boolean } | boolean): void {
     const id = tabId ?? this.activeTabId;
     const index = this.tabs.findIndex((tab) => tab.id === id);
     if (index < 0) return;
+    const force = typeof options === 'boolean' ? options : options?.force === true;
+    if (this.tabs[index]!.pinned && !force) return;
     const [removed] = this.tabs.splice(index, 1);
     if (removed) {
       for (const paneId of collectLeafIds(removed.layout)) this.panes.delete(paneId);
+      if (this.zoomedPaneId && collectLeafIds(removed.layout).includes(this.zoomedPaneId)) {
+        this.zoomedPaneId = null;
+      }
     }
     if (this.tabs.length === 0) {
       this.createTabInternal(this.initialUrl);
     } else if (id === this.activeTabId) {
       const next = this.tabs[Math.min(index, this.tabs.length - 1)];
       this.activeTabId = next.id;
+      this.zoomedPaneId = null;
     }
     this.emit();
+  }
+
+  setTabPinned(tabId: string, pinned: boolean): void {
+    const tab = this.tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return;
+    const others = this.tabs.filter((candidate) => candidate.id !== tabId);
+    const pinnedOthers = others.filter((candidate) => candidate.pinned);
+    const unpinnedOthers = others.filter((candidate) => !candidate.pinned);
+    const changed = tab.pinned !== pinned;
+    tab.pinned = pinned;
+    const nextTabs = [...pinnedOthers, tab, ...unpinnedOthers];
+    const orderChanged = nextTabs.some((entry, idx) => entry !== this.tabs[idx]);
+    if (!changed && !orderChanged) return;
+    this.tabs = nextTabs;
+    this.emit();
+  }
+
+  duplicateTab(tabId?: string): string | null {
+    const targetId = tabId ?? this.activeTabId;
+    const sourceIndex = this.tabs.findIndex((candidate) => candidate.id === targetId);
+    if (sourceIndex < 0) return null;
+    const sourceTab = this.tabs[sourceIndex]!;
+    const idMap = new Map<string, string>();
+    for (const oldPaneId of collectLeafIds(sourceTab.layout)) {
+      const src = this.panes.get(oldPaneId);
+      if (!src) continue;
+      const cloned = this.makePane(src.url, src.title, src.faviconUrl);
+      cloned.isMuted = src.isMuted;
+      idMap.set(oldPaneId, cloned.id);
+    }
+    const clonedLayout = cloneLayoutWithMap(sourceTab.layout, idMap, () => this.nextSplitId());
+    const clonedActive = idMap.get(sourceTab.activePaneId) ?? firstLeafId(clonedLayout);
+    const newTab: TabState = {
+      id: this.nextTabId(),
+      group: sourceTab.group,
+      layout: clonedLayout,
+      activePaneId: clonedActive,
+      pinned: false,
+    };
+    const pinnedCount = this.tabs.filter((candidate) => candidate.pinned).length;
+    const insertIndex = Math.max(sourceIndex + 1, pinnedCount);
+    this.tabs.splice(insertIndex, 0, newTab);
+    this.activeTabId = newTab.id;
+    this.zoomedPaneId = null;
+    this.emit();
+    return newTab.id;
   }
 
   toggleTabBar(): void {
@@ -879,6 +1075,13 @@ class FallbackWorkspaceController implements WorkspaceController {
     }
     if (this.activeTabId !== tab.id) {
       this.activeTabId = tab.id;
+      this.zoomedPaneId = null;
+      changed = true;
+    }
+    const pane = this.panes.get(paneId);
+    if (pane?.isSleeping) {
+      pane.isSleeping = false;
+      delete pane.sleptAt;
       changed = true;
     }
     return changed;
@@ -891,10 +1094,15 @@ class FallbackWorkspaceController implements WorkspaceController {
   navigatePane(paneId: string, input: string): void {
     const pane = this.panes.get(paneId);
     if (!pane) return;
-    const normalized = normalizeAddressInput(input);
-    if (pane.url === normalized) return;
+    const normalized = this.normalizeInput(input);
+    const wasSleeping = pane.isSleeping;
+    if (pane.url === normalized && !wasSleeping) return;
     pane.url = normalized;
     if (normalized === 'about:blank') pane.title = 'New Tab';
+    if (wasSleeping) {
+      pane.isSleeping = false;
+      delete pane.sleptAt;
+    }
     this.emit();
   }
 
@@ -904,8 +1112,14 @@ class FallbackWorkspaceController implements WorkspaceController {
     const source = this.panes.get(paneId);
     if (!source) return null;
 
-    const inheritsUrl = url === undefined;
-    const nextUrl = inheritsUrl ? source.url : normalizeAddressInput(url);
+    const configuredNewPaneUrl = this.searchSettings.newPaneUrl.trim();
+    const inheritsUrl = url === undefined && !configuredNewPaneUrl;
+    const nextUrl =
+      url !== undefined
+        ? this.normalizeInput(url)
+        : configuredNewPaneUrl
+          ? this.normalizeInput(configuredNewPaneUrl)
+          : source.url;
     const newPane = this.makePane(
       nextUrl,
       inheritsUrl ? source.title : undefined,
@@ -923,6 +1137,35 @@ class FallbackWorkspaceController implements WorkspaceController {
     tab.layout = result.node;
     tab.activePaneId = newPane.id;
     this.activeTabId = tab.id;
+    this.zoomedPaneId = null;
+    this.emit();
+    return newPane.id;
+  }
+
+  duplicatePane(paneId?: string): string | null {
+    const tab = paneId ? this.findTabOfPane(paneId) : this.activeTab();
+    if (!tab) return null;
+    const targetId = paneId ?? tab.activePaneId;
+    const source = this.panes.get(targetId);
+    if (!source) return null;
+    const newPane = this.makePane(source.url, source.title, source.faviconUrl);
+    newPane.isMuted = source.isMuted;
+    const result = splitLeafWithNewPane(
+      tab.layout,
+      targetId,
+      'horizontal',
+      newPane.id,
+      false,
+      () => this.nextSplitId(),
+    );
+    if (!result.found) {
+      this.panes.delete(newPane.id);
+      return null;
+    }
+    tab.layout = result.node;
+    tab.activePaneId = newPane.id;
+    this.activeTabId = tab.id;
+    this.zoomedPaneId = null;
     this.emit();
     return newPane.id;
   }
@@ -939,6 +1182,7 @@ class FallbackWorkspaceController implements WorkspaceController {
     if (!result.removed || !result.node) return;
     tab.layout = result.node;
     this.panes.delete(paneId);
+    if (this.zoomedPaneId === paneId) this.zoomedPaneId = null;
     if (tab.activePaneId === paneId) tab.activePaneId = firstLeafId(tab.layout);
     this.emit();
   }
@@ -958,6 +1202,136 @@ class FallbackWorkspaceController implements WorkspaceController {
     this.urlFocusCounter += 1;
     this.urlFocusRequestId = `url-focus-${this.urlFocusCounter}`;
     this.emit();
+  }
+
+  toggleZoomPane(paneId?: string): void {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const ids = collectLeafIds(tab.layout);
+    if (paneId === undefined) {
+      if (this.zoomedPaneId && ids.includes(this.zoomedPaneId)) {
+        this.zoomedPaneId = null;
+        this.emit();
+        return;
+      }
+      const targetId = ids.includes(tab.activePaneId) ? tab.activePaneId : ids[0];
+      if (!targetId) return;
+      this.zoomedPaneId = targetId;
+      this.applyFocusPane(targetId);
+      this.emit();
+      return;
+    }
+    if (!ids.includes(paneId)) return;
+    if (this.zoomedPaneId === paneId) {
+      this.zoomedPaneId = null;
+    } else {
+      this.zoomedPaneId = paneId;
+      this.applyFocusPane(paneId);
+    }
+    this.emit();
+  }
+
+  equalizeSplits(tabId?: string): void {
+    const tab = tabId ? this.tabs.find((candidate) => candidate.id === tabId) : this.activeTab();
+    if (!tab || tab.layout.kind === 'pane') return;
+    tab.layout = equalizeLayout(tab.layout);
+    this.emit();
+  }
+
+  rotateSplit(paneId?: string): void {
+    const tab = paneId ? this.findTabOfPane(paneId) : this.activeTab();
+    if (!tab) return;
+    const targetId = paneId ?? tab.activePaneId;
+    const rotated = rotateParentSplit(tab.layout, targetId);
+    if (!rotated.found) return;
+    tab.layout = rotated.node;
+    this.emit();
+  }
+
+  swapPane(direction: SwapDirection, paneId?: string): void {
+    const tab = paneId ? this.findTabOfPane(paneId) : this.activeTab();
+    if (!tab) return;
+    const targetId = paneId ?? tab.activePaneId;
+    const workspaceRect: Rect = {
+      x: LAYOUT.windowInset,
+      y: LAYOUT.windowInset,
+      width: Math.max(0, this.windowSize.width - LAYOUT.windowInset * 2),
+      height: Math.max(0, this.windowSize.height - LAYOUT.windowInset * 2),
+    };
+    const sidebarWidth = clamp(this.sidebarWidth, LAYOUT.minSidebarWidth, LAYOUT.maxSidebarWidth);
+    const contentArea = this.contentAreaFor(workspaceRect, sidebarWidth);
+    const computed = computeLayout(tab.layout, contentArea, LAYOUT.gutter);
+    const sourceRect = computed.rects.get(targetId);
+    if (!sourceRect) return;
+    const srcCx = sourceRect.x + sourceRect.width / 2;
+    const srcCy = sourceRect.y + sourceRect.height / 2;
+
+    let bestId: string | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const [candidateId, rect] of computed.rects.entries()) {
+      if (candidateId === targetId) continue;
+      const cx = rect.x + rect.width / 2;
+      const cy = rect.y + rect.height / 2;
+      const primary =
+        direction === 'left'
+          ? srcCx - cx
+          : direction === 'right'
+            ? cx - srcCx
+            : direction === 'up'
+              ? srcCy - cy
+              : cy - srcCy;
+      if (primary <= 1) continue;
+      const secondary =
+        direction === 'left' || direction === 'right'
+          ? Math.abs(cy - srcCy)
+          : Math.abs(cx - srcCx);
+      const score = primary + secondary * 0.5;
+      if (score < bestScore) {
+        bestScore = score;
+        bestId = candidateId;
+      }
+    }
+    if (!bestId) return;
+    tab.layout = swapLeaves(tab.layout, targetId, bestId);
+    tab.activePaneId = targetId;
+    this.emit();
+  }
+
+  sleepPane(paneId: string): void {
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
+    if (pane.isSleeping && pane.sleptAt !== undefined) return;
+    pane.isSleeping = true;
+    pane.sleptAt = Date.now();
+    this.emit();
+  }
+
+  wakePane(paneId: string): void {
+    const pane = this.panes.get(paneId);
+    if (!pane) return;
+    if (!pane.isSleeping && pane.sleptAt === undefined) return;
+    pane.isSleeping = false;
+    delete pane.sleptAt;
+    this.emit();
+  }
+
+  setSearchSettings(settings: WorkspaceSearchSettings): void {
+    if (settings.searchEngine !== undefined) {
+      this.searchSettings.searchEngine = settings.searchEngine;
+    }
+    if (settings.customSearchUrl !== undefined) {
+      this.searchSettings.customSearchUrl = settings.customSearchUrl.trim();
+    }
+    if (settings.newPaneUrl !== undefined) {
+      this.searchSettings.newPaneUrl = settings.newPaneUrl.trim();
+    }
+    if (settings.blankLinkTarget === 'split' || settings.blankLinkTarget === 'tab') {
+      this.searchSettings.blankLinkTarget = settings.blankLinkTarget;
+    }
+  }
+
+  getSearchSettings(): ResolvedWorkspaceSearchSettings {
+    return { ...this.searchSettings };
   }
 
   updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void {

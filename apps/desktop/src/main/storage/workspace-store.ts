@@ -48,6 +48,9 @@ export interface PersistedPaneState {
   title: string;
   faviconUrl?: string;
   isMuted?: boolean;
+  isSleeping?: boolean;
+  sleptAt?: number;
+  lastActiveAt?: number;
 }
 
 export interface PersistedTabState {
@@ -57,6 +60,7 @@ export interface PersistedTabState {
   faviconUrl?: string;
   root: SplitTreeNode | null;
   activePaneId: string;
+  isPinned?: boolean;
 }
 
 export interface PersistedFloatingPaneState {
@@ -87,6 +91,7 @@ export interface PersistedWorkspacePayload extends PersistedWorkspaceExtras {
   panes: Record<string, PersistedPaneState>;
   floatingPanes: PersistedFloatingPaneState[];
   activePaneId: string;
+  zoomedPaneId?: string | null;
   groups?: PersistedTabGroupState[];
   nextTabSeq: number;
   nextPaneSeq: number;
@@ -218,6 +223,12 @@ function firstLeafId(node: SplitTreeNode | null): string | null {
   return firstLeafId(node.first) ?? firstLeafId(node.second);
 }
 
+function splitTreeContainsPane(node: SplitTreeNode | null, paneId: string): boolean {
+  if (!node) return false;
+  if (node.type === 'leaf') return node.paneId === paneId;
+  return splitTreeContainsPane(node.first, paneId) || splitTreeContainsPane(node.second, paneId);
+}
+
 function trailingNumericSuffix(id: string, prefix: string): number {
   if (!id.startsWith(prefix)) return 0;
   const rest = id.slice(prefix.length);
@@ -248,6 +259,15 @@ export function serializeWorkspaceState(
     if (pane.isMuted) {
       persisted.isMuted = true;
     }
+    if (pane.isSleeping === true) {
+      persisted.isSleeping = true;
+      if (isFiniteNumber(pane.sleptAt) && pane.sleptAt >= 0) {
+        persisted.sleptAt = pane.sleptAt;
+      }
+    }
+    if (isFiniteNumber(pane.lastActiveAt) && pane.lastActiveAt >= 0) {
+      persisted.lastActiveAt = pane.lastActiveAt;
+    }
     panes[id] = persisted;
   }
 
@@ -261,6 +281,9 @@ export function serializeWorkspaceState(
     };
     if (tab.faviconUrl) {
       persisted.faviconUrl = tab.faviconUrl;
+    }
+    if (tab.isPinned === true) {
+      persisted.isPinned = true;
     }
     return persisted;
   });
@@ -285,6 +308,10 @@ export function serializeWorkspaceState(
     nextTabSeq: state.nextTabSeq,
     nextPaneSeq: state.nextPaneSeq,
   };
+
+  if (typeof state.zoomedPaneId === 'string' && state.zoomedPaneId.trim().length > 0) {
+    payload.zoomedPaneId = state.zoomedPaneId;
+  }
 
   if (Array.isArray(state.groups) && state.groups.length > 0) {
     payload.groups = state.groups.map((group) => ({
@@ -343,6 +370,16 @@ export function deserializeWorkspacePayload(
     if (typeof entry.url !== 'string' || typeof entry.title !== 'string') return null;
     if (entry.faviconUrl !== undefined && typeof entry.faviconUrl !== 'string') return null;
     if (entry.isMuted !== undefined && typeof entry.isMuted !== 'boolean') return null;
+    if (entry.isSleeping !== undefined && typeof entry.isSleeping !== 'boolean') return null;
+    if (entry.sleptAt !== undefined && (!isFiniteNumber(entry.sleptAt) || entry.sleptAt < 0)) {
+      return null;
+    }
+    if (
+      entry.lastActiveAt !== undefined &&
+      (!isFiniteNumber(entry.lastActiveAt) || entry.lastActiveAt < 0)
+    ) {
+      return null;
+    }
 
     const restoredPane: PaneState = {
       id: entry.id,
@@ -353,9 +390,16 @@ export function deserializeWorkspacePayload(
       canGoForward: false,
       isAudible: false,
       isMuted: Boolean(entry.isMuted),
+      isSleeping: entry.isSleeping === true,
     };
     if (entry.faviconUrl) {
       restoredPane.faviconUrl = entry.faviconUrl;
+    }
+    if (restoredPane.isSleeping && isFiniteNumber(entry.sleptAt)) {
+      restoredPane.sleptAt = entry.sleptAt;
+    }
+    if (isFiniteNumber(entry.lastActiveAt)) {
+      restoredPane.lastActiveAt = entry.lastActiveAt;
     }
     panes[entry.id] = restoredPane;
     validPaneIds.add(entry.id);
@@ -376,6 +420,8 @@ export function deserializeWorkspacePayload(
     if (typeof entry.title !== 'string') return null;
     if (typeof entry.group !== 'string') return null;
     if (entry.faviconUrl !== undefined && typeof entry.faviconUrl !== 'string') return null;
+    if (entry.isPinned !== undefined && typeof entry.isPinned !== 'boolean') return null;
+    if (entry.pinned !== undefined && typeof entry.pinned !== 'boolean') return null;
     if (!isNonEmptyString(entry.activePaneId)) return null;
 
     let root: SplitTreeNode | null = null;
@@ -384,12 +430,15 @@ export function deserializeWorkspacePayload(
       if (!root) return null;
     }
 
+    const isPinned =
+      entry.isPinned === true || (entry.isPinned === undefined && entry.pinned === true);
     const tab: TabState = {
       id: entry.id,
       title: entry.title,
       group: entry.group as TabGroup,
       root,
       activePaneId: entry.activePaneId,
+      isPinned,
     };
     if (entry.faviconUrl) {
       tab.faviconUrl = entry.faviconUrl;
@@ -458,15 +507,32 @@ export function deserializeWorkspacePayload(
     }
   }
 
+  const orderedTabs: TabState[] = [
+    ...tabs.filter((tab) => tab.isPinned === true),
+    ...tabs.filter((tab) => tab.isPinned !== true),
+  ];
+
   const activeTabId =
     isNonEmptyString(raw.activeTabId) && validTabIds.has(raw.activeTabId)
       ? raw.activeTabId
-      : tabs[0]!.id;
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0]!;
+      : orderedTabs[0]!.id;
+  const activeTab = orderedTabs.find((t) => t.id === activeTabId) ?? orderedTabs[0]!;
   const activePaneId =
     isNonEmptyString(raw.activePaneId) && referencedPanes.has(raw.activePaneId)
       ? raw.activePaneId
       : activeTab.activePaneId;
+
+  if (
+    raw.zoomedPaneId !== undefined &&
+    raw.zoomedPaneId !== null &&
+    !isNonEmptyString(raw.zoomedPaneId)
+  ) {
+    return null;
+  }
+  const zoomedPaneId =
+    isNonEmptyString(raw.zoomedPaneId) && splitTreeContainsPane(activeTab.root, raw.zoomedPaneId)
+      ? raw.zoomedPaneId
+      : null;
 
   const rawNextTabSeq =
     isFiniteNumber(raw.nextTabSeq) && raw.nextTabSeq >= 1 ? Math.floor(raw.nextTabSeq) : 1;
@@ -509,11 +575,12 @@ export function deserializeWorkspacePayload(
     tabBarMode: raw.tabBarMode as TabBarMode,
     lastVisibleTabBarMode: raw.lastVisibleTabBarMode as VisibleTabBarMode,
     sidebarWidth: raw.sidebarWidth,
-    tabs,
+    tabs: orderedTabs,
     activeTabId,
     panes: prunedPanes,
     floatingPanes: normalizedFloating,
     activePaneId,
+    zoomedPaneId,
     nextTabSeq: Math.max(rawNextTabSeq, maxTabSeq + 1),
     nextPaneSeq: Math.max(rawNextPaneSeq, maxPaneSeq + 1),
   };

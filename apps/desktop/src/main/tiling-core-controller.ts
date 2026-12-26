@@ -25,17 +25,20 @@ import type {
   Point,
   Rect,
   SplitDirection,
+  SwapDirection,
   WorkspaceSnapshot,
 } from '../shared/contract';
 import type {
   OpenWorkspaceTarget,
   PaneMetadataPatch,
+  ResolvedWorkspaceSearchSettings,
   TransferredPanePayload,
   TransferredTabPayload,
   WorkspaceController,
   WorkspaceControllerOptions,
+  WorkspaceSearchSettings,
 } from './engine-adapter';
-import { hostnameOf, normalizeAddressInput } from './url';
+import { hostnameOf, normalizeAddressInput, type SearchUrlOptions } from './url';
 
 type DragSessionState =
   | {
@@ -221,6 +224,12 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   private state: WorkspaceState;
   private windowSize = { width: 1440, height: 900 };
   private windowFocused = true;
+  private searchSettings: ResolvedWorkspaceSearchSettings = {
+    searchEngine: 'google',
+    customSearchUrl: '',
+    newPaneUrl: '',
+    blankLinkTarget: 'split',
+  };
 
   private dragSession: DragSessionState | null = null;
   private dragSnapshot: DragOverlaySnapshot | null = null;
@@ -231,13 +240,16 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
 
   constructor(options: WorkspaceControllerOptions = {}) {
     this.onStatePersist = options.onStatePersist;
+    if (options.searchSettings) {
+      this.setSearchSettings(options.searchSettings);
+    }
     if (options.initialState) {
       this.state = options.initialState;
     } else {
       let state = WorkspaceEngine.createInitial();
       const initialUrl = options.initialUrl?.trim();
       if (initialUrl) {
-        const normalized = normalizeAddressInput(initialUrl);
+        const normalized = this.normalizeAddress(initialUrl);
         state = WorkspaceEngine.updatePaneMeta(state, state.activePaneId, {
           url: normalized,
           title: paneTitleForUrl(normalized),
@@ -245,6 +257,23 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
       }
       this.state = state;
     }
+  }
+
+  private getSearchUrlOptions(): SearchUrlOptions {
+    return {
+      searchEngine: this.searchSettings.searchEngine,
+      customSearchUrl: this.searchSettings.customSearchUrl,
+    };
+  }
+
+  private normalizeAddress(input: string): string {
+    return normalizeAddressInput(input, this.getSearchUrlOptions());
+  }
+
+  private resolveConfiguredNewPaneUrl(): string | undefined {
+    const configured = this.searchSettings.newPaneUrl.trim();
+    if (!configured) return undefined;
+    return this.normalizeAddress(configured);
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -339,27 +368,76 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   // --------------------------------------------------------------- snapshots
 
   getSnapshot(): WorkspaceSnapshot {
-    const base = toContractSnapshot(
-      WorkspaceEngine.computeWorkspaceSnapshot(this.state, this.windowSize, this.windowFocused),
+    const coreSnapshot = WorkspaceEngine.computeWorkspaceSnapshot(
+      this.state,
+      this.windowSize,
+      this.windowFocused,
     );
+    const base = toContractSnapshot(coreSnapshot);
+    const zoomedPaneId = coreSnapshot.zoomedPaneId ?? null;
+    const tabsById = new Map(this.state.tabs.map((tab) => [tab.id, tab]));
+
     const tabs = base.tabs.map((tab) => {
       const paneIds = this.getPaneIdsForTab(tab.id);
       let hasMuted = false;
       let hasUnmutedAudible = false;
+      let sleepingPaneCount = 0;
       for (const id of paneIds) {
         const pane = this.state.panes[id];
         if (!pane) continue;
         if (pane.isMuted) hasMuted = true;
         else if (pane.isAudible) hasUnmutedAudible = true;
+        if (pane.isSleeping === true) sleepingPaneCount += 1;
       }
+      const pinned = tabsById.get(tab.id)?.isPinned === true;
       return {
         ...tab,
         isMuted: hasMuted && !hasUnmutedAudible,
+        pinned,
+        sleepingPaneCount,
       };
     });
+
+    const panes = base.panes.map((pane) => {
+      const meta = this.state.panes[pane.id];
+      const isSleeping = meta?.isSleeping === true;
+      const sleptAt = isSleeping ? meta?.sleptAt : undefined;
+      const enriched = {
+        ...pane,
+        isSleeping,
+        isZoomed: zoomedPaneId !== null && pane.id === zoomedPaneId,
+      };
+      if (sleptAt !== undefined) {
+        enriched.sleptAt = sleptAt;
+      } else {
+        delete enriched.sleptAt;
+      }
+      return enriched;
+    });
+
+    const floatingPanes = base.floatingPanes.map((pane) => {
+      const meta = this.state.panes[pane.id];
+      const isSleeping = meta?.isSleeping === true;
+      const sleptAt = isSleeping ? meta?.sleptAt : undefined;
+      const enriched = {
+        ...pane,
+        isSleeping,
+        isZoomed: false,
+      };
+      if (sleptAt !== undefined) {
+        enriched.sleptAt = sleptAt;
+      } else {
+        delete enriched.sleptAt;
+      }
+      return enriched;
+    });
+
     return {
       ...base,
       tabs,
+      panes,
+      floatingPanes,
+      zoomedPaneId,
     };
   }
 
@@ -382,7 +460,9 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   createTab(options: { url?: string; group?: string } = {}): string {
     const activeTab = this.state.tabs.find((tab) => tab.id === this.state.activeTabId);
     const group = normalizeGroup(options.group, activeTab?.group ?? 'WORK');
-    const normalizedUrl = options.url?.trim() ? normalizeAddressInput(options.url) : undefined;
+    const normalizedUrl = options.url?.trim()
+      ? this.normalizeAddress(options.url)
+      : this.resolveConfiguredNewPaneUrl();
     const title = normalizedUrl ? paneTitleForUrl(normalizedUrl) : 'New Tab';
     const beforeIds = new Set(this.state.tabs.map((tab) => tab.id));
     const next = WorkspaceEngine.createTab(this.state, {
@@ -399,14 +479,26 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.apply(WorkspaceEngine.selectTab(this.state, tabId));
   }
 
-  closeTab(tabId?: string): void {
+  closeTab(tabId?: string, options?: { force?: boolean } | boolean): void {
     const id = tabId ?? this.state.activeTabId;
-    this.apply(WorkspaceEngine.closeTab(this.state, id));
+    this.apply(WorkspaceEngine.closeTab(this.state, id, options));
   }
 
   reopenLastClosed(): boolean {
     const next = WorkspaceEngine.reopenLastClosed(this.state, this.windowSize);
     return this.apply(next);
+  }
+
+  setTabPinned(tabId: string, pinned: boolean): void {
+    this.apply(WorkspaceEngine.togglePinTab(this.state, tabId, pinned));
+  }
+
+  duplicateTab(tabId?: string): string | null {
+    const beforeIds = new Set(this.state.tabs.map((tab) => tab.id));
+    const next = WorkspaceEngine.duplicateTab(this.state, tabId);
+    if (!this.apply(next)) return null;
+    const created = next.tabs.find((tab) => !beforeIds.has(tab.id));
+    return created ? created.id : next.activeTabId;
   }
 
   setPaneHeaderAutoHide(enabled: boolean): void {
@@ -534,11 +626,16 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   }
 
   navigatePane(paneId: string, input: string): void {
-    if (!this.state.panes[paneId]) return;
-    const normalized = normalizeAddressInput(input);
+    const pane = this.state.panes[paneId];
+    if (!pane) return;
+    const normalized = this.normalizeAddress(input);
     const patch: PaneMetaPatch = { url: normalized };
     if (normalized === 'about:blank') patch.title = 'New Tab';
-    this.apply(WorkspaceEngine.updatePaneMeta(this.state, paneId, patch));
+    let next = WorkspaceEngine.updatePaneMeta(this.state, paneId, patch);
+    if (pane.isSleeping) {
+      next = WorkspaceEngine.setPaneSleeping(next, paneId, false);
+    }
+    this.apply(next);
   }
 
   splitPane(paneId: string, direction: DockDirection, url?: string): string | null {
@@ -546,8 +643,12 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     if (!source) return null;
     const coreDirection: SplitDirection =
       direction === 'top' || direction === 'bottom' ? 'vertical' : 'horizontal';
-    const inheritsUrl = url === undefined;
-    const initialUrl = inheritsUrl ? source.url : normalizeAddressInput(url);
+    const configuredNewPaneUrl = this.resolveConfiguredNewPaneUrl();
+    const inheritsUrl = url === undefined && configuredNewPaneUrl === undefined;
+    const initialUrl =
+      url !== undefined
+        ? this.normalizeAddress(url)
+        : (configuredNewPaneUrl ?? source.url);
     const beforePanes = new Set(Object.keys(this.state.panes));
     let next = WorkspaceEngine.splitPane(this.state, paneId, coreDirection, initialUrl);
     if (next === this.state) return null;
@@ -581,6 +682,13 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     return newPaneId;
   }
 
+  duplicatePane(paneId?: string): string | null {
+    const beforePanes = new Set(Object.keys(this.state.panes));
+    const next = WorkspaceEngine.duplicatePane(this.state, paneId);
+    if (!this.apply(next)) return null;
+    return Object.keys(next.panes).find((id) => !beforePanes.has(id)) ?? null;
+  }
+
   closePane(paneId: string): void {
     this.apply(WorkspaceEngine.closePane(this.state, paneId));
   }
@@ -594,6 +702,49 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     let next = WorkspaceEngine.focusPane(this.state, paneId);
     next = WorkspaceEngine.requestUrlFocus(next);
     this.apply(next);
+  }
+
+  toggleZoomPane(paneId?: string): void {
+    this.apply(WorkspaceEngine.toggleZoomPane(this.state, paneId));
+  }
+
+  equalizeSplits(tabId?: string): void {
+    this.apply(WorkspaceEngine.equalizeSplits(this.state, tabId));
+  }
+
+  rotateSplit(paneId?: string): void {
+    this.apply(WorkspaceEngine.rotateSplit(this.state, paneId));
+  }
+
+  swapPane(direction: SwapDirection, paneId?: string): void {
+    this.apply(WorkspaceEngine.swapPaneDirection(this.state, direction, paneId, this.windowSize));
+  }
+
+  sleepPane(paneId: string): void {
+    this.apply(WorkspaceEngine.setPaneSleeping(this.state, paneId, true));
+  }
+
+  wakePane(paneId: string): void {
+    this.apply(WorkspaceEngine.setPaneSleeping(this.state, paneId, false));
+  }
+
+  setSearchSettings(settings: WorkspaceSearchSettings): void {
+    if (settings.searchEngine !== undefined) {
+      this.searchSettings.searchEngine = settings.searchEngine;
+    }
+    if (settings.customSearchUrl !== undefined) {
+      this.searchSettings.customSearchUrl = settings.customSearchUrl.trim();
+    }
+    if (settings.newPaneUrl !== undefined) {
+      this.searchSettings.newPaneUrl = settings.newPaneUrl.trim();
+    }
+    if (settings.blankLinkTarget === 'split' || settings.blankLinkTarget === 'tab') {
+      this.searchSettings.blankLinkTarget = settings.blankLinkTarget;
+    }
+  }
+
+  getSearchSettings(): ResolvedWorkspaceSearchSettings {
+    return { ...this.searchSettings };
   }
 
   updatePaneMetadata(paneId: string, patch: PaneMetadataPatch): void {
@@ -637,7 +788,9 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
   }
 
   createFloatingPane(url?: string, rect?: Rect, title?: string): string | null {
-    const normalizedUrl = url?.trim() ? normalizeAddressInput(url) : 'about:blank';
+    const normalizedUrl = url?.trim()
+      ? this.normalizeAddress(url)
+      : (this.resolveConfiguredNewPaneUrl() ?? 'about:blank');
     const beforePanes = new Set(Object.keys(this.state.panes));
     const next = WorkspaceEngine.createFloatingPaneWithUrl(this.state, normalizedUrl, {
       title: title?.trim() || paneTitleForUrl(normalizedUrl),
@@ -1055,7 +1208,7 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     if (this.state.tabs.length <= 1) {
       return { removed: true, emptyWindow: true };
     }
-    this.apply(WorkspaceEngine.closeTab(this.state, tabId));
+    this.apply(WorkspaceEngine.closeTab(this.state, tabId, { force: true }));
     return { removed: true, emptyWindow: false };
   }
 
@@ -1134,7 +1287,9 @@ export class TilingCoreWorkspaceController implements WorkspaceController {
     this.dragSnapshot = null;
     this.emitDrag();
 
-    const normalizedUrl = payload.url?.trim() ? normalizeAddressInput(payload.url) : 'about:blank';
+    const normalizedUrl = payload.url?.trim()
+      ? this.normalizeAddress(payload.url)
+      : (this.resolveConfiguredNewPaneUrl() ?? 'about:blank');
     const beforePanes = new Set(Object.keys(this.state.panes));
 
     let next: WorkspaceState = this.state;
