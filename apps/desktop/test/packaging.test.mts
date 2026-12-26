@@ -494,9 +494,9 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       [releaseScript, '--dry-run', '--credentials', dokarCreds],
       { encoding: 'utf8', env: cleanEnv() },
     );
-    assert.ok(dokarDryOut.includes('--key <APPLE_API_KEY_PATH>'));
-    assert.ok(dokarDryOut.includes('--key-id <APPLE_API_KEY_ID>'));
-    assert.ok(dokarDryOut.includes('--issuer <APPLE_API_ISSUER>'));
+    assert.match(dokarDryOut, /--key \\?<APPLE_API_KEY_PATH\\?>/);
+    assert.match(dokarDryOut, /--key-id \\?<APPLE_API_KEY_ID\\?>/);
+    assert.match(dokarDryOut, /--issuer \\?<APPLE_API_ISSUER\\?>/);
     assert.ok(dokarDryOut.includes('spctl --assess --type execute'));
     for (const secret of [fakeKeyId, fakeIssuer, fakeTeam, fakeName]) {
       assert.equal(
@@ -540,7 +540,7 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Til
       encoding: 'utf8',
       env: cleanEnv(),
     });
-    assert.ok(autoDryOut.includes('--keychain-profile <NOTARY_KEYCHAIN_PROFILE>'));
+    assert.match(autoDryOut, /--keychain-profile \\?<NOTARY_KEYCHAIN_PROFILE\\?>/);
     assert.equal(autoDryOut.includes(fakeProfile), false, 'dry-run must not leak profile name');
     assert.equal(autoDryOut.includes(fakeName), false, 'dry-run must not leak signing identity');
   } finally {
