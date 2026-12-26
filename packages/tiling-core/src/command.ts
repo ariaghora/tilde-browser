@@ -18,6 +18,7 @@ export type CommandActionId =
   | 'equalize-splits'
   | 'rotate-split'
   | 'toggle-pin-tab'
+  | 'rename-tab'
   | 'duplicate-tab'
   | 'duplicate-pane'
   | 'toggle-pane-header-autohide'
@@ -414,6 +415,12 @@ function buildActionDefinitions(
       actionId: 'toggle-pin-tab',
       title: activeTabPinned ? 'Unpin active tab' : 'Pin active tab',
       keywords: 'pin unpin lock tab protect',
+      shortcut: '',
+    },
+    {
+      actionId: 'rename-tab',
+      title: 'Rename active tab',
+      keywords: 'rename title label custom name tab',
       shortcut: '',
     },
     {

@@ -30,6 +30,7 @@ import {
 import {
   createDefaultTabGroups,
   createInitialWorkspace,
+  deriveTabTitle,
   normalizeFloatingZOrder,
 } from './workspace.ts';
 
@@ -54,6 +55,7 @@ export interface SerializedFloatingPane {
 export interface SerializedTab {
   id: string;
   title: string;
+  customTitle?: string;
   group: TabGroup;
   faviconUrl?: string;
   root: SplitTreeNode | null;
@@ -234,6 +236,9 @@ export function serializeWorkspace(state: WorkspaceState): SerializedWorkspace {
   const tabs: SerializedTab[] = state.tabs.map((tab) => ({
     id: tab.id,
     title: tab.title,
+    ...(typeof tab.customTitle === 'string' && tab.customTitle.trim().length > 0
+      ? { customTitle: tab.customTitle.trim() }
+      : {}),
     group: tab.group,
     ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
     root: cloneSplitTree(tab.root),
@@ -437,12 +442,14 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
         group = groups[0]!.id;
       }
       const faviconUrl = nonEmptyString(rawTab.faviconUrl) ?? undefined;
+      const customTitle = nonEmptyString(rawTab.customTitle) ?? undefined;
       const root = sanitizeSplitTree(rawTab.root, candidatePanes, usedPaneIds);
       const activePaneId = nonEmptyString(rawTab.activePaneId) ?? '';
       seenTabIds.add(id);
       rawValidatedTabs.push({
         id,
-        title,
+        title: customTitle ?? title,
+        ...(customTitle !== undefined ? { customTitle } : {}),
         group,
         ...(faviconUrl !== undefined ? { faviconUrl } : {}),
         root,
@@ -547,14 +554,16 @@ export function deserializeWorkspace(raw: unknown): WorkspaceState {
             entry.paneId === tab.activePaneId &&
             (entry.tabId === tab.id || entry.alwaysOnTop),
         ));
-    if (validForTab) return tab;
-    const fallbackPaneId =
-      collectLeafIds(tab.root)[0] ??
-      floatingPanes
-        .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
-        .at(-1)?.paneId ??
-      '';
-    return { ...tab, activePaneId: fallbackPaneId };
+    const activePaneId = validForTab
+      ? tab.activePaneId
+      : (collectLeafIds(tab.root)[0] ??
+          floatingPanes
+            .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
+            .at(-1)?.paneId ??
+          '');
+    const repaired = activePaneId === tab.activePaneId ? tab : { ...tab, activePaneId };
+    const nextTitle = deriveTabTitle(repaired, livePanes, floatingPanes);
+    return repaired.title === nextTitle ? repaired : { ...repaired, title: nextTitle };
   });
 
   const activeTab = finalTabs.find((tab) => tab.id === activeTabId) ?? finalTabs[0]!;

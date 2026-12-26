@@ -1,7 +1,7 @@
 /**
  * Pure/immutable workspace state model and snapshot builders.
  */
-import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, Point, Rect, Size, SplitDirection, SwapDirection, TabBarMode, TabGroup, TabGroupState, WorkspaceSnapshot, WorkspaceState } from './types.js';
+import type { ActiveDrop, DockDirection, DragOverlaySnapshot, FloatingPaneState, PaneMetaPatch, PaneState, Point, Rect, Size, SplitDirection, SwapDirection, TabBarMode, TabGroup, TabGroupState, TabState, WorkspaceSnapshot, WorkspaceState } from './types.js';
 export declare const DEFAULT_TAB_GROUPS: readonly TabGroup[];
 /** Maximum number of closed tab/pane entries retained for `reopenLastClosed`. */
 export declare const MAX_CLOSED_HISTORY = 25;
@@ -49,6 +49,16 @@ export interface ApplyLinkDropOptions {
     windowSize?: Size;
 }
 /**
+ * Computes the effective display title for a tab.
+ *
+ * - When `tab.customTitle` is set (non-empty trimmed string), that custom title
+ *   is returned verbatim and remains locked across pane updates and focus changes.
+ * - Otherwise, single-pane tabs reflect their pane's live title (or hostname
+ *   fallback, else `'New Tab'`), and multi-pane tabs follow their active pane's
+ *   title (falling back to the first titled pane in the tab, else `'New Tab'`).
+ */
+export declare function deriveTabTitle(tab: Pick<TabState, 'id' | 'customTitle' | 'root' | 'activePaneId'>, panes: Readonly<Record<string, PaneState>>, floatingPanes?: readonly FloatingPaneState[]): string;
+/**
  * Normalizes floating pane z-indices into strictly increasing positive integers
  * while preserving the two-layer stacking invariant: all regular floating panes
  * sit strictly below all `alwaysOnTop` floating panes.
@@ -80,6 +90,14 @@ export declare function toggleGroupCollapsed(state: WorkspaceState, groupId: Tab
 export declare function setPaneHeaderAutoHide(state: WorkspaceState, enabled: boolean): WorkspaceState;
 export declare function togglePaneHeaderAutoHide(state: WorkspaceState): WorkspaceState;
 export declare function createTab(state: WorkspaceState, options?: CreateTabOptions): WorkspaceState;
+/**
+ * Assigns or clears a custom user title on a tab.
+ *
+ * - Non-empty trimmed `title` locks `tab.customTitle` and `tab.title` to that value.
+ * - Empty or whitespace-only `title` clears `tab.customTitle` and immediately
+ *   recomputes `tab.title` from the tab's live panes.
+ */
+export declare function renameTab(state: WorkspaceState, tabId: string, title: string): WorkspaceState;
 export declare function selectTab(state: WorkspaceState, tabId: string, now?: number): WorkspaceState;
 export declare function closeTab(state: WorkspaceState, tabId: string, options?: CloseTabOptions | boolean): WorkspaceState;
 export declare function setTabBarMode(state: WorkspaceState, mode: TabBarMode): WorkspaceState;
@@ -230,6 +248,7 @@ export declare function computeLinkDragOverlaySnapshot(state: WorkspaceState, wi
 export declare const WorkspaceEngine: {
     readonly createInitial: typeof createInitialWorkspace;
     readonly createTab: typeof createTab;
+    readonly renameTab: typeof renameTab;
     readonly selectTab: typeof selectTab;
     readonly closeTab: typeof closeTab;
     readonly createGroup: typeof createGroup;

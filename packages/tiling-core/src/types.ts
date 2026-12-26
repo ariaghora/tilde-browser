@@ -178,6 +178,8 @@ export interface TabGroupSummary {
 export interface TabState {
   id: string;
   title: string;
+  /** Explicit user-assigned tab title; when absent, `title` tracks the tab's panes automatically. */
+  customTitle?: string;
   group: TabGroup;
   faviconUrl?: string;
   root: SplitTreeNode | null;
@@ -189,6 +191,8 @@ export interface TabState {
 export interface TabSummary {
   id: string;
   title: string;
+  /** True when the tab has an explicit user-assigned custom title. */
+  hasCustomTitle?: boolean;
   group: TabGroup;
   faviconUrl?: string;
   paneCount: number;
@@ -219,6 +223,7 @@ export interface ClosedTabEntry {
   kind: 'tab';
   tabId: string;
   title: string;
+  customTitle?: string;
   group: TabGroup;
   faviconUrl?: string;
   tabIndex: number;

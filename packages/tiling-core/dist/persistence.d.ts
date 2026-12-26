@@ -21,6 +21,7 @@ export interface SerializedFloatingPane {
 export interface SerializedTab {
     id: string;
     title: string;
+    customTitle?: string;
     group: TabGroup;
     faviconUrl?: string;
     root: SplitTreeNode | null;

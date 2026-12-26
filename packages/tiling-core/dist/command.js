@@ -308,6 +308,12 @@ function buildActionDefinitions(state, activeIsFloating, paneHeaderAutoHide) {
             shortcut: '',
         },
         {
+            actionId: 'rename-tab',
+            title: 'Rename active tab',
+            keywords: 'rename title label custom name tab',
+            shortcut: '',
+        },
+        {
             actionId: 'duplicate-tab',
             title: 'Duplicate active tab',
             keywords: 'duplicate clone copy tab layout',
