@@ -8,7 +8,6 @@ import type {
 } from '../bridge-types';
 import { getOverlayBridge, invoke } from '../bridge';
 import { Favicon } from '../shared/Favicon';
-import { formatDimensions } from '../shared/format';
 
 function rectStyle(rect: Rect): CSSProperties {
   return {
@@ -48,31 +47,64 @@ function resolveLinkDropEffect(
   return 'move';
 }
 
+function dropLabelForKind(drop: NonNullable<DragOverlaySnapshot['activeDrop']>): string {
+  switch (drop.kind) {
+    case 'pane-left':
+      return 'Split Left';
+    case 'pane-right':
+      return 'Split Right';
+    case 'pane-top':
+      return 'Split Top';
+    case 'pane-bottom':
+      return 'Split Bottom';
+    case 'pane-swap':
+      return 'Swap Pane';
+    case 'pane-navigate':
+      return 'Open Here';
+    case 'edge-left':
+      return 'Dock Left';
+    case 'edge-right':
+      return 'Dock Right';
+    case 'edge-top':
+      return 'Dock Top';
+    case 'edge-bottom':
+      return 'Dock Bottom';
+    case 'float-detach':
+      return 'Float Pane';
+    case 'tab-bar':
+      return 'New Tab';
+    case 'window-detach':
+      return 'New Window';
+    default:
+      return drop.label.split(/\s*[·—]\s*/)[0]?.trim() || 'Move Pane';
+  }
+}
+
 function actionBadgeForDrop(drop: DragOverlaySnapshot['activeDrop']): string {
   if (!drop) return '';
   switch (drop.kind) {
     case 'pane-left':
     case 'edge-left':
-      return 'Split left';
+      return 'Split Left';
     case 'pane-right':
     case 'edge-right':
-      return 'Split right';
+      return 'Split Right';
     case 'pane-top':
     case 'edge-top':
-      return 'Split top';
+      return 'Split Top';
     case 'pane-bottom':
     case 'edge-bottom':
-      return 'Split bottom';
+      return 'Split Bottom';
     case 'pane-navigate':
-      return 'Open here';
+      return 'Open Here';
     case 'float-detach':
-      return 'Float pane';
+      return 'Float Pane';
     case 'tab-bar':
-      return 'New tab';
+      return 'New Tab';
     case 'window-detach':
-      return 'New window';
+      return 'New Window';
     default:
-      return drop.label;
+      return dropLabelForKind(drop);
   }
 }
 
@@ -355,17 +387,11 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
   return (
     <div className={`overlay-root${isLinkDrag ? ' overlay-root--link' : ''}`}>
       {!isLinkDrag && sourceRect.width > 0 && sourceRect.height > 0 ? (
-        <div className="source-slot" style={rectStyle(sourceRect)}>
-          {state.sourceReflowLabel ? (
-            <div className="slot-label">{state.sourceReflowLabel}</div>
-          ) : null}
-        </div>
+        <div className="source-slot" style={rectStyle(sourceRect)} />
       ) : null}
 
       {activeDrop?.remainderRect ? (
-        <div className="remainder-outline" style={rectStyle(activeDrop.remainderRect)}>
-          <div className="slot-label">{formatDimensions(activeDrop.remainderRect)}</div>
-        </div>
+        <div className="remainder-outline" style={rectStyle(activeDrop.remainderRect)} />
       ) : null}
 
       {activeDrop ? (
@@ -373,7 +399,7 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
           className={`drop-preview${isFloatDetach ? ' drop-preview--float' : ''}${isTabBarDrop ? ' drop-preview--tab' : ''}`}
           style={rectStyle(activeDrop.previewRect)}
         >
-          <div className="drop-preview__label">{activeDrop.label}</div>
+          <div className="drop-preview__label">{dropLabelForKind(activeDrop)}</div>
         </div>
       ) : null}
 
@@ -393,8 +419,8 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
         >
           <svg
             className="link-pill__icon"
-            width="13"
-            height="13"
+            width="14"
+            height="14"
             viewBox="0 0 16 16"
             fill="none"
             aria-hidden="true"
@@ -426,33 +452,6 @@ function OverlayContent({ state }: { state: DragOverlaySnapshot }) {
           <div className="drag-ghost__body" />
         </div>
       )}
-
-      <div
-        className={`modifier-hints${state.shiftPressed ? ' is-shift' : ''}${isFloatDetach ? ' is-alt' : ''}`}
-      >
-        {!isLinkDrag ? (
-          <>
-            <span className="hint hint--shift">
-              <kbd className="hint-key hint-key--shift">⇧</kbd>
-              <span className="hint-label">Swap</span>
-            </span>
-            <span className="hint-sep" aria-hidden="true">
-              ·
-            </span>
-          </>
-        ) : null}
-        <span className="hint hint--alt">
-          <kbd className="hint-key hint-key--alt">⌥</kbd>
-          <span className="hint-label">Float</span>
-        </span>
-        <span className="hint-sep" aria-hidden="true">
-          ·
-        </span>
-        <span className="hint">
-          <kbd className="hint-key">esc</kbd>
-          <span className="hint-label">Cancel</span>
-        </span>
-      </div>
     </div>
   );
 }

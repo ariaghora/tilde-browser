@@ -13,7 +13,6 @@ import {
   SearchIcon,
   XIcon,
 } from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
 
 export interface FindInPageBarProps {
   find: FindInPageSnapshot;
@@ -24,7 +23,7 @@ export interface FindInPageBarProps {
 }
 
 /**
- * Compact Liquid Glass Find-in-Page pill anchored top-right over the active pane.
+ * Compact native macOS Find-in-Page popover anchored top-right over the active pane.
  * Ready to render inside the shell overlay layer (`mockMode`), inside the
  * floating header host (`index.html#pane-header`), or standalone (`index.html#find-bar`).
  */
@@ -32,7 +31,6 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState(find.query);
   const [matchCase, setMatchCase] = useState(Boolean(find.matchCase));
-  const [pillRef, lens] = useLiquidGlassLens();
 
   useEffect(() => {
     setQuery(find.query);
@@ -131,19 +129,13 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
 
   return (
     <div
-      ref={pillRef}
       role="search"
       aria-label="Find in page"
-      className={`find-bar${lens ? ' has-lens' : ''}${hasQuery && !hasMatches ? ' is-empty' : ''}${className ? ` ${className}` : ''}`}
-      style={{
-        ...(lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined),
-        ...style,
-      }}
+      className={`find-bar tilde-popover-surface${hasQuery && !hasMatches ? ' is-empty' : ''}${className ? ` ${className}` : ''}`}
+      style={style}
       data-no-drag
-      onPointerMove={trackGlassPointer}
       onPointerDown={(event) => event.stopPropagation()}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
       <SearchIcon size={14} className="find-bar__icon" />
       <input
         ref={inputRef}
@@ -172,8 +164,8 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
       <button
         type="button"
         className={`find-bar__case${matchCase ? ' is-active' : ''}`}
-        title="Match case"
-        aria-label="Match case"
+        title="Match Case"
+        aria-label="Match Case"
         aria-pressed={matchCase}
         onClick={toggleMatchCase}
       >
@@ -185,8 +177,8 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
       <button
         type="button"
         className="find-bar__btn"
-        title="Previous match (⇧↵)"
-        aria-label="Previous match"
+        title="Previous Match (⇧↵)"
+        aria-label="Previous Match"
         disabled={!hasQuery || !hasMatches}
         onClick={() => stepMatch(false)}
       >
@@ -195,8 +187,8 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
       <button
         type="button"
         className="find-bar__btn"
-        title="Next match (↵)"
-        aria-label="Next match"
+        title="Next Match (↵)"
+        aria-label="Next Match"
         disabled={!hasQuery || !hasMatches}
         onClick={() => stepMatch(true)}
       >
@@ -205,11 +197,11 @@ export function FindInPageBar({ find, bridge, style, className }: FindInPageBarP
       <button
         type="button"
         className="find-bar__btn find-bar__btn--close"
-        title="Close find bar (Esc)"
-        aria-label="Close find bar"
+        title="Close Find Bar (Esc)"
+        aria-label="Close Find Bar"
         onClick={closeFind}
       >
-        <XIcon size={13} />
+        <XIcon size={14} />
       </button>
     </div>
   );

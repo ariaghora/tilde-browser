@@ -1,9 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type {
-  CSSProperties,
-  KeyboardEvent as ReactKeyboardEvent,
-  ReactNode,
-} from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import type {
   CommandBarSnapshot,
   CommandExecutionRequest,
@@ -14,6 +10,7 @@ import type {
 import { getCommandBridge } from '../bridge';
 import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
+import { SheetSurface } from '../primitives';
 import {
   ArrowUpRightIcon,
   ClipboardIcon,
@@ -49,11 +46,6 @@ import {
   TrashIcon,
   XIcon,
 } from '../shared/icons';
-import {
-  LiquidGlassLensFilter,
-  trackGlassPointer,
-  useLiquidGlassLens,
-} from '../shell/LiquidGlass';
 import { fuzzyMatch, looksLikeNavigableUrl, splitHighlightSegments } from './fuzzy';
 
 type CommandGroupKey = 'open' | 'actions' | 'navigate';
@@ -100,7 +92,6 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [setDialogNode, lens] = useLiquidGlassLens();
 
   useEffect(() => {
     let alive = true;
@@ -301,11 +292,11 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
           group: 'open',
           title: tab.title,
           subtitle: tab.group || undefined,
-          meta: tab.paneCount > 1 ? `Tab · ${tab.paneCount} panes` : 'Tab',
+          meta: tab.paneCount > 1 ? `${tab.paneCount} panes` : 'Tab',
           icon: tab.faviconUrl ? (
             <Favicon faviconUrl={tab.faviconUrl} title={tab.title} size={16} />
           ) : (
-            <LayersIcon size={15} />
+            <LayersIcon size={16} />
           ),
           matchIndices: titleMatch?.indices ?? [],
           score: (titleMatch?.score ?? groupMatch?.score ?? 0) + 1,
@@ -328,21 +319,21 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
     }> = [
       {
         actionId: 'toggle-tab-bar',
-        title: workspace.tabBarMode === 'hidden' ? 'Show tab bar' : 'Hide tab bar',
+        title: workspace.tabBarMode === 'hidden' ? 'Show Tab Bar' : 'Hide Tab Bar',
         keywords: 'tabs sidebar top bar view toggle',
         shortcut: '⌘/',
         icon: <PanelLeftCloseIcon size={16} />,
       },
       {
         actionId: 'toggle-tab-bar-orientation',
-        title: workspace.tabBarMode === 'top' ? 'Move tab bar to side' : 'Move tab bar to top',
+        title: workspace.tabBarMode === 'top' ? 'Move Tab Bar to Side' : 'Move Tab Bar to Top',
         keywords: 'sidebar top orientation tabs layout',
         shortcut: '⌥⌘/',
         icon: workspace.tabBarMode === 'top' ? <PanelLeftIcon size={16} /> : <PanelTopIcon size={16} />,
       },
       {
         actionId: activeIsFloating ? 'dock-active-pane' : 'float-active-pane',
-        title: activeIsFloating ? 'Dock floating pane into grid' : 'Float active pane',
+        title: activeIsFloating ? 'Dock Floating Pane into Grid' : 'Float Active Pane',
         keywords: 'float detach island dock tile picture in picture',
         shortcut: '⌘⇧F',
         icon: activeIsFloating ? (
@@ -353,56 +344,56 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
       },
       {
         actionId: 'split-right',
-        title: 'Split pane right',
+        title: 'Split Pane Right',
         keywords: 'split horizontal column new pane',
         shortcut: '⌘D',
         icon: <Columns2Icon size={16} />,
       },
       {
         actionId: 'split-down',
-        title: 'Split pane down',
+        title: 'Split Pane Down',
         keywords: 'split vertical row below new pane',
         shortcut: '⇧⌘D',
         icon: <Rows2Icon size={16} />,
       },
       {
         actionId: 'toggle-pane-header-autohide',
-        title: workspace.paneHeaderAutoHide ? 'Pin pane titlebars' : 'Auto-hide pane titlebars',
+        title: workspace.paneHeaderAutoHide ? 'Pin Pane Titlebars' : 'Auto-Hide Pane Titlebars',
         keywords: 'header titlebar chrome pin autohide',
         shortcut: '⇧⌘H',
         icon: workspace.paneHeaderAutoHide ? <PinIcon size={16} /> : <PinOffIcon size={16} />,
       },
       {
         actionId: 'new-tab',
-        title: 'New tab',
+        title: 'New Tab',
         keywords: 'create open blank tab',
         shortcut: '⌘T',
         icon: <PlusIcon size={16} />,
       },
       {
         actionId: 'new-window',
-        title: 'New window',
+        title: 'New Window',
         keywords: 'create open window multi-window',
         shortcut: '⌘N',
         icon: <ExternalLinkIcon size={16} />,
       },
       {
         actionId: 'close-window',
-        title: 'Close window',
+        title: 'Close Window',
         keywords: 'dismiss close window',
         shortcut: '⇧⌘W',
         icon: <XIcon size={16} />,
       },
       {
         actionId: 'focus-url',
-        title: 'Edit active pane URL',
+        title: 'Edit Active Pane URL',
         keywords: 'address location bar navigate url',
         shortcut: '⌘L',
         icon: <GlobeIcon size={16} />,
       },
       {
         actionId: 'reload-pane',
-        title: 'Reload active pane',
+        title: 'Reload Active Pane',
         keywords: 'refresh page reload',
         shortcut: '⌘R',
         icon: <ReloadIcon size={16} />,
@@ -425,21 +416,21 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
       },
       {
         actionId: 'toggle-bookmark',
-        title: activePane?.isBookmarked ? 'Remove bookmark for active pane' : 'Bookmark active pane',
+        title: activePane?.isBookmarked ? 'Remove Bookmark for Active Pane' : 'Bookmark Active Pane',
         keywords: 'bookmark star save favorite page',
         shortcut: '⌘B',
         icon: <StarIcon size={16} filled={Boolean(activePane?.isBookmarked)} />,
       },
       {
         actionId: 'reopen-closed',
-        title: 'Reopen last closed tab or pane',
+        title: 'Reopen Last Closed Tab or Pane',
         keywords: 'reopen restore undo closed tab pane history',
         shortcut: '⇧⌘T',
         icon: <HistoryIcon size={16} />,
       },
       {
         actionId: 'close-pane',
-        title: 'Close active pane',
+        title: 'Close Active Pane',
         keywords: 'remove dismiss close',
         shortcut: '⌘W',
         icon: <XIcon size={16} />,
@@ -621,7 +612,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
             meta: item.badge ?? (item.kind === 'bookmark' ? 'Bookmark' : 'History'),
             icon:
               item.kind === 'bookmark' ? (
-                <StarIcon size={15} filled />
+                <StarIcon size={16} filled />
               ) : (
                 <HistoryIcon size={16} />
               ),
@@ -652,7 +643,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
             title: bm.title,
             subtitle: host,
             meta: bm.folder ? bm.folder : 'Bookmark',
-            icon: <StarIcon size={15} filled />,
+            icon: <StarIcon size={16} filled />,
             matchIndices: titleMatch?.indices ?? [],
             score: (titleMatch?.score ?? (urlMatch ? urlMatch.score * 0.85 : 0)) + 20,
             supportsOpenTargets: true,
@@ -832,10 +823,6 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
     return null;
   }
 
-  const dialogStyle = lens
-    ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties)
-    : undefined;
-
   let runningIndex = 0;
 
   return (
@@ -847,15 +834,11 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         }
       }}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-      <div
-        ref={setDialogNode}
-        className={`cmd-dialog${lens ? ' has-lens' : ''}`}
-        style={dialogStyle}
+      <SheetSurface
+        className="cmd-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="Tilde Command Bar"
-        onPointerMove={trackGlassPointer}
       >
         <div className="cmd-input-row">
           <span className="cmd-input-icon" aria-hidden="true">
@@ -883,10 +866,6 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeyDown}
           />
-          <div className="cmd-input-hint" aria-hidden="true">
-            <kbd className="cmd-keycap">⌘L</kbd>
-            <span className="cmd-hint">URL</span>
-          </div>
         </div>
 
         <div
@@ -950,7 +929,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
                       <span className="cmd-item__meta">
                         {item.badge ? <span className="cmd-item__badge">{item.badge}</span> : null}
                         {item.meta ? <span>{item.meta}</span> : null}
-                        {item.shortcut ? <kbd className="cmd-shortcut">{item.shortcut}</kbd> : null}
+                        {item.shortcut ? <span className="cmd-shortcut">{item.shortcut}</span> : null}
                       </span>
                     </button>
                   );
@@ -959,34 +938,7 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
             ))
           )}
         </div>
-
-        <div className="cmd-footer">
-          <span className="cmd-hint">
-            <kbd className="cmd-keycap">↵</kbd>
-            <span>Open</span>
-          </span>
-          <span className="cmd-hint">
-            <kbd className="cmd-keycap">⌘↵</kbd>
-            <span>Open in split</span>
-          </span>
-          <span className="cmd-hint">
-            <kbd className="cmd-keycap">⌥↵</kbd>
-            <span>Open floating</span>
-          </span>
-          <span className="cmd-footer__spacer" />
-          <button
-            type="button"
-            className={`cmd-hint-button${effectiveCommandsOnly ? ' is-active' : ''}`}
-            onClick={() => {
-              setCommandsOnly((prev) => !prev);
-              inputRef.current?.focus();
-            }}
-          >
-            <kbd className="cmd-keycap">&gt;</kbd>
-            <span>Commands only</span>
-          </button>
-        </div>
-      </div>
+      </SheetSurface>
     </div>
   );
 }
