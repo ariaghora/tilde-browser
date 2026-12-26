@@ -141,6 +141,8 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
   assert.ok(helpOutput.includes('--dest'), 'help should document --dest');
   assert.ok(helpOutput.includes('--arch'), 'help should document --arch');
   assert.ok(helpOutput.includes('--signed'), 'help should document --signed');
+  assert.ok(helpOutput.includes('--credentials'), 'help should document --credentials');
+  assert.ok(helpOutput.includes('--keychain-profile'), 'help should document --keychain-profile');
   assert.ok(helpOutput.includes('--app'), 'help should document --app');
   assert.ok(helpOutput.includes('--open'), 'help should document --open');
   assert.ok(helpOutput.includes('--no-quit'), 'help should document --no-quit');
@@ -199,6 +201,16 @@ test('install-mac.sh handles --help, --dry-run, and rejects invalid arguments wi
     dryRunNotarized.includes('--skip-notarize'),
     false,
     '--signed --notarize should not pass --skip-notarize',
+  );
+
+  const dryRunCreds = execFileSync(
+    'bash',
+    [installScript, '--dry-run', '--signed', '--notarize', '--credentials', '/tmp/fake-creds'],
+    { encoding: 'utf8' },
+  );
+  assert.ok(
+    dryRunCreds.includes('--credentials /tmp/fake-creds'),
+    '--signed --credentials dry-run should forward --credentials to release-mac.sh',
   );
 });
 
@@ -395,6 +407,142 @@ exit 0
       combinedLog.includes(`custom:-m castlabs_evs.vmp verify-pkg -H Tilde ${tempRoot}`),
       `expected explicit CASTLABS_EVS_PYTHON to override uv, got: ${combinedLog}`,
     );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('release-mac.sh --credentials enforces 0600 permissions, supports dokar/Tilde keys, and keeps dry-run secret-safe', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-creds-test-'));
+
+  const cleanEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: tempRoot, XDG_CONFIG_HOME: path.join(tempRoot, '.config') };
+    for (const k of [
+      'APPLE_SIGNING_IDENTITY',
+      'CODESIGN_IDENTITY',
+      'APPLE_TEAM_ID',
+      'APPLE_ID',
+      'APPLE_APP_PASSWORD',
+      'APPLE_NOTARY_PROFILE',
+      'NOTARY_KEYCHAIN_PROFILE',
+      'APPLE_API_KEY_ID',
+      'APPLE_API_ISSUER',
+      'APPLE_API_KEY_PATH',
+      'APP_STORE_CONNECT_API_KEY_ID',
+      'APP_STORE_CONNECT_API_ISSUER_ID',
+      'APP_STORE_CONNECT_API_KEY_PATH',
+      'TILDE_APPLE_CREDENTIALS',
+    ]) {
+      delete env[k];
+    }
+    return { ...env, ...extra };
+  };
+
+  try {
+    const fakeKeyId = 'FAKEKEY9876';
+    const fakeIssuer = '11111111-2222-3333-4444-555555555555';
+    const fakeTeam = 'TESTTEAM99';
+    const fakeName = 'Secret Example Person';
+    const fakeProfile = 'secret-notary-profile';
+
+    const p8Dir = path.join(tempRoot, '.appstoreconnect', 'private_keys');
+    mkdirSync(p8Dir, { recursive: true });
+    const defaultP8 = path.join(p8Dir, `AuthKey_${fakeKeyId}.p8`);
+    writeFileSync(defaultP8, '-----BEGIN PRIVATE KEY-----\nDUMMY\n-----END PRIVATE KEY-----\n', {
+      mode: 0o600,
+    });
+
+    // 1. Insecure credentials file (0644) must be rejected
+    const insecureCreds = path.join(tempRoot, 'insecure-creds');
+    writeFileSync(
+      insecureCreds,
+      `APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"\nAPPLE_TEAM_ID=${fakeTeam}\n`,
+      { mode: 0o644 },
+    );
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseScript, '--dry-run', '--credentials', insecureCreds], {
+          stdio: 'pipe',
+          env: cleanEnv(),
+        }),
+      (err: unknown) => {
+        const e = err as { status?: number; stderr?: Buffer };
+        assert.notEqual(e.status, 0);
+        assert.ok(String(e.stderr ?? '').includes('insecure permissions'));
+        return true;
+      },
+    );
+
+    // 2. Valid 0600 dokar-style credentials file using default AuthKey_<KEY_ID>.p8 path
+    const dokarCreds = path.join(tempRoot, 'dokar-style-creds');
+    writeFileSync(
+      dokarCreds,
+      [
+        '# comment line',
+        `export APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"`,
+        `APPLE_TEAM_ID=${fakeTeam}`,
+        `APP_STORE_CONNECT_API_KEY_ID=${fakeKeyId}`,
+        `APP_STORE_CONNECT_API_ISSUER_ID=${fakeIssuer}`,
+      ].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const dokarDryOut = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--credentials', dokarCreds],
+      { encoding: 'utf8', env: cleanEnv() },
+    );
+    assert.ok(dokarDryOut.includes('--key <APPLE_API_KEY_PATH>'));
+    assert.ok(dokarDryOut.includes('--key-id <APPLE_API_KEY_ID>'));
+    assert.ok(dokarDryOut.includes('--issuer <APPLE_API_ISSUER>'));
+    assert.ok(dokarDryOut.includes('spctl --assess --type execute'));
+    for (const secret of [fakeKeyId, fakeIssuer, fakeTeam, fakeName]) {
+      assert.equal(
+        dokarDryOut.includes(secret),
+        false,
+        `dry-run output must never leak credential value "${secret}"`,
+      );
+    }
+
+    // 3. Insecure .p8 key (0644) must be rejected
+    chmodSync(defaultP8, 0o644);
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseScript, '--dry-run', '--credentials', dokarCreds], {
+          stdio: 'pipe',
+          env: cleanEnv(),
+        }),
+      (err: unknown) => {
+        const e = err as { status?: number; stderr?: Buffer };
+        assert.notEqual(e.status, 0);
+        assert.ok(String(e.stderr ?? '').includes('insecure permissions'));
+        return true;
+      },
+    );
+    chmodSync(defaultP8, 0o600);
+
+    // 4. Auto-loaded ${XDG_CONFIG_HOME}/tilde/apple-credentials with NOTARY_KEYCHAIN_PROFILE
+    const tildeConfigDir = path.join(tempRoot, '.config', 'tilde');
+    mkdirSync(tildeConfigDir, { recursive: true });
+    const autoCreds = path.join(tildeConfigDir, 'apple-credentials');
+    writeFileSync(
+      autoCreds,
+      [
+        `APPLE_SIGNING_IDENTITY="Developer ID Application: ${fakeName} (${fakeTeam})"`,
+        `APPLE_TEAM_ID=${fakeTeam}`,
+        `NOTARY_KEYCHAIN_PROFILE=${fakeProfile}`,
+      ].join('\n') + '\n',
+      { mode: 0o400 },
+    );
+    const autoDryOut = execFileSync('bash', [releaseScript, '--dry-run'], {
+      encoding: 'utf8',
+      env: cleanEnv(),
+    });
+    assert.ok(autoDryOut.includes('--keychain-profile <NOTARY_KEYCHAIN_PROFILE>'));
+    assert.equal(autoDryOut.includes(fakeProfile), false, 'dry-run must not leak profile name');
+    assert.equal(autoDryOut.includes(fakeName), false, 'dry-run must not leak signing identity');
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

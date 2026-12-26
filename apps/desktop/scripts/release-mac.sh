@@ -23,6 +23,10 @@
 #   --bundle-id <id>               CFBundleIdentifier (default: $TILDE_BUNDLE_ID or com.tilde.browser)
 #   --version <semver>             Release version (default: apps/desktop/package.json version)
 #   --build-number <str>           CFBundleVersion (default: $TILDE_BUILD_NUMBER or version)
+#   --credentials <file>           Apple signing & notarization credentials file (0600/0400)
+#                                  (default: $TILDE_APPLE_CREDENTIALS or
+#                                  ${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials)
+#   --keychain-profile <name>      Use an `xcrun notarytool store-credentials` keychain profile
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
 #   --skip-notarize                Sign locally with Developer ID but skip Apple notarization
@@ -32,15 +36,21 @@
 #   --x64-app <path>               Pre-fetched x64 castLabs Electron.app
 #   -h, --help                     Show this help message
 #
-# Required environment variables (for full signed release mode):
+# Credentials file / environment variables (for full signed release mode):
 #   APPLE_SIGNING_IDENTITY     Developer ID Application identity name or SHA-1
 #                              (e.g. "Developer ID Application: Your Name (TEAMID)")
+#   APPLE_TEAM_ID              10-character Apple Developer Team ID (optional with API key/profile)
 #   Notarization (choose ONE of the following):
-#     1) APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD
-#     2) APPLE_NOTARY_PROFILE  (keychain profile created via `xcrun notarytool store-credentials`)
-#     3) APPLE_API_KEY_PATH + APPLE_API_KEY_ID + APPLE_API_ISSUER
+#     1) APPLE_NOTARY_PROFILE / NOTARY_KEYCHAIN_PROFILE
+#        (keychain profile created via `xcrun notarytool store-credentials`)
+#     2) APP_STORE_CONNECT_API_KEY_ID + APP_STORE_CONNECT_API_ISSUER_ID
+#        (or APPLE_API_KEY_ID + APPLE_API_ISSUER)
+#        Optional key path: APP_STORE_CONNECT_API_KEY_PATH / APPLE_API_KEY_PATH
+#        (defaults to $HOME/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8; 0600/0400 required)
+#     3) APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD
 #   castLabs EVS:
 #     castlabs-evs Python package installed + logged in (`python3 -m castlabs_evs.account signup`),
+#     or via `uv run --with castlabs-evs python`,
 #     or EVS_ACCOUNT_NAME + EVS_PASSWD set in environment.
 set -euo pipefail
 
@@ -69,11 +79,17 @@ SKIP_EVS=0
 SKIP_NOTARIZE=0
 SKIP_VERIFY=0
 NO_SANDBOX=0
+CREDENTIALS_FILE="${TILDE_APPLE_CREDENTIALS:-}"
+CREDENTIALS_EXPLICIT=0
+if [[ -n "${CREDENTIALS_FILE}" ]]; then
+  CREDENTIALS_EXPLICIT=1
+fi
+KEYCHAIN_PROFILE_ARG=""
 ARM64_APP_OVERRIDE="${CASTLABS_ELECTRON_ARM64_APP:-}"
 X64_APP_OVERRIDE="${CASTLABS_ELECTRON_X64_APP:-}"
 
 usage() {
-  sed -n '2,43p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -105,6 +121,32 @@ while [[ $# -gt 0 ]]; do
     --build-number)
       BUILD_NUMBER="${2:-}"
       shift 2
+      ;;
+    --credentials)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --credentials requires a file path" >&2
+        exit 2
+      fi
+      CREDENTIALS_FILE="$2"
+      CREDENTIALS_EXPLICIT=1
+      shift 2
+      ;;
+    --credentials=*)
+      CREDENTIALS_FILE="${1#--credentials=}"
+      CREDENTIALS_EXPLICIT=1
+      shift
+      ;;
+    --keychain-profile)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --keychain-profile requires a profile name" >&2
+        exit 2
+      fi
+      KEYCHAIN_PROFILE_ARG="$2"
+      shift 2
+      ;;
+    --keychain-profile=*)
+      KEYCHAIN_PROFILE_ARG="${1#--keychain-profile=}"
+      shift
       ;;
     --skip-build)
       SKIP_BUILD=1
@@ -183,8 +225,124 @@ fi
 
 APP_PATH="${OUT_DIR}/${PRODUCT_NAME}.app"
 DMG_PATH="${OUT_DIR}/${PRODUCT_NAME}-${VERSION}-${ARCH}.dmg"
-SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-${CODESIGN_IDENTITY:-}}"
 EVS_RUNNER_DISPLAY=""
+
+expand_tilde() {
+  local p="$1"
+  case "${p}" in
+    "~") printf '%s\n' "${HOME}" ;;
+    "~/"*) printf '%s/%s\n' "${HOME}" "${p#~/}" ;;
+    *) printf '%s\n' "${p}" ;;
+  esac
+}
+
+assert_mode_0600() {
+  local target_path="$1"
+  local label="$2"
+  local mode=""
+  if mode="$(stat -L -f '%Lp' "${target_path}" 2>/dev/null)"; then
+    :
+  elif mode="$(stat -L -c '%a' "${target_path}" 2>/dev/null)"; then
+    :
+  else
+    echo "error: failed to inspect permissions on ${label}" >&2
+    exit 1
+  fi
+  case "${mode}" in
+    600|0600|400|0400) ;;
+    *)
+      echo "error: ${label} has insecure permissions (${mode}); expected 0600 or 0400 (not group/world readable)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+trim_cred_value() {
+  local v="$1"
+  v="${v%$'\r'}"
+  case "${v}" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "${v}"
+}
+
+# Load Apple signing & notarization credentials (env vars take precedence over file values;
+# never print or log secret values, key IDs, issuer IDs, personal names, or file contents).
+SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+TEAM_ID="${APPLE_TEAM_ID:-}"
+NOTARY_PROFILE="${KEYCHAIN_PROFILE_ARG:-${APPLE_NOTARY_PROFILE:-${NOTARY_KEYCHAIN_PROFILE:-}}}"
+API_KEY_ID="${APPLE_API_KEY_ID:-${APP_STORE_CONNECT_API_KEY_ID:-}}"
+API_ISSUER="${APPLE_API_ISSUER:-${APP_STORE_CONNECT_API_ISSUER_ID:-}}"
+API_KEY_PATH="${APPLE_API_KEY_PATH:-${APP_STORE_CONNECT_API_KEY_PATH:-}}"
+NOTARY_APPLE_ID="${APPLE_ID:-}"
+NOTARY_APP_PASSWORD="${APPLE_APP_PASSWORD:-}"
+CREDENTIALS_LOADED_FROM=""
+
+if [[ "${UNSIGNED}" -eq 0 ]]; then
+  if [[ -z "${CREDENTIALS_FILE}" ]]; then
+    CREDENTIALS_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/tilde/apple-credentials"
+  fi
+  CREDENTIALS_FILE="$(expand_tilde "${CREDENTIALS_FILE}")"
+
+  if [[ -f "${CREDENTIALS_FILE}" ]]; then
+    assert_mode_0600 "${CREDENTIALS_FILE}" "credentials file (${CREDENTIALS_FILE})"
+    FILE_SIGNING_IDENTITY=""
+    FILE_TEAM_ID=""
+    FILE_NOTARY_PROFILE=""
+    FILE_API_KEY_ID=""
+    FILE_API_ISSUER=""
+    FILE_API_KEY_PATH=""
+    FILE_APPLE_ID=""
+    FILE_APP_PASSWORD=""
+    while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+      line="${raw_line%$'\r'}"
+      case "${line}" in
+        ""|\#*) continue ;;
+      esac
+      line="${line#export }"
+      case "${line}" in
+        *=*)
+          name="${line%%=*}"
+          value="$(trim_cred_value "${line#*=}")"
+          case "${name}" in
+            APPLE_SIGNING_IDENTITY|CODESIGN_IDENTITY) FILE_SIGNING_IDENTITY="${value}" ;;
+            APPLE_TEAM_ID) FILE_TEAM_ID="${value}" ;;
+            APPLE_NOTARY_PROFILE|NOTARY_KEYCHAIN_PROFILE) FILE_NOTARY_PROFILE="${value}" ;;
+            APPLE_API_KEY_ID|APP_STORE_CONNECT_API_KEY_ID) FILE_API_KEY_ID="${value}" ;;
+            APPLE_API_ISSUER|APP_STORE_CONNECT_API_ISSUER_ID) FILE_API_ISSUER="${value}" ;;
+            APPLE_API_KEY_PATH|APP_STORE_CONNECT_API_KEY_PATH) FILE_API_KEY_PATH="${value}" ;;
+            APPLE_ID) FILE_APPLE_ID="${value}" ;;
+            APPLE_APP_PASSWORD) FILE_APP_PASSWORD="${value}" ;;
+            *) ;;
+          esac
+          ;;
+      esac
+    done < "${CREDENTIALS_FILE}"
+
+    [[ -z "${SIGNING_IDENTITY}" && -n "${FILE_SIGNING_IDENTITY}" ]] && SIGNING_IDENTITY="${FILE_SIGNING_IDENTITY}"
+    [[ -z "${TEAM_ID}" && -n "${FILE_TEAM_ID}" ]] && TEAM_ID="${FILE_TEAM_ID}"
+    [[ -z "${NOTARY_PROFILE}" && -n "${FILE_NOTARY_PROFILE}" ]] && NOTARY_PROFILE="${FILE_NOTARY_PROFILE}"
+    [[ -z "${API_KEY_ID}" && -n "${FILE_API_KEY_ID}" ]] && API_KEY_ID="${FILE_API_KEY_ID}"
+    [[ -z "${API_ISSUER}" && -n "${FILE_API_ISSUER}" ]] && API_ISSUER="${FILE_API_ISSUER}"
+    [[ -z "${API_KEY_PATH}" && -n "${FILE_API_KEY_PATH}" ]] && API_KEY_PATH="${FILE_API_KEY_PATH}"
+    [[ -z "${NOTARY_APPLE_ID}" && -n "${FILE_APPLE_ID}" ]] && NOTARY_APPLE_ID="${FILE_APPLE_ID}"
+    [[ -z "${NOTARY_APP_PASSWORD}" && -n "${FILE_APP_PASSWORD}" ]] && NOTARY_APP_PASSWORD="${FILE_APP_PASSWORD}"
+    CREDENTIALS_LOADED_FROM="${CREDENTIALS_FILE}"
+  elif [[ "${CREDENTIALS_EXPLICIT}" -eq 1 ]]; then
+    echo "error: credentials file not found: ${CREDENTIALS_FILE}" >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "${NOTARY_PROFILE}" ]]; then
+  case "${NOTARY_PROFILE}" in
+    -*)
+      echo "error: keychain profile name cannot start with '-'" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 has_evs_cli() {
   if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
@@ -221,6 +379,19 @@ autodetect_developer_id_identity() {
   fi
 }
 
+identity_exists_in_keychain() {
+  local candidate="$1"
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if printf '%s\n' "${identities}" | grep -qF "\"${candidate}\""; then
+    return 0
+  fi
+  if [[ "${candidate}" =~ ^[0-9A-Fa-f]{40}$ ]] && printf '%s\n' "${identities}" | grep -qiF " ${candidate} "; then
+    return 0
+  fi
+  return 1
+}
+
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[dry-run]'
@@ -235,19 +406,26 @@ run_cmd() {
 NOTARY_AUTH_MODE="missing"
 NOTARY_ARGS=()
 NOTARY_DISPLAY_ARGS=()
-if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+if [[ -n "${NOTARY_PROFILE}" ]]; then
   NOTARY_AUTH_MODE="keychain-profile"
-  NOTARY_ARGS=(--keychain-profile "${APPLE_NOTARY_PROFILE}")
-  NOTARY_DISPLAY_ARGS=(--keychain-profile "${APPLE_NOTARY_PROFILE}")
-elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
-  NOTARY_AUTH_MODE="apple-id"
-  NOTARY_ARGS=(--apple-id "${APPLE_ID}" --team-id "${APPLE_TEAM_ID}" --password "${APPLE_APP_PASSWORD}")
-  NOTARY_DISPLAY_ARGS=(--apple-id "${APPLE_ID}" --team-id "${APPLE_TEAM_ID}" --password "<APPLE_APP_PASSWORD>")
-elif [[ -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+  NOTARY_ARGS=(--keychain-profile "${NOTARY_PROFILE}")
+  NOTARY_DISPLAY_ARGS=(--keychain-profile "<NOTARY_KEYCHAIN_PROFILE>")
+elif [[ -n "${API_KEY_ID}" && -n "${API_ISSUER}" ]]; then
+  if [[ -n "${API_KEY_PATH}" ]]; then
+    API_KEY_PATH="$(expand_tilde "${API_KEY_PATH}")"
+  else
+    API_KEY_PATH="${HOME}/.appstoreconnect/private_keys/AuthKey_${API_KEY_ID}.p8"
+  fi
   NOTARY_AUTH_MODE="api-key"
-  NOTARY_ARGS=(--key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER}")
-  NOTARY_DISPLAY_ARGS=(--key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER}")
+  NOTARY_ARGS=(--key "${API_KEY_PATH}" --key-id "${API_KEY_ID}" --issuer "${API_ISSUER}")
+  NOTARY_DISPLAY_ARGS=(--key "<APPLE_API_KEY_PATH>" --key-id "<APPLE_API_KEY_ID>" --issuer "<APPLE_API_ISSUER>")
+elif [[ -n "${NOTARY_APPLE_ID}" && -n "${TEAM_ID}" && -n "${NOTARY_APP_PASSWORD}" ]]; then
+  NOTARY_AUTH_MODE="apple-id"
+  NOTARY_ARGS=(--apple-id "${NOTARY_APPLE_ID}" --team-id "${TEAM_ID}" --password "${NOTARY_APP_PASSWORD}")
+  NOTARY_DISPLAY_ARGS=(--apple-id "<APPLE_ID>" --team-id "<APPLE_TEAM_ID>" --password "<APPLE_APP_PASSWORD>")
 fi
+
+SIGNING_IDENTITY_DISPLAY="<APPLE_SIGNING_IDENTITY>"
 
 echo "==================================================================="
 echo "Tilde macOS Release Pipeline"
@@ -262,6 +440,10 @@ echo "==================================================================="
 # Pre-flight credential & tool validation (strict in full release mode, advisory in --dry-run).
 if [[ "${UNSIGNED}" -eq 0 ]]; then
   PREFLIGHT_ERRORS=0
+
+  if [[ -n "${CREDENTIALS_LOADED_FROM}" ]]; then
+    echo "==> Loaded Apple credentials from ${CREDENTIALS_LOADED_FROM}"
+  fi
 
   if [[ "${SKIP_EVS}" -eq 0 ]]; then
     if ! has_evs_cli; then
@@ -281,29 +463,58 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
   if [[ -z "${SIGNING_IDENTITY}" ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
       echo "[dry-run][warn] APPLE_SIGNING_IDENTITY is not set (placeholder will be shown in dry-run plan)."
-      SIGNING_IDENTITY="<APPLE_SIGNING_IDENTITY>"
     else
       DETECTED_IDENTITY="$(autodetect_developer_id_identity)"
       if [[ -n "${DETECTED_IDENTITY}" ]]; then
         SIGNING_IDENTITY="${DETECTED_IDENTITY}"
-        echo "==> Auto-detected Developer ID signing identity: ${SIGNING_IDENTITY}"
+        echo "==> Auto-detected Developer ID signing identity from Keychain"
       else
         echo "error: APPLE_SIGNING_IDENTITY is required for signed releases." >&2
-        echo "       available Developer ID identities:" >&2
-        security find-identity -v -p codesigning | grep "Developer ID Application" >&2 || true
+        echo "       Pass --credentials <file>, set APPLE_SIGNING_IDENTITY, or ensure exactly one Developer ID Application certificate exists in Keychain." >&2
         PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
       fi
     fi
   fi
 
-  if [[ "${SKIP_NOTARIZE}" -eq 0 && "${NOTARY_AUTH_MODE}" == "missing" ]]; then
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      echo "[dry-run][warn] Apple notarization credentials not set (APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD or APPLE_NOTARY_PROFILE)."
-      NOTARY_DISPLAY_ARGS=(--apple-id "<APPLE_ID>" --team-id "<APPLE_TEAM_ID>" --password "<APPLE_APP_PASSWORD>")
-    else
-      echo "error: Apple notarization credentials are missing." >&2
-      echo "       Set APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or APPLE_NOTARY_PROFILE, or pass --skip-notarize)." >&2
-      PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+  if [[ -n "${SIGNING_IDENTITY}" ]]; then
+    if [[ -n "${TEAM_ID}" && "${SIGNING_IDENTITY}" == "Developer ID Application: "* ]]; then
+      case "${SIGNING_IDENTITY}" in
+        *"(${TEAM_ID})") ;;
+        *)
+          echo "error: APPLE_SIGNING_IDENTITY must match 'Developer ID Application: <Name> (<APPLE_TEAM_ID>)' for Apple notarization." >&2
+          PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+          ;;
+      esac
+    fi
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      if ! identity_exists_in_keychain "${SIGNING_IDENTITY}"; then
+        echo "error: the keychain holds no valid signing identity matching APPLE_SIGNING_IDENTITY." >&2
+        PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+      else
+        echo "==> Validated Developer ID signing identity in Keychain"
+      fi
+    fi
+  fi
+
+  if [[ "${SKIP_NOTARIZE}" -eq 0 ]]; then
+    if [[ "${NOTARY_AUTH_MODE}" == "api-key" ]]; then
+      if [[ -f "${API_KEY_PATH}" ]]; then
+        assert_mode_0600 "${API_KEY_PATH}" "App Store Connect API private key (.p8)"
+      elif [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run][warn] App Store Connect API private key (.p8) not found at configured path."
+      else
+        echo "error: App Store Connect API private key (.p8) does not exist at the configured path." >&2
+        PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+      fi
+    elif [[ "${NOTARY_AUTH_MODE}" == "missing" ]]; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run][warn] Apple notarization credentials not set (NOTARY_KEYCHAIN_PROFILE, App Store Connect API key, or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD)."
+        NOTARY_DISPLAY_ARGS=(--apple-id "<APPLE_ID>" --team-id "<APPLE_TEAM_ID>" --password "<APPLE_APP_PASSWORD>")
+      else
+        echo "error: Apple notarization credentials are missing." >&2
+        echo "       Pass --credentials <file>, set NOTARY_KEYCHAIN_PROFILE / APP_STORE_CONNECT_API_KEY_ID+ISSUER_ID / APPLE_ID+TEAM_ID+APP_PASSWORD, or pass --skip-notarize." >&2
+        PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+      fi
     fi
   fi
 
@@ -371,26 +582,30 @@ sign_apple_bundle() {
   local identity="$2"
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] xattr -cr \"${app}\""
     echo "[dry-run] # 1. Sign nested .dylib libraries inside Contents/Frameworks with --options runtime --timestamp"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
     echo "[dry-run] # 2. Sign nested helper executables (chrome_crashpad_handler, app_shim_loader, ShipIt)"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
     echo "[dry-run] # 3. Sign embedded frameworks"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Mantle.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Squirrel.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${identity}\" \"${app}/Contents/Frameworks/Electron Framework.framework\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Mantle.framework\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework\""
     echo "[dry-run] # 4. Sign Helper .app bundles with Chromium/Widevine hardened runtime entitlements"
-    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_INHERIT}\" --sign \"${identity}\" \"${app}/Contents/Frameworks/${PRODUCT_NAME} Helper\"*.app"
+    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_INHERIT}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/${PRODUCT_NAME} Helper\"*.app"
     echo "[dry-run] # 5. Sign main ${PRODUCT_NAME}.app with hardened runtime entitlements"
-    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_MAIN}\" --sign \"${identity}\" \"${app}\""
+    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_MAIN}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}\""
     echo "[dry-run] # 6. Strict deep signature verification"
     echo "[dry-run] codesign --verify --deep --strict --verbose=2 \"${app}\""
     return 0
   fi
+
+  # Strip extended attributes (quarantine / Finder metadata) without touching VMP .sig files.
+  xattr -cr "${app}"
 
   # 1. Sign all nested dynamic libraries inside Contents/Frameworks
   while IFS= read -r -d '' dylib; do
@@ -458,13 +673,53 @@ run_cmd bash "${SCRIPT_DIR}/package-mac.sh" \
   --app "${APP_PATH}"
 
 if [[ "${UNSIGNED}" -eq 0 ]]; then
-  run_cmd codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
-  run_cmd codesign --verify --verbose=2 "${DMG_PATH}"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] codesign --force --timestamp --sign %q %q\n' "${SIGNING_IDENTITY_DISPLAY}" "${DMG_PATH}"
+    printf '[dry-run] codesign --verify --verbose=2 %q\n' "${DMG_PATH}"
+  else
+    codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
+    codesign --verify --verbose=2 "${DMG_PATH}"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
 # Stage 5: Apple Notarization & Stapling
 # ---------------------------------------------------------------------------
+notarize_artifact() {
+  local file="$1"
+  local result=""
+  local parsed=""
+  local submission=""
+  local status=""
+
+  echo "==> Submitting $(basename "${file}") to Apple notarization service (mode: ${NOTARY_AUTH_MODE})"
+  if ! result="$(xcrun notarytool submit "${file}" "${NOTARY_ARGS[@]}" --wait --output-format json)"; then
+    echo "error: xcrun notarytool submit failed for $(basename "${file}")" >&2
+    if [[ -n "${result}" ]]; then
+      echo "${result}" >&2
+    fi
+    exit 1
+  fi
+
+  parsed="$(node -e '
+    const raw = require("node:fs").readFileSync(0, "utf8");
+    const data = JSON.parse(raw);
+    process.stdout.write(`${data.id || ""}\t${data.status || ""}`);
+  ' <<< "${result}" 2>/dev/null || true)"
+  submission="${parsed%%$'\t'*}"
+  status="${parsed#*$'\t'}"
+
+  if [[ "${status}" != "Accepted" ]]; then
+    echo "error: Apple notary service returned '${status:-unknown}' for $(basename "${file}") (submission ${submission:-unknown}). Fetching notary log:" >&2
+    if [[ -n "${submission}" ]]; then
+      xcrun notarytool log "${submission}" "${NOTARY_ARGS[@]}" >&2 || true
+    fi
+    exit 1
+  fi
+
+  echo "==> Apple notarization accepted $(basename "${file}") (submission ${submission})"
+}
+
 echo ""
 echo ">>> Stage 5/6: Apple Notarization & Stapling"
 if [[ "${UNSIGNED}" -eq 1 ]]; then
@@ -474,19 +729,34 @@ elif [[ "${SKIP_NOTARIZE}" -eq 1 ]]; then
 elif [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] xcrun notarytool submit %q' "${DMG_PATH}"
   printf ' %q' "${NOTARY_DISPLAY_ARGS[@]}"
-  printf ' --wait\n'
+  printf ' --wait --output-format json\n'
   printf '[dry-run] xcrun stapler staple %q\n' "${DMG_PATH}"
   printf '[dry-run] xcrun stapler validate %q\n' "${DMG_PATH}"
   printf '[dry-run] xcrun stapler staple %q\n' "${APP_PATH}"
+  printf '[dry-run] xcrun stapler validate %q\n' "${APP_PATH}"
+  printf '[dry-run] spctl --assess --type execute --verbose=4 %q\n' "${APP_PATH}"
+  printf '[dry-run] spctl --assess --type open --context context:primary-signature --verbose=4 %q\n' "${DMG_PATH}"
 else
-  echo "==> Submitting DMG to Apple notarization service (mode: ${NOTARY_AUTH_MODE})"
-  xcrun notarytool submit "${DMG_PATH}" "${NOTARY_ARGS[@]}" --wait
+  notarize_artifact "${DMG_PATH}"
 
   echo "==> Stapling notarization ticket to DMG and .app bundle"
   xcrun stapler staple "${DMG_PATH}"
   xcrun stapler validate "${DMG_PATH}"
-  xcrun stapler staple "${APP_PATH}" || true
-  xcrun stapler validate "${APP_PATH}" || true
+
+  if ! xcrun stapler staple "${APP_PATH}"; then
+    echo "==> App bundle ticket not yet published from DMG submission; notarizing zipped ${PRODUCT_NAME}.app directly"
+    NOTARY_APP_ZIP="$(mktemp "${TMPDIR:-/tmp}/tilde-notarize-app.XXXXXX.zip")"
+    rm -f "${NOTARY_APP_ZIP}"
+    ditto -c -k --keepParent "${APP_PATH}" "${NOTARY_APP_ZIP}"
+    notarize_artifact "${NOTARY_APP_ZIP}"
+    rm -f "${NOTARY_APP_ZIP}"
+    xcrun stapler staple "${APP_PATH}"
+  fi
+  xcrun stapler validate "${APP_PATH}"
+
+  echo "==> Assessing Gatekeeper acceptance (spctl)"
+  spctl --assess --type execute --verbose=4 "${APP_PATH}"
+  spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
 fi
 
 # ---------------------------------------------------------------------------

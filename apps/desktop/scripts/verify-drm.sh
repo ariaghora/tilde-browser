@@ -248,6 +248,16 @@ if [[ "${DEV_MODE}" -eq 0 ]]; then
       warn "Not notarized / no stapled ticket (expected in --unsigned local builds)"
     fi
   fi
+
+  if spctl --assess --type execute "${APP_PATH}" >/dev/null 2>&1; then
+    pass "Gatekeeper assessment passed (spctl --assess --type execute)"
+  else
+    if [[ "${REQUIRE_NOTARIZED}" -eq 1 ]]; then
+      fail "Gatekeeper assessment failed (spctl --assess --type execute)"
+    else
+      warn "Gatekeeper assessment not satisfied (expected for unnotarized local builds)"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------

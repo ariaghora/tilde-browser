@@ -23,6 +23,8 @@ OUT_DIR="${DESKTOP_DIR}/release"
 APP_OVERRIDE=""
 SIGNED=0
 NOTARIZE=0
+CREDENTIALS_FILE=""
+KEYCHAIN_PROFILE=""
 SKIP_BUILD=0
 SKIP_EVS=0
 SKIP_VERIFY=0
@@ -47,6 +49,10 @@ Options:
   --signed                       Build via release-mac.sh (EVS VMP + Developer ID codesign;
                                  passes --skip-notarize unless --notarize is also passed)
   --notarize                     Enable Apple notarization (requires --signed)
+  --credentials <file>           Forward --credentials <file> to release-mac.sh (requires --signed;
+                                 file must have 0600/0400 permissions)
+  --keychain-profile <name>      Forward --keychain-profile <name> to release-mac.sh
+                                 (requires --signed)
   --skip-evs                     Forward --skip-evs to release-mac.sh (with --signed)
   --skip-verify                  Forward --skip-verify to release-mac.sh (with --signed)
   --skip-build                   Forward --skip-build to package-mac.sh / release-mac.sh
@@ -118,6 +124,24 @@ while [[ $# -gt 0 ]]; do
       NOTARIZE=1
       shift
       ;;
+    --credentials)
+      require_arg "$1" "${2:-}"
+      CREDENTIALS_FILE="$2"
+      shift 2
+      ;;
+    --credentials=*)
+      CREDENTIALS_FILE="${1#--credentials=}"
+      shift
+      ;;
+    --keychain-profile)
+      require_arg "$1" "${2:-}"
+      KEYCHAIN_PROFILE="$2"
+      shift 2
+      ;;
+    --keychain-profile=*)
+      KEYCHAIN_PROFILE="${1#--keychain-profile=}"
+      shift
+      ;;
     --skip-build)
       SKIP_BUILD=1
       shift
@@ -178,6 +202,14 @@ if [[ "${NOTARIZE}" -eq 1 && "${SIGNED}" -eq 0 ]]; then
   echo "error: --notarize requires --signed" >&2
   exit 2
 fi
+if [[ -n "${CREDENTIALS_FILE}" && "${SIGNED}" -eq 0 ]]; then
+  echo "error: --credentials requires --signed" >&2
+  exit 2
+fi
+if [[ -n "${KEYCHAIN_PROFILE}" && "${SIGNED}" -eq 0 ]]; then
+  echo "error: --keychain-profile requires --signed" >&2
+  exit 2
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: install-mac.sh must run on macOS (Darwin)" >&2
@@ -186,6 +218,9 @@ fi
 
 DEST_DIR="$(strip_trailing_slash "$(expand_tilde "${DEST_DIR}")")"
 OUT_DIR="$(strip_trailing_slash "$(expand_tilde "${OUT_DIR}")")"
+if [[ -n "${CREDENTIALS_FILE}" ]]; then
+  CREDENTIALS_FILE="$(expand_tilde "${CREDENTIALS_FILE}")"
+fi
 if [[ -n "${APP_OVERRIDE}" ]]; then
   APP_OVERRIDE="$(strip_trailing_slash "$(expand_tilde "${APP_OVERRIDE}")")"
 fi
@@ -380,6 +415,12 @@ if [[ -z "${APP_OVERRIDE}" ]]; then
     fi
     if [[ "${NOTARIZE}" -eq 0 ]]; then
       RELEASE_ARGS+=(--skip-notarize)
+    fi
+    if [[ -n "${CREDENTIALS_FILE}" ]]; then
+      RELEASE_ARGS+=(--credentials "${CREDENTIALS_FILE}")
+    fi
+    if [[ -n "${KEYCHAIN_PROFILE}" ]]; then
+      RELEASE_ARGS+=(--keychain-profile "${KEYCHAIN_PROFILE}")
     fi
     if [[ "${SKIP_EVS}" -eq 1 ]]; then
       RELEASE_ARGS+=(--skip-evs)
