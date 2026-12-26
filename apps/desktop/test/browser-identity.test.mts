@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import * as vm from 'node:vm';
 import { createRequire } from 'node:module';
 import type * as BrowserIdentityModule from '../src/main/browser-identity';
 
@@ -116,7 +115,7 @@ test('normalizeRequestHeaders rewrites case-insensitively without duplicates and
   // 1. Existing lowercase sec-ch-ua headers are replaced in-place with zero duplicate keys.
   const subresource = identity.normalizeRequestHeaders(
     {
-      url: 'https://accounts.google.com/v3/signin/_/AccountsSignInUi/data/batchexecute',
+      url: 'https://app.example.com/api/v1/session',
       method: 'POST',
       requestHeaders: {
         'user-agent': 'Mozilla/5.0 Electron/45.5.0',
@@ -153,7 +152,7 @@ test('normalizeRequestHeaders rewrites case-insensitively without duplicates and
   ]);
   const mainNav = identity.normalizeRequestHeaders(
     {
-      url: 'https://accounts.google.com/ServiceLogin',
+      url: 'https://app.example.com/dashboard',
       method: 'GET',
       requestHeaders: {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/156.0.8078.109',
@@ -235,7 +234,7 @@ test('normalizeRequestHeaders rewrites case-insensitively without duplicates and
   }
 });
 
-test('configureBrowserIdentitySession tracks Accept-CH per origin, registers preload once, and is idempotent', () => {
+test('isGoogleAuthHost and normalizeRequestHeaders scope Safari UA and strip all Sec-CH-UA* on Google auth flows', () => {
   const profile = identity.buildBrowserIdentityProfile({
     chromeVersion: '156.0.8078.109',
     platform: 'darwin',
@@ -243,7 +242,84 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
     osVersion: '15.3.1',
   });
 
-  const setUaCalls: string[] = [];
+  // Positive Google auth hosts
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.com/v3/signin/identifier'), true);
+  assert.equal(identity.isGoogleAuthHost('https://sub.accounts.google.com/ServiceLogin'), true);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.youtube.com/accounts/SetSID'), true);
+  assert.equal(identity.isGoogleAuthHost('https://myaccount.google.com/security'), true);
+
+  // Non-auth hosts (normal browsing, DRM, lookalike hosts, non-HTTP schemes)
+  assert.equal(identity.isGoogleAuthHost('https://www.google.com/search?q=tilde'), false);
+  assert.equal(identity.isGoogleAuthHost('https://mail.google.com/mail/u/0/'), false);
+  assert.equal(identity.isGoogleAuthHost('https://www.youtube.com/watch?v=123'), false);
+  assert.equal(identity.isGoogleAuthHost('https://www.netflix.com/watch/123'), false);
+  assert.equal(identity.isGoogleAuthHost('https://evil-accounts.google.com/'), false);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.com.evil.com/'), false);
+  assert.equal(identity.isGoogleAuthHost('chrome-extension://abcdefghijklmnop/popup.html'), false);
+
+  assert.equal(
+    identity.resolveUserAgentForUrl('https://accounts.google.com/ServiceLogin', profile),
+    identity.GOOGLE_AUTH_SAFARI_USER_AGENT,
+  );
+  assert.equal(
+    identity.resolveUserAgentForUrl('https://www.netflix.com/', profile),
+    profile.userAgent,
+  );
+
+  // Direct Google auth request strips all Sec-CH-UA* (regardless of casing) and applies Safari UA
+  const authReq = identity.normalizeRequestHeaders(
+    {
+      url: 'https://accounts.google.com/v3/signin/identifier',
+      method: 'GET',
+      requestHeaders: {
+        'user-agent': profile.userAgent,
+        'Sec-CH-UA': profile.secChUa,
+        'sec-ch-ua-mobile': '?0',
+        'Sec-CH-UA-Platform': '"macOS"',
+        'sec-ch-ua-full-version-list': profile.secChUaFullVersionList,
+        Accept: 'text/html',
+      },
+    },
+    profile,
+    { requestedHints: new Set(['sec-ch-ua-arch', 'sec-ch-ua-platform-version']) },
+  );
+  assert.equal(authReq.modified, true);
+  assert.equal(authReq.headers['user-agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(authReq.headers.Accept, 'text/html');
+  assert.equal(
+    Object.keys(authReq.headers).some((k) => k.toLowerCase().startsWith('sec-ch-ua')),
+    false,
+  );
+
+  // Subresources initiated by a Google auth page (e.g. gstatic/play.google.com) via referrer or flag
+  const authSubresource = identity.normalizeRequestHeaders(
+    {
+      url: 'https://www.gstatic.com/_/mss/boq-identity/_/js/k=boq.js',
+      referrer: 'https://accounts.google.com/v3/signin/identifier',
+      method: 'GET',
+      requestHeaders: {
+        'User-Agent': profile.userAgent,
+        'Sec-CH-UA': profile.secChUa,
+      },
+    },
+    profile,
+  );
+  assert.equal(authSubresource.headers['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(
+    Object.keys(authSubresource.headers).some((k) => k.toLowerCase().startsWith('sec-ch-ua')),
+    false,
+  );
+});
+
+test('configureBrowserIdentitySession tracks Accept-CH, scopes Safari per auth WebContents, registers zero JS preloads, and restores Chrome on exit', () => {
+  const profile = identity.buildBrowserIdentityProfile({
+    chromeVersion: '156.0.8078.109',
+    platform: 'darwin',
+    arch: 'arm64',
+    osVersion: '15.3.1',
+  });
+
+  const setUaCalls: Array<{ ua: string; acceptLanguages?: string }> = [];
   const registeredPreloads: Array<{ type: string; filePath: string }> = [];
   let headersReceivedCb:
     | ((
@@ -253,15 +329,22 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
     | null = null;
   let beforeSendCb:
     | ((
-        details: { url: string; method?: string; requestHeaders: Record<string, string> },
+        details: {
+          url: string;
+          method?: string;
+          referrer?: string;
+          resourceType?: string;
+          webContentsId?: number;
+          requestHeaders: Record<string, string>;
+        },
         callback: (response: { requestHeaders?: Record<string, string> }) => void,
       ) => void)
     | null = null;
   let beforeSendRegistrations = 0;
 
   const mockSession: BrowserIdentityModule.BrowserIdentitySessionLike = {
-    setUserAgent(ua: string) {
-      setUaCalls.push(ua);
+    setUserAgent(ua: string, acceptLanguages?: string) {
+      setUaCalls.push({ ua, acceptLanguages });
     },
     registerPreloadScript(script) {
       registeredPreloads.push({ type: script.type, filePath: script.filePath });
@@ -280,27 +363,25 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
 
   identity.configureBrowserIdentitySession(mockSession, {
     profile,
-    preloadPath: '/tmp/browser-identity-preload.js',
+    acceptLanguages: 'en-US,en',
   });
-  // Second call on the same session must not re-register webRequest or preloads.
+  // Second call on the same session must not re-register webRequest listeners.
   identity.configureBrowserIdentitySession(mockSession, {
     profile,
-    preloadPath: '/tmp/browser-identity-preload.js',
+    acceptLanguages: 'en-US,en',
   });
 
   assert.equal(beforeSendRegistrations, 1);
-  assert.equal(registeredPreloads.length, 1);
-  assert.deepEqual(registeredPreloads[0], {
-    type: 'frame',
-    filePath: '/tmp/browser-identity-preload.js',
-  });
-  assert.equal(setUaCalls[0], profile.userAgent);
+  // Zero JS prototype-patching preload scripts registered.
+  assert.equal(registeredPreloads.length, 0);
+  assert.equal(setUaCalls[0]?.ua, profile.userAgent);
+  assert.equal(setUaCalls[0]?.acceptLanguages, 'en-US,en');
   assert.ok(headersReceivedCb && beforeSendCb);
 
-  // Simulate Accept-CH response from accounts.google.com.
+  // 1. Simulate Accept-CH response from a normal HTTPS origin (app.example.com).
   headersReceivedCb!(
     {
-      url: 'https://accounts.google.com/ServiceLogin',
+      url: 'https://app.example.com/login',
       responseHeaders: {
         'Accept-CH': ['Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version'],
       },
@@ -308,12 +389,13 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
     () => undefined,
   );
 
-  // Subsequent request to accounts.google.com should include the opted-in hints.
   let outHeaders: Record<string, string> | undefined;
   beforeSendCb!(
     {
-      url: 'https://accounts.google.com/v3/signin/identifier',
+      url: 'https://app.example.com/api',
       method: 'GET',
+      resourceType: 'xhr',
+      webContentsId: 10,
       requestHeaders: { 'User-Agent': 'Electron/45.5.0' },
     },
     (res) => {
@@ -326,12 +408,14 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
   assert.equal(outHeaders['Sec-CH-UA-Full-Version-List'], profile.secChUaFullVersionList);
   assert.equal(outHeaders['Sec-CH-UA-Platform-Version'], profile.secChUaPlatformVersion);
 
-  // Unrelated origin must not inherit accounts.google.com's Accept-CH opt-in.
+  // Unrelated origin must not inherit app.example.com's Accept-CH opt-in.
   let otherHeaders: Record<string, string> | undefined;
   beforeSendCb!(
     {
       url: 'https://example.org/docs',
       method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 10,
       requestHeaders: { 'User-Agent': 'Electron/45.5.0' },
     },
     (res) => {
@@ -341,93 +425,92 @@ test('configureBrowserIdentitySession tracks Accept-CH per origin, registers pre
   assert.ok(otherHeaders);
   assert.equal(otherHeaders['Sec-CH-UA'], profile.secChUa);
   assert.equal(otherHeaders['Sec-CH-UA-Full-Version-List'], undefined);
-});
 
-test('buildNavigatorUserAgentDataPatchScript aligns brands and high-entropy values while masking native toString', async () => {
-  const profile = identity.buildBrowserIdentityProfile({
-    chromeVersion: '156.0.8078.109',
-    platform: 'darwin',
-    arch: 'arm64',
-    osVersion: '15.3.1',
-  });
-  const script = identity.buildNavigatorUserAgentDataPatchScript(profile);
-
-  class FakeNavigatorUAData {
-    get brands() {
-      return [
-        { brand: 'Not:A-Brand', version: '8' },
-        { brand: 'Chromium', version: '156' },
-      ];
-    }
-    get mobile() {
-      return false;
-    }
-    get platform() {
-      return 'macOS';
-    }
-    async getHighEntropyValues(hints: string[]) {
-      const out: Record<string, unknown> = {
-        brands: this.brands,
-        mobile: false,
-        platform: 'macOS',
-      };
-      if (hints.includes('fullVersionList')) {
-        out.fullVersionList = [
-          { brand: 'Not:A-Brand', version: '8.0.0.0' },
-          { brand: 'Chromium', version: '156.0.8078.109' },
-        ];
-      }
-      if (hints.includes('platformVersion')) out.platformVersion = '15.3.1';
-      return out;
-    }
-    toJSON() {
-      return { brands: this.brands, mobile: false, platform: 'macOS' };
-    }
-  }
-
-  const uad = new FakeNavigatorUAData();
-  const sandbox = {
-    navigator: { userAgentData: uad },
-    NavigatorUAData: FakeNavigatorUAData,
-  };
-  const context = vm.createContext(sandbox);
-  vm.runInContext(script, context);
-  // Second run must be idempotent.
-  vm.runInContext(script, context);
-
-  assert.equal(uad instanceof FakeNavigatorUAData, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(uad.brands)), JSON.parse(JSON.stringify(profile.brands)));
-  assert.deepEqual(JSON.parse(JSON.stringify(uad.toJSON())), {
-    brands: JSON.parse(JSON.stringify(profile.brands)),
-    mobile: false,
-    platform: 'macOS',
-  });
-
-  const highEntropy = (await uad.getHighEntropyValues([
-    'brands',
-    'fullVersionList',
-    'platformVersion',
-    'uaFullVersion',
-  ])) as {
-    brands: unknown;
-    fullVersionList: unknown;
-    platformVersion: string;
-    uaFullVersion: string;
-  };
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(highEntropy.brands)),
-    JSON.parse(JSON.stringify(profile.brands)),
+  // 2. Pane webContentsId=42 navigates to accounts.google.com -> enters Safari mode.
+  let authDocHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://accounts.google.com/v3/signin/identifier',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 42,
+      requestHeaders: {
+        'User-Agent': profile.userAgent,
+        'Sec-CH-UA': profile.secChUa,
+      },
+    },
+    (res) => {
+      authDocHeaders = res.requestHeaders;
+    },
   );
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(highEntropy.fullVersionList)),
-    JSON.parse(JSON.stringify(profile.fullVersionList)),
-  );
-  assert.equal(highEntropy.platformVersion, '15.3.1');
-  assert.equal(highEntropy.uaFullVersion, '156.0.8078.109');
+  assert.ok(authDocHeaders);
+  assert.equal(authDocHeaders['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(authDocHeaders['Sec-CH-UA'], undefined);
 
-  const toStringInRealm = vm.runInContext(
-    'Function.prototype.toString.call(navigator.userAgentData.getHighEntropyValues)',
-    context,
+  // Subresource from webContentsId=42 (e.g. play.google.com / gstatic.com without referrer) stays Safari!
+  let authSubHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://play.google.com/log?format=json',
+      method: 'POST',
+      resourceType: 'xhr',
+      webContentsId: 42,
+      requestHeaders: {
+        'User-Agent': profile.userAgent,
+        'Sec-CH-UA': profile.secChUa,
+      },
+    },
+    (res) => {
+      authSubHeaders = res.requestHeaders;
+    },
   );
-  assert.equal(toStringInRealm, 'function getHighEntropyValues() { [native code] }');
+  assert.ok(authSubHeaders);
+  assert.equal(authSubHeaders['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(authSubHeaders['Sec-CH-UA'], undefined);
+
+  // Concurrent pane webContentsId=99 browsing Netflix/YouTube keeps full Chrome identity unaffected!
+  let netflixHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://www.netflix.com/browse',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 99,
+      requestHeaders: { 'User-Agent': profile.userAgent },
+    },
+    (res) => {
+      netflixHeaders = res.requestHeaders;
+    },
+  );
+  assert.ok(netflixHeaders);
+  assert.equal(netflixHeaders['User-Agent'], profile.userAgent);
+  assert.equal(netflixHeaders['Sec-CH-UA'], profile.secChUa);
+
+  // 3. Pane webContentsId=42 finishes Google login and redirects to mail.google.com -> restores Chrome!
+  let postLoginHeaders: Record<string, string> | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://mail.google.com/mail/u/0/',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 42,
+      requestHeaders: { 'User-Agent': identity.GOOGLE_AUTH_SAFARI_USER_AGENT },
+    },
+    (res) => {
+      postLoginHeaders = res.requestHeaders;
+    },
+  );
+  assert.ok(postLoginHeaders);
+  assert.equal(postLoginHeaders['User-Agent'], profile.userAgent);
+  assert.equal(postLoginHeaders['Sec-CH-UA'], profile.secChUa);
+
+  // 4. notifyGoogleAuthPopupOpening returns true only for Google auth URLs on configured sessions.
+  assert.equal(
+    identity.notifyGoogleAuthPopupOpening(mockSession, 'https://accounts.google.com/o/oauth2/v2/auth'),
+    true,
+  );
+  assert.equal(
+    identity.notifyGoogleAuthPopupOpening(mockSession, 'https://github.com/login/oauth/authorize'),
+    false,
+  );
 });

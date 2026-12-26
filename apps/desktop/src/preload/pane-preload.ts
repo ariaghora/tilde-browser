@@ -182,9 +182,8 @@ function canAncestorsScrollHorizontally(target: EventTarget | null, dir: 'left' 
   return false;
 }
 
-// Pane views enable `nodeIntegrationInSubFrames` so the session-level browser
-// identity preload aligns subframes too. Keep Tilde's link-drag and option-click
-// listeners strictly scoped to the top-level frame so iframe coordinates never collide.
+// Keep Tilde's link-drag and option-click listeners strictly scoped to the
+// top-level frame so iframe coordinates never collide.
 if (window === window.top) {
   let activeLocalLinkDrag = false;
   let overlayActive = false;

@@ -47,6 +47,10 @@ import {
   type PaneContextMenuActions,
   type WindowOpenDecision,
 } from './browsing-helpers';
+import {
+  notifyGoogleAuthPopupOpening,
+  prepareWebContentsForUrl,
+} from './browser-identity';
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
 import { resolvePanePresentation } from './html-fullscreen';
 import { hostnameOf } from './url';
@@ -845,7 +849,6 @@ export class PaneViewManager {
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
-        ...(!isDevToolsHost ? { nodeIntegrationInSubFrames: true } : {}),
         // castLabs ECS: keep the legacy plugin/CDM path enabled for Widevine.
         ...(!isDevToolsHost ? { plugins: true } : {}),
         spellcheck: true,
@@ -927,7 +930,10 @@ export class PaneViewManager {
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
     try {
-      const promise = wc.loadURL(url);
+      const uaOverride = prepareWebContentsForUrl(wc, url);
+      const promise = uaOverride
+        ? wc.loadURL(url, { userAgent: uaOverride })
+        : wc.loadURL(url);
       if (promise && typeof promise.catch === 'function') {
         promise.catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
@@ -953,6 +959,7 @@ export class PaneViewManager {
         features: details.features,
       });
       if (decision.kind === 'allow-popup') {
+        notifyGoogleAuthPopupOpening(wc.session, details.url);
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
@@ -963,7 +970,6 @@ export class PaneViewManager {
               contextIsolation: true,
               sandbox: true,
               nodeIntegration: false,
-              nodeIntegrationInSubFrames: true,
             },
           },
         };

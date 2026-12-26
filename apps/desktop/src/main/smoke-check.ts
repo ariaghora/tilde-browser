@@ -15,7 +15,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildBrowserIdentityProfile } from './browser-identity';
+import {
+  buildBrowserIdentityProfile,
+  GOOGLE_AUTH_SAFARI_USER_AGENT,
+  isGoogleAuthHost,
+  normalizeRequestHeaders,
+} from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import { createExtensionManager, type ExtensionManager } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
@@ -2239,8 +2244,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
       // -----------------------------------------------------------------------
       // Browser Identity verification (reduced Chrome UA + Sec-CH-UA* headers +
-      // Accept-CH high-entropy hints + main-world JS navigator.userAgentData +
-      // subframe & OAuth popup consistency + zero leaked Tilde globals)
+      // Accept-CH high-entropy hints + untouched native JS prototypes +
+      // scoped Google auth Safari UA / Client Hint stripping + zero leaked globals)
       // -----------------------------------------------------------------------
       {
         const expectedIdentity = buildBrowserIdentityProfile();
@@ -2289,8 +2294,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               getHighNative: Boolean(
                 uad &&
                   typeof uad.getHighEntropyValues === 'function' &&
-                  Function.prototype.toString.call(uad.getHighEntropyValues).includes('[native code]'),
+                  Function.prototype.toString.call(uad.getHighEntropyValues).includes('[native code]') &&
+                  Function.prototype.toString.call(Function.prototype.toString).includes('[native code]'),
               ),
+              toStringUntouched: Object.getOwnPropertyDescriptor(Function.prototype, 'toString')?.value === Function.prototype.toString,
               zeroLeakedGlobals:
                 typeof window.tilde === 'undefined' &&
                 typeof window.tildeOverlay === 'undefined' &&
@@ -2318,6 +2325,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             } | null;
             instanceofOk: boolean;
             getHighNative: boolean;
+            toStringUntouched: boolean;
             zeroLeakedGlobals: boolean;
           };
 
@@ -2346,30 +2354,45 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               fetchFullList.includes(expectedFullGoogleBrand),
           );
 
-          const hasGoogleBrand = (
-            list: Array<{ brand: string; version: string }> | null | undefined,
-            version: string,
-          ): boolean =>
-            Boolean(list?.some((entry) => entry.brand === 'Google Chrome' && entry.version === version));
           const hasChromiumBrand = (
             list: Array<{ brand: string; version: string }> | null | undefined,
             version: string,
           ): boolean =>
             Boolean(list?.some((entry) => entry.brand === 'Chromium' && entry.version === version));
 
+          const googleAuthHeaderCheck = normalizeRequestHeaders(
+            {
+              url: 'https://accounts.google.com/v3/signin/identifier',
+              method: 'GET',
+              requestHeaders: {
+                'User-Agent': expectedIdentity.userAgent,
+                'Sec-CH-UA': expectedIdentity.secChUa,
+                'Sec-CH-UA-Platform': expectedIdentity.secChUaPlatform,
+              },
+            },
+            expectedIdentity,
+          );
+          const googleAuthScopedSafari = Boolean(
+            isGoogleAuthHost('https://accounts.google.com/v3/signin/identifier') &&
+              !isGoogleAuthHost('https://www.youtube.com/watch?v=1') &&
+              googleAuthHeaderCheck.headers['User-Agent'] === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              Object.keys(googleAuthHeaderCheck.headers).every((k) => !k.toLowerCase().startsWith('sec-ch-ua')),
+          );
+
           browserIdentityJsConsistent = Boolean(
             paneIdentity.userAgent === docUa &&
               paneIdentity.webdriver === false &&
-              hasGoogleBrand(paneIdentity.brands, expectedIdentity.chromeMajor) &&
               hasChromiumBrand(paneIdentity.brands, expectedIdentity.chromeMajor) &&
-              hasGoogleBrand(paneIdentity.inlineBrands, expectedIdentity.chromeMajor) &&
-              hasGoogleBrand(paneIdentity.iframeInlineBrands, expectedIdentity.chromeMajor) &&
-              hasGoogleBrand(paneIdentity.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
+              hasChromiumBrand(paneIdentity.inlineBrands, expectedIdentity.chromeMajor) &&
+              hasChromiumBrand(paneIdentity.iframeInlineBrands, expectedIdentity.chromeMajor) &&
+              hasChromiumBrand(paneIdentity.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
               paneIdentity.platform === expectedIdentity.platform &&
               paneIdentity.highEntropy?.platform === expectedIdentity.platform &&
               paneIdentity.instanceofOk &&
               paneIdentity.getHighNative &&
-              paneIdentity.zeroLeakedGlobals,
+              paneIdentity.toStringUntouched &&
+              paneIdentity.zeroLeakedGlobals &&
+              googleAuthScopedSafari,
           );
 
           // Verify setWindowOpenHandler OAuth-style popup inherits the exact same HTTP & JS identity.
@@ -2412,8 +2435,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (popupPayload.docHeaders['sec-ch-ua'] ?? '').includes(expectedGoogleBrand) &&
               popupPayload.userAgent === expectedIdentity.userAgent &&
               popupPayload.webdriver === false &&
-              hasGoogleBrand(popupPayload.brands, expectedIdentity.chromeMajor) &&
-              hasGoogleBrand(popupPayload.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
+              hasChromiumBrand(popupPayload.brands, expectedIdentity.chromeMajor) &&
+              hasChromiumBrand(popupPayload.highEntropy?.fullVersionList, expectedIdentity.chromeVersion) &&
+              popupPayload.getHighNative &&
               popupPayload.zeroLeakedGlobals,
           );
 
@@ -2427,6 +2451,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             paneJsBrands: paneIdentity.brands,
             paneIframeBrands: paneIdentity.iframeInlineBrands,
             paneWebdriver: paneIdentity.webdriver,
+            googleAuthScopedSafari,
             popupConsistent: browserIdentityPopupConsistent,
           };
         }

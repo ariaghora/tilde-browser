@@ -1,30 +1,30 @@
 /**
- * Cohesive desktop Google Chrome browser identity normalization.
+ * Cohesive desktop browser identity normalization with scoped Google Auth compatibility.
  *
- * castLabs Electron (Chromium) emits several signals that cause strict
- * identity/BotGuard checks (such as `accounts.google.com`) to classify panes
- * and OAuth popups as an embedded or unrecognized browser:
- *  1. Default `app.userAgentFallback` includes `Electron/<ver>` and app tokens,
- *     and unreduced `Chrome/<major>.<minor>.<build>.<patch>` strings instead of
- *     modern desktop Chrome's reduced `Chrome/<major>.0.0.0` UA.
- *  2. Browser-initiated `mainFrame` / `subFrame` navigations omit `Sec-CH-UA*`
- *     Client Hint headers entirely, and subresource `Sec-CH-UA` omits the
- *     `"Google Chrome"` brand (emitting only GREASE + `"Chromium"`).
- *  3. Electron does not persist `Accept-CH` high-entropy Client Hint opt-ins
- *     across requests to the same origin (e.g. `Sec-CH-UA-Full-Version-List`,
- *     `Sec-CH-UA-Platform-Version`, `Sec-CH-UA-Arch`, `Sec-CH-UA-Bitness`).
- *  4. Main-world `navigator.userAgentData.brands` and
- *     `getHighEntropyValues(['fullVersionList'])` omit `"Google Chrome"`,
- *     causing an HTTP-vs-JS mismatch if headers alone are rewritten.
+ * Normal browsing (YouTube, Netflix/Widevine DRM, Gmail, Docs, GitHub, etc.):
+ *  1. Uses modern desktop Chrome's reduced `Chrome/<major>.0.0.0` User-Agent
+ *     with no `Electron/...` or app tokens.
+ *  2. Normalizes low-entropy and `Accept-CH` high-entropy `Sec-CH-UA*` Client
+ *     Hint headers on trustworthy HTTP(S) origins.
+ *  3. Performs ZERO JS prototype tampering (`Function.prototype.toString` and
+ *     `NavigatorUAData.prototype` stay native and untouched).
+ *
+ * Scoped Google Auth hosts (`accounts.google.com`, `accounts.youtube.com`,
+ * `myaccount.google.com`):
+ *  - Google's `accounts.google.com` rejects embedded Chromium/Electron (and
+ *    Chrome/Edge/Firefox-spoofed Chromium) with `/v3/signin/rejected?rrk=46`.
+ *  - Identifying as desktop macOS Safari (`Version/18.4 Safari/605.1.15`) AND
+ *    stripping all `Sec-CH-UA*` headers across the entire auth `WebContents`
+ *    (including all subresources/iframes like `gstatic.com`, `play.google.com`,
+ *    and OAuth popups) advances past the email step, then seamlessly restores
+ *    desktop Chrome identity when navigating off Google auth hosts.
  *
  * This module is kept free of top-level `electron` value imports so pure Node
  * unit tests can verify every formatting and header-rewriting rule directly.
  */
 
-import type { Session } from 'electron';
-import * as fs from 'node:fs';
+import type { Session, WebContents } from 'electron';
 import * as os from 'node:os';
-import * as path from 'node:path';
 
 export interface BrandVersion {
   readonly brand: string;
@@ -67,12 +67,17 @@ export interface BrowserIdentityProfile {
 export interface RequestHeaderNormalizationInput {
   readonly url: string;
   readonly method?: string;
+  readonly referrer?: string;
+  readonly resourceType?: string;
+  readonly webContentsId?: number;
   readonly requestHeaders: Record<string, string>;
 }
 
 export interface RequestHeaderNormalizationOptions {
   /** Lowercased Client Hint header names requested by this origin via `Accept-CH` / `Critical-CH`. */
   readonly requestedHints?: ReadonlySet<string> | null;
+  /** Force scoped Safari identity + Client Hint stripping (e.g. for an active Google auth WebContents). */
+  readonly useGoogleAuthSafari?: boolean;
 }
 
 export interface RequestHeaderNormalizationResult {
@@ -89,7 +94,14 @@ export interface BrowserIdentitySessionLike {
     onBeforeSendHeaders(
       listener:
         | ((
-            details: { url: string; method?: string; requestHeaders: Record<string, string> },
+            details: {
+              url: string;
+              method?: string;
+              referrer?: string;
+              resourceType?: string;
+              webContentsId?: number;
+              requestHeaders: Record<string, string>;
+            },
             callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
           ) => void)
         | null,
@@ -107,12 +119,23 @@ export interface BrowserIdentitySessionLike {
 
 export interface ConfigureBrowserIdentitySessionOptions {
   profile?: BrowserIdentityProfile;
-  preloadPath?: string | null;
+  acceptLanguages?: string;
   log?: (message: string) => void;
 }
 
+interface SessionIdentityTracker {
+  readonly profile: BrowserIdentityProfile;
+  readonly googleAuthWebContentsIds: Set<number>;
+  pendingGoogleAuthPopups: number;
+}
+
+/** Desktop macOS Safari UA used strictly on Google sign-in/auth flows. */
+export const GOOGLE_AUTH_SAFARI_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+
 const DEFAULT_CHROME_VERSION = '138.0.0.0';
 const MAX_TRACKED_ACCEPT_CH_ORIGINS = 256;
+const DEFAULT_ACCEPT_LANGUAGES = 'en-US,en';
 
 // Exact Chromium GREASE tables from components/embedder_support/user_agent_utils.cc
 const GREASY_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'] as const;
@@ -126,7 +149,9 @@ const BRAND_ORDERS: readonly (readonly [number, number, number])[] = [
   [2, 1, 0],
 ];
 
-const configuredSessions = new WeakSet<object>();
+const sessionTrackers = new WeakMap<object, SessionIdentityTracker>();
+const trackedWebContents = new WeakSet<object>();
+let webContentsCreatedHookInstalled = false;
 
 function defaultLog(message: string): void {
   console.log(`[tilde:identity] ${message}`);
@@ -330,6 +355,33 @@ export function isHttpOrHttpsUrl(rawUrl: string): boolean {
 }
 
 /**
+ * True when `url` targets a Google interactive authentication host where
+ * Chromium/Electron identity is rejected with `/v3/signin/rejected?rrk=46`.
+ */
+export function isGoogleAuthHost(rawUrl: string | undefined | null): boolean {
+  if (typeof rawUrl !== 'string' || !isHttpOrHttpsUrl(rawUrl)) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      host === 'accounts.youtube.com' ||
+      host === 'myaccount.google.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Returns the appropriate User-Agent for `rawUrl` (scoped Safari on Google auth, Chrome elsewhere). */
+export function resolveUserAgentForUrl(
+  rawUrl: string,
+  profile: BrowserIdentityProfile = buildBrowserIdentityProfile(),
+): string {
+  return isGoogleAuthHost(rawUrl) ? GOOGLE_AUTH_SAFARI_USER_AGENT : profile.userAgent;
+}
+
+/**
  * True when `url` is a potentially trustworthy HTTP(S) origin where Chromium
  * sends User-Agent Client Hints (`https://`, `http://localhost`, `http://127.0.0.1`,
  * `http://[::1]`, or `http://*.localhost`).
@@ -412,12 +464,30 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string)
 }
 
 /**
+ * Strips all `Sec-CH-UA*` Client Hint headers case-insensitively (used for
+ * Safari-scoped Google auth requests, as Safari never emits UA Client Hints).
+ */
+export function stripClientHintHeaders(headers: Record<string, string>): boolean {
+  let modified = false;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase().startsWith('sec-ch-ua')) {
+      delete headers[key];
+      modified = true;
+    }
+  }
+  return modified;
+}
+
+/**
  * Normalizes `User-Agent` and `Sec-CH-UA*` headers for an outgoing webRequest.
  *
  * Rules:
  * - Non-HTTP(S) URLs (`chrome-extension://`, `file://`, `devtools://`, etc.)
  *   are returned untouched.
- * - `User-Agent` is always normalized to the reduced Chrome UA on HTTP(S).
+ * - Google auth hosts (and subresources initiated from a Google auth WebContents
+ *   or referrer) receive the scoped desktop macOS Safari UA with ALL `Sec-CH-UA*`
+ *   headers stripped.
+ * - All other HTTP(S) requests receive the reduced desktop Chrome UA.
  * - Low-entropy Client Hints (`Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform`)
  *   are normalized on potentially trustworthy origins (`https://`, loopback `http://`),
  *   except new headers are not injected on `OPTIONS` CORS preflight requests.
@@ -437,6 +507,21 @@ export function normalizeRequestHeaders(
 
   const headers: Record<string, string> = { ...details.requestHeaders };
   let modified = false;
+
+  const useGoogleAuthSafari = Boolean(
+    options.useGoogleAuthSafari ||
+      isGoogleAuthHost(details.url) ||
+      (typeof details.referrer === 'string' && isGoogleAuthHost(details.referrer)),
+  );
+  if (useGoogleAuthSafari) {
+    if (stripClientHintHeaders(headers)) {
+      modified = true;
+    }
+    if (setHeaderCaseInsensitive(headers, 'User-Agent', GOOGLE_AUTH_SAFARI_USER_AGENT)) {
+      modified = true;
+    }
+    return { headers, modified };
+  }
 
   if (setHeaderCaseInsensitive(headers, 'User-Agent', profile.userAgent)) {
     modified = true;
@@ -485,106 +570,158 @@ export function normalizeRequestHeaders(
   return { headers, modified };
 }
 
-/**
- * Builds the main-world JavaScript snippet that aligns `navigator.userAgentData`
- * (`brands`, `getHighEntropyValues`, `toJSON`) with `profile` while preserving
- * native prototype chains, `instanceof NavigatorUAData`, and `[native code]`
- * stringification without exposing any global variables.
- */
-export function buildNavigatorUserAgentDataPatchScript(profile: BrowserIdentityProfile): string {
-  const payload = JSON.stringify({
-    brands: profile.brands,
-    fullVersionList: profile.fullVersionList,
-    chromeVersion: profile.chromeVersion,
-  });
-
-  return `(() => {
+function resolveAcceptLanguages(): string {
   try {
-    const uad = navigator.userAgentData;
-    if (!uad) return;
-    const uaProto = Object.getPrototypeOf(uad);
-    if (!uaProto) return;
-
-    const existingBrands = Array.isArray(uad.brands) ? uad.brands : [];
-    if (existingBrands.some((entry) => entry && entry.brand === 'Google Chrome')) return;
-
-    const cfg = ${payload};
-    const cloneList = (items) => items.map((entry) => ({ brand: entry.brand, version: entry.version }));
-
-    const origToString = Function.prototype.toString;
-    const maskedFns = new WeakMap();
-    const maskAsNative = (fn, label) => {
-      maskedFns.set(fn, 'function ' + label + '() { [native code] }');
-      return fn;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electron = require('electron') as {
+      app?: {
+        getPreferredSystemLanguages?(): string[];
+        getLocale?(): string;
+      };
     };
-    const patchedToString = function toString() {
-      if (maskedFns.has(this)) return maskedFns.get(this);
-      return origToString.call(this);
-    };
-    maskedFns.set(patchedToString, 'function toString() { [native code] }');
-    Object.defineProperty(Function.prototype, 'toString', {
-      value: patchedToString,
-      writable: true,
-      configurable: true,
-    });
-
-    const brandsGetter = maskAsNative(function brands() {
-      return cloneList(cfg.brands);
-    }, 'get brands');
-    Object.defineProperty(uaProto, 'brands', {
-      get: brandsGetter,
-      configurable: true,
-      enumerable: true,
-    });
-
-    const origGetHigh = uaProto.getHighEntropyValues;
-    if (typeof origGetHigh === 'function') {
-      const wrappedGetHigh = maskAsNative(function getHighEntropyValues(hints) {
-        return origGetHigh.call(this, hints).then((res) => {
-          const out = Object.assign({}, res, { brands: cloneList(cfg.brands) });
-          if (Array.isArray(hints) && hints.includes('fullVersionList')) {
-            out.fullVersionList = cloneList(cfg.fullVersionList);
-          }
-          if (Array.isArray(hints) && hints.includes('uaFullVersion')) {
-            out.uaFullVersion = cfg.chromeVersion;
-          }
-          return out;
-        });
-      }, 'getHighEntropyValues');
-      Object.defineProperty(uaProto, 'getHighEntropyValues', {
-        value: wrappedGetHigh,
-        configurable: true,
-        enumerable: true,
-        writable: true,
-      });
-    }
-
-    const origToJSON = uaProto.toJSON;
-    if (typeof origToJSON === 'function') {
-      const wrappedToJSON = maskAsNative(function toJSON() {
-        return {
-          brands: cloneList(cfg.brands),
-          mobile: this.mobile,
-          platform: this.platform,
-        };
-      }, 'toJSON');
-      Object.defineProperty(uaProto, 'toJSON', {
-        value: wrappedToJSON,
-        configurable: true,
-        enumerable: true,
-        writable: true,
-      });
+    const app = electron.app;
+    if (app) {
+      const preferred =
+        typeof app.getPreferredSystemLanguages === 'function'
+          ? app.getPreferredSystemLanguages()
+          : [];
+      const tags: string[] = [];
+      for (const raw of preferred) {
+        const cleaned = typeof raw === 'string' ? raw.trim() : '';
+        if (cleaned && !tags.includes(cleaned)) tags.push(cleaned);
+        const base = cleaned.split('-')[0];
+        if (base && !tags.includes(base)) tags.push(base);
+        if (tags.length >= 4) break;
+      }
+      if (tags.length > 0) return tags.join(',');
+      const locale = typeof app.getLocale === 'function' ? app.getLocale().trim() : '';
+      if (locale) {
+        const base = locale.split('-')[0];
+        return base && base !== locale ? `${locale},${base}` : locale;
+      }
     }
   } catch {
-    // Never break page execution if a page froze prototypes beforehand.
+    // Non-Electron runtime (unit tests)
   }
-})();`;
+  return DEFAULT_ACCEPT_LANGUAGES;
 }
 
-/** Resolves the compiled sandboxed identity preload script path if present on disk. */
-export function resolveBrowserIdentityPreloadPath(): string | null {
-  const candidate = path.join(__dirname, '../preload/browser-identity-preload.js');
-  return fs.existsSync(candidate) ? candidate : null;
+function syncWebContentsIdentityForUrl(
+  wc: WebContents,
+  url: string,
+  tracker: SessionIdentityTracker,
+): string | null {
+  if (!url || wc.isDestroyed()) return null;
+  if (isGoogleAuthHost(url)) {
+    tracker.googleAuthWebContentsIds.add(wc.id);
+    if (wc.getUserAgent() !== GOOGLE_AUTH_SAFARI_USER_AGENT) {
+      wc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+    }
+    return GOOGLE_AUTH_SAFARI_USER_AGENT;
+  }
+  if (isHttpOrHttpsUrl(url)) {
+    tracker.googleAuthWebContentsIds.delete(wc.id);
+    if (wc.getUserAgent() !== tracker.profile.userAgent) {
+      wc.setUserAgent(tracker.profile.userAgent);
+    }
+    return tracker.profile.userAgent;
+  }
+  return null;
+}
+
+function attachScopedGoogleAuthListeners(
+  wc: WebContents,
+  tracker: SessionIdentityTracker,
+): void {
+  if (trackedWebContents.has(wc)) return;
+  trackedWebContents.add(wc);
+
+  wc.on('will-navigate', (_event, url) => {
+    try {
+      syncWebContentsIdentityForUrl(wc, url, tracker);
+    } catch {
+      // ignore destroyed/malformed navigation events
+    }
+  });
+  wc.on('will-redirect', (_event, url) => {
+    try {
+      syncWebContentsIdentityForUrl(wc, url, tracker);
+    } catch {
+      // ignore
+    }
+  });
+  wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace) return;
+    try {
+      syncWebContentsIdentityForUrl(wc, url, tracker);
+    } catch {
+      // ignore
+    }
+  });
+  wc.on('destroyed', () => {
+    tracker.googleAuthWebContentsIds.delete(wc.id);
+  });
+}
+
+function ensureWebContentsCreatedHook(log: (message: string) => void): void {
+  if (webContentsCreatedHookInstalled) return;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electron = require('electron') as {
+      app?: {
+        on(event: 'web-contents-created', listener: (_event: unknown, wc: WebContents) => void): void;
+      };
+    };
+    const app = electron.app;
+    if (!app || typeof app.on !== 'function') return;
+    webContentsCreatedHookInstalled = true;
+    app.on('web-contents-created', (_event, createdWc) => {
+      try {
+        const tracker = sessionTrackers.get(createdWc.session as unknown as object);
+        if (!tracker) return; // Never touch isolated shell/overlay partitions.
+        if (tracker.pendingGoogleAuthPopups > 0) {
+          tracker.pendingGoogleAuthPopups -= 1;
+          tracker.googleAuthWebContentsIds.add(createdWc.id);
+          createdWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+        }
+        attachScopedGoogleAuthListeners(createdWc, tracker);
+      } catch (error) {
+        log(`web-contents-created identity sync failed: ${String(error)}`);
+      }
+    });
+  } catch {
+    // Non-Electron runtime (unit tests)
+  }
+}
+
+/**
+ * Prepares a browsing `WebContents` before a programmatic `loadURL(url)` call so
+ * the navigation starts immediately with the right User-Agent and session tracking.
+ * Returns the User-Agent string to pass in `loadURL(url, { userAgent })` when applicable.
+ */
+export function prepareWebContentsForUrl(wc: WebContents, url: string): string | null {
+  if (!url || wc.isDestroyed()) return null;
+  const tracker = sessionTrackers.get(wc.session as unknown as object);
+  if (!tracker) return null;
+  attachScopedGoogleAuthListeners(wc, tracker);
+  return syncWebContentsIdentityForUrl(wc, url, tracker);
+}
+
+/**
+ * Signals that a `setWindowOpenHandler` OAuth popup targeting `url` is about to
+ * be created on `targetSession`. When `url` is a Google auth host, the newly
+ * created popup `WebContents` is placed into scoped Safari mode immediately so
+ * its initial request and subresources carry zero Chrome/Client Hint leaks.
+ */
+export function notifyGoogleAuthPopupOpening(
+  targetSession: Session | BrowserIdentitySessionLike | null | undefined,
+  url: string,
+): boolean {
+  if (!targetSession || !isGoogleAuthHost(url)) return false;
+  const tracker = sessionTrackers.get(targetSession as object);
+  if (!tracker) return false;
+  tracker.pendingGoogleAuthPopups += 1;
+  return true;
 }
 
 /**
@@ -627,13 +764,16 @@ export function applyEarlyBrowserIdentity(
 
 /**
  * Configures a browsing Electron `Session` (such as `session.defaultSession`)
- * with consistent desktop Chrome identity:
+ * with consistent desktop Chrome identity for normal browsing plus scoped
+ * macOS Safari identity for Google auth hosts (`accounts.google.com`, etc.):
  * - Reduced Chrome User-Agent (`session.setUserAgent`)
  * - Case-insensitive `User-Agent` and `Sec-CH-UA*` normalization on HTTP(S)
  *   requests (including `Accept-CH` high-entropy opt-in tracking per origin)
- * - Sandboxed session-wide frame preload (`browser-identity-preload.js`) so
- *   panes, subframes, and `setWindowOpenHandler` OAuth popups align
- *   `navigator.userAgentData` with the HTTP Client Hints before any page JS runs.
+ * - Scoped Safari UA + full `Sec-CH-UA*` stripping on Google auth hosts and
+ *   all subresources/iframes emitted by any `WebContents` currently on a Google
+ *   auth host (including third-party OAuth popups), seamlessly restoring Chrome
+ *   identity on navigation back to normal sites.
+ * - Zero JS prototype tampering (no main-world preload monkey-patching).
  *
  * Idempotent per session instance; never touches `chrome-extension://` requests
  * or isolated shell sessions (`SHELL_SESSION_PARTITION`).
@@ -645,22 +785,29 @@ export function configureBrowserIdentitySession(
   const log = options.log ?? defaultLog;
   const profile = options.profile ?? buildBrowserIdentityProfile();
   const sessionObj = targetSession as BrowserIdentitySessionLike & object;
+  const acceptLanguages = options.acceptLanguages ?? resolveAcceptLanguages();
 
   try {
-    sessionObj.setUserAgent?.(profile.userAgent);
+    sessionObj.setUserAgent?.(profile.userAgent, acceptLanguages);
   } catch (error) {
     log(`could not set session user agent: ${String(error)}`);
   }
 
-  if (configuredSessions.has(sessionObj)) {
+  if (sessionTrackers.has(sessionObj)) {
     return profile;
   }
-  configuredSessions.add(sessionObj);
+  const tracker: SessionIdentityTracker = {
+    profile,
+    googleAuthWebContentsIds: new Set<number>(),
+    pendingGoogleAuthPopups: 0,
+  };
+  sessionTrackers.set(sessionObj, tracker);
+  ensureWebContentsCreatedHook(log);
 
   const originAcceptCh = new Map<string, Set<string>>();
 
   const recordOriginAcceptCh = (url: string, responseHeaders?: Record<string, string[]>): void => {
-    if (!responseHeaders || !isPotentiallyTrustworthyHttpUrl(url)) return;
+    if (!responseHeaders || !isPotentiallyTrustworthyHttpUrl(url) || isGoogleAuthHost(url)) return;
     let origin: string;
     try {
       origin = new URL(url).origin;
@@ -703,15 +850,32 @@ export function configureBrowserIdentitySession(
     try {
       sessionObj.webRequest.onBeforeSendHeaders((details, callback) => {
         try {
+          if (details.resourceType === 'mainFrame' && typeof details.webContentsId === 'number') {
+            if (isGoogleAuthHost(details.url)) {
+              tracker.googleAuthWebContentsIds.add(details.webContentsId);
+            } else if (isHttpOrHttpsUrl(details.url)) {
+              tracker.googleAuthWebContentsIds.delete(details.webContentsId);
+            }
+          }
+
+          const useGoogleAuthSafari =
+            isGoogleAuthHost(details.url) ||
+            (typeof details.webContentsId === 'number' &&
+              tracker.googleAuthWebContentsIds.has(details.webContentsId)) ||
+            (typeof details.referrer === 'string' && isGoogleAuthHost(details.referrer));
+
           let requestedHints: ReadonlySet<string> | null = null;
-          if (isPotentiallyTrustworthyHttpUrl(details.url)) {
+          if (!useGoogleAuthSafari && isPotentiallyTrustworthyHttpUrl(details.url)) {
             try {
               requestedHints = originAcceptCh.get(new URL(details.url).origin) ?? null;
             } catch {
               requestedHints = null;
             }
           }
-          const result = normalizeRequestHeaders(details, profile, { requestedHints });
+          const result = normalizeRequestHeaders(details, profile, {
+            requestedHints,
+            useGoogleAuthSafari,
+          });
           callback({ requestHeaders: result.headers });
           return;
         } catch {
@@ -721,29 +885,6 @@ export function configureBrowserIdentitySession(
       });
     } catch (error) {
       log(`could not attach onBeforeSendHeaders listener: ${String(error)}`);
-    }
-  }
-
-  const preloadPath =
-    options.preloadPath !== undefined ? options.preloadPath : resolveBrowserIdentityPreloadPath();
-  if (preloadPath) {
-    try {
-      if (typeof sessionObj.registerPreloadScript === 'function') {
-        sessionObj.registerPreloadScript({
-          type: 'frame',
-          filePath: preloadPath,
-        });
-      } else if (
-        typeof sessionObj.getPreloads === 'function' &&
-        typeof sessionObj.setPreloads === 'function'
-      ) {
-        const existing = sessionObj.getPreloads();
-        if (!existing.includes(preloadPath)) {
-          sessionObj.setPreloads([...existing, preloadPath]);
-        }
-      }
-    } catch (error) {
-      log(`could not register browser identity preload: ${String(error)}`);
     }
   }
 
