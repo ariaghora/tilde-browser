@@ -3920,6 +3920,71 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (!topPopoverView || !win.contentView.children.includes(topPopoverView)),
           );
 
+          // Verify migrated shell menus (tab-context-menu, tab-group-menu, pane-devtools-menu)
+          // mount strictly ABOVE all tiled and floating pane WebContentsViews and detach cleanly.
+          const verifyTopMenuPopover = async (
+            payload: Record<string, unknown>,
+            expectedKind: string,
+          ): Promise<boolean> => {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.openTopPopover(${JSON.stringify(payload)})`,
+            );
+            await delay(80);
+            const view = mainWindow?.topPopoverOverlay.getView() ?? null;
+            const wc = mainWindow?.topPopoverOverlay.getWebContents() ?? null;
+            const children = win.contentView.children;
+            const idx = view ? children.indexOf(view) : -1;
+            const maxPaneIdx = maxPaneViewChildIndex();
+            const aboveAllPanes = idx > maxPaneIdx && maxPaneIdx > 0;
+            const rendered = wc
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      wc,
+                      `Boolean(document.querySelector('.tilde-top-popover-host[data-popover-kind=${JSON.stringify(expectedKind)}] [role="menu"]'))`,
+                    ),
+                  4000,
+                  50,
+                )
+              : false;
+            await evaluate<void>(chromeWc, 'window.tilde.closeTopPopover()');
+            await delay(50);
+            const detached = Boolean(
+              !mainWindow?.topPopoverOverlay.isMounted() &&
+                (!view || !win.contentView.children.includes(view)),
+            );
+            return Boolean(aboveAllPanes && rendered && detached);
+          };
+
+          const topTabContextMenuOk = await verifyTopMenuPopover(
+            {
+              kind: 'tab-context-menu',
+              tabId: overlayBaseSnap.activeTabId,
+              anchorRect: { x: 180, y: 24, width: 1, height: 1 },
+              placement: 'top',
+            },
+            'tab-context-menu',
+          );
+          const topTabGroupMenuOk = await verifyTopMenuPopover(
+            {
+              kind: 'tab-group-menu',
+              groupId: 'Work',
+              anchorRect: { x: 140, y: 120, width: 20, height: 20 },
+              placement: 'side',
+            },
+            'tab-group-menu',
+          );
+          const topPaneDevToolsMenuOk = await verifyTopMenuPopover(
+            {
+              kind: 'pane-devtools-menu',
+              paneId: ddPaneA.id,
+              anchorRect: { x: 420, y: 48, width: 24, height: 24 },
+              placement: 'below',
+            },
+            'pane-devtools-menu',
+          );
+
           const settingsIdleDetached =
             !mainWindow.settingsOverlay.isOpen() && !mainWindow.settingsOverlay.isMounted();
           await evaluate<void>(chromeWc, "window.tilde.openSettings('privacy')");
@@ -3969,6 +4034,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topPopoverUrlOk &&
               topPopoverRendered &&
               topPopoverDetachedOnClose &&
+              topTabContextMenuOk &&
+              topTabGroupMenuOk &&
+              topPaneDevToolsMenuOk &&
               settingsIdleDetached &&
               settingsOpenSnap.settingsOpen === true &&
               settingsOpenSnap.settingsSection === 'privacy' &&
