@@ -1,0 +1,685 @@
+/* ============================================================================
+ * Tilde Site Info Popover & Permission Request Prompt Pill
+ * Scoped Liquid Glass surfaces using tokens from packages/ui/src/tokens.css
+ * ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+ * Site Info Popover (.tilde-site-info-*)
+ * -------------------------------------------------------------------------- */
+
+.tilde-site-info-card {
+  --gx: 50%;
+  --gy: 0%;
+  position: fixed;
+  z-index: 96;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-island, 12px);
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif);
+  color: var(--color-text, #ededf0);
+  background:
+    radial-gradient(
+      240px 180px at var(--gx) var(--gy),
+      rgba(255, 255, 255, 0.065),
+      transparent 72%
+    ),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.025) 100%),
+    rgba(22, 23, 28, 0.9);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong, #ffffff33),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.08),
+    var(--overlay-shadow, 0 24px 64px #000000b3, 0 2px 8px #00000080);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
+  animation: tilde-site-info-in 140ms var(--ease-glass, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tilde-site-info-card.has-lens {
+  backdrop-filter: var(--lens) blur(22px) saturate(1.75) brightness(1.08);
+}
+
+.tilde-site-info-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 120% at 8% -10%,
+      rgba(246, 250, 255, 0.56) 0%,
+      rgba(212, 230, 255, 0.2) 30%,
+      rgba(212, 230, 255, 0) 58%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.2),
+      rgba(255, 255, 255, 0.04) 50%,
+      rgba(255, 255, 255, 0.1)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.tilde-site-info-card button {
+  font: inherit;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tilde-site-info-card button:disabled {
+  cursor: default;
+}
+
+.tilde-site-info-card button:focus-visible {
+  outline: 2px solid var(--color-accent, #7aa2ff);
+  outline-offset: 1px;
+}
+
+.tilde-site-info-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--color-rim, #ffffff1a);
+}
+
+.tilde-site-info-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tilde-site-info-security-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1;
+  border: 1px solid transparent;
+}
+
+.tilde-site-info-security-badge--secure {
+  background: rgba(76, 195, 138, 0.14);
+  border-color: rgba(76, 195, 138, 0.28);
+  color: var(--color-positive, #4cc38a);
+}
+
+.tilde-site-info-security-badge--insecure {
+  background: rgba(245, 196, 81, 0.14);
+  border-color: rgba(245, 196, 81, 0.3);
+  color: #f5c451;
+}
+
+.tilde-site-info-security-badge--local {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--color-rim, #ffffff1a);
+  color: var(--color-text-muted, #a0a2ab);
+}
+
+.tilde-site-info-security-badge--certificate-warning {
+  background: rgba(255, 107, 107, 0.16);
+  border-color: rgba(255, 107, 107, 0.34);
+  color: var(--color-danger, #ff6b6b);
+}
+
+.tilde-site-info-security-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tilde-site-info-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  color: var(--color-text-muted, #a0a2ab);
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-site-info-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-site-info-identity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-site-info-host {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-site-info-cookies {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--color-rim, #ffffff1a);
+  color: var(--color-text-muted, #a0a2ab);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tilde-site-info-cert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-text-faint, #858790);
+}
+
+.tilde-site-info-cert-sep {
+  opacity: 0.5;
+}
+
+.tilde-site-info-cert-detail {
+  color: var(--color-text-muted, #a0a2ab);
+}
+
+.tilde-site-info-body {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+.tilde-site-info-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tilde-site-info-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+
+.tilde-site-info-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-faint, #858790);
+}
+
+.tilde-site-info-permissions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tilde-site-info-perm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 32px;
+  padding: 3px 4px;
+  border-radius: var(--radius-control, 8px);
+  transition: background 100ms ease;
+}
+
+.tilde-site-info-perm-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.tilde-site-info-perm-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-site-info-perm-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--color-text-muted, #a0a2ab);
+}
+
+.tilde-site-info-perm-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-text, #ededf0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-site-info-segment {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-control, 8px);
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px var(--color-rim, #ffffff1a);
+}
+
+.tilde-site-info-segment-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 22px;
+  color: var(--color-text-muted, #a0a2ab);
+  transition:
+    background 110ms var(--ease-glass, cubic-bezier(0.22, 1, 0.36, 1)),
+    color 110ms ease,
+    box-shadow 110ms ease;
+}
+
+.tilde-site-info-segment-btn:hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-site-info-segment-btn.is-active {
+  font-weight: 600;
+}
+
+.tilde-site-info-segment-btn--allow.is-active {
+  background: rgba(76, 195, 138, 0.2);
+  color: #6ee0a8;
+  box-shadow: inset 0 0 0 1px rgba(76, 195, 138, 0.36);
+}
+
+.tilde-site-info-segment-btn--ask.is-active {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--color-text, #ededf0);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong, #ffffff33);
+}
+
+.tilde-site-info-segment-btn--block.is-active {
+  background: rgba(255, 107, 107, 0.2);
+  color: #ff9494;
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.38);
+}
+
+.tilde-site-info-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--color-rim, #ffffff1a);
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.tilde-site-info-settings-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: var(--radius-control, 8px);
+  color: var(--color-text-muted, #a0a2ab);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-site-info-settings-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-site-info-settings-link-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.tilde-site-info-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-control, 8px);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-danger, #ff6b6b);
+  background: rgba(255, 107, 107, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.26);
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease,
+    transform 100ms ease;
+}
+
+.tilde-site-info-clear-btn:hover:not(:disabled) {
+  background: rgba(255, 107, 107, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.42);
+}
+
+.tilde-site-info-clear-btn:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.tilde-site-info-clear-btn.is-loading {
+  color: var(--color-text, #ededf0);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong, #ffffff33);
+}
+
+.tilde-site-info-clear-btn.is-done {
+  color: var(--color-positive, #4cc38a);
+  background: rgba(76, 195, 138, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(76, 195, 138, 0.36);
+}
+
+.tilde-site-info-clear-btn.is-error {
+  color: var(--color-danger, #ff6b6b);
+  background: rgba(255, 107, 107, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.45);
+}
+
+.tilde-site-info-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1.75px solid rgba(255, 255, 255, 0.22);
+  border-top-color: var(--color-accent, #7aa2ff);
+  animation: tilde-site-info-spin 700ms linear infinite;
+}
+
+/* ----------------------------------------------------------------------------
+ * Permission Request Prompt Pill (.tilde-permission-pill*)
+ * -------------------------------------------------------------------------- */
+
+.tilde-permission-pill {
+  --gx: 50%;
+  --gy: 0%;
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 97;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  min-height: 40px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 999px;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif);
+  color: var(--color-text, #ededf0);
+  background:
+    radial-gradient(
+      220px 120px at var(--gx) var(--gy),
+      rgba(255, 255, 255, 0.075),
+      transparent 70%
+    ),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.03) 100%),
+    rgba(22, 23, 28, 0.9);
+  box-shadow:
+    inset 0 0 0 1px var(--color-rim-strong, #ffffff33),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(190, 215, 255, 0.1),
+    var(--overlay-shadow, 0 24px 64px #000000b3, 0 2px 8px #00000080);
+  -webkit-backdrop-filter: blur(26px) saturate(1.75) brightness(1.06);
+  backdrop-filter: blur(26px) saturate(1.75) brightness(1.06);
+  animation: tilde-permission-pill-in 160ms var(--ease-glass, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tilde-permission-pill.has-lens {
+  backdrop-filter: var(--lens) blur(22px) saturate(1.75) brightness(1.08);
+}
+
+.tilde-permission-pill::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  padding: 1px;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 130% at 10% -20%,
+      rgba(246, 250, 255, 0.6) 0%,
+      rgba(212, 230, 255, 0.22) 32%,
+      rgba(212, 230, 255, 0) 60%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.22),
+      rgba(255, 255, 255, 0.04) 50%,
+      rgba(255, 255, 255, 0.1)
+    );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+}
+
+.tilde-permission-pill button {
+  font: inherit;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tilde-permission-pill button:focus-visible {
+  outline: 2px solid var(--color-accent, #7aa2ff);
+  outline-offset: 1px;
+}
+
+.tilde-permission-pill__icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--color-accent-wash, #7aa2ff26);
+  box-shadow: inset 0 0 0 1px var(--color-accent-soft, #7aa2ff40);
+  color: var(--color-accent, #7aa2ff);
+}
+
+.tilde-permission-pill__message {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--color-text-muted, #a0a2ab);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-permission-pill__origin {
+  font-weight: 600;
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-permission-pill__permission {
+  font-weight: 500;
+  color: var(--color-text, #ededf0);
+}
+
+.tilde-permission-pill__actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tilde-permission-pill__btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 26px;
+  white-space: nowrap;
+  transition:
+    background 110ms ease,
+    color 110ms ease,
+    box-shadow 110ms ease,
+    transform 90ms ease;
+}
+
+.tilde-permission-pill__btn:active {
+  transform: scale(0.97);
+}
+
+.tilde-permission-pill__btn--allow {
+  background: rgba(122, 162, 255, 0.24);
+  color: #dbe7ff;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.48);
+}
+
+.tilde-permission-pill__btn--allow:hover {
+  background: rgba(122, 162, 255, 0.34);
+  color: #ffffff;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.68);
+}
+
+.tilde-permission-pill__btn--once {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--color-text, #ededf0);
+  box-shadow: inset 0 0 0 1px var(--color-rim, #ffffff1a);
+}
+
+.tilde-permission-pill__btn--once:hover {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px var(--color-rim-strong, #ffffff33);
+}
+
+.tilde-permission-pill__btn--block {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--color-text-muted, #a0a2ab);
+  box-shadow: inset 0 0 0 1px var(--color-rim, #ffffff1a);
+}
+
+.tilde-permission-pill__btn--block:hover {
+  background: rgba(255, 107, 107, 0.16);
+  color: var(--color-danger, #ff6b6b);
+  box-shadow: inset 0 0 0 1px rgba(255, 107, 107, 0.36);
+}
+
+.tilde-permission-pill__divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 1px;
+  background: var(--color-rim, #ffffff1a);
+}
+
+.tilde-permission-pill__dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  color: var(--color-text-muted, #a0a2ab);
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.tilde-permission-pill__dismiss:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--color-text, #ededf0);
+}
+
+/* ----------------------------------------------------------------------------
+ * Animations & Reduced Motion
+ * -------------------------------------------------------------------------- */
+
+@keyframes tilde-site-info-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tilde-permission-pill-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+@keyframes tilde-site-info-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tilde-site-info-card,
+  .tilde-site-info-card *,
+  .tilde-permission-pill,
+  .tilde-permission-pill * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
