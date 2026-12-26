@@ -231,7 +231,7 @@ test('URL autocomplete keeps coordinator mounted across edit state and defers bl
   // Coordinator must sync both selectedIndex and suggestions into openTopPopover.
   assert.match(
     coordinatorSrc,
-    /openTopPopover\(\{[\s\S]*?selectedIndex,[\s\S]*?suggestions,/,
+    /openTopPopover\(\{[\s\S]*?selectedIndex,[\s\S]*?suggestions(?::\s*currentSuggestions)?,/,
     'UrlAutocompletePopover must sync selectedIndex and suggestions into #top-popover',
   );
 
