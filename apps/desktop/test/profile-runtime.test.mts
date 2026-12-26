@@ -693,8 +693,9 @@ test('strict per-profile isolation across stores, permissions, downloads, site d
       path.join(rootDir, 'ext-fixtures', 'work-ext'),
       'Work Helper',
     );
-    const loadRes = await work.extensionManager.loadExtension(workExtFixture);
-    assert.equal(loadRes.ok, true);
+    const loadedExt = await work.extensionManager.loadExtension(workExtFixture);
+    assert.equal(loadedExt.loaded, true);
+    assert.equal(loadedExt.name, 'Work Helper');
     assert.equal(workSession.loadedExtensions.size, 1);
     assert.equal(defaultSession.loadedExtensions.size, 0);
     assert.equal(work.extensionManager.listExtensions().length, 1);
