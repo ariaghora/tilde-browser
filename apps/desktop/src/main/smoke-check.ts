@@ -218,6 +218,10 @@ function startSmokeHttpServer(): Promise<{ server: http.Server; baseUrl: string 
       } else if (urlPath === '/float-note') {
         title = 'Floating Note';
         body = '<h1>Floating Note</h1>';
+      } else if (urlPath === '/fullscreen-video') {
+        title = 'Fullscreen Video Stage';
+        body =
+          '<div id="video-stage" style="width:100vw;height:100vh;background:#101114;color:#fff;">Fullscreen Stage</div>';
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(
@@ -343,6 +347,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track3CompanionDevToolsCleanup = false;
   let track3DetachedDevToolsToggle = false;
   let track3Report: Record<string, unknown> = {};
+  let htmlFullScreenTakeoverAndRestore = false;
+  let htmlFullScreenReport: Record<string, unknown> = {};
   let trafficLightPositions: Array<{ mode: string; position: { x: number; y: number } | null }> = [];
   let dockIconPath: string | null = null;
   let dockIconLoaded = false;
@@ -2838,6 +2844,161 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         };
       }
 
+      // -----------------------------------------------------------------------
+      // HTML5 Fullscreen (Element.requestFullscreen): full-bleed takeover in a
+      // multi-pane split window, 0pt corner radius, top z-order, suppressed
+      // overlays, and clean restoration on exit.
+      // -----------------------------------------------------------------------
+      {
+        const fsStartSnap = await getShellState();
+        let fsPane: WorkspaceSnapshot['panes'][number] | undefined = fsStartSnap.panes[0];
+        let siblingPane: WorkspaceSnapshot['panes'][number] | undefined = fsStartSnap.panes[1];
+        if (fsPane && !siblingPane) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.splitPane(${JSON.stringify(fsPane.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+          );
+          const splitSnap = await getShellState();
+          fsPane = splitSnap.panes[0] ?? fsPane;
+          siblingPane = splitSnap.panes.find((p) => p.id !== fsPane?.id);
+        }
+        if (fsPane && siblingPane) {
+          const fsVideoUrl = `${baseUrl}/fullscreen-video`;
+          const fsPaneWc = await navigateAndWait(fsPane.id, fsVideoUrl, 'Fullscreen Video Stage');
+          const siblingWcIdBefore = mainWindow.paneViews.getWebContents(siblingPane.id)?.id ?? null;
+          const radiusBefore = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+
+          if (fsPaneWc) {
+            // Open Find bar first to verify entering HTML5 fullscreen suppresses overlays.
+            await evaluate<void>(chromeWc, `window.tilde.openFindInPage(${JSON.stringify(fsPane.id)})`);
+            await delay(40);
+            const findMountedBeforeFs = mainWindow.findBar.isMounted();
+
+            // Trigger real HTML5 fullscreen with user gesture.
+            const enteredDom = await withTimeout(
+              evaluate<boolean>(
+                fsPaneWc,
+                '(async () => { const el = document.getElementById("video-stage") || document.documentElement; await el.requestFullscreen(); return document.fullscreenElement !== null; })()',
+              ),
+              5000,
+              false,
+            );
+
+            const fsActive = await waitFor(
+              () => mainWindow?.getHtmlFullScreenPaneId() === fsPane!.id,
+              5000,
+              50,
+            );
+            await delay(120);
+
+            const duringFsSnap = await getShellState();
+            const contentDuringFs = win.getContentBounds();
+            const fsBoundsDuring = mainWindow.paneViews.getAppliedBounds(fsPane.id);
+            const fsRadiusDuring = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+            const fsViewDuring = mainWindow.paneViews.getView(fsPane.id);
+            const childrenDuringFs = win.contentView.children;
+            const siblingMountedDuringFs = mainWindow.paneViews.isMounted(siblingPane.id);
+            const siblingWcIdDuringFs = mainWindow.paneViews.getWebContents(siblingPane.id)?.id ?? null;
+
+            const fullBleedBoundsOk =
+              fsBoundsDuring !== null &&
+              fsBoundsDuring.x === 0 &&
+              fsBoundsDuring.y === 0 &&
+              fsBoundsDuring.width === Math.max(0, Math.round(contentDuringFs.width)) &&
+              fsBoundsDuring.height === Math.max(0, Math.round(contentDuringFs.height));
+            const radiusZeroDuringFs =
+              !paneCapabilities.borderRadiusSupported || fsRadiusDuring === 0;
+            const topZOrderDuringFs =
+              fsViewDuring !== null &&
+              childrenDuringFs.length >= 2 &&
+              childrenDuringFs[childrenDuringFs.length - 1] === fsViewDuring;
+            const overlaysSuppressedDuringFs =
+              !mainWindow.findBar.isMounted() &&
+              !mainWindow.commandBar.isMounted() &&
+              !mainWindow.extensionsManagerOverlay.isMounted() &&
+              !mainWindow.swipeIndicator.isMounted() &&
+              mainWindow.header.getView() === null;
+            const siblingHiddenButAlive =
+              !siblingMountedDuringFs &&
+              siblingWcIdBefore !== null &&
+              siblingWcIdDuringFs === siblingWcIdBefore;
+
+            // Exit HTML5 fullscreen via document.exitFullscreen()
+            const exitedDom = await withTimeout(
+              evaluate<boolean>(
+                fsPaneWc,
+                '(async () => { if (document.fullscreenElement) await document.exitFullscreen(); return document.fullscreenElement === null; })()',
+              ),
+              5000,
+              false,
+            );
+            const fsCleared = await waitFor(
+              () => mainWindow?.getHtmlFullScreenPaneId() === null,
+              5000,
+              50,
+            );
+            await delay(150);
+
+            const afterFsSnap = await getShellState();
+            const restoredFsPane = afterFsSnap.panes.find((p) => p.id === fsPane!.id);
+            const restoredSiblingPane = afterFsSnap.panes.find((p) => p.id === siblingPane!.id);
+            const fsBoundsAfter = mainWindow.paneViews.getAppliedBounds(fsPane.id);
+            const siblingBoundsAfter = mainWindow.paneViews.getAppliedBounds(siblingPane.id);
+            const fsRadiusAfter = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
+            const siblingWcIdAfter = mainWindow.paneViews.getWebContents(siblingPane.id)?.id ?? null;
+
+            const boundsRestoredOk = Boolean(
+              restoredFsPane &&
+                restoredSiblingPane &&
+                mainWindow.paneViews.isMounted(fsPane.id) &&
+                mainWindow.paneViews.isMounted(siblingPane.id) &&
+                rectMatches(fsBoundsAfter, paneViewBoundsFor(restoredFsPane)) &&
+                rectMatches(siblingBoundsAfter, paneViewBoundsFor(restoredSiblingPane)) &&
+                siblingWcIdAfter === siblingWcIdBefore,
+            );
+            const radiusRestoredOk =
+              !paneCapabilities.borderRadiusSupported ||
+              fsRadiusAfter === paneCapabilities.borderRadiusRadius;
+
+            htmlFullScreenTakeoverAndRestore = Boolean(
+              enteredDom &&
+                fsActive &&
+                duringFsSnap.htmlFullScreenPaneId === fsPane.id &&
+                fullBleedBoundsOk &&
+                radiusZeroDuringFs &&
+                topZOrderDuringFs &&
+                overlaysSuppressedDuringFs &&
+                siblingHiddenButAlive &&
+                exitedDom &&
+                fsCleared &&
+                afterFsSnap.htmlFullScreenPaneId === undefined &&
+                boundsRestoredOk &&
+                radiusRestoredOk,
+            );
+            htmlFullScreenReport = {
+              ok: htmlFullScreenTakeoverAndRestore,
+              enteredDom,
+              fsActive,
+              findMountedBeforeFs,
+              fullBleedBoundsOk,
+              fsBoundsDuring,
+              contentDuringFs,
+              radiusBefore,
+              fsRadiusDuring,
+              fsRadiusAfter,
+              radiusZeroDuringFs,
+              topZOrderDuringFs,
+              overlaysSuppressedDuringFs,
+              siblingHiddenButAlive,
+              exitedDom,
+              fsCleared,
+              boundsRestoredOk,
+              radiusRestoredOk,
+            };
+          }
+        }
+      }
+
       await evaluate<void>(chromeWc, "window.tilde.createTabGroup('Research')");
       await evaluate<void>(chromeWc, "window.tilde.renameTabGroup('Research', 'Track2 Group')");
       await evaluate<void>(
@@ -3279,6 +3440,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track3CompanionDevToolsToggle,
     track3CompanionDevToolsCleanup,
     track3DetachedDevToolsToggle,
+    htmlFullScreenTakeoverAndRestore,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -3361,6 +3523,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     track2: track2Report,
     track3: track3Report,
     browserIdentity: browserIdentityReport,
+    htmlFullScreen: htmlFullScreenReport,
     dockIcon: {
       path: dockIconPath,
       loaded: dockIconLoaded,
