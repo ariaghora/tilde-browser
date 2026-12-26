@@ -1,18 +1,6 @@
 import { useEffect, useId, useMemo, useState } from 'react';
-import type { CSSProperties, ComponentType, FormEvent } from 'react';
-import {
-  CheckIcon,
-  DownloadIcon,
-  GlobeIcon,
-  HistoryIcon,
-  LayersIcon,
-  LockIcon,
-  SlidersHorizontalIcon,
-  Trash2Icon,
-  XIcon,
-  type IconProps,
-} from '../shared/icons';
-import { LiquidGlassLensFilter, trackGlassPointer, useLiquidGlassLens } from './LiquidGlass';
+import type { FormEvent } from 'react';
+import { CheckIcon, ChevronsUpDownIcon, XIcon } from '../shared/icons';
 import './clear-browsing-data.css';
 
 export type ClearBrowsingDataRange = 'hour' | 'day' | 'week' | 'fourWeeks' | 'all';
@@ -51,10 +39,7 @@ type CategoryKey = keyof ClearBrowsingDataCategories;
 interface CategoryOption {
   key: CategoryKey;
   label: string;
-  description: string;
-  warningPill?: string;
-  caution?: boolean;
-  Icon: ComponentType<IconProps>;
+  caption?: string;
 }
 
 const TIME_RANGES: ReadonlyArray<{ id: ClearBrowsingDataRange; label: string }> = [
@@ -69,34 +54,24 @@ const CATEGORY_OPTIONS: ReadonlyArray<CategoryOption> = [
   {
     key: 'history',
     label: 'Browsing history',
-    description: 'Visited pages and address bar history entries.',
-    Icon: HistoryIcon,
   },
   {
     key: 'cookiesAndSiteData',
     label: 'Cookies & site data',
-    description: 'Signs you out of most sites and clears local storage.',
-    warningPill: 'Signs you out',
-    caution: true,
-    Icon: GlobeIcon,
+    caption: 'Signs you out of most sites',
   },
   {
     key: 'cache',
     label: 'Cached images & files',
-    description: 'Temporary page resources; sites may load slightly slower at first.',
-    Icon: LayersIcon,
   },
   {
     key: 'downloads',
-    label: 'Download list entries',
-    description: 'Removes items from Tilde’s download list without deleting files on disk.',
-    Icon: DownloadIcon,
+    label: 'Download list',
+    caption: 'Keeps files on disk',
   },
   {
     key: 'permissions',
-    label: 'Saved site permissions',
-    description: 'Resets camera, microphone, location, and notification choices.',
-    Icon: SlidersHorizontalIcon,
+    label: 'Site permissions',
   },
 ];
 
@@ -164,7 +139,7 @@ function formatResultSummary(result: ClearBrowsingDataResult): string {
   if (parts.length === 0) {
     return 'Selected browsing data cleared.';
   }
-  return `Cleared ${parts.join(' · ')}.`;
+  return `Cleared ${parts.join(', ')}.`;
 }
 
 export function ClearBrowsingDataPanel({
@@ -178,7 +153,6 @@ export function ClearBrowsingDataPanel({
   const [categories, setCategories] = useState<Record<CategoryKey, boolean>>(DEFAULT_CATEGORIES);
   const [confirming, setConfirming] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [lensRef, lens] = useLiquidGlassLens();
   const hostInputId = useId();
   const headingId = useId();
   const rangeLabelId = useId();
@@ -270,105 +244,68 @@ export function ClearBrowsingDataPanel({
 
   return (
     <section
-      ref={lensRef}
-      className={`tilde-clear-data-panel${lens ? ' has-lens' : ''}`}
-      style={lens ? ({ '--lens': `url(#${lens.filterId})` } as CSSProperties) : undefined}
+      className="tilde-clear-data-panel"
       aria-labelledby={headingId}
-      onPointerMove={trackGlassPointer}
     >
-      {lens ? <LiquidGlassLensFilter lens={lens} /> : null}
-
       <div className="tilde-clear-data-header">
-        <span className="tilde-clear-data-header-icon" aria-hidden="true">
-          <Trash2Icon size={16} />
-        </span>
-        <div className="tilde-clear-data-header-text">
-          <h2 id={headingId} className="tilde-clear-data-title">
-            Clear Browsing Data
-          </h2>
-          <p className="tilde-clear-data-subtitle">
-            Choose a time range, optional site filter, and categories to remove.
-          </p>
-        </div>
+        <h2 id={headingId} className="tilde-clear-data-title">
+          Clear Browsing Data
+        </h2>
       </div>
 
       <form className="tilde-clear-data-form" onSubmit={handleSubmit}>
-        <div className="tilde-clear-data-section">
-          <div className="tilde-clear-data-section-head">
-            <span id={rangeLabelId} className="tilde-clear-data-label">
+        <div className="tilde-clear-data-group">
+          <div className="tilde-clear-data-pref-row">
+            <label htmlFor={rangeLabelId} className="tilde-clear-data-pref-label">
               Time range
-            </span>
-          </div>
-          <div
-            className="tilde-clear-data-segmented"
-            role="radiogroup"
-            aria-labelledby={rangeLabelId}
-          >
-            {TIME_RANGES.map((option) => {
-              const active = range === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={isBusy}
-                  className={`tilde-clear-data-segment${active ? ' is-active' : ''}${
-                    option.id === 'all' ? ' is-danger-range' : ''
-                  }`}
-                  onClick={() => handleRangeChange(option.id)}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="tilde-clear-data-section">
-          <div className="tilde-clear-data-section-head">
-            <label htmlFor={hostInputId} className="tilde-clear-data-label">
-              Site filter
             </label>
-            <span className="tilde-clear-data-badge">Optional</span>
-          </div>
-          <div className="tilde-clear-data-host-field">
-            <GlobeIcon size={14} className="tilde-clear-data-host-icon" />
-            <input
-              id={hostInputId}
-              type="text"
-              className="tilde-clear-data-host-input"
-              value={hostInput}
-              disabled={isBusy}
-              placeholder="accounts.google.com"
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => handleHostChange(event.target.value)}
-            />
-            {hostInput.length > 0 ? (
-              <button
-                type="button"
-                className="tilde-clear-data-clear-pill"
+            <div className="tilde-clear-data-select-wrap">
+              <select
+                id={rangeLabelId}
+                className="tilde-clear-data-select"
+                value={range}
                 disabled={isBusy}
-                aria-label="Clear host filter"
-                onClick={() => handleHostChange('')}
+                onChange={(event) => handleRangeChange(event.target.value as ClearBrowsingDataRange)}
               >
-                <XIcon size={11} />
-                <span>Clear</span>
-              </button>
-            ) : null}
+                {TIME_RANGES.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronsUpDownIcon size={12} className="tilde-clear-data-select-chevron" />
+            </div>
           </div>
-          <p className="tilde-clear-data-host-hint">
-            {normalizedHost ? (
-              <>
-                Only matching data for{' '}
-                <span className="tilde-clear-data-host-token">{normalizedHost}</span> will be
-                cleared.
-              </>
-            ) : (
-              'Leave empty to clear selected data across all sites.'
-            )}
-          </p>
+
+          <div className="tilde-clear-data-pref-row">
+            <label htmlFor={hostInputId} className="tilde-clear-data-pref-label">
+              Site
+            </label>
+            <div className="tilde-clear-data-host-field">
+              <input
+                id={hostInputId}
+                type="text"
+                className="tilde-clear-data-host-input"
+                value={hostInput}
+                disabled={isBusy}
+                placeholder="All sites"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => handleHostChange(event.target.value)}
+              />
+              {hostInput.length > 0 ? (
+                <button
+                  type="button"
+                  className="tilde-clear-data-clear-pill"
+                  disabled={isBusy}
+                  aria-label="Clear host filter"
+                  onClick={() => handleHostChange('')}
+                >
+                  <XIcon size={11} />
+                </button>
+              ) : null}
+            </div>
+          </div>
         </div>
 
         <div className="tilde-clear-data-section">
@@ -380,19 +317,18 @@ export function ClearBrowsingDataPanel({
               disabled={isBusy}
               onClick={handleToggleAllCategories}
             >
-              {allSelected ? 'Clear selection' : 'Select all'}
+              {allSelected ? 'Deselect all' : 'Select all'}
             </button>
           </div>
-          <div className="tilde-clear-data-categories">
+          <div className="tilde-clear-data-group">
             {CATEGORY_OPTIONS.map((item) => {
               const checked = categories[item.key];
-              const IconComponent = item.Icon;
               return (
                 <label
                   key={item.key}
                   className={`tilde-clear-data-row${checked ? ' is-checked' : ''}${
-                    item.caution ? ' is-caution' : ''
-                  }${isBusy ? ' is-disabled' : ''}`}
+                    isBusy ? ' is-disabled' : ''
+                  }`}
                 >
                   <input
                     type="checkbox"
@@ -402,31 +338,18 @@ export function ClearBrowsingDataPanel({
                     onChange={() => handleToggleCategory(item.key)}
                   />
                   <span className="tilde-clear-data-checkbox-box" aria-hidden="true">
-                    {checked ? <CheckIcon size={12} strokeWidth={2.4} /> : null}
-                  </span>
-                  <span className="tilde-clear-data-row-icon" aria-hidden="true">
-                    <IconComponent size={14} />
+                    {checked ? <CheckIcon size={11} strokeWidth={2.6} /> : null}
                   </span>
                   <span className="tilde-clear-data-row-body">
-                    <span className="tilde-clear-data-row-title-line">
-                      <span className="tilde-clear-data-row-title">{item.label}</span>
-                      {item.warningPill ? (
-                        <span className="tilde-clear-data-warning-pill">{item.warningPill}</span>
-                      ) : null}
-                    </span>
-                    <span className="tilde-clear-data-row-desc">{item.description}</span>
+                    <span className="tilde-clear-data-row-title">{item.label}</span>
+                    {item.caption ? (
+                      <span className="tilde-clear-data-row-desc">{item.caption}</span>
+                    ) : null}
                   </span>
                 </label>
               );
             })}
           </div>
-        </div>
-
-        <div className="tilde-clear-data-reassurance" role="note">
-          <LockIcon size={14} className="tilde-clear-data-reassurance-icon" />
-          <span>
-            Bookmarks, open tabs/workspace layout, and installed extensions are never deleted.
-          </span>
         </div>
 
         {lastResult ? (
@@ -436,9 +359,9 @@ export function ClearBrowsingDataPanel({
             aria-live={lastResult.ok ? 'polite' : 'assertive'}
           >
             {lastResult.ok ? (
-              <CheckIcon size={14} className="tilde-clear-data-result-icon" />
+              <CheckIcon size={13} className="tilde-clear-data-result-icon" />
             ) : (
-              <XIcon size={14} className="tilde-clear-data-result-icon" />
+              <XIcon size={13} className="tilde-clear-data-result-icon" />
             )}
             <span className="tilde-clear-data-result-text">
               {lastResult.ok
@@ -464,11 +387,10 @@ export function ClearBrowsingDataPanel({
               </button>
               <button
                 type="submit"
-                className="tilde-clear-data-btn tilde-clear-data-btn--danger"
+                className="tilde-clear-data-btn tilde-clear-data-btn--danger-solid"
                 disabled={!hasSelection || isBusy}
               >
-                <Trash2Icon size={13} />
-                <span>{isBusy ? 'Clearing…' : 'Confirm & Clear'}</span>
+                {isBusy ? 'Clearing…' : 'Clear Data'}
               </button>
             </div>
           </div>
@@ -476,18 +398,17 @@ export function ClearBrowsingDataPanel({
           <div className="tilde-clear-data-footer">
             <span className="tilde-clear-data-summary">
               {hasSelection
-                ? `${selectedCount} ${selectedCount === 1 ? 'category' : 'categories'} · ${rangeLabelFor(range)}${
-                    normalizedHost ? ` · ${normalizedHost}` : ' · All sites'
+                ? `${selectedCount} selected, ${rangeLabelFor(range)}${
+                    normalizedHost ? `, ${normalizedHost}` : ''
                   }`
-                : 'Select at least one category to clear.'}
+                : 'Select at least one item.'}
             </span>
             <button
               type="submit"
               className="tilde-clear-data-btn tilde-clear-data-btn--danger"
               disabled={!hasSelection || isBusy}
             >
-              <Trash2Icon size={13} />
-              <span>{isBusy ? 'Clearing…' : 'Clear Data'}</span>
+              {isBusy ? 'Clearing…' : 'Clear Data…'}
             </button>
           </div>
         )}
