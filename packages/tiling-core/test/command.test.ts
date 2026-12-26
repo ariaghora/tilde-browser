@@ -8,6 +8,8 @@ import {
   rankCommandItems,
   scoreFuzzyMatch,
   splitHighlightSegments,
+  togglePinTab,
+  toggleZoomPane,
 } from '../src/index.ts';
 import type { CommandActionId, CommandHistoryEntry } from '../src/index.ts';
 
@@ -105,6 +107,12 @@ test('rankCommandItems exposes all Slice 2 action IDs and toggles float-active-p
     'float-active-pane',
     'split-right',
     'split-down',
+    'toggle-zoom-pane',
+    'equalize-splits',
+    'rotate-split',
+    'toggle-pin-tab',
+    'duplicate-tab',
+    'duplicate-pane',
     'toggle-pane-header-autohide',
     'new-tab',
     'focus-url',
@@ -112,6 +120,18 @@ test('rankCommandItems exposes all Slice 2 action IDs and toggles float-active-p
     'close-pane',
   ];
   assert.deepEqual(tiledIds, expectedTiled);
+
+  const zoomed = toggleZoomPane(initial);
+  const zoomItem = rankCommandItems(zoomed, '> zoom').items.find(
+    (item) => item.request.actionId === 'toggle-zoom-pane',
+  );
+  assert.equal(zoomItem?.title, 'Unzoom pane');
+
+  const pinned = togglePinTab(initial);
+  const pinItem = rankCommandItems(pinned, '> pin').items.find(
+    (item) => item.request.actionId === 'toggle-pin-tab',
+  );
+  assert.equal(pinItem?.title, 'Unpin active tab');
 
   const floated = floatPane(initial, initial.activePaneId);
   const floatedActions = rankCommandItems(floated, '>');

@@ -71,9 +71,13 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
   assert.deepEqual(snapshot.workspaceRect, { x: 8, y: 52, width: 1424, height: 840 });
   assert.equal(snapshot.activeTabId, 'tab-work-split-tree');
   assert.equal(snapshot.activePaneId, 'pane-docs');
+  assert.equal(snapshot.zoomedPaneId, null);
   assert.equal(snapshot.panes.length, 3);
 
-  assert.deepEqual(snapshot.panes[0], {
+  const { lastActiveAt: docsLastActiveAt, ...docsRest } = snapshot.panes[0]!;
+  assert.equal(typeof docsLastActiveAt, 'number');
+  assert.ok(Number.isFinite(docsLastActiveAt) && docsLastActiveAt > 0);
+  assert.deepEqual(docsRest, {
     id: 'pane-docs',
     url: 'https://developer.apple.com/documentation/appkit/nssplitview',
     title: 'NSSplitView',
@@ -82,6 +86,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     canGoForward: false,
     isAudible: false,
     isMuted: false,
+    isSleeping: false,
     isActive: true,
     rect: { x: 8, y: 52, width: 800, height: 528 },
     headerRect: { x: 8, y: 52, width: 800, height: 28 },
@@ -123,6 +128,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     paneCount: 3,
     isActive: true,
     isAudible: false,
+    isPinned: false,
   });
   assert.deepEqual(summaries['tab-work-pr-review'], {
     id: 'tab-work-pr-review',
@@ -131,6 +137,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     paneCount: 1,
     isActive: false,
     isAudible: false,
+    isPinned: false,
   });
   assert.deepEqual(summaries['tab-reading-return'].group, 'READING');
   assert.deepEqual(summaries['tab-reading-docking'].group, 'READING');
@@ -141,6 +148,7 @@ test('default top-mode snapshot matches the initial layout and summaries', () =>
     paneCount: 1,
     isActive: false,
     isAudible: true,
+    isPinned: false,
   });
   assert.equal(snapshot.urlFocusRequestId, undefined);
   assert.equal('urlFocusRequestId' in snapshot, false);
@@ -205,6 +213,7 @@ test('createTab appends, activates and seeds a single-pane tab', () => {
     group: 'READING',
     root: { type: 'leaf', paneId: 'pane-1' },
     activePaneId: 'pane-1',
+    isPinned: false,
   });
   assert.equal(next.panes['pane-1'].url, 'https://example.com');
   assert.equal(next.panes['pane-1'].title, 'Example');

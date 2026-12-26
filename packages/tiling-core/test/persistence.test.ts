@@ -17,10 +17,13 @@ import {
   serializeWorkspace,
   setFloatingPaneAlwaysOnTop,
   setPaneHeaderAutoHide,
+  setPaneSleeping,
   setTabBarMode,
   setTabGroup,
   splitPane,
   toggleGroupCollapsed,
+  togglePinTab,
+  toggleZoomPane,
   updatePaneMeta,
 } from '../src/index.ts';
 import type { WorkspaceState } from '../src/index.ts';
@@ -378,4 +381,77 @@ test('serializeWorkspace tolerates legacy WorkspaceState objects missing optiona
   const restored = deserializeWorkspace(payload);
   assert.equal(restored.tabs.length, initial.tabs.length);
   assert.equal(restored.paneHeaderAutoHide, true);
+});
+
+test('serializeWorkspace / deserializeWorkspace persists isPinned under schemaVersion 1, resets transient zoom/sleep, and stays backward-compatible', () => {
+  let state = createInitialWorkspace();
+  state = togglePinTab(state, 'tab-media-lofi');
+  state = togglePinTab(state, 'tab-work-pr-review');
+  state = toggleZoomPane(state, 'pane-docs');
+  state = setPaneSleeping(state, 'pane-article', true, 123456);
+
+  const serialized = serializeWorkspace(state);
+  assert.equal(serialized.schemaVersion, 1);
+  assert.equal(serialized.tabs[0]?.id, 'tab-media-lofi');
+  assert.equal(serialized.tabs[0]?.isPinned, true);
+  assert.equal(serialized.tabs[1]?.id, 'tab-work-pr-review');
+  assert.equal(serialized.tabs[1]?.isPinned, true);
+  assert.equal(serialized.tabs[2]?.isPinned, false);
+  // Transient zoom & sleep are not persisted in v1 schema
+  assert.equal('zoomedPaneId' in serialized, false);
+  assert.equal('isSleeping' in serialized.panes['pane-article']!, false);
+
+  const restored = deserializeWorkspace(JSON.stringify(serialized));
+  assert.equal(restored.zoomedPaneId, null);
+  assert.equal(restored.tabs[0]?.id, 'tab-media-lofi');
+  assert.equal(restored.tabs[0]?.isPinned, true);
+  assert.equal(restored.tabs[1]?.id, 'tab-work-pr-review');
+  assert.equal(restored.tabs[1]?.isPinned, true);
+  assert.equal(restored.tabs[2]?.isPinned, false);
+  // Panes wake up cleanly on cold deserialize with valid lastActiveAt
+  assert.equal(restored.panes['pane-article']?.isSleeping, false);
+  assert.equal(restored.panes['pane-article']?.sleptAt, undefined);
+  assert.equal(typeof restored.panes['pane-article']?.lastActiveAt, 'number');
+
+  // Backward compatibility: v1 payload without isPinned defaults to false,
+  // and out-of-order pinned tabs are normalized before unpinned tabs.
+  const legacyV1 = {
+    schemaVersion: 1,
+    tabBarMode: 'top',
+    lastVisibleTabBarMode: 'top',
+    sidebarWidth: 216,
+    tabs: [
+      {
+        id: 'tab-u',
+        title: 'Unpinned',
+        group: 'WORK',
+        root: { type: 'leaf', paneId: 'pane-u' },
+        activePaneId: 'pane-u',
+      },
+      {
+        id: 'tab-p',
+        title: 'Pinned Later In Payload',
+        group: 'WORK',
+        root: { type: 'leaf', paneId: 'pane-p' },
+        activePaneId: 'pane-p',
+        isPinned: true,
+      },
+    ],
+    panes: {
+      'pane-u': { id: 'pane-u', url: 'https://u.example', title: 'U', isMuted: false },
+      'pane-p': { id: 'pane-p', url: 'https://p.example', title: 'P', isMuted: false },
+    },
+    floatingPanes: [],
+    activeTabId: 'tab-u',
+    activePaneId: 'pane-u',
+  };
+  const normalized = deserializeWorkspace(legacyV1);
+  assert.equal(normalized.zoomedPaneId, null);
+  assert.deepEqual(
+    normalized.tabs.map((t) => ({ id: t.id, isPinned: t.isPinned })),
+    [
+      { id: 'tab-p', isPinned: true },
+      { id: 'tab-u', isPinned: false },
+    ],
+  );
 });
