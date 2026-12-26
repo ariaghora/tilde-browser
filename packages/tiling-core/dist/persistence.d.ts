@@ -26,6 +26,7 @@ export interface SerializedTab {
     faviconUrl?: string;
     root: SplitTreeNode | null;
     activePaneId: string;
+    paneFocusOrder?: string[];
     isPinned?: boolean;
 }
 export interface SerializedTabGroup {

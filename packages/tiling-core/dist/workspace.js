@@ -2,6 +2,9 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.WorkspaceEngine = exports.MAX_CLOSED_HISTORY = exports.DEFAULT_TAB_GROUPS = void 0;
 exports.createDefaultTabGroups = createDefaultTabGroups;
+exports.recordPaneFocus = recordPaneFocus;
+exports.prunePaneFocusOrder = prunePaneFocusOrder;
+exports.pickNextActivePane = pickNextActivePane;
 exports.deriveTabTitle = deriveTabTitle;
 exports.normalizeFloatingZOrder = normalizeFloatingZOrder;
 exports.createInitialWorkspace = createInitialWorkspace;
@@ -75,6 +78,117 @@ function findFloatingPane(state, paneId) {
 }
 function isFloatingVisibleInTab(entry, tabId) {
     return entry.tabId === tabId || entry.alwaysOnTop;
+}
+function visibleFloatingIdsForTab(floatingPanes, tabId) {
+    return floatingPanes
+        .filter((entry) => isFloatingVisibleInTab(entry, tabId))
+        .map((entry) => entry.paneId);
+}
+/**
+ * Moves or inserts `paneId` to the front (index 0, most-recent-first) of a
+ * tab's MRU pane focus order, deduplicating any prior entries.
+ */
+function recordPaneFocus(order, paneId) {
+    const result = [];
+    const seen = new Set();
+    if (paneId) {
+        result.push(paneId);
+        seen.add(paneId);
+    }
+    if (order) {
+        for (const id of order) {
+            if (!id || seen.has(id))
+                continue;
+            seen.add(id);
+            result.push(id);
+        }
+    }
+    return result;
+}
+/**
+ * Drops closed, moved, or duplicate pane IDs from a tab's MRU focus order
+ * while preserving relative recency.
+ */
+function prunePaneFocusOrder(order, validPaneIds) {
+    if (!order || order.length === 0)
+        return [];
+    const validSet = validPaneIds instanceof Set ? validPaneIds : new Set(validPaneIds);
+    const result = [];
+    const seen = new Set();
+    for (const id of order) {
+        if (!id || seen.has(id) || !validSet.has(id))
+            continue;
+        seen.add(id);
+        result.push(id);
+    }
+    return result;
+}
+/**
+ * Picks the most recently focused remaining pane in a tab, checking
+ * `tab.paneFocusOrder` (most-recent-first) across both remaining tiled panes
+ * and visible floating panes. Falls back only when `paneFocusOrder` has no
+ * remaining valid entry, choosing the topmost remaining floating pane or the
+ * last remaining tiled pane rather than jumping blindly to the oldest first leaf.
+ */
+function pickNextActivePane(tab, remainingTiledIds, remainingFloatingIds = []) {
+    const remainingSet = new Set();
+    for (const id of remainingTiledIds)
+        remainingSet.add(id);
+    for (const id of remainingFloatingIds)
+        remainingSet.add(id);
+    if (remainingSet.size === 0)
+        return '';
+    if (tab.paneFocusOrder) {
+        for (const id of tab.paneFocusOrder) {
+            if (remainingSet.has(id))
+                return id;
+        }
+    }
+    return (remainingFloatingIds[remainingFloatingIds.length - 1] ??
+        remainingTiledIds[remainingTiledIds.length - 1] ??
+        '');
+}
+function seedTabFocusOrder(tab) {
+    if (tab.paneFocusOrder && tab.paneFocusOrder.length > 0) {
+        if (tab.activePaneId && !tab.paneFocusOrder.includes(tab.activePaneId)) {
+            return recordPaneFocus(tab.paneFocusOrder, tab.activePaneId);
+        }
+        return [...tab.paneFocusOrder];
+    }
+    return tab.activePaneId ? [tab.activePaneId] : [];
+}
+function focusOrdersEqual(a, b) {
+    if (!a)
+        return b.length === 0;
+    if (a.length !== b.length)
+        return false;
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i])
+            return false;
+    }
+    return true;
+}
+function prunePaneFromOtherTabs(tabs, excludedTabId, removedPaneId, floatingPanes) {
+    let changed = false;
+    const nextTabs = tabs.map((tab) => {
+        if (tab.id === excludedTabId)
+            return tab;
+        const hasInOrder = Boolean(tab.paneFocusOrder?.includes(removedPaneId));
+        const isTabActive = tab.activePaneId === removedPaneId;
+        if (!hasInOrder && !isTabActive)
+            return tab;
+        const tiledIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+        const visFloatIds = visibleFloatingIdsForTab(floatingPanes, tab.id);
+        const validIds = new Set([...tiledIds, ...visFloatIds]);
+        const prunedOrder = prunePaneFocusOrder(seedTabFocusOrder(tab), validIds);
+        const nextActive = isTabActive
+            ? pickNextActivePane({ paneFocusOrder: prunedOrder }, tiledIds, visFloatIds)
+            : tab.activePaneId;
+        const nextOrder = nextActive ? recordPaneFocus(prunedOrder, nextActive) : prunedOrder;
+        changed = true;
+        return { ...tab, activePaneId: nextActive, paneFocusOrder: nextOrder };
+    });
+    return changed ? nextTabs : tabs;
 }
 function rectsEqual(a, b) {
     return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
@@ -424,6 +538,7 @@ function createInitialWorkspace() {
             group: 'WORK',
             root: tileTree,
             activePaneId: 'pane-docs',
+            paneFocusOrder: ['pane-docs', 'pane-article', 'pane-video'],
             isPinned: false,
         },
         {
@@ -433,6 +548,7 @@ function createInitialWorkspace() {
             group: 'WORK',
             root: makeSplitLeaf('pane-pr'),
             activePaneId: 'pane-pr',
+            paneFocusOrder: ['pane-pr'],
             isPinned: false,
         },
         {
@@ -442,6 +558,7 @@ function createInitialWorkspace() {
             group: 'READING',
             root: makeSplitLeaf('pane-reading'),
             activePaneId: 'pane-reading',
+            paneFocusOrder: ['pane-reading'],
             isPinned: false,
         },
         {
@@ -450,6 +567,7 @@ function createInitialWorkspace() {
             group: 'READING',
             root: makeSplitLeaf('pane-docking'),
             activePaneId: 'pane-docking',
+            paneFocusOrder: ['pane-docking'],
             isPinned: false,
         },
         {
@@ -458,6 +576,7 @@ function createInitialWorkspace() {
             group: 'MEDIA',
             root: makeSplitLeaf('pane-radio'),
             activePaneId: 'pane-radio',
+            paneFocusOrder: ['pane-radio'],
             isPinned: false,
         },
     ];
@@ -682,6 +801,7 @@ function createTab(state, options = {}) {
         group,
         root,
         activePaneId: paneId,
+        paneFocusOrder: [paneId],
         isPinned: false,
     };
     const hasActiveTab = findTab(state, state.activeTabId) !== null;
@@ -730,22 +850,32 @@ function selectTab(state, tabId, now = Date.now()) {
     const tab = findTab(state, tabId);
     if (!tab)
         return state;
-    const firstLeafId = (0, layout_ts_1.collectLeafIds)(tab.root)[0] ?? '';
-    const topTabFloating = [...state.floatingPanes]
-        .filter((entry) => entry.tabId === tab.id)
-        .sort((a, b) => b.zIndex - a.zIndex)[0]?.paneId ?? '';
+    const tiledIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+    const visibleFloatingIds = visibleFloatingIdsForTab(state.floatingPanes, tab.id);
+    const validIds = new Set([...tiledIds, ...visibleFloatingIds]);
     const storedValid = Boolean(tab.activePaneId) &&
         Boolean(state.panes[tab.activePaneId]) &&
-        ((0, layout_ts_1.containsPane)(tab.root, tab.activePaneId) ||
-            state.floatingPanes.some((entry) => entry.paneId === tab.activePaneId && isFloatingVisibleInTab(entry, tab.id)));
-    const activePane = storedValid ? tab.activePaneId : firstLeafId || topTabFloating;
+        validIds.has(tab.activePaneId);
+    const prunedOrder = prunePaneFocusOrder(seedTabFocusOrder(tab), validIds);
+    const activePane = storedValid
+        ? tab.activePaneId
+        : pickNextActivePane({ paneFocusOrder: prunedOrder }, tiledIds, visibleFloatingIds);
+    const nextOrder = activePane ? recordPaneFocus(prunedOrder, activePane) : prunedOrder;
     const activeWasSleeping = Boolean(activePane && state.panes[activePane]?.isSleeping === true);
     const panes = activePane ? wakePaneInMap(state.panes, activePane, now) : state.panes;
-    const updatedTabBase = tab.activePaneId === activePane ? tab : { ...tab, activePaneId: activePane };
+    const orderUnchanged = focusOrdersEqual(tab.paneFocusOrder, nextOrder);
+    const updatedTabBase = tab.activePaneId === activePane && orderUnchanged
+        ? tab
+        : {
+            ...tab,
+            activePaneId: activePane,
+            paneFocusOrder: nextOrder,
+        };
     const syncedTab = syncTabTitle(updatedTabBase, panes, state.floatingPanes);
     if (state.activeTabId === tab.id &&
         state.activePaneId === activePane &&
         tab.activePaneId === activePane &&
+        orderUnchanged &&
         syncedTab === tab &&
         !activeWasSleeping) {
         return state;
@@ -810,6 +940,9 @@ function closeTab(state, tabId, options) {
         tabIndex: index,
         root: cloneSplitTree(closed.root),
         activePaneId: closed.activePaneId,
+        ...(closed.paneFocusOrder && closed.paneFocusOrder.length > 0
+            ? { paneFocusOrder: [...closed.paneFocusOrder] }
+            : {}),
         isPinned: closed.isPinned === true,
         panes: closedPanes,
         floatingPanes: closedFloating,
@@ -853,9 +986,10 @@ function closeTab(state, tabId, options) {
     if (!panes[activePaneId]) {
         const nextTab = tabs.find((tab) => tab.id === activeTabId);
         activePaneId =
-            (nextTab ? (0, layout_ts_1.collectLeafIds)(nextTab.root)[0] : undefined) ??
-                rehomedFloating[rehomedFloating.length - 1]?.paneId ??
-                '';
+            (nextTab
+                ? pickNextActivePane(nextTab, (0, layout_ts_1.collectLeafIds)(nextTab.root), visibleFloatingIdsForTab(rehomedFloating, nextTab.id))
+                : '') ||
+                (rehomedFloating[rehomedFloating.length - 1]?.paneId ?? '');
     }
     const nextPanes = activePaneId && panes[activePaneId]?.isSleeping === true
         ? wakePaneInMap(panes, activePaneId)
@@ -936,7 +1070,12 @@ function splitPane(state, paneId, direction, initialUrl) {
         const isActiveTab = activeTab.id === state.activeTabId;
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
         const tabs = state.tabs.map((current) => current.id === activeTab.id
-            ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
+            ? syncTabTitle({
+                ...current,
+                root: nextRoot,
+                activePaneId: newPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+            }, nextPanes, state.floatingPanes)
             : current);
         return {
             ...state,
@@ -955,7 +1094,12 @@ function splitPane(state, paneId, direction, initialUrl) {
     const isActiveTab = tab.id === state.activeTabId;
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
     const tabs = state.tabs.map((current) => current.id === tab.id
-        ? syncTabTitle({ ...current, root, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
+        ? syncTabTitle({
+            ...current,
+            root,
+            activePaneId: newPaneId,
+            paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+        }, nextPanes, state.floatingPanes)
         : current);
     return {
         ...state,
@@ -992,6 +1136,9 @@ function closePane(state, paneId) {
                 tabIndex: ownerIndex >= 0 ? ownerIndex : 0,
                 root: null,
                 activePaneId: paneId,
+                ...(ownerTab.paneFocusOrder && ownerTab.paneFocusOrder.length > 0
+                    ? { paneFocusOrder: [...ownerTab.paneFocusOrder] }
+                    : {}),
                 isPinned: false,
                 panes: { [paneId]: snapshotPaneForHistory(closingPane) },
                 floatingPanes: [
@@ -1004,7 +1151,7 @@ function closePane(state, paneId) {
                 ],
             };
             const closedHistory = pushClosedHistory(closedHistoryOf(state), tabHistoryEntry);
-            const tabs = state.tabs.filter((tab) => tab.id !== ownerTab.id);
+            const tabs = prunePaneFromOtherTabs(state.tabs.filter((tab) => tab.id !== ownerTab.id), ownerTab.id, paneId, remainingFloating);
             if (tabs.length === 0) {
                 const base = {
                     ...state,
@@ -1034,9 +1181,10 @@ function closePane(state, paneId) {
             if (!panes[activePaneId]) {
                 const nextTab = tabs.find((tab) => tab.id === activeTabId);
                 activePaneId =
-                    (nextTab ? (0, layout_ts_1.collectLeafIds)(nextTab.root)[0] : undefined) ??
-                        remainingFloating[remainingFloating.length - 1]?.paneId ??
-                        '';
+                    (nextTab
+                        ? pickNextActivePane(nextTab, (0, layout_ts_1.collectLeafIds)(nextTab.root), visibleFloatingIdsForTab(remainingFloating, nextTab.id))
+                        : '') ||
+                        (remainingFloating[remainingFloating.length - 1]?.paneId ?? '');
             }
             const nextPanes = activePaneId && panes[activePaneId]?.isSleeping === true
                 ? wakePaneInMap(panes, activePaneId)
@@ -1065,25 +1213,35 @@ function closePane(state, paneId) {
             alwaysOnTop: floating.alwaysOnTop,
         };
         const closedHistory = pushClosedHistory(closedHistoryOf(state), paneHistoryEntry);
-        const activeTab = findTab(state, state.activeTabId);
-        const nextActivePaneId = state.activePaneId !== paneId
-            ? state.activePaneId
-            : (remainingFloating
-                .filter((entry) => isFloatingVisibleInTab(entry, state.activeTabId))
-                .at(-1)?.paneId ??
-                (activeTab && activeTab.activePaneId !== paneId && (0, layout_ts_1.containsPane)(activeTab.root, activeTab.activePaneId)
-                    ? activeTab.activePaneId
-                    : (activeTab ? (0, layout_ts_1.collectLeafIds)(activeTab.root)[0] : undefined)) ??
-                remainingFloating.at(-1)?.paneId ??
-                '');
-        const tabs = state.tabs.map((current) => current.activePaneId === paneId
-            ? {
-                ...current,
-                activePaneId: (0, layout_ts_1.collectLeafIds)(current.root)[0] ??
-                    remainingFloating.filter((entry) => entry.tabId === current.id).at(-1)?.paneId ??
-                    '',
+        const tabs = state.tabs.map((current) => {
+            const tiledIds = (0, layout_ts_1.collectLeafIds)(current.root);
+            const visFloatIds = visibleFloatingIdsForTab(remainingFloating, current.id);
+            const validIds = new Set([...tiledIds, ...visFloatIds]);
+            const prunedOrder = prunePaneFocusOrder(seedTabFocusOrder(current), validIds);
+            const needsActiveReplacement = current.activePaneId === paneId || !validIds.has(current.activePaneId);
+            if (!needsActiveReplacement) {
+                if (focusOrdersEqual(current.paneFocusOrder, prunedOrder)) {
+                    return current;
+                }
+                return { ...current, paneFocusOrder: prunedOrder };
             }
-            : current);
+            const nextTabActive = pickNextActivePane({ paneFocusOrder: prunedOrder }, tiledIds, visFloatIds);
+            const nextOrder = nextTabActive ? recordPaneFocus(prunedOrder, nextTabActive) : prunedOrder;
+            return {
+                ...current,
+                activePaneId: nextTabActive,
+                paneFocusOrder: nextOrder,
+            };
+        });
+        const updatedActiveTab = tabs.find((current) => current.id === state.activeTabId);
+        const nextActivePaneId = state.activePaneId !== paneId && Boolean(panes[state.activePaneId])
+            ? state.activePaneId
+            : (updatedActiveTab?.activePaneId ||
+                remainingFloating
+                    .filter((entry) => isFloatingVisibleInTab(entry, state.activeTabId))
+                    .at(-1)?.paneId ||
+                remainingFloating.at(-1)?.paneId ||
+                '');
         const nextPanes = nextActivePaneId && panes[nextActivePaneId]?.isSleeping === true
             ? wakePaneInMap(panes, nextActivePaneId)
             : panes;
@@ -1117,10 +1275,23 @@ function closePane(state, paneId) {
         };
         const panes = { ...state.panes };
         delete panes[paneId];
-        const nextActive = tabFloating[tabFloating.length - 1]?.paneId ?? '';
-        const tabs = state.tabs.map((current) => current.id === tab.id ? { ...current, root: null, activePaneId: nextActive } : current);
+        const visFloatIds = visibleFloatingIdsForTab(state.floatingPanes, tab.id);
+        const validIds = new Set(visFloatIds);
+        const prunedOrder = prunePaneFocusOrder(seedTabFocusOrder(tab), validIds);
+        const stillValidTabActive = tab.activePaneId !== paneId && validIds.has(tab.activePaneId);
+        const nextActive = stillValidTabActive
+            ? tab.activePaneId
+            : pickNextActivePane({ paneFocusOrder: prunedOrder }, [], visFloatIds);
+        const nextOrder = nextActive ? recordPaneFocus(prunedOrder, nextActive) : prunedOrder;
+        const tabs = state.tabs.map((current) => current.id === tab.id
+            ? { ...current, root: null, activePaneId: nextActive, paneFocusOrder: nextOrder }
+            : current);
         const isActiveTab = tab.id === state.activeTabId;
-        const nextActiveId = isActiveTab ? nextActive : state.activePaneId;
+        const nextActiveId = isActiveTab
+            ? state.activePaneId !== paneId && validIds.has(state.activePaneId)
+                ? state.activePaneId
+                : nextActive
+            : state.activePaneId;
         const nextPanes = nextActiveId && panes[nextActiveId]?.isSleeping === true
             ? wakePaneInMap(panes, nextActiveId)
             : panes;
@@ -1152,12 +1323,28 @@ function closePane(state, paneId) {
     const panes = { ...state.panes };
     delete panes[paneId];
     const remaining = (0, layout_ts_1.collectLeafIds)(root);
-    const replacementActive = tab.activePaneId !== paneId && (0, layout_ts_1.containsPane)(root, tab.activePaneId)
+    const visFloatIds = visibleFloatingIdsForTab(state.floatingPanes, tab.id);
+    const validIds = new Set([...remaining, ...visFloatIds]);
+    const prunedOrder = prunePaneFocusOrder(seedTabFocusOrder(tab), validIds);
+    const stillValidTabActive = tab.activePaneId !== paneId && validIds.has(tab.activePaneId);
+    const replacementActive = stillValidTabActive
         ? tab.activePaneId
-        : (remaining[0] ?? '');
-    const nextTab = { ...tab, root, activePaneId: replacementActive };
+        : pickNextActivePane({ paneFocusOrder: prunedOrder }, remaining, visFloatIds);
+    const nextOrder = replacementActive
+        ? recordPaneFocus(prunedOrder, replacementActive)
+        : prunedOrder;
+    const nextTab = {
+        ...tab,
+        root,
+        activePaneId: replacementActive,
+        paneFocusOrder: nextOrder,
+    };
     const isActiveTab = tab.id === state.activeTabId;
-    const nextActiveId = isActiveTab ? replacementActive : state.activePaneId;
+    const nextActiveId = isActiveTab
+        ? state.activePaneId !== paneId && validIds.has(state.activePaneId)
+            ? state.activePaneId
+            : replacementActive
+        : state.activePaneId;
     const nextPanes = nextActiveId && panes[nextActiveId]?.isSleeping === true
         ? wakePaneInMap(panes, nextActiveId)
         : panes;
@@ -1232,10 +1419,16 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
             restoredRoot = makeSplitLeaf(allocated.id);
         }
         const mappedActive = idMap.get(entry.activePaneId);
+        const restoredTiledIds = (0, layout_ts_1.collectLeafIds)(restoredRoot);
+        const restoredFloatingIds = restoredFloating.map((fp) => fp.paneId);
+        const restoredValidIds = new Set([...restoredTiledIds, ...restoredFloatingIds]);
+        const remappedFocusOrder = prunePaneFocusOrder(entry.paneFocusOrder
+            ?.map((oldId) => idMap.get(oldId))
+            .filter((id) => Boolean(id)), restoredValidIds);
         const restoredActivePaneId = (mappedActive && panes[mappedActive] ? mappedActive : undefined) ??
-            (0, layout_ts_1.collectLeafIds)(restoredRoot)[0] ??
-            restoredFloating[restoredFloating.length - 1]?.paneId ??
+            pickNextActivePane({ paneFocusOrder: remappedFocusOrder }, restoredTiledIds, restoredFloatingIds) ??
             '';
+        const restoredFocusOrder = recordPaneFocus(remappedFocusOrder, restoredActivePaneId);
         const restoredTabBase = {
             id: newTabId,
             title: entry.title,
@@ -1244,6 +1437,7 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
             ...(entry.faviconUrl !== undefined ? { faviconUrl: entry.faviconUrl } : {}),
             root: restoredRoot,
             activePaneId: restoredActivePaneId,
+            paneFocusOrder: restoredFocusOrder,
             isPinned: entry.isPinned === true,
         };
         const floatingPanes = normalizeFloatingZOrder([...state.floatingPanes, ...restoredFloating], restoredFloating.some((fp) => fp.paneId === restoredActivePaneId)
@@ -1303,6 +1497,7 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
                 group: resolveExistingGroup(state, entry.tabGroup),
                 root: null,
                 activePaneId: newPaneId,
+                paneFocusOrder: [newPaneId],
                 isPinned: false,
             };
             const newTab = syncTabTitle(newTabBase, panes, floatingPanes);
@@ -1333,7 +1528,11 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
             },
         ], newPaneId);
         const tabs = state.tabs.map((current) => current.id === targetTab.id
-            ? syncTabTitle({ ...current, activePaneId: newPaneId }, panes, floatingPanes)
+            ? syncTabTitle({
+                ...current,
+                activePaneId: newPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+            }, panes, floatingPanes)
             : current);
         return {
             ...state,
@@ -1377,7 +1576,12 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
             }
         }
         const tabs = state.tabs.map((current) => current.id === targetTab.id
-            ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, panes, state.floatingPanes)
+            ? syncTabTitle({
+                ...current,
+                root: nextRoot,
+                activePaneId: newPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+            }, panes, state.floatingPanes)
             : current);
         return {
             ...state,
@@ -1399,6 +1603,7 @@ function reopenLastClosed(state, windowSize = layout_ts_1.DEFAULT_WINDOW_SIZE) {
         ...(entry.pane.faviconUrl !== undefined ? { faviconUrl: entry.pane.faviconUrl } : {}),
         root: makeSplitLeaf(newPaneId),
         activePaneId: newPaneId,
+        paneFocusOrder: [newPaneId],
         isPinned: false,
     };
     const restoredTab = syncTabTitle(restoredTabBase, panes, state.floatingPanes);
@@ -1430,15 +1635,18 @@ function focusFloatingPane(state, paneId, now = Date.now()) {
     const zChanged = nextFloating.some((entry, index) => entry.paneId !== state.floatingPanes[index]?.paneId ||
         entry.zIndex !== state.floatingPanes[index]?.zIndex);
     const targetTab = findTab(state, targetTabId);
+    const nextOrder = targetTab ? recordPaneFocus(seedTabFocusOrder(targetTab), paneId) : [paneId];
+    const orderUnchanged = targetTab ? focusOrdersEqual(targetTab.paneFocusOrder, nextOrder) : true;
     if (!zChanged &&
         state.activeTabId === targetTabId &&
         state.activePaneId === paneId &&
         (!targetTab || targetTab.activePaneId === paneId) &&
+        orderUnchanged &&
         pane.isSleeping !== true) {
         return state;
     }
     const tabs = state.tabs.map((current) => current.id === targetTabId
-        ? syncTabTitle({ ...current, activePaneId: paneId }, state.panes, nextFloating)
+        ? syncTabTitle({ ...current, activePaneId: paneId, paneFocusOrder: nextOrder }, state.panes, nextFloating)
         : current);
     const switchedTabs = state.activeTabId !== targetTabId;
     return {
@@ -1461,14 +1669,17 @@ function focusPane(state, paneId, now = Date.now()) {
     const tab = findTabByPane(state, paneId);
     if (!tab)
         return state;
+    const nextOrder = recordPaneFocus(seedTabFocusOrder(tab), paneId);
+    const orderUnchanged = focusOrdersEqual(tab.paneFocusOrder, nextOrder);
     if (state.activeTabId === tab.id &&
         state.activePaneId === paneId &&
         tab.activePaneId === paneId &&
+        orderUnchanged &&
         pane.isSleeping !== true) {
         return state;
     }
     const tabs = state.tabs.map((current) => current.id === tab.id
-        ? syncTabTitle({ ...current, activePaneId: paneId }, state.panes, state.floatingPanes)
+        ? syncTabTitle({ ...current, activePaneId: paneId, paneFocusOrder: nextOrder }, state.panes, state.floatingPanes)
         : current);
     const clearZoom = state.activeTabId !== tab.id ||
         (state.zoomedPaneId != null && state.zoomedPaneId !== paneId);
@@ -1501,12 +1712,25 @@ function floatPane(state, paneId, rect, windowSize = layout_ts_1.DEFAULT_WINDOW_
         const sameRect = rectsEqual(existing.rect, nextRect);
         const sameOrder = raised.every((entry, idx) => entry.paneId === state.floatingPanes[idx]?.paneId &&
             entry.zIndex === state.floatingPanes[idx]?.zIndex);
-        if (sameRect && sameOrder && state.activePaneId === paneId) {
+        const targetTabId = existing.alwaysOnTop || !findTab(state, existing.tabId) ? state.activeTabId : existing.tabId;
+        const targetTab = findTab(state, targetTabId);
+        const nextOrder = targetTab ? recordPaneFocus(seedTabFocusOrder(targetTab), paneId) : [paneId];
+        const focusOrderUnchanged = targetTab
+            ? targetTab.activePaneId === paneId && focusOrdersEqual(targetTab.paneFocusOrder, nextOrder)
+            : true;
+        if (sameRect && sameOrder && state.activePaneId === paneId && focusOrderUnchanged) {
             return state;
         }
+        const tabs = targetTab
+            ? state.tabs.map((current) => current.id === targetTab.id
+                ? syncTabTitle({ ...current, activePaneId: paneId, paneFocusOrder: nextOrder }, state.panes, raised)
+                : current)
+            : state.tabs;
         return {
             ...state,
+            tabs,
             floatingPanes: raised,
+            activeTabId: targetTab ? targetTab.id : state.activeTabId,
             activePaneId: paneId,
         };
     }
@@ -1527,7 +1751,12 @@ function floatPane(state, paneId, rect, windowSize = layout_ts_1.DEFAULT_WINDOW_
     const floatingPanes = normalizeFloatingZOrder([...state.floatingPanes, newEntry], paneId);
     const nextPanes = wakePaneInMap(state.panes, paneId);
     const tabs = state.tabs.map((current) => current.id === tab.id
-        ? syncTabTitle({ ...current, root: nextRoot, activePaneId: paneId }, nextPanes, floatingPanes)
+        ? syncTabTitle({
+            ...current,
+            root: nextRoot,
+            activePaneId: paneId,
+            paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), paneId),
+        }, nextPanes, floatingPanes)
         : current);
     return {
         ...state,
@@ -1576,10 +1805,18 @@ function dockFloatingPane(state, paneId, targetPaneId, direction = 'right') {
         }
     }
     const nextPanes = wakePaneInMap(state.panes, paneId);
-    const tabs = state.tabs.map((current) => current.id === targetTab.id ? { ...current, root: nextRoot, activePaneId: paneId } : current);
+    const updatedTabs = state.tabs.map((current) => current.id === targetTab.id
+        ? {
+            ...current,
+            root: nextRoot,
+            activePaneId: paneId,
+            paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), paneId),
+        }
+        : current);
+    const prunedTabs = prunePaneFromOtherTabs(updatedTabs, targetTab.id, paneId, remainingFloating);
     return {
         ...state,
-        tabs: syncAllTabTitles(tabs, nextPanes, remainingFloating),
+        tabs: syncAllTabTitles(prunedTabs, nextPanes, remainingFloating),
         panes: nextPanes,
         floatingPanes: remainingFloating,
         activeTabId: targetTab.id,
@@ -1629,15 +1866,19 @@ function setFloatingPaneAlwaysOnTop(state, paneId, alwaysOnTop) {
         return state;
     if (floating.alwaysOnTop === alwaysOnTop)
         return state;
+    const ownerTabId = !alwaysOnTop && state.activeTabId ? state.activeTabId : floating.tabId;
     const updated = state.floatingPanes.map((entry) => entry.paneId === paneId
         ? {
             ...entry,
             alwaysOnTop,
-            tabId: !alwaysOnTop && state.activeTabId ? state.activeTabId : entry.tabId,
+            tabId: ownerTabId,
         }
         : entry);
     const floatingPanes = normalizeFloatingZOrder(updated, paneId);
-    return { ...state, floatingPanes };
+    const tabs = !alwaysOnTop
+        ? syncAllTabTitles(prunePaneFromOtherTabs(state.tabs, ownerTabId, paneId, floatingPanes), state.panes, floatingPanes)
+        : state.tabs;
+    return { ...state, tabs, floatingPanes };
 }
 /**
  * Applies any resolved drop (tiled split, edge dock, swap, `⌥`-drag float-detach,
@@ -1663,11 +1904,17 @@ function applyWorkspaceDrop(state, draggedPaneId, activeDrop, windowSize = layou
                 ? { ...entry, paneId: targetPaneId, tabId: activeTab.id }
                 : entry));
             const tabs = state.tabs.map((current) => current.id === activeTab.id
-                ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
+                ? {
+                    ...current,
+                    root: nextRoot,
+                    activePaneId: draggedPaneId,
+                    paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), draggedPaneId),
+                }
                 : current);
+            const prunedTabs = prunePaneFromOtherTabs(tabs, activeTab.id, draggedPaneId, swappedFloating);
             return {
                 ...state,
-                tabs: syncAllTabTitles(tabs, state.panes, swappedFloating),
+                tabs: syncAllTabTitles(prunedTabs, state.panes, swappedFloating),
                 floatingPanes: swappedFloating,
                 activePaneId: draggedPaneId,
                 zoomedPaneId: null,
@@ -1678,11 +1925,17 @@ function applyWorkspaceDrop(state, draggedPaneId, activeDrop, windowSize = layou
             return state;
         const remainingFloating = normalizeFloatingZOrder(state.floatingPanes.filter((entry) => entry.paneId !== draggedPaneId));
         const tabs = state.tabs.map((current) => current.id === activeTab.id
-            ? { ...current, root: nextRoot, activePaneId: draggedPaneId }
+            ? {
+                ...current,
+                root: nextRoot,
+                activePaneId: draggedPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), draggedPaneId),
+            }
             : current);
+        const prunedTabs = prunePaneFromOtherTabs(tabs, activeTab.id, draggedPaneId, remainingFloating);
         return {
             ...state,
-            tabs: syncAllTabTitles(tabs, state.panes, remainingFloating),
+            tabs: syncAllTabTitles(prunedTabs, state.panes, remainingFloating),
             floatingPanes: remainingFloating,
             activePaneId: draggedPaneId,
             zoomedPaneId: null,
@@ -1692,7 +1945,12 @@ function applyWorkspaceDrop(state, draggedPaneId, activeDrop, windowSize = layou
     if (nextRoot === activeTab.root)
         return state;
     const tabs = state.tabs.map((current) => current.id === activeTab.id
-        ? syncTabTitle({ ...current, root: nextRoot, activePaneId: draggedPaneId }, state.panes, state.floatingPanes)
+        ? syncTabTitle({
+            ...current,
+            root: nextRoot,
+            activePaneId: draggedPaneId,
+            paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), draggedPaneId),
+        }, state.panes, state.floatingPanes)
         : current);
     return { ...state, tabs, activePaneId: draggedPaneId, zoomedPaneId: null };
 }
@@ -1721,9 +1979,16 @@ function createFloatingPaneWithUrl(state, url, options = {}) {
     };
     const floatingPanes = normalizeFloatingZOrder([...state.floatingPanes, nextFloating], newPaneId);
     const nextPanes = { ...state.panes, [newPaneId]: newPane };
+    const updatedTabs = state.tabs.map((current) => current.id === activeTab.id
+        ? {
+            ...current,
+            activePaneId: newPaneId,
+            paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+        }
+        : current);
     return {
         ...state,
-        tabs: syncAllTabTitles(state.tabs, nextPanes, floatingPanes),
+        tabs: syncAllTabTitles(updatedTabs, nextPanes, floatingPanes),
         panes: nextPanes,
         floatingPanes,
         activePaneId: newPaneId,
@@ -1781,7 +2046,12 @@ function applyWorkspaceLinkDrop(state, url, activeDrop, options = {}) {
         const nextRoot = (0, layout_ts_1.insertLeafNearTarget)(activeTab.root, targetPaneId, newPaneId, direction, newFirst);
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
         const tabs = state.tabs.map((current) => current.id === activeTab.id
-            ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
+            ? syncTabTitle({
+                ...current,
+                root: nextRoot,
+                activePaneId: newPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+            }, nextPanes, state.floatingPanes)
             : current);
         return {
             ...state,
@@ -1805,7 +2075,12 @@ function applyWorkspaceLinkDrop(state, url, activeDrop, options = {}) {
         const nextRoot = (0, layout_ts_1.insertLeafAtEdge)(activeTab.root, newPaneId, direction, newFirst);
         const nextPanes = { ...state.panes, [newPaneId]: newPane };
         const tabs = state.tabs.map((current) => current.id === activeTab.id
-            ? syncTabTitle({ ...current, root: nextRoot, activePaneId: newPaneId }, nextPanes, state.floatingPanes)
+            ? syncTabTitle({
+                ...current,
+                root: nextRoot,
+                activePaneId: newPaneId,
+                paneFocusOrder: recordPaneFocus(seedTabFocusOrder(current), newPaneId),
+            }, nextPanes, state.floatingPanes)
             : current);
         return {
             ...state,
@@ -1840,9 +2115,12 @@ function toggleZoomPane(state, paneId, now = Date.now()) {
                 : null;
         if (!targetId || !state.panes[targetId])
             return state;
-        const tabs = activeTab.activePaneId === targetId
+        const nextOrder = recordPaneFocus(seedTabFocusOrder(activeTab), targetId);
+        const tabs = activeTab.activePaneId === targetId && focusOrdersEqual(activeTab.paneFocusOrder, nextOrder)
             ? state.tabs
-            : state.tabs.map((current) => current.id === activeTab.id ? { ...current, activePaneId: targetId } : current);
+            : state.tabs.map((current) => current.id === activeTab.id
+                ? { ...current, activePaneId: targetId, paneFocusOrder: nextOrder }
+                : current);
         return {
             ...state,
             tabs,
@@ -1857,9 +2135,12 @@ function toggleZoomPane(state, paneId, now = Date.now()) {
     if (!(0, layout_ts_1.containsPane)(activeTab.root, paneId) || !state.panes[paneId]) {
         return state;
     }
-    const tabs = activeTab.activePaneId === paneId
+    const nextOrder = recordPaneFocus(seedTabFocusOrder(activeTab), paneId);
+    const tabs = activeTab.activePaneId === paneId && focusOrdersEqual(activeTab.paneFocusOrder, nextOrder)
         ? state.tabs
-        : state.tabs.map((current) => current.id === activeTab.id ? { ...current, activePaneId: paneId } : current);
+        : state.tabs.map((current) => current.id === activeTab.id
+            ? { ...current, activePaneId: paneId, paneFocusOrder: nextOrder }
+            : current);
     return {
         ...state,
         tabs,
@@ -2077,10 +2358,16 @@ function duplicateTab(state, tabId, options = {}) {
         clonedRoot = makeSplitLeaf(allocated.id);
     }
     const mappedActive = idMap.get(sourceTab.activePaneId);
+    const clonedTiledIds = (0, layout_ts_1.collectLeafIds)(clonedRoot);
+    const clonedFloatingIds = clonedFloating.map((entry) => entry.paneId);
+    const clonedValidIds = new Set([...clonedTiledIds, ...clonedFloatingIds]);
+    const remappedFocusOrder = prunePaneFocusOrder(sourceTab.paneFocusOrder
+        ?.map((oldId) => idMap.get(oldId))
+        .filter((id) => Boolean(id)), clonedValidIds);
     const clonedActivePaneId = (mappedActive && panes[mappedActive] ? mappedActive : undefined) ??
-        (0, layout_ts_1.collectLeafIds)(clonedRoot)[0] ??
-        clonedFloating[clonedFloating.length - 1]?.paneId ??
+        pickNextActivePane({ paneFocusOrder: remappedFocusOrder }, clonedTiledIds, clonedFloatingIds) ??
         '';
+    const clonedFocusOrder = recordPaneFocus(remappedFocusOrder, clonedActivePaneId);
     const floatingPanes = clonedFloating.length > 0
         ? normalizeFloatingZOrder([...state.floatingPanes, ...clonedFloating], clonedFloating.some((entry) => entry.paneId === clonedActivePaneId)
             ? clonedActivePaneId
@@ -2094,6 +2381,7 @@ function duplicateTab(state, tabId, options = {}) {
         ...(sourceTab.faviconUrl !== undefined ? { faviconUrl: sourceTab.faviconUrl } : {}),
         root: clonedRoot,
         activePaneId: clonedActivePaneId,
+        paneFocusOrder: clonedFocusOrder,
         isPinned: false,
     };
     const newTab = syncTabTitle(newTabBase, panes, floatingPanes);

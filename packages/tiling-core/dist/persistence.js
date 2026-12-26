@@ -170,18 +170,6 @@ function serializeWorkspace(state) {
             collapsed: group.collapsed === true,
         }))
         : (0, workspace_ts_1.createDefaultTabGroups)();
-    const tabs = state.tabs.map((tab) => ({
-        id: tab.id,
-        title: tab.title,
-        ...(typeof tab.customTitle === 'string' && tab.customTitle.trim().length > 0
-            ? { customTitle: tab.customTitle.trim() }
-            : {}),
-        group: tab.group,
-        ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
-        root: cloneSplitTree(tab.root),
-        activePaneId: tab.activePaneId,
-        isPinned: tab.isPinned === true,
-    }));
     const livePaneIds = new Set();
     for (const tab of state.tabs) {
         for (const paneId of (0, layout_ts_1.collectLeafIds)(tab.root)) {
@@ -204,6 +192,31 @@ function serializeWorkspace(state) {
             isMuted: pane.isMuted === true,
         };
     }
+    const tabs = state.tabs.map((tab) => {
+        const validForTab = new Set((0, layout_ts_1.collectLeafIds)(tab.root));
+        for (const fp of state.floatingPanes) {
+            if (panes[fp.paneId] && (fp.tabId === tab.id || fp.alwaysOnTop)) {
+                validForTab.add(fp.paneId);
+            }
+        }
+        const prunedOrder = (0, workspace_ts_1.prunePaneFocusOrder)(tab.paneFocusOrder, validForTab);
+        const paneFocusOrder = tab.activePaneId && validForTab.has(tab.activePaneId)
+            ? (0, workspace_ts_1.recordPaneFocus)(prunedOrder, tab.activePaneId)
+            : prunedOrder;
+        return {
+            id: tab.id,
+            title: tab.title,
+            ...(typeof tab.customTitle === 'string' && tab.customTitle.trim().length > 0
+                ? { customTitle: tab.customTitle.trim() }
+                : {}),
+            group: tab.group,
+            ...(tab.faviconUrl !== undefined ? { faviconUrl: tab.faviconUrl } : {}),
+            root: cloneSplitTree(tab.root),
+            activePaneId: tab.activePaneId,
+            ...(paneFocusOrder.length > 0 ? { paneFocusOrder } : {}),
+            isPinned: tab.isPinned === true,
+        };
+    });
     const floatingPanes = state.floatingPanes
         .filter((fp) => Boolean(panes[fp.paneId]))
         .map((fp) => ({
@@ -371,6 +384,11 @@ function deserializeWorkspace(raw) {
             const customTitle = nonEmptyString(rawTab.customTitle) ?? undefined;
             const root = sanitizeSplitTree(rawTab.root, candidatePanes, usedPaneIds);
             const activePaneId = nonEmptyString(rawTab.activePaneId) ?? '';
+            const rawFocusOrder = Array.isArray(rawTab.paneFocusOrder)
+                ? rawTab.paneFocusOrder
+                    .map((entry) => nonEmptyString(entry))
+                    .filter((entry) => entry !== null)
+                : undefined;
             seenTabIds.add(id);
             rawValidatedTabs.push({
                 id,
@@ -380,6 +398,7 @@ function deserializeWorkspace(raw) {
                 ...(faviconUrl !== undefined ? { faviconUrl } : {}),
                 root,
                 activePaneId,
+                ...(rawFocusOrder && rawFocusOrder.length > 0 ? { paneFocusOrder: rawFocusOrder } : {}),
                 isPinned: rawTab.isPinned === true,
             });
         }
@@ -434,6 +453,7 @@ function deserializeWorkspace(raw) {
                 group: groups[0].id,
                 root: { type: 'leaf', paneId },
                 activePaneId: paneId,
+                paneFocusOrder: [paneId],
                 isPinned: false,
             },
         ];
@@ -461,21 +481,31 @@ function deserializeWorkspace(raw) {
             livePanes[entry.paneId] = pane;
         return validTabIds.has(entry.tabId) ? entry : { ...entry, tabId: activeTabId };
     }));
-    // Repair per-tab activePaneId invariants
+    // Repair per-tab activePaneId and paneFocusOrder invariants
     finalTabs = finalTabs.map((tab) => {
+        const tiledIds = (0, layout_ts_1.collectLeafIds)(tab.root);
+        const visibleFloatingIds = floatingPanes
+            .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
+            .map((entry) => entry.paneId);
+        const validIds = new Set([...tiledIds, ...visibleFloatingIds]);
+        const prunedOrder = (0, workspace_ts_1.prunePaneFocusOrder)(tab.paneFocusOrder, validIds);
         const validForTab = Boolean(tab.activePaneId) &&
             Boolean(livePanes[tab.activePaneId]) &&
-            ((0, layout_ts_1.containsPane)(tab.root, tab.activePaneId) ||
-                floatingPanes.some((entry) => entry.paneId === tab.activePaneId &&
-                    (entry.tabId === tab.id || entry.alwaysOnTop)));
+            validIds.has(tab.activePaneId);
         const activePaneId = validForTab
             ? tab.activePaneId
-            : ((0, layout_ts_1.collectLeafIds)(tab.root)[0] ??
-                floatingPanes
-                    .filter((entry) => entry.tabId === tab.id || entry.alwaysOnTop)
-                    .at(-1)?.paneId ??
+            : (prunedOrder[0] ??
+                tiledIds[0] ??
+                visibleFloatingIds.at(-1) ??
                 '');
-        const repaired = activePaneId === tab.activePaneId ? tab : { ...tab, activePaneId };
+        const paneFocusOrder = activePaneId
+            ? (0, workspace_ts_1.recordPaneFocus)(prunedOrder, activePaneId)
+            : prunedOrder;
+        const repaired = {
+            ...tab,
+            activePaneId,
+            paneFocusOrder,
+        };
         const nextTitle = (0, workspace_ts_1.deriveTabTitle)(repaired, livePanes, floatingPanes);
         return repaired.title === nextTitle ? repaired : { ...repaired, title: nextTitle };
     });

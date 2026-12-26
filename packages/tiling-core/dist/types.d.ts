@@ -153,6 +153,12 @@ export interface TabState {
     faviconUrl?: string;
     root: SplitTreeNode | null;
     activePaneId: string;
+    /**
+     * Per-tab MRU pane focus history ordered most-recent-first (`paneFocusOrder[0]`
+     * is the most recently focused/opened pane in this tab). Optional for backward
+     * compatibility with legacy callers and serialized `schemaVersion: 1` snapshots.
+     */
+    paneFocusOrder?: string[];
     /** True when the tab is pinned to the start of the tab list (defaults to `false`). */
     isPinned?: boolean;
 }
@@ -194,6 +200,8 @@ export interface ClosedTabEntry {
     tabIndex: number;
     root: SplitTreeNode | null;
     activePaneId: string;
+    /** Preserved per-tab MRU pane focus order (most-recent-first) when the tab closed. */
+    paneFocusOrder?: string[];
     isPinned?: boolean;
     panes: Readonly<Record<string, ClosedPaneSnapshot>>;
     floatingPanes: readonly ClosedFloatingPaneRecord[];

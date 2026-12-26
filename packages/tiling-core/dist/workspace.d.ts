@@ -49,6 +49,24 @@ export interface ApplyLinkDropOptions {
     windowSize?: Size;
 }
 /**
+ * Moves or inserts `paneId` to the front (index 0, most-recent-first) of a
+ * tab's MRU pane focus order, deduplicating any prior entries.
+ */
+export declare function recordPaneFocus(order: readonly string[] | undefined, paneId: string): string[];
+/**
+ * Drops closed, moved, or duplicate pane IDs from a tab's MRU focus order
+ * while preserving relative recency.
+ */
+export declare function prunePaneFocusOrder(order: readonly string[] | undefined, validPaneIds: ReadonlySet<string> | readonly string[]): string[];
+/**
+ * Picks the most recently focused remaining pane in a tab, checking
+ * `tab.paneFocusOrder` (most-recent-first) across both remaining tiled panes
+ * and visible floating panes. Falls back only when `paneFocusOrder` has no
+ * remaining valid entry, choosing the topmost remaining floating pane or the
+ * last remaining tiled pane rather than jumping blindly to the oldest first leaf.
+ */
+export declare function pickNextActivePane(tab: Pick<TabState, 'paneFocusOrder'>, remainingTiledIds: readonly string[], remainingFloatingIds?: readonly string[]): string;
+/**
  * Computes the effective display title for a tab.
  *
  * - When `tab.customTitle` is set (non-empty trimmed string), that custom title
