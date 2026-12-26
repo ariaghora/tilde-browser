@@ -130,7 +130,7 @@ test('floating pane HTML5 fullscreen expands edge-to-edge over tiled panes and r
     normalBounds: floatingPane.contentRect,
     htmlFullScreenPaneId: state.htmlFullScreenPaneId,
     windowContentSize: { width: 1440, height: 900 },
-    defaultBorderRadius: 11,
+    defaultBorderRadius: 0,
   });
   const tiledPres = resolvePanePresentation({
     paneId: initialPaneId,
@@ -154,11 +154,11 @@ test('floating pane HTML5 fullscreen expands edge-to-edge over tiled panes and r
     normalBounds: floatingPane.contentRect,
     htmlFullScreenPaneId: state.htmlFullScreenPaneId,
     windowContentSize: { width: 1440, height: 900 },
-    defaultBorderRadius: 11,
+    defaultBorderRadius: 0,
   });
   assert.equal(fpRestored.mounted, true);
   assert.deepEqual(fpRestored.bounds, floatingPane.contentRect);
-  assert.equal(fpRestored.borderRadius, 11);
+  assert.equal(fpRestored.borderRadius, 0);
 });
 
 test('leaving HTML5 fullscreen while already in native macOS fullscreen preserves nativeFullScreen=true', () => {

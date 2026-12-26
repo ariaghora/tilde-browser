@@ -1,0 +1,831 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import Module, { createRequire } from 'node:module';
+import { EventEmitter } from 'node:events';
+import type * as PaneViewManagerModule from '../src/main/pane-view-manager';
+import type * as ContractModule from '../src/shared/contract';
+
+const DESKTOP_DIR = path.resolve(import.meta.dirname, '..');
+const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
+
+// ---------------------------------------------------------------------------
+// Minimal Electron stub to drive real `PaneViewManager` lifecycle transitions.
+// ---------------------------------------------------------------------------
+
+class FakeWebContents extends EventEmitter {
+  destroyed = false;
+  focused = false;
+  lastUrl = '';
+  windowOpenHandler: ((details: unknown) => unknown) | null = null;
+  session = {};
+
+  isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  isFocused(): boolean {
+    return this.focused;
+  }
+
+  focus(): void {
+    this.focused = true;
+    this.emit('focus');
+  }
+
+  getURL(): string {
+    return this.lastUrl;
+  }
+
+  getTitle(): string {
+    return '';
+  }
+
+  isLoading(): boolean {
+    return false;
+  }
+
+  isAudioMuted(): boolean {
+    return false;
+  }
+
+  isCurrentlyAudible(): boolean {
+    return false;
+  }
+
+  isDevToolsOpened(): boolean {
+    return false;
+  }
+
+  setUserAgent(_ua: string): void {}
+  setAudioMuted(_muted: boolean): void {}
+  setZoomLevel(_level: number): void {}
+  setWindowOpenHandler(handler: (details: unknown) => unknown): void {
+    this.windowOpenHandler = handler;
+  }
+
+  loadURL(url: string): Promise<void> {
+    this.lastUrl = url;
+    return Promise.resolve();
+  }
+
+  send(_channel: string, ..._args: unknown[]): void {}
+
+  executeJavaScript(_code: string): Promise<unknown> {
+    return Promise.resolve(undefined);
+  }
+
+  close(): void {
+    this.destroyed = true;
+    this.emit('destroyed');
+  }
+}
+
+class FakeWebContentsView {
+  readonly webContents = new FakeWebContents();
+  bounds = { x: 0, y: 0, width: 0, height: 0 };
+  backgroundColor = '';
+  borderRadius: number | null = null;
+  borderRadiusHistory: number[] = [];
+  visible = true;
+
+  setBounds(bounds: { x: number; y: number; width: number; height: number }): void {
+    this.bounds = { ...bounds };
+  }
+
+  setBackgroundColor(color: string): void {
+    this.backgroundColor = color;
+  }
+
+  setBorderRadius(radius: number): void {
+    this.borderRadius = radius;
+    this.borderRadiusHistory.push(radius);
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+  }
+}
+
+const electronMock = {
+  WebContentsView: FakeWebContentsView,
+  Menu: { buildFromTemplate: () => ({ popup: () => {} }) },
+  clipboard: { writeText: () => {} },
+};
+
+const moduleInternals = Module as unknown as {
+  _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+};
+const originalModuleLoad = moduleInternals._load;
+moduleInternals._load = function patchedLoad(
+  request: string,
+  parent: unknown,
+  isMain: boolean,
+): unknown {
+  if (request === 'electron') {
+    return electronMock;
+  }
+  return originalModuleLoad.call(this, request, parent, isMain);
+};
+
+const require = createRequire(import.meta.url);
+const paneViewMod = require('../dist/main/pane-view-manager.js') as typeof PaneViewManagerModule;
+moduleInternals._load = originalModuleLoad;
+
+const {
+  PANE_VIEW_RADIUS,
+  PANE_VIEW_BACKGROUND_COLOR,
+  PaneViewManager,
+  makeDevToolsPaneUrl,
+  resolvePaneViewBorderRadius,
+} = paneViewMod;
+
+// ---------------------------------------------------------------------------
+// Snapshot & manager helpers
+// ---------------------------------------------------------------------------
+
+function makePane(
+  id: string,
+  options: {
+    url?: string;
+    rect?: ContractModule.Rect;
+    autoHide?: boolean;
+    isActive?: boolean;
+    isSleeping?: boolean;
+  } = {},
+): ContractModule.PaneSnapshot {
+  const rect = options.rect ?? { x: 8, y: 44, width: 700, height: 840 };
+  const headerHeight = 28;
+  const autoHide = options.autoHide === true;
+  return {
+    id,
+    url: options.url ?? `https://example.com/${id}`,
+    title: id,
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    isAudible: false,
+    isMuted: false,
+    isActive: options.isActive ?? false,
+    rect,
+    headerRect: { x: rect.x, y: rect.y, width: rect.width, height: headerHeight },
+    contentRect: autoHide
+      ? { ...rect }
+      : {
+          x: rect.x,
+          y: rect.y + headerHeight,
+          width: rect.width,
+          height: Math.max(0, rect.height - headerHeight),
+        },
+    reservesTrafficLights: false,
+    ...(options.isSleeping !== undefined ? { isSleeping: options.isSleeping } : {}),
+  };
+}
+
+function makeFloatingPane(
+  id: string,
+  options: {
+    url?: string;
+    rect?: ContractModule.Rect;
+    zIndex?: number;
+    isActive?: boolean;
+    isSleeping?: boolean;
+  } = {},
+): ContractModule.FloatingPaneSnapshot {
+  const rect = options.rect ?? { x: 180, y: 120, width: 520, height: 360 };
+  const headerHeight = 28;
+  return {
+    ...makePane(id, {
+      url: options.url,
+      rect,
+      autoHide: false,
+      isActive: options.isActive,
+      isSleeping: options.isSleeping,
+    }),
+    isFloating: true,
+    zIndex: options.zIndex ?? 1,
+    alwaysOnTop: false,
+    headerRect: { x: rect.x, y: rect.y, width: rect.width, height: headerHeight },
+    contentRect: {
+      x: rect.x,
+      y: rect.y + headerHeight,
+      width: rect.width,
+      height: Math.max(0, rect.height - headerHeight),
+    },
+  };
+}
+
+function makeSnapshot(options: {
+  paneHeaderAutoHide: boolean;
+  panes?: ContractModule.PaneSnapshot[];
+  floatingPanes?: ContractModule.FloatingPaneSnapshot[];
+  activePaneId?: string;
+  zoomedPaneId?: string | null;
+  activeTabId?: string;
+}): ContractModule.WorkspaceSnapshot {
+  const panes = options.panes ?? [];
+  const floatingPanes = options.floatingPanes ?? [];
+  const activePaneId =
+    options.activePaneId ?? floatingPanes[0]?.id ?? panes[0]?.id ?? 'pane-1';
+  return {
+    tabBarMode: 'top',
+    sidebarWidth: 220,
+    windowFocused: true,
+    windowSize: { width: 1440, height: 900 },
+    workspaceRect: { x: 0, y: 40, width: 1440, height: 860 },
+    topBarRect: { x: 0, y: 0, width: 1440, height: 40 },
+    sidebarRect: { x: 0, y: 0, width: 0, height: 0 },
+    activeTabId: options.activeTabId ?? 'tab-1',
+    tabs: [
+      {
+        id: options.activeTabId ?? 'tab-1',
+        title: 'Work',
+        group: 'WORK',
+        paneCount: panes.length + floatingPanes.length,
+        isActive: true,
+        isAudible: false,
+      },
+    ],
+    panes,
+    floatingPanes,
+    gutters: [],
+    activePaneId,
+    paneHeaderAutoHide: options.paneHeaderAutoHide,
+    floatingHeader: null,
+    dragActive: false,
+    commandBarOpen: false,
+    zoomedPaneId: options.zoomedPaneId ?? null,
+  };
+}
+
+function createTestManager() {
+  const children: unknown[] = [];
+  const contentView = {
+    get children() {
+      return children;
+    },
+    addChildView(view: unknown) {
+      const idx = children.indexOf(view);
+      if (idx !== -1) children.splice(idx, 1);
+      children.push(view);
+    },
+    removeChildView(view: unknown) {
+      const idx = children.indexOf(view);
+      if (idx !== -1) children.splice(idx, 1);
+    },
+  };
+
+  const manager = new PaneViewManager({
+    contentView: contentView as never,
+    userAgent: 'TestAgent/1.0',
+    callbacks: {
+      onMetadata: () => {},
+      onRequestNewTab: () => {},
+      onFocus: () => {},
+    },
+    log: () => {},
+  });
+
+  return { manager, children };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure helper matrix: `resolvePaneViewBorderRadius`
+// ---------------------------------------------------------------------------
+
+test('resolvePaneViewBorderRadius enforces 0 below any visible titlebar or in fullscreen, and 11 only for full-island auto-hide tiled panes', () => {
+  const fullIslandPane = makePane('tiled-auto', { autoHide: true });
+  const pinnedTiledPane = makePane('tiled-pinned', { autoHide: false });
+  const floatingPane = makeFloatingPane('float-1');
+
+  // Auto-hide tiled pane fills the entire island -> concentric 11pt radius
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: false,
+      pane: fullIslandPane,
+    }),
+    PANE_VIEW_RADIUS,
+  );
+  assert.equal(PANE_VIEW_RADIUS, 11);
+
+  // Pinned tiled pane has visible titlebar -> 0 (even if geometry hasn't shifted yet)
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: false,
+      pane: pinnedTiledPane,
+    }),
+    0,
+  );
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: false,
+      pane: fullIslandPane,
+    }),
+    0,
+  );
+
+  // Defensive geometry check: even if paneHeaderAutoHide=true, contentRect below rect.y -> 0
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: false,
+      pane: pinnedTiledPane,
+    }),
+    0,
+  );
+
+  // Floating pane ALWAYS has a visible titlebar -> 0 under both autoHide=true and autoHide=false
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: true,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: false,
+      pane: floatingPane,
+    }),
+    0,
+  );
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: true,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: false,
+      pane: floatingPane,
+    }),
+    0,
+  );
+
+  // HTML5 fullscreen ALWAYS forces 0 regardless of pane mode
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: true,
+      pane: fullIslandPane,
+    }),
+    0,
+  );
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: false,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: true,
+      pane: pinnedTiledPane,
+    }),
+    0,
+  );
+  assert.equal(
+    resolvePaneViewBorderRadius({
+      isFloating: true,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: true,
+      pane: floatingPane,
+    }),
+    0,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. Full `PaneViewManager` lifecycle matrix
+// ---------------------------------------------------------------------------
+
+test('PaneViewManager applies dark #16171a backdrop and enforces corner radius across auto-hide, pinned, floating, float->dock->float, HTML5 fullscreen, sleep->wake, zoomed, and DevTools panes', () => {
+  const { manager } = createTestManager();
+  try {
+    // A. Auto-hide tiled panes -> 11pt radius + dark island background
+    const tiledA = makePane('pane-a', { autoHide: true, isActive: true });
+    const tiledB = makePane('pane-b', {
+      autoHide: true,
+      rect: { x: 716, y: 44, width: 716, height: 840 },
+    });
+    const openIds = new Set(['pane-a', 'pane-b']);
+
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [tiledA, tiledB],
+        activePaneId: 'pane-a',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), PANE_VIEW_RADIUS);
+    const viewA = manager.getView('pane-a') as unknown as FakeWebContentsView;
+    assert.equal(viewA.borderRadius, PANE_VIEW_RADIUS);
+    assert.equal(viewA.backgroundColor, PANE_VIEW_BACKGROUND_COLOR);
+    assert.equal(PANE_VIEW_BACKGROUND_COLOR, '#16171a');
+
+    // B. Toggle pinned titlebars (paneHeaderAutoHide = false) -> 0
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: false,
+        panes: [
+          makePane('pane-a', { autoHide: false, isActive: true }),
+          makePane('pane-b', {
+            autoHide: false,
+            rect: { x: 716, y: 44, width: 716, height: 840 },
+          }),
+        ],
+        activePaneId: 'pane-a',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    assert.equal(viewA.borderRadius, 0);
+
+    // C. Restore auto-hide -> 11, then float pane-b -> pane-b MUST immediately drop to 0
+    //    while tiled pane-a stays 11.
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true, isActive: false })],
+        floatingPanes: [makeFloatingPane('pane-b', { isActive: true })],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    const viewB = manager.getView('pane-b') as unknown as FakeWebContentsView;
+    assert.equal(viewB.borderRadius, 0);
+
+    // Brand-new floating pane created while autoHide=true MUST start at 0 without ever getting 11
+    openIds.add('pane-float-fresh');
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true })],
+        floatingPanes: [
+          makeFloatingPane('pane-b', { zIndex: 1 }),
+          makeFloatingPane('pane-float-fresh', { zIndex: 2, isActive: true }),
+        ],
+        activePaneId: 'pane-float-fresh',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-float-fresh'), 0);
+    const freshFloatView = manager.getView('pane-float-fresh') as unknown as FakeWebContentsView;
+    assert.deepEqual(
+      freshFloatView.borderRadiusHistory,
+      [0],
+      'Fresh floating pane must never receive non-zero borderRadius on creation',
+    );
+    openIds.delete('pane-float-fresh');
+
+    // D. Float -> Dock -> Float transitions (with autoHide=true and autoHide=false)
+    // Dock pane-b into auto-hide tiled grid -> restores 11
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [
+          makePane('pane-a', { autoHide: true }),
+          makePane('pane-b', { autoHide: true, isActive: true }),
+        ],
+        floatingPanes: [],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), PANE_VIEW_RADIUS);
+
+    // Float pane-b again -> back to 0
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true })],
+        floatingPanes: [makeFloatingPane('pane-b', { isActive: true })],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+
+    // Dock pane-b when paneHeaderAutoHide=false -> stays 0
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: false,
+        panes: [
+          makePane('pane-a', { autoHide: false }),
+          makePane('pane-b', { autoHide: false, isActive: true }),
+        ],
+        floatingPanes: [],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+
+    // E. HTML5 fullscreen enter & exit:
+    // E1. Pinned tiled pane: 0 during fullscreen, MUST restore to 0 (NOT 11) on exit
+    const pinnedSnap = makeSnapshot({
+      paneHeaderAutoHide: false,
+      panes: [
+        makePane('pane-a', { autoHide: false, isActive: true }),
+        makePane('pane-b', { autoHide: false }),
+      ],
+      activePaneId: 'pane-a',
+    });
+    manager.sync(pinnedSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: 'pane-a',
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    manager.sync(pinnedSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: null,
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(
+      manager.getAppliedBorderRadius('pane-a'),
+      0,
+      'Exiting HTML5 fullscreen on a pinned tiled pane must restore radius 0, never 11',
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+
+    // E2. Floating pane (while paneHeaderAutoHide=true): 0 during fullscreen, MUST restore to 0 on exit
+    const floatFsSnap = makeSnapshot({
+      paneHeaderAutoHide: true,
+      panes: [makePane('pane-a', { autoHide: true })],
+      floatingPanes: [makeFloatingPane('pane-b', { isActive: true })],
+      activePaneId: 'pane-b',
+    });
+    manager.sync(floatFsSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: 'pane-b',
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    manager.sync(floatFsSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: null,
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(
+      manager.getAppliedBorderRadius('pane-b'),
+      0,
+      'Exiting HTML5 fullscreen on a floating pane must restore radius 0, never 11',
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+
+    // E3. Auto-hide tiled pane: 0 during fullscreen, restores to 11 on exit
+    manager.sync(floatFsSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: 'pane-a',
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    manager.sync(floatFsSnap, {
+      openPaneIds: openIds,
+      htmlFullScreenPaneId: null,
+      windowContentSize: { width: 1440, height: 900 },
+    });
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+
+    // F. Memory Saver Sleep -> Wake:
+    // F1. Sleep & wake a floating pane (while autoHide=true) -> recreated view starts and mounts with 0
+    assert.equal(manager.discardPaneView('pane-b'), true);
+    assert.equal(manager.isSleeping('pane-b'), true);
+    assert.equal(manager.wakePaneView('pane-b'), true);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    const wokenFloatView = manager.getView('pane-b') as unknown as FakeWebContentsView;
+    assert.deepEqual(
+      wokenFloatView.borderRadiusHistory,
+      [0],
+      'Waking a sleeping floating pane must never apply non-zero borderRadius',
+    );
+
+    // F2. Sleep & wake a pinned tiled pane -> wakes with 0
+    manager.sync(pinnedSnap, { openPaneIds: openIds });
+    assert.equal(manager.discardPaneView('pane-a'), true);
+    assert.equal(manager.wakePaneView('pane-a'), true);
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    const wokenPinnedView = manager.getView('pane-a') as unknown as FakeWebContentsView;
+    assert.deepEqual(
+      wokenPinnedView.borderRadiusHistory,
+      [0],
+      'Waking a sleeping pinned tiled pane must never apply non-zero borderRadius',
+    );
+
+    // F3. Sleep & wake an auto-hide tiled pane -> wakes with 11
+    const autoHideSnap = makeSnapshot({
+      paneHeaderAutoHide: true,
+      panes: [
+        makePane('pane-a', { autoHide: true, isActive: true }),
+        makePane('pane-b', { autoHide: true }),
+      ],
+      activePaneId: 'pane-a',
+    });
+    manager.sync(autoHideSnap, { openPaneIds: openIds });
+    assert.equal(manager.discardPaneView('pane-b'), true);
+    assert.equal(manager.wakePaneView('pane-b'), true);
+    assert.equal(manager.getAppliedBorderRadius('pane-b'), PANE_VIEW_RADIUS);
+
+    // G. Zoomed tiled pane: respects autoHide=true (11) vs autoHide=false (0)
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true, isActive: true })],
+        activePaneId: 'pane-a',
+        zoomedPaneId: 'pane-a',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: false,
+        panes: [makePane('pane-a', { autoHide: false, isActive: true })],
+        activePaneId: 'pane-a',
+        zoomedPaneId: 'pane-a',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+
+    // H. DevTools companion pane: follows exact same canonical rule
+    openIds.add('pane-devtools');
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [
+          makePane('pane-a', { autoHide: true }),
+          makePane('pane-devtools', {
+            url: makeDevToolsPaneUrl('pane-a'),
+            autoHide: true,
+            isActive: true,
+          }),
+        ],
+        activePaneId: 'pane-devtools',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-devtools'), PANE_VIEW_RADIUS);
+    const dtView = manager.getView('pane-devtools') as unknown as FakeWebContentsView;
+    assert.equal(dtView.backgroundColor, '#1e1f22');
+
+    // Pinned DevTools companion -> 0
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: false,
+        panes: [
+          makePane('pane-a', { autoHide: false }),
+          makePane('pane-devtools', {
+            url: makeDevToolsPaneUrl('pane-a'),
+            autoHide: false,
+            isActive: true,
+          }),
+        ],
+        activePaneId: 'pane-devtools',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-devtools'), 0);
+
+    // Floating DevTools companion (even with autoHide=true) -> 0
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true })],
+        floatingPanes: [
+          makeFloatingPane('pane-devtools', {
+            url: makeDevToolsPaneUrl('pane-a'),
+            isActive: true,
+          }),
+        ],
+        activePaneId: 'pane-devtools',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedBorderRadius('pane-devtools'), 0);
+
+    // I. Background tab switch preserves 0 radius on inactive floating panes
+    openIds.add('pane-tab2');
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        activeTabId: 'tab-2',
+        panes: [makePane('pane-tab2', { autoHide: true, isActive: true })],
+        activePaneId: 'pane-tab2',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(
+      manager.getAppliedBorderRadius('pane-devtools'),
+      0,
+      'Switching tabs away from a floating pane must not reset its borderRadius to 11',
+    );
+  } finally {
+    manager.disposeAll();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Static shift-left guardrails (zero ad-hoc setBorderRadius calls & no white backdrop)
+// ---------------------------------------------------------------------------
+
+function stripCommentsPreserveLines(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, (match) => ' '.repeat(match.length));
+}
+
+function collectTsFiles(dir: string, prefix = ''): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFiles(full, rel));
+    } else if (entry.isFile() && /\.(ts|tsx|mts)$/.test(entry.name)) {
+      results.push(rel);
+    }
+  }
+  return results.sort();
+}
+
+function findLineNumber(content: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (content.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+test('static guardrail: zero ad-hoc setBorderRadius( calls outside applyWebContentsViewBorderRadius in pane-view-manager.ts', () => {
+  const desktopSrcDir = path.join(DESKTOP_DIR, 'src');
+  const files = collectTsFiles(desktopSrcDir);
+  assert.ok(files.length > 0);
+
+  const violations: string[] = [];
+  const callRegex = /\.\s*setBorderRadius\s*(?:\?\.\s*)?\(/g;
+
+  for (const relPath of files) {
+    const fullPath = path.join(desktopSrcDir, relPath);
+    const code = stripCommentsPreserveLines(fs.readFileSync(fullPath, 'utf8'));
+    callRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = callRegex.exec(code)) !== null) {
+      const line = findLineNumber(code, match.index);
+      const isCanonicalFile = relPath === 'main/pane-view-manager.ts';
+      // Extract the enclosing function body region around the match in pane-view-manager.ts
+      const before = code.slice(Math.max(0, match.index - 400), match.index);
+      const isInsideUnifiedHelper =
+        isCanonicalFile && /export\s+function\s+applyWebContentsViewBorderRadius\b/.test(before);
+      if (!isInsideUnifiedHelper) {
+        violations.push(`apps/desktop/src/${relPath}:${line} calls setBorderRadius( directly`);
+      }
+    }
+  }
+
+  assert.equal(
+    violations.length,
+    0,
+    [
+      'All WebContentsView.setBorderRadius() calls MUST go through the single unified helper',
+      '`applyWebContentsViewBorderRadius` (and pane views must resolve radius via `resolvePaneViewBorderRadius`)',
+      'in apps/desktop/src/main/pane-view-manager.ts:',
+      ...violations.map((v) => `  - ${v}`),
+    ].join('\n'),
+  );
+});
+
+test('static guardrail: pane-view-manager.ts never hardcodes applyBorderRadius(..., this.borderRadiusRadius | PANE_VIEW_RADIUS | 11 | 12)', () => {
+  const pvmPath = path.join(DESKTOP_DIR, 'src', 'main', 'pane-view-manager.ts');
+  const code = stripCommentsPreserveLines(fs.readFileSync(pvmPath, 'utf8'));
+  const forbiddenDirectRadius =
+    /\bapplyBorderRadius\s*\(\s*[^,]+,\s*(?:this\.borderRadiusRadius|PANE_VIEW_RADIUS|11|12)\s*\)/g;
+  const matches: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = forbiddenDirectRadius.exec(code)) !== null) {
+    matches.push(findLineNumber(code, m.index));
+  }
+  assert.equal(
+    matches.length,
+    0,
+    `pane-view-manager.ts must compute every pane border radius via resolvePaneViewBorderRadius(), not hardcode it (lines: ${matches.join(', ')})`,
+  );
+});
+
+test('static guardrail: PaneIsland and FloatingPaneIsland never override dark island backdrop with sampled pageBackground', () => {
+  for (const rel of ['FloatingPaneIsland.tsx', 'PaneIsland.tsx']) {
+    const filePath = path.join(REPO_ROOT, 'packages', 'ui', 'src', 'shell', rel);
+    const code = stripCommentsPreserveLines(fs.readFileSync(filePath, 'utf8'));
+    assert.equal(
+      code.includes('pageBackground'),
+      false,
+      `${rel} must keep the dark island backdrop (#16171a) behind pane WebContentsViews instead of painting sampled pageBackground (which caused white corner wedges on dark pages)`,
+    );
+  }
+});
