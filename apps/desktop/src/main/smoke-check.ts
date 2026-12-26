@@ -2875,6 +2875,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const findMountedBeforeFs = mainWindow.findBar.isMounted();
 
             // Trigger real HTML5 fullscreen with user gesture.
+            let winEnteredFs = win.isFullScreen();
+            const onWinEnterFs = (): void => {
+              winEnteredFs = true;
+            };
+            win.once('enter-full-screen', onWinEnterFs);
+
             const enteredDom = await withTimeout(
               evaluate<boolean>(
                 fsPaneWc,
@@ -2889,6 +2895,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               5000,
               50,
             );
+            // Wait for macOS's native fullscreen enter transition to finish
+            // before checking bounds and exiting (calling exitFullscreen
+            // mid-NSWindow transition causes AppKit to defer exit).
+            await waitFor(() => winEnteredFs, 2000, 50);
+            win.off('enter-full-screen', onWinEnterFs);
             await delay(120);
 
             const duringFsSnap = await getShellState();
@@ -2929,9 +2940,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               await withTimeout(
                 evaluate<void>(
                   fsPaneWc,
-                  'if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }',
+                  '(async () => { if (document.fullscreenElement) { await document.exitFullscreen(); } })()',
                 ),
-                2000,
+                5000,
                 undefined,
               );
             } catch (error) {
@@ -2940,9 +2951,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const exitedDom = await waitForAsync(
               async () =>
                 evaluate<boolean>(
-                fsPaneWc,
+                  fsPaneWc,
                   'document.fullscreenElement === null',
-              ),
+                ),
               5000,
               50,
             );
@@ -2951,6 +2962,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               5000,
               50,
             );
+            // Wait for macOS's native fullscreen exit transition to settle.
+            await waitFor(() => !win.isFullScreen() && !mainWindow?.isFullScreenActive(), 4000, 50);
             await delay(150);
 
             const afterFsSnap = await getShellState();
