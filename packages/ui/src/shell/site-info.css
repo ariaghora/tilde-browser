@@ -24,7 +24,7 @@
   -webkit-backdrop-filter: blur(26px) saturate(1.3);
   backdrop-filter: blur(26px) saturate(1.3);
   -webkit-font-smoothing: antialiased;
-  animation: tilde-site-info-in 130ms var(--ease-glass) both;
+  animation: tilde-site-info-in var(--dur-enter) var(--ease-fast-out) both;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -81,7 +81,9 @@
   height: 24px;
   border-radius: 6px;
   color: var(--color-text-muted);
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-site-info-close:hover {
@@ -246,9 +248,9 @@
   line-height: 22px;
   color: var(--color-text-muted);
   transition:
-    background-color 110ms ease,
-    color 110ms ease,
-    box-shadow 110ms ease;
+    background-color var(--dur-control) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-site-info-segment-btn:hover:not(.is-active) {
@@ -285,7 +287,9 @@
   color: var(--color-text-muted);
   font-size: 12.5px;
   font-weight: 450;
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-site-info-settings-link:hover {
@@ -315,10 +319,10 @@
   background: var(--color-control-bg);
   box-shadow: inset 0 0 0 1px var(--color-control-border);
   transition:
-    background-color 110ms ease,
-    color 110ms ease,
-    box-shadow 110ms ease,
-    transform 100ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-site-info-clear-btn:hover:not(:disabled) {
@@ -384,7 +388,7 @@
   -webkit-backdrop-filter: blur(24px) saturate(1.3);
   backdrop-filter: blur(24px) saturate(1.3);
   -webkit-font-smoothing: antialiased;
-  animation: tilde-permission-pill-in 140ms var(--ease-glass) both;
+  animation: tilde-permission-pill-in var(--dur-enter) var(--ease-fast-out) both;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -447,10 +451,10 @@
   line-height: 26px;
   white-space: nowrap;
   transition:
-    background-color 110ms ease,
-    color 110ms ease,
-    box-shadow 110ms ease,
-    transform 90ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-permission-pill__btn:active {
@@ -504,7 +508,9 @@
   height: 24px;
   border-radius: 6px;
   color: var(--color-text-muted);
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-permission-pill__dismiss:hover {
@@ -519,7 +525,7 @@
 @keyframes tilde-site-info-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.985);
+    transform: translateY(-3px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -530,7 +536,7 @@
 @keyframes tilde-permission-pill-in {
   from {
     opacity: 0;
-    transform: translateX(-50%) translateY(-6px) scale(0.985);
+    transform: translateX(-50%) translateY(-4px) scale(0.985);
   }
   to {
     opacity: 1;

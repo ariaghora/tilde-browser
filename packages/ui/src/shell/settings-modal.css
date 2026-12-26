@@ -17,7 +17,7 @@
   backdrop-filter: blur(6px);
   font-family: var(--font-ui);
   color: var(--color-text);
-  animation: tilde-settings-backdrop-in 130ms var(--ease-glass) both;
+  animation: tilde-settings-backdrop-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .tilde-settings-dialog {
@@ -41,7 +41,7 @@
   font-size: 13px;
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
-  animation: tilde-settings-dialog-in 160ms var(--ease-glass) both;
+  animation: tilde-settings-dialog-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 @keyframes tilde-settings-backdrop-in {
@@ -56,7 +56,7 @@
 @keyframes tilde-settings-dialog-in {
   from {
     opacity: 0;
-    transform: scale(0.985) translateY(6px);
+    transform: scale(0.985) translateY(4px);
   }
   to {
     opacity: 1;
@@ -118,8 +118,8 @@
   text-align: left;
   cursor: pointer;
   transition:
-    background-color 100ms ease,
-    color 100ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-nav-item:hover:not(.is-active) {
@@ -146,7 +146,7 @@
   width: 16px;
   height: 16px;
   color: var(--color-text-faint);
-  transition: color 100ms ease;
+  transition: color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-nav-item:hover .tilde-settings-nav-icon {
@@ -220,8 +220,8 @@
   color: var(--color-text-muted);
   cursor: pointer;
   transition:
-    background-color 110ms ease,
-    color 110ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-close-btn:hover {
@@ -379,7 +379,9 @@
   font-size: 13px;
   font-weight: 450;
   cursor: pointer;
-  transition: background-color 110ms ease, box-shadow 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-settings-select:hover:not(:disabled) {
@@ -419,8 +421,8 @@
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
   cursor: pointer;
   transition:
-    background-color 140ms var(--ease-glass),
-    box-shadow 140ms ease;
+    background-color var(--dur-control) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-settings-switch:hover:not(:disabled) {
@@ -454,7 +456,7 @@
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
   transform: translateX(0);
-  transition: transform 150ms var(--ease-glass);
+  transition: transform var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-settings-switch.is-on .tilde-settings-switch-thumb {
@@ -490,9 +492,9 @@
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 110ms ease,
-    box-shadow 110ms ease,
-    color 110ms ease;
+    background-color var(--dur-control) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-segment:hover:not(:disabled):not(.is-active) {
@@ -540,8 +542,8 @@
     inset 0 0 0 1px var(--color-hairline-strong),
     inset 0 1px 2px rgba(0, 0, 0, 0.25);
   transition:
-    background-color 120ms ease,
-    box-shadow 120ms ease;
+    background-color var(--dur-control) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-settings-input-wrap--inline {
@@ -603,7 +605,9 @@
   background: rgba(255, 255, 255, 0.1);
   color: var(--color-text-muted);
   cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-input-clear:hover {
@@ -656,10 +660,10 @@
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 110ms ease,
-    box-shadow 110ms ease,
-    color 110ms ease,
-    transform 100ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-settings-btn:hover:not(:disabled) {
@@ -758,7 +762,7 @@
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
-  transition: background-color 110ms ease;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-zoom-stepper:hover:not(:disabled) {
@@ -933,7 +937,9 @@
   background: transparent;
   color: var(--color-text-muted);
   cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-settings-host-chip-remove:hover {

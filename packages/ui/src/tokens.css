@@ -55,12 +55,44 @@
   --color-rim-pane: #ffffff24;
   --radius-tab: 999px;
   --radius-tab-side: 10px;
-  --ease-glass: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Canonical native macOS fast motion scale */
+  --dur-hover: 60ms;
+  --dur-press: 35ms;
+  --dur-exit: 70ms;
+  --dur-control: 90ms;
+  --dur-enter: 100ms;
+  --dur-layout: 130ms;
+  --ease-fast-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-fast-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-glass: var(--ease-fast-out);
+
   --glass-shadow-rest: inset 0 1px 0.5px rgba(255, 255, 255, 0), inset 0 2px 5px -2px rgba(255, 255, 255, 0), inset 0 -1px 0.5px rgba(205, 225, 255, 0), inset 0 -6px 8px -7px rgba(190, 215, 255, 0), inset 0 0 6px rgba(0, 0, 0, 0), 0 1px 2px rgba(0, 0, 0, 0), 0 5px 14px -5px rgba(0, 0, 0, 0);
   --glass-shadow-hover: inset 0 1px 0.5px rgba(255, 255, 255, 0.18), inset 0 2px 5px -2px rgba(255, 255, 255, 0.12), inset 0 -1px 0.5px rgba(205, 225, 255, 0.1), inset 0 -6px 8px -7px rgba(190, 215, 255, 0.2), inset 0 0 6px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.3), 0 5px 14px -5px rgba(0, 0, 0, 0.26);
   --glass-shadow-active: inset 0 1px 0.5px rgba(255, 255, 255, 0.32), inset 0 2px 5px -2px rgba(255, 255, 255, 0.22), inset 0 -1px 0.5px rgba(205, 225, 255, 0.18), inset 0 -6px 8px -7px rgba(190, 215, 255, 0.34), inset 0 0 6px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.45), 0 5px 14px -5px rgba(0, 0, 0, 0.42);
   --glass-shadow-pressed: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), inset 0 2px 4px -2px rgba(255, 255, 255, 0.12), inset 0 -1px 0.5px rgba(205, 225, 255, 0.12), inset 0 -4px 6px -6px rgba(190, 215, 255, 0.22), inset 0 0 8px rgba(0, 0, 0, 0.26), 0 1px 1px rgba(0, 0, 0, 0.5), 0 2px 6px -3px rgba(0, 0, 0, 0.4);
   --overlay-shadow: 0 24px 64px #000000b3, 0 2px 8px #00000080;
+}
+
+:root[data-reduced-motion='true'],
+[data-reduced-motion='true'] {
+  --dur-hover: 0ms;
+  --dur-press: 0ms;
+  --dur-exit: 0ms;
+  --dur-control: 0ms;
+  --dur-enter: 0ms;
+  --dur-layout: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-hover: 0ms;
+    --dur-press: 0ms;
+    --dur-exit: 0ms;
+    --dur-control: 0ms;
+    --dur-enter: 0ms;
+    --dur-layout: 0ms;
+  }
 }
 
 *,

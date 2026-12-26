@@ -4,7 +4,7 @@
 /* Settings gear trigger button ------------------------------------------- */
 
 .settings-trigger-btn svg {
-  transition: transform 280ms var(--ease-glass);
+  transition: transform var(--dur-control) var(--ease-fast-out);
 }
 
 .settings-trigger-btn:hover svg {
@@ -49,7 +49,9 @@
   border-radius: 999px;
   color: rgba(122, 162, 255, 0.82);
   opacity: 0.85;
-  transition: opacity 140ms ease, color 140ms ease;
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill.is-active .tab-pill__pin-badge {
@@ -74,7 +76,9 @@
   font-weight: 500;
   line-height: 1;
   opacity: 0.78;
-  transition: opacity 140ms ease, color 140ms ease;
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill:hover .tab-pill__sleep-badge {
@@ -84,7 +88,9 @@
 .tab-pill.is-all-sleeping:not(.is-active) .tab-pill__icon {
   opacity: 0.55;
   filter: saturate(0.45);
-  transition: opacity 160ms ease, filter 160ms ease;
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    filter var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill.is-all-sleeping:not(.is-active) .tab-pill__title {
@@ -111,7 +117,9 @@
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
-  transition: max-width 180ms var(--ease-glass), opacity 140ms ease;
+  transition:
+    max-width var(--dur-control) var(--ease-fast-out),
+    opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill:hover .tab-pill__quick-actions,
@@ -187,7 +195,9 @@
   height: 18px;
   border-radius: 50%;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill__quick-btn:hover {
@@ -224,6 +234,7 @@
   -webkit-backdrop-filter: blur(24px) saturate(1.7);
   backdrop-filter: blur(24px) saturate(1.7);
   -webkit-app-region: no-drag;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .tab-context-menu__item {
@@ -239,7 +250,9 @@
   color: var(--color-text);
   text-align: left;
   white-space: nowrap;
-  transition: background 90ms ease, color 90ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-context-menu__item:hover {

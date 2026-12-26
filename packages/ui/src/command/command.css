@@ -30,7 +30,7 @@
   padding: clamp(68px, 16vh, 160px) 16px 24px;
   background: rgba(6, 7, 10, 0.28);
   opacity: 0;
-  transition: opacity 150ms var(--ease-glass);
+  transition: opacity var(--dur-enter) var(--ease-fast-out);
 }
 
 .cmd-backdrop.is-open {
@@ -40,7 +40,7 @@
 .cmd-backdrop.is-closing {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 110ms var(--ease-glass);
+  transition: opacity var(--dur-exit) var(--ease-fast-in);
 }
 
 /* Liquid Glass command dialog matching Frame 3 · Command bar. */
@@ -67,11 +67,11 @@
   backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   color: var(--color-text);
   font-family: var(--font-ui);
-  transform: scale(0.98) translateY(-6px);
+  transform: scale(0.985) translateY(-4px);
   opacity: 0;
   transition:
-    transform 160ms var(--ease-glass),
-    opacity 150ms var(--ease-glass);
+    transform var(--dur-enter) var(--ease-fast-out),
+    opacity var(--dur-enter) var(--ease-fast-out);
 }
 
 .cmd-dialog.has-lens {
@@ -84,11 +84,11 @@
 }
 
 .cmd-backdrop.is-closing .cmd-dialog {
-  transform: scale(0.985) translateY(-4px);
+  transform: scale(0.985) translateY(-3px);
   opacity: 0;
   transition:
-    transform 110ms var(--ease-glass),
-    opacity 100ms var(--ease-glass);
+    transform var(--dur-exit) var(--ease-fast-in),
+    opacity var(--dur-exit) var(--ease-fast-in);
 }
 
 /* Specular Liquid Glass rim around the command panel. */
@@ -261,8 +261,8 @@
   text-align: left;
   cursor: pointer;
   transition:
-    background 90ms ease,
-    box-shadow 90ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
 }
 
 .cmd-item:hover {
@@ -419,7 +419,9 @@
   font-family: var(--font-ui);
   font-size: 11px;
   cursor: pointer;
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .cmd-hint-button:hover,

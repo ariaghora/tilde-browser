@@ -161,7 +161,9 @@
   font-weight: 500;
   cursor: pointer;
   user-select: none;
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-error-copy-btn:hover {
@@ -202,10 +204,10 @@
   cursor: pointer;
   user-select: none;
   transition:
-    background-color 110ms ease,
-    box-shadow 110ms ease,
-    color 110ms ease,
-    transform 100ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-pane-error-btn:disabled {
@@ -282,7 +284,7 @@
   font-weight: 500;
   cursor: pointer;
   user-select: none;
-  transition: color 110ms ease;
+  transition: color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-error-details-toggle:hover {
@@ -303,7 +305,7 @@
 
 .tilde-pane-error-chevron {
   display: inline-flex;
-  transition: transform 140ms var(--ease-glass);
+  transition: transform var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-pane-error-details-toggle[aria-expanded='true'] .tilde-pane-error-chevron {
@@ -391,8 +393,8 @@
     inset 0 0 0 1px var(--color-hairline),
     0 10px 28px rgba(0, 0, 0, 0.32);
   transition:
-    background-color 140ms ease,
-    box-shadow 140ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-sleep-card:hover {
@@ -422,7 +424,9 @@
   background: transparent;
   color: var(--color-text-faint);
   cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-sleep-close:hover {
@@ -450,7 +454,7 @@
 .tilde-pane-sleep-favicon {
   border-radius: 5px;
   opacity: 0.78;
-  transition: opacity 140ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-pane-sleep-card:hover .tilde-pane-sleep-favicon {
@@ -529,9 +533,9 @@
     inset 0 0 0 1px var(--color-control-border),
     inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
   transition:
-    background-color 110ms ease,
-    box-shadow 110ms ease,
-    transform 100ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-pane-sleep-card:hover .tilde-pane-sleep-wake-btn,

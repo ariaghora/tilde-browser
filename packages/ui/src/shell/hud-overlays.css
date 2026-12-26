@@ -37,15 +37,18 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   opacity: 0;
-  transform: translate3d(0, 3px, 0);
+  transform: translate3d(0, 2px, 0);
   transition:
-    opacity 130ms var(--ease-glass),
-    transform 150ms var(--ease-glass);
+    opacity var(--dur-exit) var(--ease-fast-in),
+    transform var(--dur-exit) var(--ease-fast-in);
 }
 
 .tilde-hover-pill.is-visible {
   opacity: 1;
   transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--dur-enter) var(--ease-fast-out),
+    transform var(--dur-enter) var(--ease-fast-out);
 }
 
 .tilde-hover-pill__url {
@@ -95,7 +98,7 @@
   background: rgba(8, 9, 11, 0.54);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
-  animation: tilde-hud-fade-in 120ms var(--ease-glass) both;
+  animation: tilde-hud-fade-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .tilde-http-auth-card {
@@ -113,7 +116,7 @@
   color: var(--color-text);
   font-family: var(--font-ui);
   -webkit-font-smoothing: antialiased;
-  animation: tilde-hud-modal-in 150ms var(--ease-glass) both;
+  animation: tilde-hud-modal-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .tilde-http-auth-header {
@@ -179,8 +182,8 @@
   color: var(--color-text-muted);
   cursor: pointer;
   transition:
-    background-color 120ms ease,
-    color 120ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-http-auth-close:hover {
@@ -251,8 +254,8 @@
   font-size: 13px;
   line-height: 1.3;
   transition:
-    box-shadow 140ms var(--ease-glass),
-    background-color 140ms ease;
+    box-shadow var(--dur-control) var(--ease-fast-out),
+    background-color var(--dur-control) var(--ease-fast-out);
 }
 
 .tilde-http-auth-input--password {
@@ -292,8 +295,8 @@
   color: var(--color-text-muted);
   cursor: pointer;
   transition:
-    background-color 120ms ease,
-    color 120ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-http-auth-toggle:hover {
@@ -329,10 +332,10 @@
   line-height: 1;
   cursor: pointer;
   transition:
-    background-color 120ms ease,
-    box-shadow 120ms ease,
-    color 120ms ease,
-    transform 100ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-http-auth-btn:active {
@@ -410,11 +413,11 @@
   line-height: 1.3;
   text-align: left;
   -webkit-font-smoothing: antialiased;
-  animation: tilde-toast-in 140ms var(--ease-glass) both;
+  animation: tilde-toast-in var(--dur-enter) var(--ease-fast-out) both;
   transition:
-    background-color 140ms ease,
-    box-shadow 140ms ease,
-    transform 140ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tilde-toast-pill.is-dismissible {
@@ -463,11 +466,11 @@
   color: var(--color-text-faint);
   opacity: 0;
   transition:
-    width 140ms var(--ease-glass),
-    margin-left 140ms var(--ease-glass),
-    margin-right 140ms var(--ease-glass),
-    opacity 110ms ease,
-    color 110ms ease;
+    width var(--dur-control) var(--ease-fast-out),
+    margin-left var(--dur-control) var(--ease-fast-out),
+    margin-right var(--dur-control) var(--ease-fast-out),
+    opacity var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-toast-pill.is-dismissible:hover .tilde-toast-dismiss,
@@ -495,7 +498,7 @@
 @keyframes tilde-hud-modal-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0) scale(0.98);
+    transform: translate3d(0, 4px, 0) scale(0.985);
   }
   to {
     opacity: 1;
@@ -506,7 +509,7 @@
 @keyframes tilde-toast-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 4px, 0) scale(0.98);
+    transform: translate3d(0, 3px, 0) scale(0.985);
   }
   to {
     opacity: 1;

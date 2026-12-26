@@ -175,7 +175,9 @@ img {
   width: 76px;
   height: 100%;
   -webkit-app-region: drag;
-  transition: flex-basis 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    flex-basis var(--dur-layout) var(--ease-fast-out),
+    width var(--dur-layout) var(--ease-fast-out);
 }
 
 .app-root[data-fullscreen='true'] .top-tab-bar__clearance {
@@ -195,6 +197,7 @@ img {
   border-radius: var(--radius-control);
   color: var(--color-text);
   -webkit-app-region: no-drag;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .workspace-switcher:hover {
@@ -267,10 +270,10 @@ img {
   box-shadow: var(--glass-shadow-rest);
   -webkit-app-region: no-drag;
   transition:
-    background-color 260ms var(--ease-glass),
-    color 140ms ease,
-    box-shadow 320ms var(--ease-glass),
-    transform 220ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 /* The top bar holds 34px tab pills; its round buttons follow that scale. */
@@ -327,10 +330,10 @@ img {
   box-shadow: var(--glass-shadow-rest);
   -webkit-app-region: no-drag;
   transition:
-    background-color 260ms var(--ease-glass),
-    color 160ms ease,
-    box-shadow 320ms var(--ease-glass),
-    transform 220ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 /* Specular rim: a 1px ring lit on two opposite corners. The strong lobe wraps
@@ -353,7 +356,7 @@ img {
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 280ms var(--ease-glass);
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 /* Surface sheen that follows the pointer, under the label. */
@@ -371,7 +374,7 @@ img {
     rgba(255, 255, 255, 0) 72%
   );
   opacity: 0;
-  transition: opacity 320ms var(--ease-glass);
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 /* Rim catchlight that follows the pointer. */
@@ -392,7 +395,7 @@ img {
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 320ms var(--ease-glass);
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .liquid-glass-defs {
@@ -522,7 +525,10 @@ img {
   border-radius: 50%;
   color: var(--color-accent);
   background: var(--color-accent-wash);
-  transition: background 120ms ease, color 120ms ease, transform 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .tab-audio-btn:hover {
@@ -564,7 +570,10 @@ img {
   color: var(--color-text-muted);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tab-pill:hover .tab-close,
@@ -607,7 +616,9 @@ img {
   width: 68px;
   height: 100%;
   -webkit-app-region: drag;
-  transition: flex-basis 160ms cubic-bezier(0.22, 1, 0.36, 1), width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    flex-basis var(--dur-layout) var(--ease-fast-out),
+    width var(--dur-layout) var(--ease-fast-out);
 }
 
 .app-root[data-fullscreen='true'] .side-top__clearance {
@@ -643,7 +654,9 @@ img {
   flex-direction: column;
   gap: 4px;
   border-radius: var(--radius-tab-side);
-  transition: background 120ms ease, box-shadow 120ms ease;
+  transition:
+    background-color var(--dur-control) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .side-group.is-drop-target {
@@ -674,7 +687,9 @@ img {
   height: 18px;
   border-radius: 5px;
   color: var(--color-text-faint);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__collapse:hover {
@@ -689,7 +704,7 @@ img {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: default;
-  transition: color 100ms ease;
+  transition: color var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__header:hover .side-group__label {
@@ -718,7 +733,7 @@ img {
   gap: 2px;
   flex: 0 0 auto;
   opacity: 0;
-  transition: opacity 100ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__header:hover .side-group__actions,
@@ -734,7 +749,9 @@ img {
   height: 18px;
   border-radius: 5px;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__action:hover {
@@ -803,7 +820,9 @@ img {
   font-weight: 450;
   color: var(--color-text);
   text-align: left;
-  transition: background 90ms ease, color 90ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__menu-item:hover {
@@ -834,7 +853,10 @@ img {
   font-size: 11px;
   color: var(--color-text-muted);
   text-align: center;
-  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    border-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .side-group__ungroup-drop.is-active {
@@ -910,7 +932,7 @@ img {
   border-radius: 1px;
   background: var(--color-accent);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .sidebar-resize-handle:hover::after,
@@ -928,7 +950,7 @@ img {
   overflow: hidden;
   background: var(--color-island);
   border-radius: var(--radius-island);
-  transition: box-shadow 120ms ease;
+  transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 /* The 1px rim is its own top layer: the header cannot paint over it, and the
@@ -941,7 +963,7 @@ img {
   border-radius: inherit;
   box-shadow: inset 0 0 0 1px var(--color-rim-pane);
   pointer-events: none;
-  transition: box-shadow 120ms ease;
+  transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .pane-island.is-active {
@@ -1005,7 +1027,9 @@ body.is-dragging-pane * {
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: text;
-  transition: color 120ms ease, background 120ms ease;
+  transition:
+    color var(--dur-hover) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-island.is-active .pane-title {
@@ -1030,7 +1054,9 @@ body.is-dragging-pane * {
   font-size: 11px;
   font-weight: 400;
   -webkit-app-region: no-drag;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-domain-pill > span {
@@ -1055,7 +1081,9 @@ body.is-dragging-pane * {
   border-radius: 6px;
   color: var(--color-accent);
   background: var(--color-accent-wash);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-audio-badge:hover {
@@ -1088,7 +1116,9 @@ body.is-dragging-pane * {
   font-size: 10px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-zoom-pill:hover {
@@ -1109,7 +1139,7 @@ body.is-dragging-pane * {
   background: linear-gradient(90deg, rgba(22, 23, 26, 0) 0%, var(--color-island) 18px);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-island:hover .pane-actions,
@@ -1127,7 +1157,9 @@ body.is-dragging-pane * {
   height: 24px;
   border-radius: var(--radius-control);
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-action:hover:not(:disabled) {
@@ -1194,7 +1226,9 @@ body.is-dragging-pane * {
   height: 18px;
   border-radius: 5px;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .pane-url-star:hover {
@@ -1275,11 +1309,11 @@ body.is-dragging-pane * {
   -webkit-backdrop-filter: blur(18px) saturate(1.6);
   backdrop-filter: blur(18px) saturate(1.6);
   opacity: 0;
-  transform: translateY(-8px);
+  transform: translateY(-4px);
   pointer-events: none;
   transition:
-    opacity 160ms ease 200ms,
-    transform 220ms var(--ease-glass) 200ms;
+    opacity var(--dur-exit) var(--ease-fast-in) 140ms,
+    transform var(--dur-exit) var(--ease-fast-in) 140ms;
 }
 
 .pane-float-hotzone:hover + .pane-float,
@@ -1289,7 +1323,9 @@ body.is-dragging-pane * {
   opacity: 1;
   transform: none;
   pointer-events: auto;
-  transition-delay: 0ms;
+  transition:
+    opacity var(--dur-enter) var(--ease-fast-out) 0ms,
+    transform var(--dur-enter) var(--ease-fast-out) 0ms;
 }
 
 /* Document of the floating titlebar view. The view is exactly the titlebar,
@@ -1358,21 +1394,24 @@ body.is-dragging-pane * {
     inset 0 0 0 1px rgba(255, 255, 255, 0.1),
     inset 0 1px 0 rgba(255, 255, 255, 0.18);
   opacity: 0;
-  transform: translateY(-6px);
+  transform: translateY(-4px);
   transition:
-    opacity 150ms ease,
-    transform 220ms var(--ease-glass);
+    opacity var(--dur-exit) var(--ease-fast-in),
+    transform var(--dur-exit) var(--ease-fast-in);
 }
 
 .floating-header.is-visible {
   opacity: 1;
   transform: none;
+  transition:
+    opacity var(--dur-enter) var(--ease-fast-out),
+    transform var(--dur-enter) var(--ease-fast-out);
 }
 
 .floating-header.is-drag-hidden {
   opacity: 0;
   transform: none;
-  transition: opacity 60ms ease;
+  transition: opacity var(--dur-press) var(--ease-fast-in);
 }
 
 .pane-float .pane-actions,
@@ -1413,14 +1452,14 @@ body.is-dragging-pane * {
   background: var(--color-island);
   border-radius: var(--radius-island);
   box-shadow: var(--overlay-shadow);
-  animation: floating-pane-lift 180ms var(--ease-glass);
-  transition: box-shadow 180ms var(--ease-glass);
+  animation: floating-pane-lift var(--dur-enter) var(--ease-fast-out);
+  transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 @keyframes floating-pane-lift {
   from {
     opacity: 0.85;
-    transform: scale(0.97) translateY(4px);
+    transform: scale(0.985) translateY(3px);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   }
   to {
@@ -1441,7 +1480,7 @@ body.is-dragging-pane * {
     inset 0 0 0 1px var(--color-rim-strong),
     inset 0 1px 0 rgba(255, 255, 255, 0.24);
   pointer-events: none;
-  transition: box-shadow 140ms ease;
+  transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .floating-pane.is-active {
@@ -1503,7 +1542,9 @@ body.is-dragging-pane * {
   overflow: hidden;
   text-overflow: ellipsis;
   cursor: text;
-  transition: color 120ms ease, background 120ms ease;
+  transition:
+    color var(--dur-hover) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .floating-pane.is-active .floating-pane__title {
@@ -1531,7 +1572,9 @@ body.is-dragging-pane * {
   border-radius: 6px;
   color: var(--color-accent);
   background: var(--color-accent-wash);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .floating-pane__audio:hover {
@@ -1640,7 +1683,7 @@ body.is-dragging-pane * {
   border-bottom: 1.5px solid rgba(255, 255, 255, 0.35);
   border-bottom-right-radius: 2px;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .floating-pane:hover .floating-resize--se::after,
@@ -1771,7 +1814,7 @@ body.is-resizing-floating * {
   background: var(--color-accent);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .gutter--vertical-bar::after {
@@ -2140,7 +2183,7 @@ body.is-resizing-floating * {
   -webkit-backdrop-filter: blur(26px) saturate(1.75) brightness(1.06);
   backdrop-filter: blur(26px) saturate(1.75) brightness(1.06);
   color: var(--color-text);
-  animation: tilde-popover-in 140ms var(--ease-glass) both;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .find-bar.has-lens {
@@ -2232,7 +2275,9 @@ body.is-resizing-floating * {
   font-size: 10.5px;
   font-weight: 600;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .find-bar__case:hover {
@@ -2263,7 +2308,9 @@ body.is-resizing-floating * {
   height: 24px;
   border-radius: 7px;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .find-bar__btn:hover:not(:disabled) {
@@ -2298,7 +2345,7 @@ body.is-resizing-floating * {
   -webkit-backdrop-filter: blur(28px) saturate(1.5);
   backdrop-filter: blur(28px) saturate(1.5);
   color: var(--color-text);
-  animation: tilde-popover-in 100ms var(--ease-glass) both;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .downloads-popover::before,
@@ -2362,7 +2409,7 @@ body.is-resizing-floating * {
   border-radius: 6px;
   text-align: left;
   color: var(--color-text);
-  transition: background 75ms ease;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .url-ac__item:hover {
@@ -2476,7 +2523,10 @@ body.is-resizing-floating * {
   color: var(--color-text-muted);
   background: rgba(255, 255, 255, 0.06);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
-  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
 }
 
 .downloads-pill--side {
@@ -2529,7 +2579,7 @@ body.is-resizing-floating * {
   stroke: var(--color-accent);
   stroke-width: 1.8;
   stroke-linecap: round;
-  transition: stroke-dashoffset 260ms var(--ease-glass);
+  transition: stroke-dashoffset var(--dur-layout) var(--ease-fast-out);
 }
 
 .downloads-pill__icon {
@@ -2576,7 +2626,7 @@ body.is-resizing-floating * {
   -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   color: var(--color-text);
-  animation: tilde-popover-in 140ms var(--ease-glass) both;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .downloads-popover.has-lens {
@@ -2617,7 +2667,9 @@ body.is-resizing-floating * {
   font-size: 11px;
   font-weight: 500;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .downloads-popover__clear:hover:not(:disabled) {
@@ -2643,7 +2695,7 @@ body.is-resizing-floating * {
   padding: 8px 9px;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.03);
-  transition: background 100ms ease;
+  transition: background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .download-row:hover {
@@ -2696,7 +2748,9 @@ body.is-resizing-floating * {
   height: 22px;
   border-radius: 6px;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .download-row__btn:hover {
@@ -2737,7 +2791,7 @@ body.is-resizing-floating * {
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--color-accent), #a6c4ff);
-  transition: width 260ms var(--ease-glass);
+  transition: width var(--dur-layout) var(--ease-fast-out);
 }
 
 .download-row--paused .download-row__progress-fill {
@@ -2755,7 +2809,7 @@ body.is-resizing-floating * {
 @keyframes tilde-popover-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.985);
+    transform: translateY(-3px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -2866,7 +2920,7 @@ body.is-resizing-floating * {
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
   opacity: 0;
-  transition: opacity 240ms var(--ease-glass);
+  transition: opacity var(--dur-hover) var(--ease-fast-out);
 }
 
 .ext-action-btn:hover::after,
@@ -2945,7 +2999,7 @@ body.is-resizing-floating * {
   -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   color: var(--color-text);
-  animation: tilde-popover-in 140ms var(--ease-glass) both;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .ext-popover.has-lens {
@@ -3002,10 +3056,10 @@ body.is-resizing-floating * {
   font-weight: 500;
   white-space: nowrap;
   transition:
-    background 120ms ease,
-    box-shadow 120ms ease,
-    color 120ms ease,
-    transform 120ms var(--ease-glass);
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    transform var(--dur-press) var(--ease-fast-out);
 }
 
 .ext-popover__load-btn:hover:not(:disabled) {
@@ -3074,7 +3128,10 @@ body.is-resizing-floating * {
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.035);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  transition: background 120ms ease, box-shadow 120ms ease, opacity 140ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out),
+    opacity var(--dur-control) var(--ease-fast-out);
 }
 
 .ext-row:hover {
@@ -3179,7 +3236,9 @@ body.is-resizing-floating * {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
-  transition: background 160ms var(--ease-glass), box-shadow 160ms ease;
+  transition:
+    background-color var(--dur-control) var(--ease-fast-out),
+    box-shadow var(--dur-control) var(--ease-fast-out);
 }
 
 .ext-switch.is-on {
@@ -3197,7 +3256,7 @@ body.is-resizing-floating * {
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
   transform: translateX(0);
-  transition: transform 180ms var(--ease-glass);
+  transition: transform var(--dur-control) var(--ease-fast-out);
 }
 
 .ext-switch.is-on .ext-switch__thumb {
@@ -3222,7 +3281,10 @@ body.is-resizing-floating * {
   color: var(--color-text-muted);
   font-size: 10.5px;
   font-weight: 500;
-  transition: background 100ms ease, color 100ms ease, box-shadow 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
 }
 
 .ext-row__action:hover:not(:disabled) {
@@ -3247,7 +3309,7 @@ body.is-resizing-floating * {
 }
 
 .ext-row__action.is-spinning svg {
-  animation: ext-reload-spin 480ms var(--ease-glass);
+  animation: ext-reload-spin 360ms var(--ease-fast-out);
 }
 
 .ext-row__action--danger {
@@ -3290,7 +3352,7 @@ body.is-resizing-floating * {
   -webkit-backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   backdrop-filter: blur(28px) saturate(1.75) brightness(1.06);
   color: var(--color-text);
-  animation: tilde-popover-in 120ms var(--ease-glass) both;
+  animation: tilde-popover-in var(--dur-enter) var(--ease-fast-out) both;
 }
 
 .devtools-popover.has-lens {
@@ -3316,7 +3378,9 @@ body.is-resizing-floating * {
   font-size: 11.5px;
   font-weight: 500;
   text-align: left;
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .devtools-popover__item:hover {
@@ -3420,10 +3484,10 @@ body.is-resizing-floating * {
   color: rgba(237, 237, 240, 0.84);
   will-change: transform, opacity;
   transition:
-    background-color 110ms ease,
-    border-color 110ms ease,
-    color 110ms ease,
-    box-shadow 110ms ease;
+    background-color var(--dur-hover) var(--ease-fast-out),
+    border-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
 }
 
 .swipe-indicator-pill.is-ready {
@@ -3437,8 +3501,8 @@ body.is-resizing-floating * {
 
 .swipe-indicator-pill.is-closing {
   transition:
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease;
+    transform var(--dur-exit) var(--ease-fast-in),
+    opacity var(--dur-exit) var(--ease-fast-in);
 }
 
 .swipe-indicator-pill__chevron {

@@ -100,7 +100,9 @@
   height: 22px;
   border-radius: 6px;
   color: var(--color-text-muted);
-  transition: background 100ms ease, color 100ms ease;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
 }
 
 .tilde-top-popover-downloads__close:hover {
