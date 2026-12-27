@@ -13,6 +13,7 @@ import type {
   DragOverlaySnapshot,
   DropZoneKind,
   ExtensionItemSnapshot,
+  ExtensionPermissionSummary,
   FindInPageSnapshot,
   FloatingPaneSnapshot,
   GutterSnapshot,
@@ -39,11 +40,16 @@ import type {
   TildeShellBridge,
   ToastSnapshot,
   TopPopoverState,
+  UpdateDownloadProgress,
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebStoreInstallPromptSnapshot,
+  WebStoreInstallResult,
+  WebStoreInstallSource,
   WorkspaceSnapshot,
 } from './bridge-types';
+import { extractChromeWebStoreIdFromInput } from './shell/PaneHeader';
 import { fuzzyMatch, looksLikeNavigableUrl } from './command/fuzzy';
 import {
   detectSystemTheme,
@@ -141,6 +147,9 @@ interface MockStore {
   findInPage: FindInPageSnapshot | null;
   findFocusCounter: number;
   extensions: ExtensionItemSnapshot[];
+  pendingExtensionInstall: WebStoreInstallPromptSnapshot | null;
+  pendingExtensionInstallTimers: Array<ReturnType<typeof setTimeout>>;
+  pendingExtensionConfirmResolve: ((result: WebStoreInstallResult) => void) | null;
   unpackedCounter: number;
   settings: TildeSettings;
   zoomedPaneId: string | null;
@@ -157,6 +166,7 @@ interface MockStore {
   activeProfileId: string;
   updateStatus: UpdateStatusSnapshot;
   updateCheckTimer: ReturnType<typeof setTimeout> | null;
+  updateDownloadTimers: Array<ReturnType<typeof setTimeout>>;
 }
 
 interface Geometry {
@@ -187,6 +197,108 @@ function nextSplitPath(): string {
 function makeMockExtensionIcon(bg: string, fg: string, label: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg}"/><stop offset="100%" stop-color="${bg}" stop-opacity="0.72"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#g)"/><text x="16" y="20.5" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Inter,sans-serif" font-size="13" font-weight="700" fill="${fg}">${label}</text></svg>`;
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+interface MockWebStoreCatalogEntry {
+  name: string;
+  version: string;
+  description: string;
+  iconDataUrl: string;
+  permissions: ExtensionPermissionSummary[];
+  hostPermissions: string[];
+}
+
+function buildMockWebStoreCatalogEntry(
+  extensionId: string,
+  rawInput: string,
+): MockWebStoreCatalogEntry {
+  const normalized = extensionId.toLowerCase();
+  const known: Record<string, MockWebStoreCatalogEntry> = {
+    cjpalhdlnbpafiamejdnhcphjbkeiagm: {
+      name: 'uBlock Origin',
+      version: '1.61.2',
+      description: 'Efficient wide-spectrum content blocker for browsers.',
+      iconDataUrl: makeMockExtensionIcon('#8b1e24', '#ffffff', 'uB'),
+      permissions: [
+        { id: 'storage', label: 'Store filter lists and extension preferences' },
+        { id: 'tabs', label: 'Read browsing activity and open tabs', highImpact: true },
+        { id: 'webNavigation', label: 'Inspect page navigation events' },
+      ],
+      hostPermissions: ['<all_urls>'],
+    },
+    nngceckbapebfimnlniiiahkandclblb: {
+      name: 'Bitwarden Password Manager',
+      version: '2025.2.0',
+      description: 'Secure and free password manager for all of your devices.',
+      iconDataUrl: makeMockExtensionIcon('#175ddc', '#ffffff', 'BW'),
+      permissions: [
+        { id: 'clipboardWrite', label: 'Modify data you copy and paste' },
+        { id: 'tabs', label: 'Read browsing activity to autofill logins', highImpact: true },
+        { id: 'storage', label: 'Store encrypted vault cache locally' },
+      ],
+      hostPermissions: ['https://*/*', 'http://*/*'],
+    },
+    eimadpbcbfnmbkopoojfekhnkhdbieeh: {
+      name: 'Dark Reader',
+      version: '4.9.103',
+      description: 'Dark mode for every website with adjustable brightness and contrast.',
+      iconDataUrl: makeMockExtensionIcon('#1e293b', '#f8fafc', 'DR'),
+      permissions: [
+        { id: 'storage', label: 'Remember per-site theme settings' },
+        { id: 'activeTab', label: 'Style the active page when activated' },
+      ],
+      hostPermissions: ['<all_urls>'],
+    },
+    fmkadmapgofadopljbjfkapdkoienihi: {
+      name: 'React Developer Tools',
+      version: '6.0.1',
+      description: 'Inspect React component hierarchies, props, and state in DevTools.',
+      iconDataUrl: makeMockExtensionIcon('#087ea4', '#ffffff', 'Re'),
+      permissions: [
+        { id: 'scripting', label: 'Inspect React component trees on pages', highImpact: true },
+        { id: 'storage', label: 'Save DevTools inspector preferences' },
+      ],
+      hostPermissions: [
+        'https://github.com/*',
+        'https://react.dev/*',
+        'https://localhost/*',
+        'https://vercel.com/*',
+        'https://npmjs.com/*',
+      ],
+    },
+  };
+  if (known[normalized]) {
+    return known[normalized];
+  }
+  const slugMatch = /\/detail\/([^/]+)\/[a-p]{32}/i.exec(rawInput);
+  const derivedName = slugMatch?.[1]
+    ? decodeURIComponent(slugMatch[1])
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    : `Chrome Extension ${normalized.slice(0, 6)}`;
+  const initials =
+    derivedName
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((word) => word[0]?.toUpperCase() ?? '')
+      .join('') || 'EX';
+  return {
+    name: derivedName,
+    version: '1.2.4',
+    description: `Extension from the Chrome Web Store (${normalized.slice(0, 8)}).`,
+    iconDataUrl: makeMockExtensionIcon('#2563eb', '#ffffff', initials),
+    permissions: [
+      { id: 'storage', label: 'Store extension settings locally' },
+      {
+        id: 'tabs',
+        label: 'Read your browsing history and open tabs',
+        detail: 'Used to coordinate tab state across panes.',
+        highImpact: true,
+      },
+    ],
+    hostPermissions: ['https://github.com/*', 'https://developer.mozilla.org/*'],
+  };
 }
 
 function createDefaultSettings(): TildeSettings {
@@ -736,6 +848,9 @@ function createInitialStore(): MockStore {
     findInPage: null,
     findFocusCounter: 0,
     extensions,
+    pendingExtensionInstall: null,
+    pendingExtensionInstallTimers: [],
+    pendingExtensionConfirmResolve: null,
     unpackedCounter: 0,
     settings,
     zoomedPaneId: null,
@@ -780,8 +895,10 @@ function createInitialStore(): MockStore {
       errorMessage: null,
       feedUrl: 'https://github.com/tilde-browser/tilde/releases/latest/download/releases.json',
       supported: true,
+      downloadProgress: null,
     },
     updateCheckTimer: null,
+    updateDownloadTimers: [],
   };
 }
 
@@ -1350,6 +1467,13 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
       ...ext,
       badge: ext.badge ? { ...ext.badge } : undefined,
     })),
+    pendingExtensionInstall: store.pendingExtensionInstall
+      ? {
+          ...store.pendingExtensionInstall,
+          permissions: store.pendingExtensionInstall.permissions.map((perm) => ({ ...perm })),
+          hostPermissions: [...store.pendingExtensionInstall.hostPermissions],
+        }
+      : null,
     settings: cloneSettings(store.settings),
     resolvedTheme: resolveThemePreference(store.settings.theme),
     zoomedPaneId: activeZoomedPaneId,
@@ -1368,7 +1492,12 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     profiles: store.profiles.map((entry) =>
       entry.id === store.activeProfileId ? { ...entry, tabCount: store.tabs.length } : { ...entry },
     ),
-    updateStatus: { ...store.updateStatus },
+    updateStatus: {
+      ...store.updateStatus,
+      downloadProgress: store.updateStatus.downloadProgress
+        ? { ...store.updateStatus.downloadProgress }
+        : null,
+    },
   };
 }
 
@@ -2826,7 +2955,8 @@ export function createMockShellBridge(): TildeShellBridge {
       const modalBlocking =
         store.commandBarOpen ||
         store.settingsOpen ||
-        Boolean(store.pendingHttpAuth);
+        Boolean(store.pendingHttpAuth) ||
+        Boolean(store.pendingExtensionInstall);
       if (!modalBlocking && event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'Tab' || event.code === 'Tab')) {
         event.preventDefault();
         void bridge.cycleTab?.(event.shiftKey ? -1 : 1);
@@ -3603,6 +3733,192 @@ export function createMockShellBridge(): TildeShellBridge {
         return;
       }
       console.info('[tilde mock] open extension popup:', ext.name, anchorRect ?? null);
+    },
+
+    async installExtensionFromWebStore(
+      input: string,
+      options?: { paneId?: string; source?: WebStoreInstallSource },
+    ): Promise<WebStoreInstallResult> {
+      const extensionId = extractChromeWebStoreIdFromInput(input);
+      if (!extensionId) {
+        return {
+          ok: false,
+          error: 'Enter a valid Chrome Web Store URL or 32-character extension ID.',
+        };
+      }
+      if (store.extensions.some((ext) => ext.id.toLowerCase() === extensionId)) {
+        if (options?.source === 'pane-header') {
+          pushToast('Extension is already installed', 'neutral');
+          emit();
+        }
+        return {
+          ok: false,
+          error: 'This extension is already installed.',
+        };
+      }
+
+      for (const timer of store.pendingExtensionInstallTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.pendingExtensionInstallTimers = [];
+      if (store.pendingExtensionConfirmResolve) {
+        const prevResolve = store.pendingExtensionConfirmResolve;
+        store.pendingExtensionConfirmResolve = null;
+        prevResolve({ ok: false, cancelled: true });
+      }
+
+      const catalog = buildMockWebStoreCatalogEntry(extensionId, input);
+      const activeProfile =
+        store.profiles.find((entry) => entry.id === store.activeProfileId) ?? store.profiles[0];
+      const requestId = nextId('cws-install');
+      const totalBytes = 2_480_000;
+
+      store.pendingExtensionInstall = {
+        requestId,
+        extensionId,
+        source: options?.source ?? 'extensions-manager',
+        stage: 'fetching',
+        name: catalog.name,
+        version: catalog.version,
+        description: catalog.description,
+        iconDataUrl: catalog.iconDataUrl,
+        profileName: activeProfile?.name ?? 'Personal',
+        permissions: [],
+        hostPermissions: [],
+        downloadedBytes: 0,
+        totalBytes,
+        percent: 0,
+        errorMessage: null,
+        paneId: options?.paneId ?? null,
+      };
+      emit();
+
+      const fetchTicks: Array<{ delayMs: number; percent: number }> = [
+        { delayMs: 220, percent: 38 },
+        { delayMs: 440, percent: 76 },
+      ];
+      for (const tick of fetchTicks) {
+        const t = globalThis.setTimeout(() => {
+          const current = store.pendingExtensionInstall;
+          if (!current || current.requestId !== requestId || current.stage !== 'fetching') {
+            return;
+          }
+          store.pendingExtensionInstall = {
+            ...current,
+            downloadedBytes: Math.round((totalBytes * tick.percent) / 100),
+            percent: tick.percent,
+          };
+          emit();
+        }, tick.delayMs);
+        store.pendingExtensionInstallTimers.push(t);
+      }
+
+      const confirmTimer = globalThis.setTimeout(() => {
+        const current = store.pendingExtensionInstall;
+        if (!current || current.requestId !== requestId) {
+          return;
+        }
+        store.pendingExtensionInstall = {
+          ...current,
+          stage: 'confirm',
+          permissions: catalog.permissions.map((perm) => ({ ...perm })),
+          hostPermissions: [...catalog.hostPermissions],
+          downloadedBytes: totalBytes,
+          percent: 100,
+        };
+        emit();
+      }, 680);
+      store.pendingExtensionInstallTimers.push(confirmTimer);
+
+      return { ok: true };
+    },
+
+    async confirmWebStoreInstall(requestId: string): Promise<WebStoreInstallResult> {
+      const prompt = store.pendingExtensionInstall;
+      if (!prompt || prompt.requestId !== requestId) {
+        return { ok: false, error: 'Extension install prompt is no longer active.' };
+      }
+
+      for (const timer of store.pendingExtensionInstallTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.pendingExtensionInstallTimers = [];
+
+      const totalBytes = prompt.totalBytes ?? 2_480_000;
+      store.pendingExtensionInstall = {
+        ...prompt,
+        stage: 'installing',
+        downloadedBytes: Math.round(totalBytes * 0.25),
+        totalBytes,
+        percent: 25,
+      };
+      emit();
+
+      return new Promise<WebStoreInstallResult>((resolve) => {
+        store.pendingExtensionConfirmResolve = resolve;
+
+        const midTimer = globalThis.setTimeout(() => {
+          const current = store.pendingExtensionInstall;
+          if (!current || current.requestId !== requestId || current.stage !== 'installing') {
+            return;
+          }
+          store.pendingExtensionInstall = {
+            ...current,
+            downloadedBytes: Math.round(totalBytes * 0.78),
+            percent: 78,
+          };
+          emit();
+        }, 220);
+        store.pendingExtensionInstallTimers.push(midTimer);
+
+        const finishTimer = globalThis.setTimeout(() => {
+          const current = store.pendingExtensionInstall;
+          if (!current || current.requestId !== requestId) {
+            return;
+          }
+          const created: ExtensionItemSnapshot = {
+            id: current.extensionId,
+            name: current.name,
+            version: current.version || '1.0.0',
+            description: current.description,
+            enabled: true,
+            pinned: true,
+            loaded: true,
+            iconUrl: current.iconDataUrl ?? undefined,
+            iconDataUrl: current.iconDataUrl ?? undefined,
+            actionTitle: current.name,
+            hasPopup: true,
+            hasOptionsPage: true,
+            source: 'crx',
+          };
+          store.extensions.unshift(created);
+          store.pendingExtensionInstall = null;
+          store.pendingExtensionInstallTimers = [];
+          store.pendingExtensionConfirmResolve = null;
+          pushToast(`Installed “${created.name}”`, 'success');
+          emit();
+          resolve({ ok: true, extension: { ...created } });
+        }, 520);
+        store.pendingExtensionInstallTimers.push(finishTimer);
+      });
+    },
+
+    async cancelWebStoreInstall(requestId: string): Promise<boolean> {
+      const prompt = store.pendingExtensionInstall;
+      if (!prompt || (requestId && prompt.requestId !== requestId)) {
+        return false;
+      }
+      for (const timer of store.pendingExtensionInstallTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.pendingExtensionInstallTimers = [];
+      const pendingResolve = store.pendingExtensionConfirmResolve;
+      store.pendingExtensionConfirmResolve = null;
+      store.pendingExtensionInstall = null;
+      pushToast('Extension installation cancelled', 'neutral');
+      emit();
+      pendingResolve?.({ ok: false, cancelled: true });
+      return true;
     },
 
     async openDevTools(paneId, mode = 'companion-split') {
@@ -4596,43 +4912,51 @@ export function createMockShellBridge(): TildeShellBridge {
     },
 
     async getUpdateStatus(): Promise<UpdateStatusSnapshot> {
-      return { ...store.updateStatus };
+      return {
+        ...store.updateStatus,
+        downloadProgress: store.updateStatus.downloadProgress
+          ? { ...store.updateStatus.downloadProgress }
+          : null,
+      };
     },
 
     async checkForUpdates(): Promise<UpdateStatusSnapshot> {
+      const cloneStatus = (): UpdateStatusSnapshot => ({
+        ...store.updateStatus,
+        downloadProgress: store.updateStatus.downloadProgress
+          ? { ...store.updateStatus.downloadProgress }
+          : null,
+      });
       if (!store.updateStatus.supported || store.updateStatus.state === 'disabled') {
-        return { ...store.updateStatus };
+        return cloneStatus();
       }
-      if (store.updateStatus.state === 'checking') {
-        return { ...store.updateStatus };
+      if (
+        store.updateStatus.state === 'checking' ||
+        store.updateStatus.state === 'available' ||
+        store.updateStatus.state === 'verifying'
+      ) {
+        return cloneStatus();
       }
       if (store.updateCheckTimer !== null) {
         globalThis.clearTimeout(store.updateCheckTimer);
         store.updateCheckTimer = null;
       }
+      for (const timer of store.updateDownloadTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.updateDownloadTimers = [];
       store.updateStatus = {
         ...store.updateStatus,
         state: 'checking',
         errorMessage: null,
+        downloadProgress: null,
       };
       emit();
 
       store.updateCheckTimer = globalThis.setTimeout(() => {
         store.updateCheckTimer = null;
         const hasNextRelease = store.updateStatus.currentVersion === '0.2.0';
-        if (hasNextRelease) {
-          store.updateStatus = {
-            ...store.updateStatus,
-            state: 'downloaded',
-            availableVersion: '0.3.0',
-            releaseName: 'Tilde 0.3.0',
-            releaseNotes:
-              'Faster split resizing, refined Dark and Light appearance, and automatic updates.',
-            releaseDate: new Date().toISOString(),
-            checkedAt: Date.now(),
-            errorMessage: null,
-          };
-        } else {
+        if (!hasNextRelease) {
           store.updateStatus = {
             ...store.updateStatus,
             state: 'up-to-date',
@@ -4642,12 +4966,130 @@ export function createMockShellBridge(): TildeShellBridge {
             releaseDate: null,
             checkedAt: Date.now(),
             errorMessage: null,
+            downloadProgress: null,
           };
+          emit();
+          return;
         }
-        emit();
-      }, 650);
 
-      return { ...store.updateStatus };
+        const totalBytes = 86_400_000;
+        const startedAt = Date.now();
+        const releaseDate = new Date().toISOString();
+        const steps: Array<{ delayMs: number; percent: number; bps: number; eta: number }> = [
+          { delayMs: 0, percent: 8, bps: 13_200_000, eta: 6 },
+          { delayMs: 320, percent: 26, bps: 14_800_000, eta: 4 },
+          { delayMs: 640, percent: 48, bps: 15_400_000, eta: 3 },
+          { delayMs: 960, percent: 71, bps: 14_900_000, eta: 2 },
+          { delayMs: 1280, percent: 92, bps: 15_100_000, eta: 1 },
+          { delayMs: 1560, percent: 100, bps: 14_600_000, eta: 0 },
+        ];
+
+        const applyDownloadStep = (step: { percent: number; bps: number; eta: number }): void => {
+          const progress: UpdateDownloadProgress = {
+            phase: 'downloading',
+            downloadedBytes: Math.round((totalBytes * step.percent) / 100),
+            totalBytes,
+            percent: step.percent,
+            bytesPerSecond: step.bps,
+            etaSeconds: step.eta,
+            startedAt,
+          };
+          store.updateStatus = {
+            ...store.updateStatus,
+            state: 'available',
+            availableVersion: '0.3.0',
+            releaseName: 'Tilde 0.3.0',
+            releaseNotes:
+              'Faster split resizing, refined Dark and Light appearance, and automatic updates.',
+            releaseDate,
+            checkedAt: Date.now(),
+            errorMessage: null,
+            downloadProgress: progress,
+          };
+          emit();
+        };
+
+        applyDownloadStep(steps[0]);
+        for (const step of steps.slice(1)) {
+          const timer = globalThis.setTimeout(() => {
+            if (store.updateStatus.state !== 'available') {
+              return;
+            }
+            applyDownloadStep(step);
+          }, step.delayMs);
+          store.updateDownloadTimers.push(timer);
+        }
+
+        const verifyTimer = globalThis.setTimeout(() => {
+          if (store.updateStatus.state !== 'available') {
+            return;
+          }
+          store.updateStatus = {
+            ...store.updateStatus,
+            state: 'verifying',
+            downloadProgress: {
+              phase: 'verifying',
+              downloadedBytes: totalBytes,
+              totalBytes,
+              percent: 100,
+              bytesPerSecond: null,
+              etaSeconds: null,
+              startedAt,
+            },
+          };
+          emit();
+        }, 1840);
+        store.updateDownloadTimers.push(verifyTimer);
+
+        const doneTimer = globalThis.setTimeout(() => {
+          if (store.updateStatus.state !== 'verifying') {
+            return;
+          }
+          store.updateStatus = {
+            ...store.updateStatus,
+            state: 'downloaded',
+            checkedAt: Date.now(),
+            errorMessage: null,
+            downloadProgress: null,
+          };
+          store.updateDownloadTimers = [];
+          emit();
+        }, 2380);
+        store.updateDownloadTimers.push(doneTimer);
+      }, 450);
+
+      return cloneStatus();
+    },
+
+    async cancelUpdateDownload(): Promise<boolean> {
+      if (store.updateCheckTimer !== null) {
+        globalThis.clearTimeout(store.updateCheckTimer);
+        store.updateCheckTimer = null;
+      }
+      for (const timer of store.updateDownloadTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.updateDownloadTimers = [];
+      if (
+        store.updateStatus.state !== 'checking' &&
+        store.updateStatus.state !== 'available' &&
+        store.updateStatus.state !== 'verifying'
+      ) {
+        return false;
+      }
+      store.updateStatus = {
+        ...store.updateStatus,
+        state: 'idle',
+        availableVersion: null,
+        releaseName: null,
+        releaseNotes: null,
+        releaseDate: null,
+        errorMessage: null,
+        downloadProgress: null,
+      };
+      pushToast('Update download cancelled', 'neutral');
+      emit();
+      return true;
     },
 
     async quitAndInstallUpdate(): Promise<boolean> {
@@ -4658,6 +5100,10 @@ export function createMockShellBridge(): TildeShellBridge {
         globalThis.clearTimeout(store.updateCheckTimer);
         store.updateCheckTimer = null;
       }
+      for (const timer of store.updateDownloadTimers) {
+        globalThis.clearTimeout(timer);
+      }
+      store.updateDownloadTimers = [];
       const installedVersion =
         store.updateStatus.availableVersion ?? store.updateStatus.currentVersion;
       store.updateStatus = {
@@ -4670,6 +5116,7 @@ export function createMockShellBridge(): TildeShellBridge {
         releaseDate: null,
         checkedAt: Date.now(),
         errorMessage: null,
+        downloadProgress: null,
       };
       pushToast(`Tilde updated to v${installedVersion}`, 'success');
       emit();
