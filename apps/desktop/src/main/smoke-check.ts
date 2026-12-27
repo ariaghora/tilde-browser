@@ -7,9 +7,8 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, BrowserWindow, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
+import { app, BaseWindow, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
 import type { Session as ElectronSession, WebContents } from 'electron';
-import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -100,7 +99,12 @@ import type {
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
-import type { SmokeSuiteName } from './smoke/suites';
+import {
+  DEFAULT_SMOKE_SUITES,
+  SMOKE_SUITE_REGISTRY,
+  type SmokeSuiteName,
+} from './smoke/suites';
+import { runWindowFocusOsSuite } from './smoke/window-focus-os';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -569,61 +573,44 @@ function reserveUnusedLoopbackPort(): Promise<number> {
   });
 }
 
-interface MacOnScreenWindowEntry {
-  pid: number;
-  num: number;
-  layer: number;
-  w: number;
-  h: number;
-}
-
-/**
- * Queries macOS CoreGraphics front-to-back on-screen window z-order for `pid`.
- * Returns `null` on non-macOS platforms or if Swift/CoreGraphics is unavailable.
- */
-function readMacProcessWindowZOrder(pid: number): MacOnScreenWindowEntry[] | null {
-  if (process.platform !== 'darwin') return null;
-  const swiftSource = `
-import CoreGraphics
-import Foundation
-let targetPid: Int32 = ${Math.trunc(pid)}
-if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-  var out: [[String: Any]] = []
-  for w in list {
-    if let p = w[kCGWindowOwnerPID as String] as? Int32, p == targetPid {
-      let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
-      out.append([
-        "pid": p,
-        "num": w[kCGWindowNumber as String] ?? 0,
-        "layer": w[kCGWindowLayer as String] ?? 0,
-        "w": bounds["Width"] ?? 0,
-        "h": bounds["Height"] ?? 0
-      ])
-    }
-  }
-  let data = try JSONSerialization.data(withJSONObject: out)
-  print(String(data: data, encoding: .utf8)!)
-}
-`;
-  try {
-    const raw = execFileSync('swift', ['-e', swiftSource], {
-      encoding: 'utf8',
-      timeout: 8000,
-    }).trim();
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as MacOnScreenWindowEntry[]) : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean> {
+  const runStartedAt = Date.now();
   const log = (message: string): void => {
     console.log(`[tilde:smoke] ${message}`);
   };
+  const selectedSuites: readonly SmokeSuiteName[] =
+    options.suites && options.suites.length > 0 ? [...options.suites] : [...DEFAULT_SMOKE_SUITES];
+  const allowVisibleWindows = options.allowVisibleWindows === true;
+  if (selectedSuites.includes('window-focus-os') && !allowVisibleWindows) {
+    console.error(
+      '[tilde:smoke] Suite "window-focus-os" requires explicit --allow-visible-windows opt-in.',
+    );
+    return false;
+  }
+  const selectedSet = new Set<SmokeSuiteName>(selectedSuites);
+  const hasSuite = (name: SmokeSuiteName): boolean => selectedSet.has(name);
+  const needsMainWindow = selectedSuites.some((name) => SMOKE_SUITE_REGISTRY[name].needsMainWindow);
+  const needsHttpServer = selectedSuites.some((name) => SMOKE_SUITE_REGISTRY[name].needsHttpServer);
+  const needsExtensions = selectedSuites.some((name) => SMOKE_SUITE_REGISTRY[name].needsExtensions);
+  const needsPrivacyServices = selectedSuites.some(
+    (name) => SMOKE_SUITE_REGISTRY[name].needsPrivacyServices,
+  );
+  const suiteDurationsMs: Partial<Record<SmokeSuiteName, number>> = {};
+  const beginSuite = (name: SmokeSuiteName): number => {
+    log(`=== suite: ${name} ===`);
+    return Date.now();
+  };
+  const endSuite = (name: SmokeSuiteName, startedAt: number): void => {
+    suiteDurationsMs[name] = (suiteDurationsMs[name] ?? 0) + (Date.now() - startedAt);
+  };
+  const rectMatches = (
+    a: { x: number; y: number; width: number; height: number } | null,
+    b: { x: number; y: number; width: number; height: number },
+  ): boolean =>
+    a !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
   const notes: string[] = [];
   const drm = options.drmStatus;
-  const liveComponentsStatus = readLiveComponentsStatus();
+  const liveComponentsStatus = hasSuite('drm') ? readLiveComponentsStatus() : null;
 
   let mainWindow: MainWindow | null = null;
   let reloadedWindow: MainWindow | null = null;
@@ -746,6 +733,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let dailyDriverTilingErgonomics = false;
   let dailyDriverMemorySaver = false;
   let dailyDriverTopLayerOverlays = false;
+  let topUrlAutocompleteOk = false;
   let dailyDriverTabNamingAndRename = false;
   let omniboxRecommendationFirstE2eOk = false;
   let omniboxRecommendationFirstReport: Record<string, unknown> = {};
@@ -892,109 +880,147 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   const preventAutoQuit = (): void => undefined;
   app.on('window-all-closed', preventAutoQuit);
 
+  const windowButtonVisibilityAvailable =
+    typeof (BaseWindow.prototype as unknown as { setWindowButtonVisibility?: unknown })
+      .setWindowButtonVisibility === 'function';
+
   try {
     process.env.TILDE_DATA_DIR = tempDataDir;
-    workspaceStore = createWorkspaceStore({
-      debounceMs: 25,
-      autoBindBeforeQuit: false,
-      log,
-    });
-    browsingStore = createBrowsingStore({
-      historySaveDebounceMs: 25,
-      autoBindBeforeQuit: false,
-      log,
-    });
-    extensionManager = createExtensionManager({
-      dataDir: tempDataDir,
-      log,
-    });
-    await extensionManager.initialize();
-    settingsStore = createSettingsStore({
-      dataDir: tempDataDir,
-      log,
-    });
-    permissionsStore = createPermissionsStore({
-      dataDir: tempDataDir,
-      log,
-    });
-    permissionManager = createPermissionManager({
-      store: permissionsStore,
-      log,
-    });
-    siteDataManager = createSiteDataManager({
-      session: session.defaultSession,
-      forbiddenSessions: [session.fromPartition(SHELL_SESSION_PARTITION)],
-      browsingStore,
-      log,
-    });
-    const resolvedTempDataDir = path.resolve(tempDataDir);
-    track2IsolatedDataDir =
-      workspaceStore.dataDir === resolvedTempDataDir &&
-      browsingStore.dataDir === resolvedTempDataDir;
-
-    builtShellPath = resolveUiEntryPath('index.html');
-    builtOverlayPath = resolveUiEntryPath('overlay.html');
-    builtCommandPath = resolveUiEntryPath('command.html');
-    if (builtShellPath) shellExpectedUrl = pathToFileURL(builtShellPath).href;
-    if (builtOverlayPath) overlayExpectedUrl = pathToFileURL(builtOverlayPath).href;
-    if (builtCommandPath) commandExpectedUrl = pathToFileURL(builtCommandPath).href;
-
-    const iconCandidate = resolveDockIconPath();
-    dockIconPath = iconCandidate;
-    if (iconCandidate) {
-      const image = nativeImage.createFromPath(iconCandidate);
-      if (image && !image.isEmpty()) {
-        dockIconLoaded = true;
-        dockIconSize = image.getSize();
-      }
-    }
-    if (!dockIconLoaded) {
-      notes.push(`Dock icon could not be loaded (candidate: ${String(dockIconPath)}).`);
-    }
-
-    const controller = createTilingCoreWorkspaceController({
-      initialUrl: 'about:blank',
-      onStatePersist: (state) => {
-        workspaceStore?.save(state, latestWorkspaceExtras);
-      },
-    });
-    controllerKind = controller.kind;
-    controllerKindTilingCore = controller.kind === '@tilde/tiling-core';
-    // Keep smoke deterministic: avoid external network loads in the initial panes.
-    for (const pane of controller.getSnapshot().panes) {
-      controller.navigatePane(pane.id, 'about:blank');
-    }
-
-    mainWindow = new MainWindow({
-      controller,
-      preloadPath: options.preloadPath,
-      overlayPreloadPath: options.overlayPreloadPath,
-      commandPreloadPath: options.commandPreloadPath,
-      panePreloadPath: options.panePreloadPath,
-      userAgent: drm.userAgent,
-      browsingStore,
-      extensionManager,
-      settingsStore,
-      siteDataManager,
-      permissionManager,
-      onPaneHeaderAutoHideChange: (enabled) => {
-        latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
-        const state = controller.getWorkspaceState?.();
-        if (state) workspaceStore?.save(state, latestWorkspaceExtras);
-      },
-      show: false,
-      animateLayout: false,
-      log,
-    });
-    setActiveMainWindow(mainWindow);
-    detachPermissionSession = permissionManager.attachToSession(
-      session.defaultSession,
-      (wc) => {
-        if (!wc || !mainWindow || mainWindow.isDestroyed()) return null;
-        return mainWindow.paneViews.getPaneIdForWebContents(wc as WebContents);
-      },
-    );
     registerShellIpcHandlers();
+
+    let startedHttpServer: Awaited<ReturnType<typeof startSmokeHttpServer>> | null = null;
+    if (needsHttpServer) {
+      startedHttpServer = await startSmokeHttpServer();
+      localServer = startedHttpServer.server;
+    }
+    const baseUrl = startedHttpServer?.baseUrl ?? '';
+    const redirectHits = startedHttpServer?.redirectHits ?? { a: 0, b: 0, final: 0, spaReload: 0 };
+    const e2eNavHits = startedHttpServer?.e2eNavHits ?? {
+      start: 0,
+      pageB: 0,
+      pageC: 0,
+      pageD: 0,
+      redirectHop1: 0,
+      redirectHop2: 0,
+      redirectFinal: 0,
+    };
+    const googleAuthFlowHits = startedHttpServer?.googleAuthFlowHits ?? {
+      appStart: 0,
+      serviceLogin: 0,
+      signin: 0,
+      subresource: 0,
+      callback: 0,
+      appLoaded: 0,
+      headers: {} as Record<string, { ua: string; hasSecCh: boolean }>,
+    };
+
+    if (needsMainWindow) {
+      workspaceStore = createWorkspaceStore({
+        debounceMs: 25,
+        autoBindBeforeQuit: false,
+        log,
+      });
+      browsingStore = createBrowsingStore({
+        historySaveDebounceMs: 25,
+        autoBindBeforeQuit: false,
+        log,
+      });
+      if (needsExtensions) {
+        extensionManager = createExtensionManager({
+          dataDir: tempDataDir,
+          log,
+        });
+        await extensionManager.initialize();
+      }
+      settingsStore = createSettingsStore({
+        dataDir: tempDataDir,
+        log,
+      });
+      if (needsPrivacyServices) {
+        permissionsStore = createPermissionsStore({
+          dataDir: tempDataDir,
+          log,
+        });
+        permissionManager = createPermissionManager({
+          store: permissionsStore,
+          log,
+        });
+        siteDataManager = createSiteDataManager({
+          session: session.defaultSession,
+          forbiddenSessions: [session.fromPartition(SHELL_SESSION_PARTITION)],
+          browsingStore,
+          log,
+        });
+      }
+      const resolvedTempDataDir = path.resolve(tempDataDir);
+      track2IsolatedDataDir =
+        workspaceStore.dataDir === resolvedTempDataDir &&
+        browsingStore.dataDir === resolvedTempDataDir;
+
+      builtShellPath = resolveUiEntryPath('index.html');
+      builtOverlayPath = resolveUiEntryPath('overlay.html');
+      builtCommandPath = resolveUiEntryPath('command.html');
+      if (builtShellPath) shellExpectedUrl = pathToFileURL(builtShellPath).href;
+      if (builtOverlayPath) overlayExpectedUrl = pathToFileURL(builtOverlayPath).href;
+      if (builtCommandPath) commandExpectedUrl = pathToFileURL(builtCommandPath).href;
+
+      const iconCandidate = resolveDockIconPath();
+      dockIconPath = iconCandidate;
+      if (iconCandidate) {
+        const image = nativeImage.createFromPath(iconCandidate);
+        if (image && !image.isEmpty()) {
+          dockIconLoaded = true;
+          dockIconSize = image.getSize();
+        }
+      }
+      if (!dockIconLoaded) {
+        notes.push(`Dock icon could not be loaded (candidate: ${String(dockIconPath)}).`);
+      }
+
+      const controller = createTilingCoreWorkspaceController({
+        initialUrl: 'about:blank',
+        onStatePersist: (state) => {
+          workspaceStore?.save(state, latestWorkspaceExtras);
+        },
+      });
+      controllerKind = controller.kind;
+      controllerKindTilingCore = controller.kind === '@tilde/tiling-core';
+      // Keep smoke deterministic: avoid external network loads in the initial panes.
+      for (const pane of controller.getSnapshot().panes) {
+        controller.navigatePane(pane.id, 'about:blank');
+      }
+
+      mainWindow = new MainWindow({
+        controller,
+        preloadPath: options.preloadPath,
+        overlayPreloadPath: options.overlayPreloadPath,
+        commandPreloadPath: options.commandPreloadPath,
+        panePreloadPath: options.panePreloadPath,
+        userAgent: drm.userAgent,
+        browsingStore,
+        ...(extensionManager ? { extensionManager } : {}),
+        settingsStore,
+        ...(siteDataManager ? { siteDataManager } : {}),
+        ...(permissionManager ? { permissionManager } : {}),
+        onPaneHeaderAutoHideChange: (enabled) => {
+          latestWorkspaceExtras = { ...latestWorkspaceExtras, paneHeaderAutoHide: enabled };
+          const state = controller.getWorkspaceState?.();
+          if (state) workspaceStore?.save(state, latestWorkspaceExtras);
+        },
+        show: false,
+        animateLayout: false,
+        log,
+      });
+      setActiveMainWindow(mainWindow);
+      if (permissionManager) {
+        detachPermissionSession = permissionManager.attachToSession(
+          session.defaultSession,
+          (wc) => {
+            if (!wc || !mainWindow || mainWindow.isDestroyed()) return null;
+            return mainWindow.paneViews.getPaneIdForWebContents(wc as WebContents);
+          },
+        );
+      }
     const initialFindWc = mainWindow.findBar.getWebContents();
     if (initialFindWc) {
       attachRendererDiagnostics(initialFindWc, 'find-bar', findBarDiag);
@@ -1007,8 +1033,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     mainContentWidth = contentBounds.width;
     mainContentHeight = contentBounds.height;
     webContentsViewCreated = mainWindow.chromeView instanceof WebContentsView;
-    const windowButtonVisibilityAvailable =
-      typeof (win as unknown as { setWindowButtonVisibility?: unknown }).setWindowButtonVisibility === 'function';
     windowButtonPositionAvailable =
       typeof (win as unknown as { setWindowButtonPosition?: unknown }).setWindowButtonPosition === 'function';
 
@@ -1063,6 +1087,25 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         : 'WebContentsView.setBorderRadius support could not be confirmed on this Electron build.',
     );
 
+    const getShellState = async (): Promise<WorkspaceSnapshot> =>
+      evaluate<WorkspaceSnapshot>(chromeWc, 'window.tilde.getState()');
+
+    const ensureCommandBarReady = async (): Promise<WebContents | null> => {
+      await withTimeout(mainWindow!.commandBar.waitForReady(), 8000, undefined);
+      const wc = mainWindow!.commandBar.getWebContents();
+      if (wc && !wc.isDestroyed()) {
+        await waitForAsync(
+          async () => (await evaluate<string>(wc, 'typeof window.tildeCommand')) === 'object',
+          4000,
+          100,
+        );
+      }
+      return wc;
+    };
+
+    let coreT0 = 0;
+    if (hasSuite('core')) {
+      coreT0 = beginSuite('core');
     // Pre-create the overlay child window so we can verify the real built
     // overlay UI document and its preload bridge before dragging.
     mainWindow.overlay.ensureWindow();
@@ -1107,9 +1150,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       });
     };
     captureTrafficLight('initial');
-
-    const getShellState = async (): Promise<WorkspaceSnapshot> =>
-      evaluate<WorkspaceSnapshot>(chromeWc, 'window.tilde.getState()');
 
     const initialSnapshot = await getShellState();
     captureTrafficLight('shell-getState');
@@ -1353,18 +1393,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     } else {
       notes.push('Drag smoke check could not pick a dragged/target pane pair.');
     }
+    } // end core base checks (tiling ergonomics runs below)
 
     // -------------------------------------------------------------------------
     // Slice 2: Floating Panes (float, split collapse, bounds/z-order, move,
     // resize, focus z-order promotion, and dock-back)
     // -------------------------------------------------------------------------
-    const rectMatches = (
-      a: { x: number; y: number; width: number; height: number } | null,
-      b: { x: number; y: number; width: number; height: number },
-    ): boolean =>
-      a !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
-
-    const stateBeforeFloat = await getShellState();
+    if (hasSuite('floating')) {
+      const floatingT0 = beginSuite('floating');
+      let stateBeforeFloat = await getShellState();
+      if (stateBeforeFloat.panes.length < 2 && stateBeforeFloat.panes[0]) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.splitPane(${JSON.stringify(stateBeforeFloat.panes[0].id)}, 'right', 'about:blank')`,
+        );
+        await delay(60);
+        stateBeforeFloat = await getShellState();
+      }
     const floatTargetPane =
       stateBeforeFloat.panes.find((pane) => pane.id === stateBeforeFloat.activePaneId) ??
       stateBeforeFloat.panes[0];
@@ -1624,13 +1669,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     } else {
       notes.push('Floating pane smoke check required at least 2 tiled panes.');
     }
+      endSuite('floating', floatingT0);
+    }
 
     // -------------------------------------------------------------------------
     // Slice 2: Command Bar (⌘K) — load, open on top, query & execute action,
     // pane jump, and close leaving zero stray visible overlay views
     // -------------------------------------------------------------------------
+    let sharedCommandWc: WebContents | null = null;
+    if (hasSuite('command-bar')) {
+      const cmdT0 = beginSuite('command-bar');
     await withTimeout(mainWindow.commandBar.waitForReady(), 8000, undefined);
     const commandWc = mainWindow.commandBar.getWebContents();
+    sharedCommandWc = commandWc;
     const commandView = mainWindow.commandBar.getView();
     if (commandWc && commandView) {
       await waitForAsync(
@@ -1780,11 +1831,25 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     } else {
       notes.push('Command Bar WebContentsView was not available.');
     }
+      endSuite('command-bar', cmdT0);
+    }
 
     // -------------------------------------------------------------------------
     // Link drag-to-new-split, external URL drop, ⌥-float, tab-bar drop,
     // unsafe URL rejection, and ⌥-click / ⌥⇧-click verification
     // -------------------------------------------------------------------------
+    if (hasSuite('drag-drop')) {
+      const dragDropT0 = beginSuite('drag-drop');
+      mainWindow.overlay.ensureWindow();
+      await withTimeout(mainWindow.overlay.waitForReady(), 8000, undefined);
+      const dragStartSnap = await getShellState();
+      if (dragStartSnap.panes.length < 2 && dragStartSnap.panes[0]) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.splitPane(${JSON.stringify(dragStartSnap.panes[0].id)}, 'right', 'about:blank')`,
+        );
+        await delay(60);
+      }
     const overlayWinForLink = mainWindow.overlay.getWindow();
     const overlayWcForLink =
       overlayWinForLink && !overlayWinForLink.isDestroyed() ? overlayWinForLink.webContents : null;
@@ -2413,14 +2478,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             await delay(30);
           }
         }
-        emeResult = loaded
-          ? await requestWidevine(paneWc)
-          : { supported: false, error: 'pane page did not load file:// smoke page' };
-      } else {
-        emeResult = { supported: false, error: 'pane webContents was not created' };
       }
     } catch (error) {
-      emeResult = { supported: false, error: String(error) };
+      notes.push(`drag-drop file:// ⌥-click check failed: ${String(error)}`);
     }
 
     linkDragReport = {
@@ -2436,15 +2496,52 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       optionClickSplitsAndFloats: linkOptionClickSplitsAndFloats,
       panePreloadIsolated: linkPanePreloadIsolated,
     };
+      endSuite('drag-drop', dragDropT0);
+    }
+
+    // -------------------------------------------------------------------------
+    // DRM / Widevine CDM EME capability check
+    // -------------------------------------------------------------------------
+    if (hasSuite('drm')) {
+      const drmT0 = beginSuite('drm');
+      try {
+        writeFileSync(
+          tempHtml,
+          '<!doctype html><html><head><meta charset="utf-8"><title>tilde-smoke-drm</title></head><body>Widevine EME Check</body></html>',
+          'utf8',
+        );
+        const fileUrl = pathToFileURL(tempHtml).toString();
+        const snapshot = await getShellState();
+        const emePaneId = snapshot.activePaneId;
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(emePaneId)}, ${JSON.stringify(fileUrl)})`,
+        );
+        const paneWc = await waitForPaneWebContents(mainWindow, emePaneId, 4000);
+        if (paneWc) {
+          appliedUserAgent = paneWc.getUserAgent();
+          const loaded = await waitFor(
+            () => !paneWc.isLoading() && paneWc.getURL().startsWith('file:'),
+            8000,
+            100,
+          );
+          emeResult = loaded
+            ? await requestWidevine(paneWc)
+            : { supported: false, error: 'pane page did not load file:// smoke page' };
+        } else {
+          emeResult = { supported: false, error: 'pane webContents was not created' };
+        }
+      } catch (error) {
+        emeResult = { supported: false, error: String(error) };
+      }
+      endSuite('drm', drmT0);
+    }
 
     // -------------------------------------------------------------------------
     // Track 2: Daily-driver browsing core & persistence verification
     // (history, bookmarks, autocomplete ranking, zoom, mute, find-in-page,
     // popup routing, reopenLastClosed, and workspace save + fresh reload)
     // -------------------------------------------------------------------------
-    const startedServer = await startSmokeHttpServer();
-    localServer = startedServer.server;
-    const { baseUrl, redirectHits, e2eNavHits, googleAuthFlowHits } = startedServer;
     const alphaUrl = `${baseUrl}/alpha`;
     const betaUrl = `${baseUrl}/beta`;
     const alphaNoteUrl = `${baseUrl}/alpha-note`;
@@ -2488,6 +2585,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         return wc;
       };
 
+      let browsingT0 = 0;
+      if (hasSuite('browsing')) {
+        browsingT0 = beginSuite('browsing');
       // 1. History recording (real HTTP navigations)
       const paneAWc = await navigateAndWait(paneA.id, alphaUrl, 'Alpha Research Hub');
       await navigateAndWait(paneB.id, alphaNoteUrl, 'Alpha Plain Note');
@@ -2530,9 +2630,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           !afterBmOff.bookmarks?.some((b) => b.url === alphaUrl),
       );
       let bmCommandOnOk = false;
-      if (commandWc) {
+      sharedCommandWc = sharedCommandWc ?? (await ensureCommandBarReady());
+      if (sharedCommandWc) {
         await evaluate<void>(
-          commandWc,
+          sharedCommandWc,
           `window.tildeCommand.toggleBookmark(${JSON.stringify(paneA.id)})`,
         );
         const afterCmdBmOn = await getShellState();
@@ -2543,50 +2644,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         );
       }
       track2BookmarkToggle = bmOnOk && bmOffOk && bmCommandOnOk;
-
-      // 3. Autocomplete ranking (bookmark > plain history, open pane boost, direct URL, search fallback)
-      const alphaSuggestions = await evaluate<UrlSuggestion[]>(
-        chromeWc,
-        `window.tilde.queryUrlSuggestions('Alpha', ${JSON.stringify(paneA.id)})`,
-      );
-      const bmIdx = alphaSuggestions.findIndex(
-        (s) => s.kind === 'bookmark' && s.url === alphaUrl,
-      );
-      const histIdx = alphaSuggestions.findIndex(
-        (s) => s.kind === 'history' && s.url === alphaNoteUrl,
-      );
-      const zeroMatchSuggestions = await evaluate<UrlSuggestion[]>(
-        chromeWc,
-        `window.tilde.queryUrlSuggestions('zzz_no_match_omnibox_probe', ${JSON.stringify(paneA.id)})`,
-      );
-      const searchPlacementOk =
-        bmIdx === 0 &&
-        alphaSuggestions[1]?.kind === 'search' &&
-        zeroMatchSuggestions.length === 1 &&
-        zeroMatchSuggestions[0]?.kind === 'search';
-      const betaSuggestions = commandWc
-        ? await evaluate<UrlSuggestion[]>(
-            commandWc,
-            "window.tildeCommand.queryUrlSuggestions('Beta')",
-          )
-        : [];
-      const openPaneTop =
-        betaSuggestions[0]?.kind === 'pane' && betaSuggestions[0]?.url === betaUrl;
-      const directUrlSuggestions = await evaluate<UrlSuggestion[]>(
-        chromeWc,
-        "window.tilde.queryUrlSuggestions('example.com')",
-      );
-      const directUrlTop =
-        directUrlSuggestions[0]?.kind === 'url' &&
-        directUrlSuggestions[0]?.url === 'https://example.com';
-      track2AutocompleteRanking = Boolean(
-        bmIdx !== -1 &&
-          histIdx !== -1 &&
-          bmIdx < histIdx &&
-          searchPlacementOk &&
-          openPaneTop &&
-          directUrlTop,
-      );
 
       // 4. Page zoom (setPaneZoom + resetPaneZoom)
       if (paneAWc) {
@@ -2805,15 +2862,20 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
       track2ReopenLastClosed = reopenPaneOk && reopenTabOk;
 
+      } // end browsing part 1
+
       // -----------------------------------------------------------------------
       // Browser Identity verification (reduced Chrome UA + Sec-CH-UA* headers +
       // Accept-CH high-entropy hints + untouched native JS prototypes +
       // scoped Google auth Safari UA / Client Hint stripping + zero leaked globals)
       // -----------------------------------------------------------------------
-      {
+      if (hasSuite('identity')) {
+        const identityT0 = beginSuite('identity');
+        {
         const expectedIdentity = buildBrowserIdentityProfile();
         const identityUrl = `${baseUrl}/identity-check`;
-        const identityPane = afterReopenTab.panes[0];
+        const identitySnap = await getShellState();
+        const identityPane = identitySnap.panes[0];
         if (identityPane) {
           const reopenedWc = await waitForPaneWebContents(mainWindow!, identityPane.id, 4000);
           if (reopenedWc) {
@@ -3137,11 +3199,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           }
         }
       }
+        endSuite('identity', identityT0);
+      }
 
       // -----------------------------------------------------------------------
       // Multi-hop HTTP 302 redirect stability verification (/redirect-a -> /redirect-b -> /redirect-final)
       // Ensures synchronous resilience refresh/sync ticks NEVER abort or ping-pong redirects.
       // -----------------------------------------------------------------------
+      if (hasSuite('browsing')) {
       {
         const redirectStartUrl = `${baseUrl}/redirect-a`;
         const redirectFinalUrl = `${baseUrl}/redirect-final`;
@@ -3519,11 +3584,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           `window.tilde.selectTab(${JSON.stringify(primaryTab.id)})`,
         );
       }
+      } // end browsing redirects & real-click nav
 
       // -----------------------------------------------------------------------
       // Track 3: MV3 extension lifecycle, popup host, active-pane tracking, &
       // pane-aware DevTools (companion split + detached + bidirectional cleanup)
       // -----------------------------------------------------------------------
+      if (hasSuite('extensions')) {
+        const extT0 = beginSuite('extensions');
       {
         const sampleExtDir = path.resolve(__dirname, '../../test/fixtures/sample-mv3-ext');
         const sampleExtExists = existsSync(path.join(sampleExtDir, 'manifest.json'));
@@ -3917,12 +3985,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           detachedDevToolsToggle: track3DetachedDevToolsToggle,
         };
       }
+        endSuite('extensions', extT0);
+      }
 
       // -----------------------------------------------------------------------
       // HTML5 Fullscreen (Element.requestFullscreen): full-bleed takeover in a
       // multi-pane split window, 0pt corner radius, top z-order, suppressed
       // overlays, and clean restoration on exit.
       // -----------------------------------------------------------------------
+      if (hasSuite('fullscreen')) {
+        const fsT0 = beginSuite('fullscreen');
       {
         const fsStartSnap = await getShellState();
         let fsPane: WorkspaceSnapshot['panes'][number] | undefined = fsStartSnap.panes[0];
@@ -4176,6 +4248,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           }
         }
       }
+        endSuite('fullscreen', fsT0);
+      }
 
       // -----------------------------------------------------------------------
       // Daily-Driver & Polish Milestone verification:
@@ -4218,6 +4292,79 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         }
 
         if (ddPaneA && ddPaneB) {
+          // Shared silent hover verification (zero visible windows, zero focus theft).
+          const runSilentHoverCheck = async (): Promise<{
+            hoverPropagated: boolean;
+            hoverNoTopPopoverMount: boolean;
+            hoverPassiveHudClickThrough: boolean;
+            hoverCleared: boolean;
+            hoverPassiveHudCleared: boolean;
+          }> => {
+            let hoverPropagated = false;
+            let hoverNoTopPopoverMount = false;
+            let hoverPassiveHudClickThrough = false;
+            let hoverCleared = false;
+            let hoverPassiveHudCleared = false;
+            const hoverWc = await navigateAndWait(ddPaneA.id, ddHoverUrl, 'Hover Target Lab');
+            if (hoverWc && mainWindow) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
+              );
+              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                'update-target-url',
+                {},
+                ddHoverDestUrl,
+              );
+              hoverPropagated = await waitFor(
+                () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === ddHoverDestUrl),
+                1500,
+              );
+              hoverNoTopPopoverMount = Boolean(
+                hoverPropagated && !mainWindow.topPopoverOverlay.isMounted(),
+              );
+              hoverPassiveHudClickThrough = Boolean(
+                hoverPropagated &&
+                  mainWindow.passiveHud.isClickThrough() &&
+                  !mainWindow.passiveHud.isVisible() &&
+                  mainWindow.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
+              );
+              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                'update-target-url',
+                {},
+                '',
+              );
+              hoverCleared = await waitFor(
+                () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === null),
+                1500,
+              );
+              hoverPassiveHudCleared = Boolean(
+                hoverCleared && mainWindow.passiveHud.getState().hoveredLinkUrl === null,
+              );
+              await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
+            }
+            return {
+              hoverPropagated,
+              hoverNoTopPopoverMount,
+              hoverPassiveHudClickThrough,
+              hoverCleared,
+              hoverPassiveHudCleared,
+            };
+          };
+
+          let settingsT0 = 0;
+          let autoAllowOk = false;
+          let persistedAllow = false;
+          let persistedDeny = false;
+          let liveAllowOk = false;
+          let liveDenyOk = false;
+          let livePromptRememberOk = false;
+          let loadErrorDetected = false;
+          let loadErrorRecovered = false;
+          let hoverPropagated = false;
+          let hoverCleared = false;
+          if (hasSuite('settings')) {
+            settingsT0 = beginSuite('settings');
           // 1. Settings persistence & live search template updates
           log('daily-driver: 1/7 settings & live search template');
           const customTemplate = `${ddOriginA}/search?q=%s`;
@@ -4341,7 +4488,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             const snapAfterSiteClear = await getShellState();
             const extPreservedAfterSiteClear =
-              !ddExtId || extensionManager.listExtensions().some((ext) => ext.id === ddExtId);
+              !ddExtId || Boolean(extensionManager?.listExtensions().some((ext) => ext.id === ddExtId));
 
             dailyDriverClearSiteData = Boolean(
               cookiesABefore.length >= 1 &&
@@ -4391,7 +4538,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             const snapAfterRangeClear = await getShellState();
             const extPreservedAfterRangeClear =
-              !ddExtId || extensionManager.listExtensions().some((ext) => ext.id === ddExtId);
+              !ddExtId || Boolean(extensionManager?.listExtensions().some((ext) => ext.id === ddExtId));
 
             dailyDriverClearBrowsingData = Boolean(
               rangeClearRes.ok === true &&
@@ -4421,11 +4568,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
           // 3. Persistent PermissionManager allow / deny / prompt / auto-allow (mediaKeySystem, fullscreen)
           log('daily-driver: 3/7 permission manager allow/deny/prompt/auto-allow');
-          const autoAllowOk =
+          autoAllowOk =
             isAutoAllowedElectronPermission('mediaKeySystem') &&
             isAutoAllowedElectronPermission('fullscreen') &&
-            emeResult.supported === true &&
-            htmlFullScreenTakeoverAndRestore === true;
+            (!hasSuite('drm') || emeResult.supported === true) &&
+            (!hasSuite('fullscreen') || htmlFullScreenTakeoverAndRestore === true);
 
           await evaluate<void>(
             chromeWc,
@@ -4440,13 +4587,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             'window.tilde.listSitePermissions()',
           );
           const freshPermsStore = createPermissionsStore({ dataDir: tempDataDir, log });
-          const persistedAllow = freshPermsStore.getDecision(ddOriginA, 'notifications') === 'allow';
-          const persistedDeny = freshPermsStore.getDecision(ddOriginA, 'geolocation') === 'deny';
+          persistedAllow = freshPermsStore.getDecision(ddOriginA, 'notifications') === 'allow';
+          persistedDeny = freshPermsStore.getDecision(ddOriginA, 'geolocation') === 'deny';
           freshPermsStore.dispose();
 
-          let liveAllowOk = false;
-          let liveDenyOk = false;
-          let livePromptRememberOk = false;
           if (ddRestoredWcA) {
             const permWhenAllowed = await withTimeout(
               evaluate<string>(ddRestoredWcA, 'Notification.requestPermission()'),
@@ -4503,7 +4647,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               promptAppeared &&
                 permOverlayCompactOk &&
                 permAfterPrompt === 'granted' &&
-                permissionsStore.getDecision(ddOriginA, 'notifications') === 'allow',
+                permissionsStore?.getDecision(ddOriginA, 'notifications') === 'allow',
             );
           }
           await evaluate<void>(chromeWc, 'window.tilde.clearSitePermissions()');
@@ -4530,13 +4674,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
           // 4. Pane resilience load error / recovery state and update-target-url hover propagation
           log('daily-driver: 4/7 pane resilience load error/recovery & hover URL');
-          let loadErrorDetected = false;
-          let loadErrorRecovered = false;
-          let hoverPropagated = false;
-          let hoverNoTopPopoverMount = false;
-          let hoverPassiveHudClickThrough = false;
-          let hoverCleared = false;
-          let hoverPassiveHudCleared = false;
 
           if (ddRestoredWcB) {
             const recoveryPort = await reserveUnusedLoopbackPort();
@@ -4593,308 +4730,25 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
           }
 
-          const hoverWc = await navigateAndWait(ddPaneA.id, ddHoverUrl, 'Hover Target Lab');
-          if (hoverWc) {
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
-            );
-            // Live two-window E2E check on real visible castLabs Electron windows:
-            // 1. Focused Tilde window: hovering a link propagates hoveredLinkUrl, shows the
-            //    click-through passive HUD without mounting #top-popover, and clears cleanly.
-            // 2. Unfocused Tilde window behind another focused window: hovering a link,
-            //    receiving a toast, floating-header hover/focus, and background focusPaneView
-            //    MUST NEVER steal focus, show the passive HUD, or pull Tilde ahead in z-order.
-            const mainWasVisibleBeforeHoverCheck = mainWindow.window.isVisible();
-            const mainWasFocusedBeforeHoverCheck = mainWindow.window.isFocused();
-            let visibleHoverWin: MainWindow | null = null;
-            let foregroundOtherWin: BrowserWindow | null = null;
-            let focusedHoverOk = false;
-            let unfocusedLinkHoverNoSteal = false;
-            let unfocusedToastNoSteal = false;
-            let unfocusedHeaderNoSteal = false;
-            let unfocusedBgFocusNoSteal = false;
-            let zOrderPreservedOk = false;
-            try {
-              const visibleController = createTilingCoreWorkspaceController({
-                initialUrl: ddHoverUrl,
-              });
-              visibleHoverWin = new MainWindow({
-                controller: visibleController,
-                preloadPath: options.preloadPath,
-                overlayPreloadPath: options.overlayPreloadPath,
-                commandPreloadPath: options.commandPreloadPath,
-                panePreloadPath: options.panePreloadPath,
-                userAgent: drm.userAgent,
-                initialWindowBounds: { x: 110, y: 110, width: 840, height: 560 },
-                // Manage show/focus deterministically below so MainWindow's async
-                // revealWindow fallback timer cannot fire mid-check.
-                show: false,
-                animateLayout: false,
-                log,
-              });
-              visibleHoverWin.setPaneHeaderAutoHide(true);
-              foregroundOtherWin = new BrowserWindow({
-                x: 210,
-                y: 160,
-                width: 520,
-                height: 360,
-                show: false,
-                title: 'SmokeOtherFocusedWindow',
-              });
-              await foregroundOtherWin.loadURL(
-                'data:text/html,<html><body style="background:#202226;color:#fff">Other Window</body></html>',
-              );
-              const visiblePaneId = visibleController.getSnapshot().activePaneId;
-              const visiblePaneWc = await waitForPaneWebContents(
-                visibleHoverWin,
-                visiblePaneId,
-                4000,
-              );
-              if (visiblePaneWc) {
-                await waitFor(
-                  () => !visiblePaneWc.isDestroyed() && !visiblePaneWc.isLoading() && visiblePaneWc.getTitle() === 'Hover Target Lab',
-                  5000,
-                );
-                // Part A: Focused Tilde window -> link hover pill works with click-through HUD
-                if (process.platform === 'darwin') {
-                  try {
-                    app.focus({ steal: true });
-                  } catch {
-                    // ignore
-                  }
-                }
-                visibleHoverWin.window.show();
-                visibleHoverWin.window.focus();
-                const tildeFocusedOk = await waitFor(
-                  () => Boolean(visibleHoverWin && visibleHoverWin.window.isFocused()),
-                  2000,
-                );
-                if (tildeFocusedOk) {
-                  visiblePaneWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
-                  hoverPropagated = await waitFor(
-                    () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === ddHoverDestUrl),
-                    600,
-                  );
-                  if (!hoverPropagated) {
-                    (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                      'update-target-url',
-                      {},
-                      ddHoverDestUrl,
-                    );
-                    hoverPropagated = await waitFor(
-                      () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === ddHoverDestUrl),
-                      1500,
-                    );
-                  }
-                  hoverNoTopPopoverMount = Boolean(
-                    hoverPropagated && !visibleHoverWin.topPopoverOverlay.isMounted(),
-                  );
-                  hoverPassiveHudClickThrough = Boolean(
-                    hoverPropagated &&
-                      visibleHoverWin.passiveHud.isClickThrough() &&
-                      visibleHoverWin.passiveHud.isVisible() &&
-                      visibleHoverWin.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
-                  );
-                  (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                    'update-target-url',
-                    {},
-                    '',
-                  );
-                  hoverCleared = await waitFor(
-                    () => Boolean(visibleHoverWin && visibleHoverWin.getHoveredLinkUrl() === null),
-                    1500,
-                  );
-                  hoverPassiveHudCleared = Boolean(
-                    hoverCleared && visibleHoverWin.passiveHud.getState().hoveredLinkUrl === null,
-                  );
-                  focusedHoverOk = Boolean(
-                    hoverPropagated &&
-                      hoverNoTopPopoverMount &&
-                      hoverPassiveHudClickThrough &&
-                      hoverCleared &&
-                      hoverPassiveHudCleared,
-                  );
-                }
-
-                // Part B: Unfocused Tilde window behind foregroundOtherWin -> ZERO focus steal or z-order raise
-                foregroundOtherWin.show();
-                foregroundOtherWin.focus();
-                const otherFocusedBaseline = await waitFor(
-                  () =>
-                    Boolean(
-                      foregroundOtherWin &&
-                        visibleHoverWin &&
-                        foregroundOtherWin.isFocused() &&
-                        !visibleHoverWin.window.isFocused(),
-                    ),
-                  2000,
-                );
-                await delay(120);
-
-                let tildeFocusEvents = 0;
-                let otherBlurEvents = 0;
-                visibleHoverWin.window.on('focus', () => {
-                  tildeFocusEvents += 1;
-                });
-                foregroundOtherWin.on('blur', () => {
-                  otherBlurEvents += 1;
-                });
-
-                const checkOtherAheadOfTilde = (): boolean => {
-                  const entries = readMacProcessWindowZOrder(process.pid);
-                  if (!entries || !foregroundOtherWin || !visibleHoverWin) return true;
-                  const otherBounds = foregroundOtherWin.getBounds();
-                  const tildeBounds = visibleHoverWin.window.getBounds();
-                  const otherIdx = entries.findIndex(
-                    (e) =>
-                      e.layer === 0 &&
-                      Math.abs(Math.round(e.w) - Math.round(otherBounds.width)) <= 2 &&
-                      Math.abs(Math.round(e.h) - Math.round(otherBounds.height)) <= 2,
-                  );
-                  const tildeIdx = entries.findIndex(
-                    (e) =>
-                      e.layer === 0 &&
-                      Math.abs(Math.round(e.w) - Math.round(tildeBounds.width)) <= 2 &&
-                      Math.abs(Math.round(e.h) - Math.round(tildeBounds.height)) <= 2,
-                  );
-                  return otherIdx !== -1 && tildeIdx !== -1 && otherIdx < tildeIdx;
-                };
-
-                const zOrderBaseline = otherFocusedBaseline && checkOtherAheadOfTilde();
-
-                // B1: Hover over link in unfocused Tilde window (real mouseMove + update-target-url)
-                visiblePaneWc.sendInputEvent({ type: 'mouseMove', x: 100, y: 100 });
-                (visiblePaneWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                  'update-target-url',
-                  {},
-                  ddHoverDestUrl,
-                );
-                await delay(160);
-                const zOrderAfterHover = checkOtherAheadOfTilde();
-                unfocusedLinkHoverNoSteal = Boolean(
-                  otherFocusedBaseline &&
-                    visibleHoverWin.getHoveredLinkUrl() === null &&
-                    !visibleHoverWin.passiveHud.isVisible() &&
-                    foregroundOtherWin.isFocused() &&
-                    !visibleHoverWin.window.isFocused() &&
-                    tildeFocusEvents === 0 &&
-                    otherBlurEvents === 0 &&
-                    zOrderAfterHover,
-                );
-
-                // B2: Push toast on unfocused Tilde window
-                const bgToastId = visibleHoverWin.pushToast('Unfocused background toast', 'neutral', 3000);
-                await delay(160);
-                const zOrderAfterToast = checkOtherAheadOfTilde();
-                unfocusedToastNoSteal = Boolean(
-                  otherFocusedBaseline &&
-                    !visibleHoverWin.passiveHud.isVisible() &&
-                    foregroundOtherWin.isFocused() &&
-                    !visibleHoverWin.window.isFocused() &&
-                    tildeFocusEvents === 0 &&
-                    otherBlurEvents === 0 &&
-                    zOrderAfterToast,
-                );
-                visibleHoverWin.dismissToast(bgToastId);
-
-                // B3: Floating pane header stays unmounted & non-focusing while unfocused
-                visibleHoverWin.header.focus();
-                await delay(100);
-                const zOrderAfterHeader = checkOtherAheadOfTilde();
-                unfocusedHeaderNoSteal = Boolean(
-                  otherFocusedBaseline &&
-                    visibleHoverWin.header.getView() === null &&
-                    foregroundOtherWin.isFocused() &&
-                    !visibleHoverWin.window.isFocused() &&
-                    tildeFocusEvents === 0 &&
-                    otherBlurEvents === 0 &&
-                    zOrderAfterHeader,
-                );
-
-                // B4: Background paneViews.focusPaneView call while unfocused must not steal focus
-                visibleHoverWin.paneViews.focusPaneView(visiblePaneId);
-                await delay(160);
-                const zOrderAfterBgFocus = checkOtherAheadOfTilde();
-                unfocusedBgFocusNoSteal = Boolean(
-                  otherFocusedBaseline &&
-                    foregroundOtherWin.isFocused() &&
-                    !visibleHoverWin.window.isFocused() &&
-                    tildeFocusEvents === 0 &&
-                    otherBlurEvents === 0 &&
-                    zOrderAfterBgFocus,
-                );
-
-                zOrderPreservedOk = Boolean(
-                  zOrderBaseline &&
-                    zOrderAfterHover &&
-                    zOrderAfterToast &&
-                    zOrderAfterHeader &&
-                    zOrderAfterBgFocus,
-                );
-                unfocusedHoverNoFocusSteal = Boolean(
-                  focusedHoverOk &&
-                    unfocusedLinkHoverNoSteal &&
-                    unfocusedToastNoSteal &&
-                    unfocusedHeaderNoSteal &&
-                    unfocusedBgFocusNoSteal &&
-                    zOrderPreservedOk,
-                );
-                unfocusedHoverNoFocusStealReport = {
-                  ok: unfocusedHoverNoFocusSteal,
-                  focusedHoverOk,
-                  hoverPropagated,
-                  hoverNoTopPopoverMount,
-                  hoverPassiveHudClickThrough,
-                  hoverCleared,
-                  hoverPassiveHudCleared,
-                  otherFocusedBaseline,
-                  unfocusedLinkHoverNoSteal,
-                  unfocusedToastNoSteal,
-                  unfocusedHeaderNoSteal,
-                  unfocusedBgFocusNoSteal,
-                  zOrderPreservedOk,
-                  tildeFocusEvents,
-                  otherBlurEvents,
-                };
-              }
-            } finally {
-              if (foregroundOtherWin && !foregroundOtherWin.isDestroyed()) {
-                try {
-                  foregroundOtherWin.destroy();
-                } catch {
-                  // ignore
-                }
-              }
-              if (visibleHoverWin && !visibleHoverWin.isDestroyed()) {
-                try {
-                  visibleHoverWin.window.destroy();
-                } catch {
-                  // ignore
-                }
-              }
-              setActiveMainWindow(mainWindow);
-              if (mainWasVisibleBeforeHoverCheck && mainWasFocusedBeforeHoverCheck && !mainWindow.isDestroyed()) {
-                try {
-                  mainWindow.window.focus();
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
-          }
+          const silentHover = await runSilentHoverCheck();
+          hoverPropagated = silentHover.hoverPropagated;
+          hoverCleared = silentHover.hoverCleared;
           dailyDriverResilienceAndHover =
             loadErrorDetected &&
             loadErrorRecovered &&
-            hoverPropagated &&
-            hoverNoTopPopoverMount &&
-            hoverPassiveHudClickThrough &&
-            hoverCleared &&
-            hoverPassiveHudCleared;
+            silentHover.hoverPropagated &&
+            silentHover.hoverNoTopPopoverMount &&
+            silentHover.hoverPassiveHudClickThrough &&
+            silentHover.hoverCleared &&
+            silentHover.hoverPassiveHudCleared;
+          } // end settings daily-driver part 1 (Memory Saver & Appearance run below)
 
           // 4b. Verify newly opened split pane focus + click-to-focus without wc.on('focus')
           // and that passive toasts never mount full-window #top-popover.
+          let overlaysT0 = 0;
+          if (hasSuite('overlays')) {
+            overlaysT0 = beginSuite('overlays');
+            const overlayHover = await runSilentHoverCheck();
           let newSplitPaneFocusedOk = false;
           let clickToFocusWithoutNativeEventOk = false;
           let clickToFocusAboutBlankOk = false;
@@ -5031,9 +4885,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             }
           }
           pointerFocusAndHoverZeroOcclusion = Boolean(
-            hoverNoTopPopoverMount &&
-              hoverPassiveHudClickThrough &&
-              hoverPassiveHudCleared &&
+            overlayHover.hoverNoTopPopoverMount &&
+              overlayHover.hoverPassiveHudClickThrough &&
+              overlayHover.hoverPassiveHudCleared &&
               toastNoTopPopoverMountOk &&
               newSplitPaneFocusedOk &&
               clickToFocusWithoutNativeEventOk &&
@@ -5041,18 +4895,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               clickToFocusIframeOk &&
               backgroundFocusStealBlockedOk,
           );
+          } // end overlays part 1
 
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
           // setTabPinned, duplicatePane, duplicateTab
-          log('daily-driver: 5/7 tiling ergonomics');
-          const tabBeforeErgonomics = (await getShellState()).activeTabId;
-          await evaluate<void>(
-            chromeWc,
-            `window.tilde.createTab(${JSON.stringify({ url: alphaUrl })})`,
-          );
-          const ergoTabSnap0 = await getShellState();
-          const ergoTabId = ergoTabSnap0.activeTabId;
-          const ergoPaneA = ergoTabSnap0.panes[0];
           let zoomOnOk = false;
           let zoomOffOk = false;
           let equalizeOk = false;
@@ -5061,11 +4907,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           let tabPinnedOk = false;
           let duplicatePaneOk = false;
           let duplicateTabOk = false;
+          if (hasSuite('core')) {
+          log('daily-driver: 5/7 tiling ergonomics');
+          const ergoUrlA = baseUrl ? alphaUrl : 'data:text/html,<title>ErgoA</title>';
+          const ergoUrlB = baseUrl ? betaUrl : 'data:text/html,<title>ErgoB</title>';
+          const tabBeforeErgonomics = (await getShellState()).activeTabId;
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.createTab(${JSON.stringify({ url: ergoUrlA })})`,
+          );
+          const ergoTabSnap0 = await getShellState();
+          const ergoTabId = ergoTabSnap0.activeTabId;
+          const ergoPaneA = ergoTabSnap0.panes[0];
 
           if (ergoPaneA) {
             await evaluate<void>(
               chromeWc,
-              `window.tilde.splitPane(${JSON.stringify(ergoPaneA.id)}, 'right', ${JSON.stringify(betaUrl)})`,
+              `window.tilde.splitPane(${JSON.stringify(ergoPaneA.id)}, 'right', ${JSON.stringify(ergoUrlB)})`,
             );
             const ergoSplitSnap = await getShellState();
             const ergoPaneB = ergoSplitSnap.panes.find((p) => p.id !== ergoPaneA.id);
@@ -5192,7 +5050,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               const duplicatedPane = afterDupPane.panes.find((p) => !beforeDupPaneIds.has(p.id));
               duplicatePaneOk = Boolean(
                 duplicatedPane &&
-                  duplicatedPane.url === alphaUrl &&
+                  duplicatedPane.url === ergoUrlA &&
                   afterDupPane.panes.length === beforeDupPane.panes.length + 1,
               );
               if (duplicatedPane) {
@@ -5240,12 +5098,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             tabPinnedOk &&
             duplicatePaneOk &&
             duplicateTabOk;
+            endSuite('core', coreT0);
+          } // end core tiling ergonomics
 
           // 5b. Real sendInputEvent E2E keyboard navigation:
           //   - Ctrl+Tab / Ctrl+Shift+Tab tab cycling (with wrap-around) from live web pane
           //   - Cmd+1 / Cmd+2 / Cmd+9 tab jump (and out-of-range digit no-op)
           //   - Opt+Cmd+Left/Right/Up/Down directional pane focus in an asymmetric 3-pane split
           //     proving closest + most overlapping selection & real native WebContents focus transfer
+          if (hasSuite('navigation')) {
+            const navT0 = beginSuite('navigation');
           log('daily-driver: 5b keyboard navigation E2E (sendInputEvent)');
           const navSavedTabId = (await getShellState()).activeTabId;
           const navSavedTabBarMode = (await getShellState()).tabBarMode;
@@ -5602,9 +5464,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             );
             await delay(40);
           }
+            endSuite('navigation', navT0);
+          }
 
           // 6. Memory Saver: sleepPane discards WebContentsView, wakePane restores cleanly
+          let sleptOk = false;
+          let wokeOk = false;
+          if (hasSuite('settings')) {
           log('daily-driver: 6/7 memory saver sleepPane & wakePane');
+          await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
           await evaluate<void>(
             chromeWc,
             `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
@@ -5619,7 +5487,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             `window.tilde.sleepPane(${JSON.stringify(ddPaneB.id)})`,
           );
           const sleptSnap = await getShellState();
-          const sleptOk = Boolean(
+          sleptOk = Boolean(
             sleepWcIdBefore !== null &&
               sleptSnap.panes.find((p) => p.id === ddPaneB.id)?.isSleeping === true &&
               mainWindow.paneViews.isSleeping(ddPaneB.id) === true &&
@@ -5641,7 +5509,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               )
             : false;
           const wokenSnap = await getShellState();
-          const wokeOk = Boolean(
+          wokeOk = Boolean(
             wokenWc &&
               wokenLoaded &&
               wokenWc.id !== sleepWcIdBefore &&
@@ -5707,9 +5575,26 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           await delay(40);
           dailyDriverMemorySaver = sleptOk && wokeOk;
+          endSuite('settings', settingsT0);
+          }
 
           // 7. #settings and #top-popover top-layer WebContentsViews mount strictly above
           // all tiled and floating web panes and detach cleanly on close.
+          let topPopoverIdleDetached = false;
+          let topPopoverAboveAllPanes = false;
+          let topPopoverUrlOk = false;
+          let topPopoverRendered = false;
+          let topPopoverDetachedOnClose = false;
+          let topTabContextMenuOk = false;
+          let topPaneDevToolsMenuOk = false;
+          let topPaneOverflowMenuOk = false;
+          let topTabBarOverflowMenuOk = false;
+          let settingsIdleDetached = false;
+          let settingsAboveAllPanes = false;
+          let settingsUrlOk = false;
+          let settingsRendered = false;
+          let settingsDetachedOnClose = false;
+          if (hasSuite('overlays') || hasSuite('autocomplete')) {
           log('daily-driver: 7/7 #settings & #top-popover top-layer overlays');
           await dismissAllToasts();
           const beforeOverlayIds = new Set((await getShellState()).panes.map((p) => p.id));
@@ -5748,7 +5633,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             return indices.length > 0 ? Math.max(...indices) : -1;
           };
 
-          const topPopoverIdleDetached = !mainWindow.topPopoverOverlay.isMounted();
+          if (hasSuite('overlays')) {
+          topPopoverIdleDetached = !mainWindow.topPopoverOverlay.isMounted();
           await evaluate<void>(
             chromeWc,
             `window.tilde.openTopPopover(${JSON.stringify({
@@ -5763,10 +5649,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const topPopoverWc = mainWindow.topPopoverOverlay.getWebContents();
           const topPopoverChildren = win.contentView.children;
           const topPopoverIdx = topPopoverView ? topPopoverChildren.indexOf(topPopoverView) : -1;
-          const topPopoverAboveAllPanes =
+          topPopoverAboveAllPanes =
             topPopoverIdx > maxPaneViewChildIndex() && maxPaneViewChildIndex() > 0;
-          const topPopoverUrlOk = Boolean(topPopoverWc?.getURL().endsWith('#top-popover'));
-          const topPopoverRendered = topPopoverWc
+          topPopoverUrlOk = Boolean(topPopoverWc?.getURL().endsWith('#top-popover'));
+          topPopoverRendered = topPopoverWc
             ? await waitForAsync(
                 async () =>
                   evaluate<boolean>(
@@ -5779,7 +5665,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             : false;
           await evaluate<void>(chromeWc, 'window.tilde.closeTopPopover()');
           await delay(50);
-          const topPopoverDetachedOnClose = Boolean(
+          topPopoverDetachedOnClose = Boolean(
             !mainWindow.topPopoverOverlay.isMounted() &&
               (!topPopoverView || !win.contentView.children.includes(topPopoverView)),
           );
@@ -5821,7 +5707,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             return Boolean(aboveAllPanes && rendered && detached);
           };
 
-          const topTabContextMenuOk = await verifyTopMenuPopover(
+          topTabContextMenuOk = await verifyTopMenuPopover(
             {
               kind: 'tab-context-menu',
               tabId: overlayBaseSnap.activeTabId,
@@ -5830,7 +5716,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             },
             'tab-context-menu',
           );
-          const topPaneDevToolsMenuOk = await verifyTopMenuPopover(
+          topPaneDevToolsMenuOk = await verifyTopMenuPopover(
             {
               kind: 'pane-devtools-menu',
               paneId: ddPaneA.id,
@@ -5839,7 +5725,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             },
             'pane-devtools-menu',
           );
-          const topPaneOverflowMenuOk = await verifyTopMenuPopover(
+          topPaneOverflowMenuOk = await verifyTopMenuPopover(
             {
               kind: 'pane-overflow-menu',
               paneId: ddPaneA.id,
@@ -5848,7 +5734,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             },
             'pane-overflow-menu',
           );
-          const topTabBarOverflowMenuOk = await verifyTopMenuPopover(
+          topTabBarOverflowMenuOk = await verifyTopMenuPopover(
             {
               kind: 'tabbar-overflow-menu',
               anchorRect: { x: 1120, y: 8, width: 24, height: 24 },
@@ -5856,6 +5742,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             },
             'tabbar-overflow-menu',
           );
+          } // end overlays top-popover menus
 
           // Live URL autocomplete verification:
           // 1. Opening URL edit via focusActiveUrlBar keeps keyboard focus on .pane-url-input
@@ -5864,7 +5751,60 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           // 3. Escape closes #top-popover AND exits URL editing mode cleanly.
           // 4. Clicking a suggestion (while URL input blurs!) navigates the pane, exits edit mode,
           //    and detaches #top-popover cleanly.
-          let topUrlAutocompleteOk = false;
+          if (hasSuite('autocomplete')) {
+            const acT0 = beginSuite('autocomplete');
+            // Seed deterministic history, bookmark, and open-pane targets for autocomplete ranking.
+            await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
+            await navigateAndWait(ddPaneB.id, betaUrl, 'Beta Design Spec');
+            browsingStore?.recordVisit({ url: alphaUrl, title: 'Alpha Research Hub' });
+            browsingStore?.recordVisit({ url: alphaNoteUrl, title: 'Alpha Plain Note' });
+            browsingStore?.recordVisit({ url: betaUrl, title: 'Beta Design Spec' });
+            if (browsingStore && !browsingStore.isBookmarked(alphaUrl)) {
+              browsingStore.addBookmark({ url: alphaUrl, title: 'Alpha Research Hub' });
+            }
+            sharedCommandWc = sharedCommandWc ?? (await ensureCommandBarReady());
+            const alphaSuggestions = await evaluate<UrlSuggestion[]>(
+              chromeWc,
+              `window.tilde.queryUrlSuggestions('Alpha', ${JSON.stringify(ddPaneA.id)})`,
+            );
+            const bmIdx = alphaSuggestions.findIndex(
+              (s) => s.kind === 'bookmark' && s.url === alphaUrl,
+            );
+            const histIdx = alphaSuggestions.findIndex(
+              (s) => s.kind === 'history' && s.url === alphaNoteUrl,
+            );
+            const zeroMatchSuggestions = await evaluate<UrlSuggestion[]>(
+              chromeWc,
+              `window.tilde.queryUrlSuggestions('zzz_no_match_omnibox_probe', ${JSON.stringify(ddPaneA.id)})`,
+            );
+            const searchPlacementOk =
+              bmIdx === 0 &&
+              alphaSuggestions[1]?.kind === 'search' &&
+              zeroMatchSuggestions.length === 1 &&
+              zeroMatchSuggestions[0]?.kind === 'search';
+            const betaSuggestions = sharedCommandWc
+              ? await evaluate<UrlSuggestion[]>(
+                  sharedCommandWc,
+                  "window.tildeCommand.queryUrlSuggestions('Beta')",
+                )
+              : [];
+            const openPaneTop =
+              betaSuggestions[0]?.kind === 'pane' && betaSuggestions[0]?.url === betaUrl;
+            const directUrlSuggestions = await evaluate<UrlSuggestion[]>(
+              chromeWc,
+              "window.tilde.queryUrlSuggestions('example.com')",
+            );
+            const directUrlTop =
+              directUrlSuggestions[0]?.kind === 'url' &&
+              directUrlSuggestions[0]?.url === 'https://example.com';
+            track2AutocompleteRanking = Boolean(
+              bmIdx !== -1 &&
+                histIdx !== -1 &&
+                bmIdx < histIdx &&
+                searchPlacementOk &&
+                openPaneTop &&
+                directUrlTop,
+            );
           try {
             // Seed a fresh history entry (daily-driver 2/7 cleared recent history)
             // so autocomplete always has a concrete history row to click.
@@ -6783,8 +6723,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           } catch (error) {
             notes.push(`new pane/tab address-bar auto-focus E2E threw: ${String(error)}`);
           }
+            endSuite('autocomplete', acT0);
+          } // end autocomplete
 
-          const settingsIdleDetached =
+          if (hasSuite('overlays')) {
+          settingsIdleDetached =
             !mainWindow.settingsOverlay.isOpen() && !mainWindow.settingsOverlay.isMounted();
           await evaluate<void>(chromeWc, "window.tilde.openSettings('privacy')");
           await delay(80);
@@ -6793,10 +6736,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const settingsWc = mainWindow.settingsOverlay.getWebContents();
           const settingsChildren = win.contentView.children;
           const settingsIdx = settingsView ? settingsChildren.indexOf(settingsView) : -1;
-          const settingsAboveAllPanes =
+          settingsAboveAllPanes =
             settingsIdx > maxPaneViewChildIndex() && maxPaneViewChildIndex() > 0;
-          const settingsUrlOk = Boolean(settingsWc?.getURL().endsWith('#settings'));
-          const settingsRendered = settingsWc
+          settingsUrlOk = Boolean(settingsWc?.getURL().endsWith('#settings'));
+          settingsRendered = settingsWc
             ? await waitForAsync(
                 async () =>
                   evaluate<boolean>(
@@ -6810,20 +6753,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           await evaluate<void>(chromeWc, 'window.tilde.closeSettings()');
           await delay(50);
           const settingsAfterCloseSnap = await getShellState();
-          const settingsDetachedOnClose = Boolean(
+          settingsDetachedOnClose = Boolean(
             !mainWindow.settingsOverlay.isOpen() &&
               !mainWindow.settingsOverlay.isMounted() &&
               settingsAfterCloseSnap.settingsOpen !== true &&
               (!settingsView || !win.contentView.children.includes(settingsView)),
           );
-
-          if (tempFloatCandidate) {
-            await evaluate<void>(
-              chromeWc,
-              `window.tilde.closePane(${JSON.stringify(tempFloatCandidate.id)})`,
-            );
-            await delay(40);
-          }
           await dismissAllToasts();
 
           dailyDriverTopLayerOverlays = Boolean(
@@ -6837,7 +6772,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               topPaneDevToolsMenuOk &&
               topPaneOverflowMenuOk &&
               topTabBarOverflowMenuOk &&
-              topUrlAutocompleteOk &&
+              (!hasSuite('autocomplete') || topUrlAutocompleteOk) &&
               settingsIdleDetached &&
               settingsOpenSnap.settingsOpen === true &&
               settingsOpenSnap.settingsSection === 'privacy' &&
@@ -6846,8 +6781,27 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               settingsRendered &&
               settingsDetachedOnClose,
           );
+            endSuite('overlays', overlaysT0);
+          } // end overlays #settings modal check
+
+          if (tempFloatCandidate) {
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.closePane(${JSON.stringify(tempFloatCandidate.id)})`,
+            );
+            await delay(40);
+          }
+          } // end overlays / autocomplete block
 
           // 8. Automatic tab naming from live page <title> + manual renameTab locking + reset
+          let blankStartsNewTabOk = false;
+          let singleAutoTitleOk = false;
+          let multiFollowActiveOk = false;
+          let focusSwitchFollowsOk = false;
+          let customRenameSetOk = false;
+          let customRenameLockedOk = false;
+          let resetAutoNamingOk = false;
+          if (hasSuite('browsing')) {
           log('daily-driver: 8/8 automatic tab naming and manual renameTab');
           const tabBeforeNamingCheck = (await getShellState()).activeTabId;
           await evaluate<void>(chromeWc, 'window.tilde.createTab({})');
@@ -6855,7 +6809,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const namingTabId = namingInitialSnap.activeTabId;
           const namingPaneA = namingInitialSnap.activePaneId;
           const namingInitialTab = namingInitialSnap.tabs.find((t) => t.id === namingTabId);
-          const blankStartsNewTabOk = Boolean(
+          blankStartsNewTabOk = Boolean(
             namingInitialTab &&
               namingInitialTab.title === 'New Tab' &&
               namingInitialTab.hasCustomTitle !== true,
@@ -6866,7 +6820,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             chromeWc,
             `window.tilde.navigatePane(${JSON.stringify(namingPaneA)}, ${JSON.stringify(alphaUrl)})`,
           );
-          const singleAutoTitleOk = await waitForAsync(async () => {
+          singleAutoTitleOk = await waitForAsync(async () => {
             const snap = await getShellState();
             const tab = snap.tabs.find((t) => t.id === namingTabId);
             return Boolean(tab && tab.title === 'Alpha Research Hub' && tab.hasCustomTitle !== true);
@@ -6879,7 +6833,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           const splitNamingSnap = await getShellState();
           const namingPaneB = splitNamingSnap.activePaneId;
-          const multiFollowActiveOk = await waitForAsync(async () => {
+          multiFollowActiveOk = await waitForAsync(async () => {
             const snap = await getShellState();
             const tab = snap.tabs.find((t) => t.id === namingTabId);
             return Boolean(tab && tab.title === 'Beta Design Spec' && tab.paneCount === 2);
@@ -6890,7 +6844,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             chromeWc,
             `window.tilde.focusPane(${JSON.stringify(namingPaneA)})`,
           );
-          const focusSwitchFollowsOk = await waitForAsync(async () => {
+          focusSwitchFollowsOk = await waitForAsync(async () => {
             const snap = await getShellState();
             const tab = snap.tabs.find((t) => t.id === namingTabId);
             return Boolean(tab && tab.title === 'Alpha Research Hub');
@@ -6903,7 +6857,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           const renamedSnap = await getShellState();
           const renamedTab = renamedSnap.tabs.find((t) => t.id === namingTabId);
-          const customRenameSetOk = Boolean(
+          customRenameSetOk = Boolean(
             renamedTab &&
               renamedTab.title === 'Research Workspace' &&
               renamedTab.hasCustomTitle === true,
@@ -6925,7 +6879,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           await delay(150);
           const lockedSnap = await getShellState();
           const lockedTab = lockedSnap.tabs.find((t) => t.id === namingTabId);
-          const customRenameLockedOk = Boolean(
+          customRenameLockedOk = Boolean(
             lockedTab &&
               lockedTab.title === 'Research Workspace' &&
               lockedTab.hasCustomTitle === true &&
@@ -6943,7 +6897,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           const resetNamingSnap = await getShellState();
           const resetNamingTab = resetNamingSnap.tabs.find((t) => t.id === namingTabId);
-          const resetAutoNamingOk = Boolean(
+          resetAutoNamingOk = Boolean(
             resetNamingTab &&
               resetNamingTab.title === 'Alpha Plain Note' &&
               resetNamingTab.hasCustomTitle !== true,
@@ -6969,6 +6923,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               customRenameLockedOk &&
               resetAutoNamingOk,
           );
+          } // end browsing tab naming & rename
 
           dailyDriverReport = {
             settingsAndSearch: dailyDriverSettingsAndSearch,
@@ -7039,6 +6994,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         }
       }
 
+      if (hasSuite('browsing')) {
+      // Ensure browsingStore has canonical alpha/beta history + bookmark before reload test.
+      browsingStore?.recordVisit({ url: alphaUrl, title: 'Alpha Research Hub' });
+      browsingStore?.recordVisit({ url: betaUrl, title: 'Beta Design Spec' });
+      if (browsingStore && !browsingStore.isBookmarked(alphaUrl)) {
+        browsingStore.addBookmark({ url: alphaUrl, title: 'Alpha Research Hub' });
+      }
+      const reloadPrepSnap = await getShellState();
+      if (reloadPrepSnap.panes.length < 2 && reloadPrepSnap.panes[0]) {
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.splitPane(${JSON.stringify(reloadPrepSnap.panes[0].id)}, 'right', ${JSON.stringify(betaUrl)})`,
+        );
+        await delay(50);
+      }
       // Create a floating pane with deterministic URL and geometry
       const snapForFloat = await getShellState();
       const floatCandidate =
@@ -7285,6 +7255,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           },
         };
       }
+        endSuite('browsing', browsingT0);
+      } // end browsing workspace save & reload
     } else {
       notes.push('Track 2 smoke checks required at least 2 tiled panes.');
     }
@@ -7308,10 +7280,96 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       reloadedWindow = null;
       await delay(80);
     }
+    if (mainWindow && !primaryDiagnosticsCaptured) {
+      shellDiagnostics = {
+        consoleErrors: [...mainWindow.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.diagnostics.loadFailures],
+      };
+      overlayDiagnostics = {
+        consoleErrors: [...mainWindow.overlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.overlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.overlay.diagnostics.loadFailures],
+      };
+      commandDiagnostics = {
+        consoleErrors: [...mainWindow.commandBar.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.commandBar.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.commandBar.diagnostics.loadFailures],
+      };
+      findBarDiagnostics = {
+        consoleErrors: [...findBarDiag.consoleErrors],
+        pageCrashes: [...findBarDiag.pageCrashes],
+        loadFailures: [...findBarDiag.loadFailures],
+      };
+      extensionPopupDiagnostics = {
+        consoleErrors: [...mainWindow.extensionPopup.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.extensionPopup.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.extensionPopup.diagnostics.loadFailures],
+      };
+      settingsDiagnostics = {
+        consoleErrors: [...mainWindow.settingsOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.settingsOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.settingsOverlay.diagnostics.loadFailures],
+      };
+      topPopoverDiagnostics = {
+        consoleErrors: [...mainWindow.topPopoverOverlay.diagnostics.consoleErrors],
+        pageCrashes: [...mainWindow.topPopoverOverlay.diagnostics.pageCrashes],
+        loadFailures: [...mainWindow.topPopoverOverlay.diagnostics.loadFailures],
+      };
+      primaryDiagnosticsCaptured = true;
+      const overlayWinBeforeCleanup = mainWindow.overlay.getWindow();
+      overlayCreated = overlayWinBeforeCleanup !== null && !overlayWinBeforeCleanup.isDestroyed();
+      if (overlayWinBeforeCleanup && overlayCreated) {
+        overlayIgnoreMouseEventsAvailable =
+          typeof (overlayWinBeforeCleanup as unknown as { setIgnoreMouseEvents?: unknown })
+            .setIgnoreMouseEvents === 'function';
+        const overlayBounds = overlayWinBeforeCleanup.getBounds();
+        overlayWidth = overlayBounds.width;
+        overlayHeight = overlayBounds.height;
+      }
+      setActiveMainWindow(null);
+      try {
+        if (!mainWindow.window.isDestroyed()) {
+          mainWindow.window.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      mainWindow = null;
+      await delay(50);
+    }
+    } // end if (needsMainWindow)
+
+    // -------------------------------------------------------------------------
+    // Opt-in OS-level visible-window focus-steal & z-order check (`window-focus-os`)
+    // Skipped by default; requires explicit `--allow-visible-windows` gate.
+    // -------------------------------------------------------------------------
+    if (hasSuite('window-focus-os') && allowVisibleWindows) {
+      const focusOsT0 = beginSuite('window-focus-os');
+      try {
+        const focusOsResult = await runWindowFocusOsSuite({
+          allowVisibleWindows,
+          baseUrl,
+          userAgent: drm.userAgent,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          log,
+        });
+        unfocusedHoverNoFocusSteal = focusOsResult.unfocusedHoverNoFocusSteal;
+        unfocusedHoverNoFocusStealReport = focusOsResult.report;
+      } catch (error) {
+        notes.push(`window-focus-os E2E failed: ${String(error)}`);
+      }
+      endSuite('window-focus-os', focusOsT0);
+    }
 
     // -------------------------------------------------------------------------
     // Flat Sidebar, Legacy Migration & Multi-Profile Isolated Sessions E2E
     // -------------------------------------------------------------------------
+    if (hasSuite('profiles')) {
+    const profilesT0 = beginSuite('profiles');
     log('e2e: flat sidebar, legacy workspace.json migration & multi-profile session isolation');
     const legacyMigrationDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-legacy-'));
     const profileDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-profiles-'));
@@ -8608,11 +8666,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // ignore
       }
     }
+      endSuite('profiles', profilesT0);
+    }
 
     // -------------------------------------------------------------------------
     // Live Electron E2E: Standard White Web Canvas Pixel Checks &
     // System-Adaptive Dark/Light Theme Across Shell + Overlays
     // -------------------------------------------------------------------------
+    if (hasSuite('theme')) {
+    const themeT0 = beginSuite('theme');
     const themeDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-theme-'));
     const initialNativeThemeSource = nativeTheme.themeSource;
     let themeSettingsStore: SettingsStore | null = null;
@@ -8635,15 +8697,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         panePreloadPath: options.panePreloadPath,
         userAgent: drm.userAgent,
         settingsStore: themeSettingsStore,
-        show: true,
+        show: false,
         animateLayout: false,
         log,
       });
       setActiveMainWindow(themeWindow);
       await withTimeout(themeWindow.chromeReady, 8000, undefined);
       await withTimeout(themeWindow.commandBar.waitForReady(), 8000, undefined);
-      themeWindow.window.show();
-      themeWindow.window.focus();
 
       const themeChromeWc = themeWindow.chromeView.webContents;
       await waitForAsync(
@@ -9028,16 +9088,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         await evaluate<void>(themeChromeWc, 'window.tilde.closeCommandBar()');
         await delay(50);
 
-        // (f) PassiveHudController
-        try {
-          app.focus({ steal: true });
-        } catch {
-          // ignore
-        }
-        themeWindow!.window.show();
-        themeWindow!.window.focus();
-        await waitFor(() => Boolean(themeWindow && themeWindow.window.isFocused()), 2000, 30);
-        themeWindow!.passiveHud.setHostFocused(true);
+        // (f) PassiveHudController (inspected silently via hidden backing window; zero OS reveal)
+        themeWindow!.passiveHud.prepareHiddenWindow();
         themeWindow!.passiveHud.setHoveredLinkUrl(`${baseUrl}/hn-style`, 0);
         let passiveHudCheck = { dataTheme: '', bg: '', exists: false };
         await waitForAsync(async () => {
@@ -9184,11 +9236,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // ignore
       }
     }
+      endSuite('theme', themeT0);
+    }
 
     // -------------------------------------------------------------------------
     // Live Electron E2E: Squirrel.Mac Auto-Update Preload IPC, Settings -> About
     // (Dark & Light Themes + Z-Order), and autoCheckUpdates Persistence
     // -------------------------------------------------------------------------
+    if (hasSuite('updater')) {
+    const updaterT0 = beginSuite('updater');
     const autoUpdateDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-updater-'));
     const autoUpdateInitialThemeSource = nativeTheme.themeSource;
     let autoUpdateSettingsStore: SettingsStore | null = null;
@@ -9584,12 +9640,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // ignore
       }
     }
+      endSuite('updater', updaterT0);
+    }
 
     // -------------------------------------------------------------------------
     // Live Electron E2E: Settings -> Appearance -> Tab bar (`Top` | `Side` | `Hidden`)
     // Immediate Effect, Traffic-Light Sync, Multi-Window Sync, Divergence Edge Case,
     // and Sibling Appearance Settings (Auto-hide pane titlebars, Default zoom, Reduced motion)
     // -------------------------------------------------------------------------
+    if (hasSuite('settings')) {
+    const appearanceT0 = beginSuite('settings');
     const appearanceDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-appearance-'));
     let appearanceSettingsStore: SettingsStore | null = null;
     let appearanceWindow1: MainWindow | null = null;
@@ -10040,6 +10100,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // ignore
       }
     }
+      endSuite('settings', appearanceT0);
+    }
 
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
@@ -10163,154 +10225,337 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     }
   }
 
-  const checks = {
-    controllerKindTilingCore,
-    builtShellUiLoaded,
-    builtOverlayUiLoaded,
-    builtCommandUiLoaded,
-    chromeConsoleClean: shellDiagnostics.consoleErrors.length === 0,
-    overlayConsoleClean: overlayDiagnostics.consoleErrors.length === 0,
-    commandConsoleClean: commandDiagnostics.consoleErrors.length === 0,
-    findBarConsoleClean: findBarDiagnostics.consoleErrors.length === 0,
-    extensionPopupConsoleClean: extensionPopupDiagnostics.consoleErrors.length === 0,
-    settingsConsoleClean: settingsDiagnostics.consoleErrors.length === 0,
-    topPopoverConsoleClean: topPopoverDiagnostics.consoleErrors.length === 0,
-    reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
-    multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
-    themeE2eConsoleClean: themeE2eDiagnostics.consoleErrors.length === 0,
-    autoUpdateE2eConsoleClean: autoUpdateE2eDiagnostics.consoleErrors.length === 0,
-    appearanceE2eConsoleClean: appearanceE2eDiagnostics.consoleErrors.length === 0,
-    chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
-    overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
-    commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
-    findBarNoPageCrash: findBarDiagnostics.pageCrashes.length === 0,
-    extensionPopupNoPageCrash: extensionPopupDiagnostics.pageCrashes.length === 0,
-    settingsNoPageCrash: settingsDiagnostics.pageCrashes.length === 0,
-    topPopoverNoPageCrash: topPopoverDiagnostics.pageCrashes.length === 0,
-    reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
-    multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
-    themeE2eNoPageCrash: themeE2eDiagnostics.pageCrashes.length === 0,
-    autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
-    appearanceE2eNoPageCrash: appearanceE2eDiagnostics.pageCrashes.length === 0,
-    rendererLoadFailuresClean:
-      shellDiagnostics.loadFailures.length === 0 &&
-      overlayDiagnostics.loadFailures.length === 0 &&
-      commandDiagnostics.loadFailures.length === 0 &&
-      findBarDiagnostics.loadFailures.length === 0 &&
-      extensionPopupDiagnostics.loadFailures.length === 0 &&
-      settingsDiagnostics.loadFailures.length === 0 &&
-      topPopoverDiagnostics.loadFailures.length === 0 &&
-      reloadedShellDiagnostics.loadFailures.length === 0 &&
-      multiProfileDiagnostics.loadFailures.length === 0 &&
-      themeE2eDiagnostics.loadFailures.length === 0 &&
-      autoUpdateE2eDiagnostics.loadFailures.length === 0 &&
-      appearanceE2eDiagnostics.loadFailures.length === 0,
-    chromeBridgeExposed,
-    overlayBridgeExposed,
-    commandBridgeExposed,
-    shellReactRendered,
-    overlayReactRendered,
-    commandReactRendered,
-    ipcGetState,
-    ipcToggleTabBar,
-    ipcToggleTabBarOrientation,
-    ipcSplitPane,
-    ipcResizeGutter,
-    ipcDragOverlaySnapshot,
-    ipcDragCancelPreserves,
-    ipcDragCommitMutates,
-    paneViewsMountedDuringDrag,
-    overlayInputShieldToggles,
-    ipcFloatPaneUpdatesAndCollapses,
-    floatingPaneZOrderAboveTiled,
-    ipcMoveFloatingPane,
-    ipcResizeFloatingPane,
-    ipcFocusFloatingPanePromotesZOrder,
-    ipcDockFloatingPaneSettles,
-    commandBarOpensAboveAllViews,
-    commandBarQueryAndExecuteAction,
-    commandBarPaneJump,
-    commandBarCloseLeavesZeroStrayOverlays,
-    linkDragProgressiveActivation,
-    linkDragOverlayPillAndCancel,
-    linkDragSplitCreatesTargetUrl,
-    linkDragCenterNavigatesPane,
-    linkDragAltFloatCreatesFloatingPane,
-    linkDragAltDomDropAndRace,
-    linkDragTabBarOpensNewTab,
-    linkDragUnsafeUrlsRejected,
-    linkOptionClickSplitsAndFloats,
-    linkPanePreloadIsolated,
-    track2IsolatedDataDir,
-    track2HistoryRecorded,
-    track2BookmarkToggle,
-    track2AutocompleteRanking,
-    track2PageZoom,
-    track2AudioMuteToggle,
-    track2FindInPageLifecycle,
-    track2PopupRouting,
-    track2ReopenLastClosed,
-    track2WorkspaceSaveAndReload,
-    browserIdentityHttpHeaders,
-    browserIdentityJsConsistent,
-    browserIdentityPopupConsistent,
-    googleAuthCrossBoundaryRedirectNoLoop,
-    multiHopRedirectNoLoop,
-    realClickE2eNavigationStable,
-    track3ExtensionLoadAndMetadata,
-    track3ContentScriptAndIsolation,
-    track3ExtensionPopupLifecycle,
-    track3ExtensionsManagerAbovePanes,
-    track3ExtensionUnload,
-    track3CompanionDevToolsToggle,
-    track3CompanionDevToolsCleanup,
-    track3DetachedDevToolsToggle,
-    htmlFullScreenTakeoverAndRestore,
-    dailyDriverSettingsAndSearch,
-    dailyDriverClearSiteData,
-    dailyDriverClearBrowsingData,
-    dailyDriverPermissions,
-    dailyDriverResilienceAndHover,
-    dailyDriverTilingErgonomics,
-    dailyDriverMemorySaver,
-    dailyDriverTopLayerOverlays,
-    dailyDriverTabNamingAndRename,
-    omniboxRecommendationFirstE2eOk,
-    newPaneTabAddressBarFocusE2eOk,
-    pointerFocusAndHoverZeroOcclusion,
-    unfocusedHoverNoFocusSteal,
-    keyboardNavigationE2e,
-    flatSidebarZeroGroupsOk,
-    legacyWorkspaceMigrationOk,
-    flatTabKeyboardNavTopAndSideOk,
-    multiProfileDefaultPersonalOk,
-    multiProfileSwitcherPopoverZOrderOk,
-    multiProfileCreateWorkAndIsolationOk,
-    multiProfileCrossWindowDragRejectedOk,
-    multiProfileReloadAndDeleteOk,
-    unthemedWebCanvasWhiteOk,
-    darkColorSchemeCanvasDarkOk,
-    aboutBlankThemeAwareOk,
-    liveThemeSwitchAllSurfacesOk,
-    autoUpdatePreloadIpcOk,
-    autoUpdateAboutSettingsDarkAndLightOk,
-    autoUpdateAutoCheckTogglePersistsOk,
-    appearanceSettingsTabBarLiveOk,
-    appearanceSettingsTabBarDivergenceOk,
-    appearanceSettingsSiblingsLiveOk,
-    dockIconResolves: dockIconLoaded,
-    baseWindowCreated,
-    webContentsViewCreated,
-    windowButtonPositionAvailable,
-    trafficLightPositionApplied: trafficLightPositions.some((entry) => entry.position !== null),
-    borderRadiusSupported: paneCapabilities.borderRadiusSupported,
-    borderRadiusApplied: paneCapabilities.borderRadiusApplied,
-    borderRadiusRadius11: paneCapabilities.borderRadiusRadius === 11,
-    paneViewInsetApplied,
-    paneHeaderAutoHideDefault,
-    paneHeaderPinnedGeometry,
-    paneHeaderToggleRestores,
-    paneCornerRadiusPolicyVerified: (paneCornerRadiusPolicyVerified =
+  // Build suite-scoped checks & concise report (never dump skipped suite flags).
+  const checks: Record<string, boolean> = {};
+  const details: Record<string, unknown> = {};
+  const activeDiagEntries: Array<[string, RendererDiagnosticsSnapshot]> = [];
+
+  if (needsMainWindow) {
+    activeDiagEntries.push(
+      ['shell', shellDiagnostics],
+      ['overlay', overlayDiagnostics],
+      ['command', commandDiagnostics],
+      ['findBar', findBarDiagnostics],
+      ['extensionPopup', extensionPopupDiagnostics],
+      ['settings', settingsDiagnostics],
+      ['topPopover', topPopoverDiagnostics],
+    );
+    checks.chromeConsoleClean = shellDiagnostics.consoleErrors.length === 0;
+    checks.chromeNoPageCrash = shellDiagnostics.pageCrashes.length === 0;
+    if (hasSuite('core') || hasSuite('drag-drop')) {
+      checks.overlayConsoleClean = overlayDiagnostics.consoleErrors.length === 0;
+      checks.overlayNoPageCrash = overlayDiagnostics.pageCrashes.length === 0;
+    }
+    if (hasSuite('command-bar') || hasSuite('browsing') || hasSuite('autocomplete')) {
+      checks.commandConsoleClean = commandDiagnostics.consoleErrors.length === 0;
+      checks.commandNoPageCrash = commandDiagnostics.pageCrashes.length === 0;
+    }
+    if (hasSuite('browsing')) {
+      checks.findBarConsoleClean = findBarDiagnostics.consoleErrors.length === 0;
+      checks.findBarNoPageCrash = findBarDiagnostics.pageCrashes.length === 0;
+      checks.reloadedShellConsoleClean = reloadedShellDiagnostics.consoleErrors.length === 0;
+      checks.reloadedShellNoPageCrash = reloadedShellDiagnostics.pageCrashes.length === 0;
+      activeDiagEntries.push(['reloadedShell', reloadedShellDiagnostics]);
+    }
+    if (hasSuite('extensions')) {
+      checks.extensionPopupConsoleClean = extensionPopupDiagnostics.consoleErrors.length === 0;
+      checks.extensionPopupNoPageCrash = extensionPopupDiagnostics.pageCrashes.length === 0;
+    }
+    if (hasSuite('overlays') || hasSuite('settings')) {
+      checks.settingsConsoleClean = settingsDiagnostics.consoleErrors.length === 0;
+      checks.settingsNoPageCrash = settingsDiagnostics.pageCrashes.length === 0;
+    }
+    if (hasSuite('overlays') || hasSuite('autocomplete') || hasSuite('settings')) {
+      checks.topPopoverConsoleClean = topPopoverDiagnostics.consoleErrors.length === 0;
+      checks.topPopoverNoPageCrash = topPopoverDiagnostics.pageCrashes.length === 0;
+    }
+  }
+
+  if (hasSuite('core')) {
+    Object.assign(checks, {
+      controllerKindTilingCore,
+      builtShellUiLoaded,
+      builtOverlayUiLoaded,
+      chromeBridgeExposed,
+      overlayBridgeExposed,
+      shellReactRendered,
+      overlayReactRendered,
+      ipcGetState,
+      ipcToggleTabBar,
+      ipcToggleTabBarOrientation,
+      ipcSplitPane,
+      ipcResizeGutter,
+      ipcDragOverlaySnapshot,
+      ipcDragCancelPreserves,
+      ipcDragCommitMutates,
+      paneViewsMountedDuringDrag,
+      overlayInputShieldToggles,
+      dailyDriverTilingErgonomics,
+      dockIconResolves: dockIconLoaded,
+      baseWindowCreated,
+      webContentsViewCreated,
+      windowButtonPositionAvailable,
+      trafficLightPositionApplied: trafficLightPositions.some((entry) => entry.position !== null),
+      borderRadiusSupported: paneCapabilities.borderRadiusSupported,
+      borderRadiusApplied: paneCapabilities.borderRadiusApplied,
+      borderRadiusRadius11: paneCapabilities.borderRadiusRadius === 11,
+      paneViewInsetApplied,
+      paneHeaderAutoHideDefault,
+      paneHeaderPinnedGeometry,
+      paneHeaderToggleRestores,
+      overlayCreated,
+      overlayIgnoreMouseEventsAvailable,
+    });
+    details.core = {
+      controllerKind,
+      glassBackend,
+      shellTitle,
+      overlayTitle,
+      dockIconSize,
+      trafficLightPositions,
+      shellIpc,
+      gpuFeatureStatus,
+    };
+  }
+
+  if (hasSuite('drm')) {
+    Object.assign(checks, {
+      componentsReady: drm.componentsReady && drm.widevine.ready,
+      widevineEmeSupported: emeResult.supported === true,
+    });
+    details.drm = {
+      ecsAvailable: drm.ecsAvailable,
+      componentsReady: drm.componentsReady,
+      componentsReadyMs: drm.componentsReadyMs,
+      componentsError: drm.componentsError,
+      liveComponentsStatus,
+      widevine: drm.widevine,
+      userAgentApplied: appliedUserAgent,
+      widevineEme: emeResult,
+    };
+  }
+
+  if (hasSuite('floating')) {
+    Object.assign(checks, {
+      ipcFloatPaneUpdatesAndCollapses,
+      floatingPaneZOrderAboveTiled,
+      ipcMoveFloatingPane,
+      ipcResizeFloatingPane,
+      ipcFocusFloatingPanePromotesZOrder,
+      ipcDockFloatingPaneSettles,
+      floatingPaneBorderRadiusZero,
+      tiledRoundedWhileFloating,
+      floatingChromeBackdropDark,
+      dockedPaneBorderRadiusRestored,
+    });
+    details.floating = slice2Report;
+  }
+
+  if (hasSuite('command-bar')) {
+    Object.assign(checks, {
+      builtCommandUiLoaded,
+      commandBridgeExposed,
+      commandReactRendered,
+      commandBarOpensAboveAllViews,
+      commandBarQueryAndExecuteAction,
+      commandBarPaneJump,
+      commandBarCloseLeavesZeroStrayOverlays,
+    });
+    details.commandBar = {
+      commandTitle,
+      commandActualUrl,
+      ...(slice2Report.commandBar ? { result: slice2Report.commandBar } : {}),
+    };
+  }
+
+  if (hasSuite('drag-drop')) {
+    Object.assign(checks, {
+      linkDragProgressiveActivation,
+      linkDragOverlayPillAndCancel,
+      linkDragSplitCreatesTargetUrl,
+      linkDragCenterNavigatesPane,
+      linkDragAltFloatCreatesFloatingPane,
+      linkDragAltDomDropAndRace,
+      linkDragTabBarOpensNewTab,
+      linkDragUnsafeUrlsRejected,
+      linkOptionClickSplitsAndFloats,
+      linkPanePreloadIsolated,
+    });
+    details.dragDrop = linkDragReport;
+  }
+
+  if (hasSuite('browsing')) {
+    Object.assign(checks, {
+      track2IsolatedDataDir,
+      track2HistoryRecorded,
+      track2BookmarkToggle,
+      track2PageZoom,
+      track2AudioMuteToggle,
+      track2FindInPageLifecycle,
+      track2PopupRouting,
+      track2ReopenLastClosed,
+      multiHopRedirectNoLoop,
+      realClickE2eNavigationStable,
+      dailyDriverTabNamingAndRename,
+      track2WorkspaceSaveAndReload,
+      reloadedPinnedAndFloatingRadiusZero,
+    });
+    details.browsing = {
+      track2: track2Report,
+      multiHopRedirect: multiHopRedirectReport,
+      realClickE2eNavigation: realClickE2eNavigationReport,
+    };
+  }
+
+  if (hasSuite('identity')) {
+    Object.assign(checks, {
+      browserIdentityHttpHeaders,
+      browserIdentityJsConsistent,
+      browserIdentityPopupConsistent,
+      googleAuthCrossBoundaryRedirectNoLoop,
+    });
+    details.identity = {
+      browserIdentity: browserIdentityReport,
+      googleAuthCrossBoundaryRedirect: googleAuthCrossBoundaryRedirectReport,
+    };
+  }
+
+  if (hasSuite('extensions')) {
+    Object.assign(checks, {
+      track3ExtensionLoadAndMetadata,
+      track3ContentScriptAndIsolation,
+      track3ExtensionPopupLifecycle,
+      track3ExtensionsManagerAbovePanes,
+      track3ExtensionUnload,
+      track3CompanionDevToolsToggle,
+      track3CompanionDevToolsCleanup,
+      track3DetachedDevToolsToggle,
+    });
+    details.extensions = track3Report;
+  }
+
+  if (hasSuite('fullscreen')) {
+    Object.assign(checks, {
+      htmlFullScreenTakeoverAndRestore,
+      postFullscreenFloatingRadiusZero,
+    });
+    details.fullscreen = htmlFullScreenReport;
+  }
+
+  if (hasSuite('settings')) {
+    activeDiagEntries.push(['appearanceE2e', appearanceE2eDiagnostics]);
+    Object.assign(checks, {
+      dailyDriverSettingsAndSearch,
+      dailyDriverClearSiteData,
+      dailyDriverClearBrowsingData,
+      dailyDriverPermissions,
+      dailyDriverResilienceAndHover,
+      dailyDriverMemorySaver,
+      postWakeAutoHideRadius11,
+      postWakePinnedRadiusZero,
+      postWakeFloatingRadiusZero,
+      appearanceSettingsTabBarLiveOk,
+      appearanceSettingsTabBarDivergenceOk,
+      appearanceSettingsSiblingsLiveOk,
+      appearanceE2eConsoleClean: appearanceE2eDiagnostics.consoleErrors.length === 0,
+      appearanceE2eNoPageCrash: appearanceE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.settings = {
+      dailyDriver: dailyDriverReport,
+      appearanceSettings: appearanceSettingsReport,
+    };
+  }
+
+  if (hasSuite('autocomplete')) {
+    Object.assign(checks, {
+      track2AutocompleteRanking,
+      topUrlAutocompleteOk,
+      omniboxRecommendationFirstE2eOk,
+      newPaneTabAddressBarFocusE2eOk,
+    });
+    details.autocomplete = {
+      omniboxRecommendationFirst: omniboxRecommendationFirstReport,
+      newPaneTabAddressBarFocus: newPaneTabAddressBarFocusReport,
+    };
+  }
+
+  if (hasSuite('overlays')) {
+    Object.assign(checks, {
+      pointerFocusAndHoverZeroOcclusion,
+      dailyDriverTopLayerOverlays,
+    });
+    details.overlays = {
+      topLayerOverlays: (dailyDriverReport as Record<string, unknown>).topLayerOverlays,
+    };
+  }
+
+  if (hasSuite('navigation')) {
+    Object.assign(checks, {
+      keyboardNavigationE2e,
+    });
+    details.navigation = keyboardNavigationE2eReport;
+  }
+
+  if (hasSuite('profiles')) {
+    activeDiagEntries.push(['multiProfile', multiProfileDiagnostics]);
+    Object.assign(checks, {
+      flatSidebarZeroGroupsOk,
+      legacyWorkspaceMigrationOk,
+      flatTabKeyboardNavTopAndSideOk,
+      multiProfileDefaultPersonalOk,
+      multiProfileSwitcherPopoverZOrderOk,
+      multiProfileCreateWorkAndIsolationOk,
+      multiProfileCrossWindowDragRejectedOk,
+      multiProfileReloadAndDeleteOk,
+      multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
+      multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
+    });
+    details.profiles = {
+      flatSidebar: flatSidebarReport,
+      multiProfile: multiProfileReport,
+    };
+  }
+
+  if (hasSuite('theme')) {
+    activeDiagEntries.push(['themeE2e', themeE2eDiagnostics]);
+    Object.assign(checks, {
+      unthemedWebCanvasWhiteOk,
+      darkColorSchemeCanvasDarkOk,
+      aboutBlankThemeAwareOk,
+      liveThemeSwitchAllSurfacesOk,
+      themeE2eConsoleClean: themeE2eDiagnostics.consoleErrors.length === 0,
+      themeE2eNoPageCrash: themeE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.theme = webCanvasAndThemeReport;
+  }
+
+  if (hasSuite('updater')) {
+    activeDiagEntries.push(['autoUpdateE2e', autoUpdateE2eDiagnostics]);
+    Object.assign(checks, {
+      autoUpdatePreloadIpcOk,
+      autoUpdateAboutSettingsDarkAndLightOk,
+      autoUpdateAutoCheckTogglePersistsOk,
+      autoUpdateE2eConsoleClean: autoUpdateE2eDiagnostics.consoleErrors.length === 0,
+      autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.updater = autoUpdateReport;
+  }
+
+  if (hasSuite('window-focus-os') && allowVisibleWindows) {
+    Object.assign(checks, {
+      unfocusedHoverNoFocusSteal,
+    });
+    details.windowFocusOs = unfocusedHoverNoFocusStealReport;
+  }
+
+  if (
+    hasSuite('core') &&
+    hasSuite('floating') &&
+    hasSuite('fullscreen') &&
+    hasSuite('settings') &&
+    hasSuite('browsing')
+  ) {
+    paneCornerRadiusPolicyVerified =
       paneHeaderAutoHideDefault &&
       paneHeaderPinnedGeometry &&
       paneHeaderToggleRestores &&
@@ -10322,94 +10567,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       postWakeAutoHideRadius11 &&
       postWakePinnedRadiusZero &&
       postWakeFloatingRadiusZero &&
-      reloadedPinnedAndFloatingRadiusZero),
-    overlayCreated,
-    overlayIgnoreMouseEventsAvailable,
-    componentsReady: drm.componentsReady && drm.widevine.ready,
-    widevineEmeSupported: emeResult.supported === true,
-  };
-  const ok = Object.values(checks).every(Boolean);
-
-  const report = {
-    ok,
-    checks,
-    electron: drm.electronVersion,
-    chrome: drm.chromeVersion,
-    node: drm.nodeVersion,
-    platform: drm.platform,
-    arch: drm.arch,
-    macOS: drm.osVersion,
-    controller: {
-      kind: controllerKind,
-      isTilingCore: controllerKindTilingCore,
-    },
-    builtUi: {
-      shell: {
-        expectedPath: builtShellPath,
-        expectedUrl: shellExpectedUrl,
-        actualUrl: shellActualUrl,
-        title: shellTitle,
-        loadedBuilt: builtShellUiLoaded,
-        reactRendered: shellReactRendered,
-      },
-      overlay: {
-        expectedPath: builtOverlayPath,
-        expectedUrl: overlayExpectedUrl,
-        actualUrl: overlayActualUrl,
-        title: overlayTitle,
-        loadedBuilt: builtOverlayUiLoaded,
-        reactRendered: overlayReactRendered,
-      },
-      command: {
-        expectedPath: builtCommandPath,
-        expectedUrl: commandExpectedUrl,
-        actualUrl: commandActualUrl,
-        title: commandTitle,
-        loadedBuilt: builtCommandUiLoaded,
-        reactRendered: commandReactRendered,
-      },
-    },
-    rendererDiagnostics: {
-      shell: shellDiagnostics,
-      overlay: overlayDiagnostics,
-      command: commandDiagnostics,
-      findBar: findBarDiagnostics,
-      extensionPopup: extensionPopupDiagnostics,
-      settings: settingsDiagnostics,
-      topPopover: topPopoverDiagnostics,
-      reloadedShell: reloadedShellDiagnostics,
-      multiProfile: multiProfileDiagnostics,
-      themeE2e: themeE2eDiagnostics,
-      autoUpdateE2e: autoUpdateE2eDiagnostics,
-      appearanceE2e: appearanceE2eDiagnostics,
-    },
-    shellIpc: {
-      getState: ipcGetState,
-      toggleTabBar: ipcToggleTabBar,
-      toggleTabBarOrientation: ipcToggleTabBarOrientation,
-      splitPane: ipcSplitPane,
-      resizeGutter: ipcResizeGutter,
-      dragOverlaySnapshot: ipcDragOverlaySnapshot,
-      dragCancelPreserves: ipcDragCancelPreserves,
-      dragCommitMutates: ipcDragCommitMutates,
-      ...shellIpc,
-    },
-    slice2: slice2Report,
-    linkDrag: linkDragReport,
-    track2: track2Report,
-    track3: track3Report,
-    browserIdentity: browserIdentityReport,
-    googleAuthCrossBoundaryRedirect: googleAuthCrossBoundaryRedirectReport,
-    multiHopRedirect: multiHopRedirectReport,
-    realClickE2eNavigation: realClickE2eNavigationReport,
-    htmlFullScreen: htmlFullScreenReport,
-    dailyDriver: dailyDriverReport,
-    flatSidebar: flatSidebarReport,
-    multiProfile: multiProfileReport,
-    webCanvasAndTheme: webCanvasAndThemeReport,
-    autoUpdate: autoUpdateReport,
-    appearanceSettings: appearanceSettingsReport,
-    paneCornerRadius: (paneCornerRadiusReport = {
+      reloadedPinnedAndFloatingRadiusZero;
+    checks.paneCornerRadiusPolicyVerified = paneCornerRadiusPolicyVerified;
+    paneCornerRadiusReport = {
       ok: paneCornerRadiusPolicyVerified,
       paneHeaderAutoHideDefault,
       paneHeaderPinnedGeometry,
@@ -10423,48 +10583,43 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       postWakePinnedRadiusZero,
       postWakeFloatingRadiusZero,
       reloadedPinnedAndFloatingRadiusZero,
-    }),
-    dockIcon: {
-      path: dockIconPath,
-      loaded: dockIconLoaded,
-      size: dockIconSize,
-    },
-    glass: {
-      backend: glassBackend,
-      paneViewInsetApplied,
-    },
-    trafficLightPositions,
-    drm: {
-      ecsAvailable: drm.ecsAvailable,
-      componentsReady: drm.componentsReady,
-      componentsReadyMs: drm.componentsReadyMs,
-      componentsError: drm.componentsError,
-      componentsStatus: drm.componentsStatus,
-      liveComponentsStatus,
-      widevine: drm.widevine,
-      userAgent: drm.userAgent,
-      userAgentApplied: appliedUserAgent,
-      userAgentIsStandardChrome: !drm.userAgent.includes('Electron') && drm.userAgent.includes('Chrome/'),
-    },
-    baseWindow: {
-      created: baseWindowCreated,
-      setWindowButtonPositionAvailable: windowButtonPositionAvailable,
-      contentSize: { width: mainContentWidth, height: mainContentHeight },
-    },
-    webContentsView: {
-      created: webContentsViewCreated,
-      shellBridgeExposed: chromeBridgeExposed,
-      ...paneCapabilities,
-    },
-    overlayWindow: {
-      created: overlayCreated,
-      setIgnoreMouseEventsAvailable: overlayIgnoreMouseEventsAvailable,
-      overlayBridgeExposed,
-      bounds: { width: overlayWidth, height: overlayHeight },
-    },
-    widevineEme: emeResult,
-    gpuFeatureStatus,
-    notes,
+    };
+    details.paneCornerRadius = paneCornerRadiusReport;
+  }
+
+  checks.rendererLoadFailuresClean = activeDiagEntries.every(
+    ([, diag]) => diag.loadFailures.length === 0,
+  );
+
+  const failedChecks = Object.entries(checks)
+    .filter(([, passed]) => !passed)
+    .map(([key]) => key);
+  const ok = selectedSuites.length > 0 && failedChecks.length === 0;
+  const durationMs = Date.now() - runStartedAt;
+
+  const failingDiagnostics: Record<string, RendererDiagnosticsSnapshot> = {};
+  for (const [name, diag] of activeDiagEntries) {
+    if (
+      diag.consoleErrors.length > 0 ||
+      diag.pageCrashes.length > 0 ||
+      diag.loadFailures.length > 0
+    ) {
+      failingDiagnostics[name] = diag;
+    }
+  }
+
+  const report = {
+    ok,
+    suitesRun: [...selectedSuites],
+    durationMs,
+    suiteDurationsMs,
+    failedChecks,
+    checks,
+    ...(Object.keys(failingDiagnostics).length > 0
+      ? { rendererDiagnostics: failingDiagnostics }
+      : {}),
+    ...(failedChecks.length > 0 ? { details } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
   };
 
   const text = `TILDE_SMOKE_CHECK_RESULT_BEGIN\n${JSON.stringify(report, null, 2)}\nTILDE_SMOKE_CHECK_RESULT_END\n`;
