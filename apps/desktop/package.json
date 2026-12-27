@@ -2,6 +2,7 @@
   "name": "@tilde/desktop",
   "productName": "Tilde",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Tilde desktop shell - macOS Electron (castLabs ECS) with multi-WebContentsView tiling islands and Widevine DRM.",
   "main": "dist/main/index.js",

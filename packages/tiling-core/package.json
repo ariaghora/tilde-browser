@@ -1,6 +1,7 @@
 {
   "name": "@tilde/tiling-core",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Pure TypeScript tiling layout engine, workspace state, docking geometry and design tokens for Tilde.",
