@@ -31,6 +31,11 @@ const {
   parseExtensionManifest,
   deriveExtensionIdFromBytes,
   encodeChromiumExtensionId,
+  CHROME_WEBSTORE_ORIGIN,
+  isChromeWebStoreOrigin,
+  verifyChromeWebStoreIpcEvent,
+  assertChromeWebStoreIpcEvent,
+  WebStoreInstallCoordinator,
 } = extensionsMod;
 
 // Valid 1x1 transparent PNG bytes.
@@ -884,6 +889,461 @@ test('ExtensionManager resolves webstoreId lookup even for proof-less synthetic 
     assert.equal(manager.removeExtension(expectedId), true);
     assert.equal(manager.getWebStoreStatus(expectedId), 'installable');
 
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Origin verification & Web Store IPC rejection tests
+// ---------------------------------------------------------------------------
+
+test('isChromeWebStoreOrigin and verifyChromeWebStoreIpcEvent strictly enforce top-level HTTPS origin', () => {
+  assert.equal(CHROME_WEBSTORE_ORIGIN, 'https://chromewebstore.google.com');
+
+  // Valid top-level URLs
+  assert.equal(isChromeWebStoreOrigin('https://chromewebstore.google.com'), true);
+  assert.equal(isChromeWebStoreOrigin('https://chromewebstore.google.com/'), true);
+  assert.equal(
+    isChromeWebStoreOrigin('https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm'),
+    true,
+  );
+  assert.equal(isChromeWebStoreOrigin('https://chromewebstore.google.com:443/detail/foo'), true);
+
+  // Disallowed URLs
+  for (const bad of [
+    '',
+    '   ',
+    'http://chromewebstore.google.com/detail/foo',
+    'https://chromewebstore.google.com:8443/detail/foo',
+    'https://evil.chromewebstore.google.com/',
+    'https://chromewebstore.google.com.evil.com/',
+    'https://chrome.google.com/webstore',
+    'https://example.com',
+    'file:///Users/test/index.html',
+    'about:blank',
+    'chrome-extension://cjpalhdlnbpafiamejdnhcphjbkeiagm/popup.html',
+    'not-a-url',
+  ]) {
+    assert.equal(isChromeWebStoreOrigin(bad), false, `expected "${bad}" to be rejected`);
+  }
+
+  // Valid main-frame event
+  const mainFrame = { url: 'https://chromewebstore.google.com/detail/demo/abcdefghijklmnopabcdefghijklmnop' };
+  const validEvent = {
+    senderFrame: mainFrame,
+    sender: {
+      mainFrame,
+      getURL: () => mainFrame.url,
+    },
+  };
+  assert.deepEqual(verifyChromeWebStoreIpcEvent(validEvent), {
+    ok: true,
+    origin: CHROME_WEBSTORE_ORIGIN,
+  });
+  assert.doesNotThrow(() => assertChromeWebStoreIpcEvent(validEvent));
+
+  // Missing sender / senderFrame
+  assert.equal(verifyChromeWebStoreIpcEvent(null).reason, 'missing-sender');
+  assert.equal(verifyChromeWebStoreIpcEvent({ sender: null, senderFrame: mainFrame }).reason, 'missing-sender');
+  assert.equal(verifyChromeWebStoreIpcEvent({ sender: { mainFrame }, senderFrame: null }).reason, 'missing-sender');
+
+  // Subframe spoofing (even if subframe URL claims to be chromewebstore.google.com)
+  const subframe = { url: 'https://chromewebstore.google.com/detail/sub' };
+  const subframeRes = verifyChromeWebStoreIpcEvent({
+    senderFrame: subframe,
+    sender: {
+      mainFrame: { url: 'https://chromewebstore.google.com/' },
+      getURL: () => 'https://chromewebstore.google.com/',
+    },
+  });
+  assert.equal(subframeRes.ok, false);
+  assert.equal(subframeRes.reason, 'subframe');
+  assert.throws(() =>
+    assertChromeWebStoreIpcEvent({
+      senderFrame: subframe,
+      sender: { mainFrame: { url: 'https://example.com/' } },
+    }),
+    /subframe/,
+  );
+
+  // Non-CWS main frame origin
+  const evilFrame = { url: 'https://evil.example.com/' };
+  const evilRes = verifyChromeWebStoreIpcEvent({
+    senderFrame: evilFrame,
+    sender: { mainFrame: evilFrame, getURL: () => evilFrame.url },
+  });
+  assert.equal(evilRes.ok, false);
+  assert.equal(evilRes.reason, 'disallowed-origin');
+  assert.throws(() => assertChromeWebStoreIpcEvent({ senderFrame: evilFrame, sender: { mainFrame: evilFrame } }), /disallowed-origin/);
+
+  // Sender URL mismatch (TOCTOU navigation guard)
+  const mismatchRes = verifyChromeWebStoreIpcEvent({
+    senderFrame: mainFrame,
+    sender: { mainFrame, getURL: () => 'https://attacker.example.com/' },
+  });
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.reason, 'disallowed-origin');
+});
+
+// ---------------------------------------------------------------------------
+// WebStoreInstallCoordinator lifecycle & temp-staging cleanup tests
+// ---------------------------------------------------------------------------
+
+function buildSignedTestCrx(name: string, permissions: string[] = ['storage', 'tabs']) {
+  const key = generateTestDerPublicKey();
+  const manifest = {
+    manifest_version: 3,
+    name,
+    version: '1.2.3',
+    description: `${name} test description`,
+    permissions,
+    host_permissions: ['https://example.com/*'],
+    icons: { '48': 'icon48.png' },
+  };
+  const zip = buildZipBuffer([
+    { name: 'manifest.json', content: JSON.stringify(manifest) },
+    { name: 'icon48.png', content: TINY_PNG },
+  ]);
+  const crxBuffer = buildCrx2(key.derPubKey, zip);
+  return { key, manifest, crxBuffer };
+}
+
+test('WebStoreInstallCoordinator shell trigger: fetching -> confirm -> installing -> clear + cleanup', async () => {
+  const tempRoot = makeTempDir('tilde-ws-coord-');
+  const dataDir = path.join(tempRoot, 'data');
+  const stagingRoot = path.join(tempRoot, 'staging');
+  fs.mkdirSync(stagingRoot, { recursive: true });
+
+  try {
+    const { key, crxBuffer } = buildSignedTestCrx('Shell Flow Ext');
+    const manager = new ExtensionManager({
+      env: { [TILDE_DATA_DIR_ENV]: dataDir },
+      session: { extensions: new FakeSessionExtensions() },
+    });
+    await manager.initialize();
+
+    const prompts: Array<import('../src/shared/contract').WebStoreInstallPromptSnapshot | null> = [];
+    const toasts: Array<{ message: string; tone: string }> = [];
+
+    const coordinator = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      getProfileName: () => 'Work',
+      stagingParentDir: stagingRoot,
+      onPromptChange: (prompt) => {
+        prompts.push(prompt);
+      },
+      onToast: (message, tone) => {
+        toasts.push({ message, tone });
+      },
+      downloadOptions: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ 'content-length': String(crxBuffer.byteLength) }),
+          async arrayBuffer() {
+            return crxBuffer.buffer.slice(crxBuffer.byteOffset, crxBuffer.byteOffset + crxBuffer.byteLength);
+          },
+        }),
+      },
+    });
+
+    // Reject invalid target without opening prompt
+    const invalidRes = await coordinator.startShellInstall('not-a-valid-target');
+    assert.equal(invalidRes.ok, false);
+    assert.equal(prompts.length, 0);
+
+    // Start valid shell install
+    const installPromise = coordinator.startShellInstall(
+      `https://chromewebstore.google.com/detail/shell-flow-ext/${key.extensionId}`,
+      { source: 'pane-header', paneId: 'pane-1' },
+    );
+
+    // Wait until coordinator reaches confirm stage
+    for (let i = 0; i < 50 && coordinator.getPrompt()?.stage !== 'confirm'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const confirmPrompt = coordinator.getPrompt();
+    assert.ok(confirmPrompt, 'expected confirm prompt');
+    assert.equal(confirmPrompt.stage, 'confirm');
+    assert.equal(confirmPrompt.name, 'Shell Flow Ext');
+    assert.equal(confirmPrompt.version, '1.2.3');
+    assert.equal(confirmPrompt.profileName, 'Work');
+    assert.equal(confirmPrompt.source, 'pane-header');
+    assert.equal(confirmPrompt.paneId, 'pane-1');
+    assert.ok(confirmPrompt.iconDataUrl?.startsWith('data:image/png;base64,'));
+    assert.ok(confirmPrompt.permissions.length > 0);
+    assert.deepEqual(confirmPrompt.hostPermissions, ['https://example.com/*']);
+    // Staged directory exists during confirm
+    assert.equal(fs.readdirSync(stagingRoot).length, 1);
+
+    // Confirm install
+    const confirmRes = await coordinator.confirmInstall(confirmPrompt.requestId);
+    const shellRes = await installPromise;
+    assert.equal(confirmRes.ok, true);
+    assert.equal(shellRes.ok, true);
+    assert.equal(shellRes.extension?.id, key.extensionId);
+    assert.equal(coordinator.getPrompt(), null);
+    assert.equal(fs.readdirSync(stagingRoot).length, 0, 'staged temp dir must be cleaned up after commit');
+    assert.ok(toasts.some((t) => t.tone === 'success' && t.message.includes('Shell Flow Ext')));
+
+    // Stages observed include fetching -> confirm -> installing -> null
+    const stages = prompts.map((p) => (p ? p.stage : null));
+    assert.ok(stages.includes('fetching'));
+    assert.ok(stages.includes('confirm'));
+    assert.ok(stages.includes('installing'));
+    assert.equal(stages[stages.length - 1], null);
+
+    // Reject already-installed cleanly without opening sheet
+    const countBefore = prompts.length;
+    const dupRes = await coordinator.startShellInstall(key.extensionId);
+    assert.equal(dupRes.ok, false);
+    assert.match(dupRes.error ?? '', /already installed/i);
+    assert.equal(prompts.length, countBefore);
+
+    coordinator.dispose();
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('WebStoreInstallCoordinator cleans up staged dir & aborts fetch on cancel and window dispose', async () => {
+  const tempRoot = makeTempDir('tilde-ws-cleanup-');
+  const dataDir = path.join(tempRoot, 'data');
+  const stagingRoot = path.join(tempRoot, 'staging');
+  fs.mkdirSync(stagingRoot, { recursive: true });
+
+  try {
+    const { key, crxBuffer } = buildSignedTestCrx('Cancel Cleanup Ext');
+    const manager = new ExtensionManager({
+      env: { [TILDE_DATA_DIR_ENV]: dataDir },
+      session: { extensions: new FakeSessionExtensions() },
+    });
+    await manager.initialize();
+
+    // 1. Cancel during fetching aborts signal
+    let capturedSignal: AbortSignal | undefined;
+    const coordFetchCancel = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      stagingParentDir: stagingRoot,
+      onPromptChange: () => undefined,
+      downloadOptions: {
+        fetchImpl: async (_url, init) => {
+          capturedSignal = init?.signal;
+          return await new Promise((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        },
+      },
+    });
+
+    const fetchPromise = coordFetchCancel.startShellInstall(key.extensionId);
+    const fetchPrompt = coordFetchCancel.getPrompt();
+    assert.equal(fetchPrompt?.stage, 'fetching');
+    assert.equal(coordFetchCancel.cancelInstall(fetchPrompt!.requestId), true);
+    const fetchRes = await fetchPromise;
+    assert.equal(fetchRes.ok, false);
+    assert.equal(fetchRes.cancelled, true);
+    assert.equal(capturedSignal?.aborted, true);
+    assert.equal(coordFetchCancel.getPrompt(), null);
+    coordFetchCancel.dispose();
+
+    // 2. Cancel during confirm cleans up staged temp dir
+    const coordConfirmCancel = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      stagingParentDir: stagingRoot,
+      onPromptChange: () => undefined,
+      downloadOptions: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ 'content-length': String(crxBuffer.byteLength) }),
+          async arrayBuffer() {
+            return crxBuffer.buffer.slice(crxBuffer.byteOffset, crxBuffer.byteOffset + crxBuffer.byteLength);
+          },
+        }),
+      },
+    });
+
+    const cancelPromise = coordConfirmCancel.startShellInstall(key.extensionId);
+    for (let i = 0; i < 50 && coordConfirmCancel.getPrompt()?.stage !== 'confirm'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(fs.readdirSync(stagingRoot).length, 1);
+    assert.equal(coordConfirmCancel.cancelInstall(coordConfirmCancel.getPrompt()!.requestId), true);
+    const cancelRes = await cancelPromise;
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(fs.readdirSync(stagingRoot).length, 0, 'staged dir must be deleted on cancel');
+    coordConfirmCancel.dispose();
+
+    // 3. Window dispose during confirm cleans up staged temp dir
+    const coordDispose = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      stagingParentDir: stagingRoot,
+      onPromptChange: () => undefined,
+      downloadOptions: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ 'content-length': String(crxBuffer.byteLength) }),
+          async arrayBuffer() {
+            return crxBuffer.buffer.slice(crxBuffer.byteOffset, crxBuffer.byteOffset + crxBuffer.byteLength);
+          },
+        }),
+      },
+    });
+
+    const disposePromise = coordDispose.startShellInstall(key.extensionId);
+    for (let i = 0; i < 50 && coordDispose.getPrompt()?.stage !== 'confirm'; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(fs.readdirSync(stagingRoot).length, 1);
+    coordDispose.dispose();
+    const disposeRes = await disposePromise;
+    assert.equal(disposeRes.cancelled, true);
+    assert.equal(fs.readdirSync(stagingRoot).length, 0, 'staged dir must be deleted on window dispose');
+
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('WebStoreInstallCoordinator Web Store shim flow (beginInstallWithManifest3 + completeInstall)', async () => {
+  const tempRoot = makeTempDir('tilde-ws-api-');
+  const dataDir = path.join(tempRoot, 'data');
+  const stagingRoot = path.join(tempRoot, 'staging');
+  fs.mkdirSync(stagingRoot, { recursive: true });
+
+  try {
+    const { key, manifest, crxBuffer } = buildSignedTestCrx('CWS API Ext');
+    const manager = new ExtensionManager({
+      env: { [TILDE_DATA_DIR_ENV]: dataDir },
+      session: { extensions: new FakeSessionExtensions() },
+    });
+    await manager.initialize();
+
+    const coordinator = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      getProfileName: () => 'Personal',
+      stagingParentDir: stagingRoot,
+      onPromptChange: () => undefined,
+      downloadOptions: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ 'content-length': String(crxBuffer.byteLength) }),
+          async arrayBuffer() {
+            return crxBuffer.buffer.slice(crxBuffer.byteOffset, crxBuffer.byteOffset + crxBuffer.byteLength);
+          },
+        }),
+      },
+    });
+
+    // Unapproved completeInstall must be rejected
+    const unapproved = await coordinator.completeWebStoreApiInstall(key.extensionId);
+    assert.equal(unapproved.ok, false);
+    assert.match(unapproved.error ?? '', /not confirmed/i);
+
+    // Cancel flow resolves beginInstallWithManifest3 with 'user_cancelled'
+    const cancelBeginPromise = coordinator.beginWebStoreApiInstall({
+      id: key.extensionId,
+      manifest: JSON.stringify(manifest),
+      localizedName: 'CWS API Ext',
+      iconUrl: 'https://lh3.googleusercontent.com/test-icon.png',
+      paneId: 'pane-cws',
+    });
+    const cancelPrompt = coordinator.getPrompt();
+    assert.equal(cancelPrompt?.stage, 'confirm');
+    assert.equal(cancelPrompt?.source, 'webstore-api');
+    assert.equal(coordinator.cancelInstall(cancelPrompt!.requestId), true);
+    assert.equal(await cancelBeginPromise, 'user_cancelled');
+    assert.equal(coordinator.getPrompt(), null);
+
+    // Unapproved completeInstall after cancel is still rejected
+    const afterCancel = await coordinator.completeWebStoreApiInstall(key.extensionId);
+    assert.equal(afterCancel.ok, false);
+
+    // Confirm flow resolves beginInstallWithManifest3 with '' and lets completeInstall commit
+    const confirmBeginPromise = coordinator.beginWebStoreApiInstall({
+      id: key.extensionId,
+      manifest: JSON.stringify(manifest),
+      localizedName: 'CWS API Ext',
+      iconUrl: 'https://lh3.googleusercontent.com/test-icon.png',
+      paneId: 'pane-cws',
+    });
+    const confirmPrompt = coordinator.getPrompt();
+    assert.equal(confirmPrompt?.stage, 'confirm');
+    const confirmAck = await coordinator.confirmInstall(confirmPrompt!.requestId);
+    assert.equal(confirmAck.ok, true);
+    assert.equal(await confirmBeginPromise, '');
+    assert.equal(coordinator.getPrompt()?.stage, 'installing');
+
+    const completeRes = await coordinator.completeWebStoreApiInstall(key.extensionId);
+    assert.equal(completeRes.ok, true);
+    assert.equal(completeRes.extension?.id, key.extensionId);
+    assert.equal(manager.getWebStoreStatus(key.extensionId), 'enabled');
+    assert.equal(coordinator.getPrompt(), null);
+    assert.equal(fs.readdirSync(stagingRoot).length, 0, 'staged temp dir must be cleaned up after completeInstall');
+
+    coordinator.dispose();
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('WebStoreInstallCoordinator rejects mismatched CRX signature and cleans up staging dir', async () => {
+  const tempRoot = makeTempDir('tilde-ws-mismatch-');
+  const dataDir = path.join(tempRoot, 'data');
+  const stagingRoot = path.join(tempRoot, 'staging');
+  fs.mkdirSync(stagingRoot, { recursive: true });
+
+  try {
+    const expectedKey = generateTestDerPublicKey();
+    const attacker = buildSignedTestCrx('Attacker Ext');
+    const manager = new ExtensionManager({
+      env: { [TILDE_DATA_DIR_ENV]: dataDir },
+      session: { extensions: new FakeSessionExtensions() },
+    });
+    await manager.initialize();
+
+    const coordinator = new WebStoreInstallCoordinator({
+      extensionManager: manager,
+      stagingParentDir: stagingRoot,
+      onPromptChange: () => undefined,
+      downloadOptions: {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: makeHeaders({ 'content-length': String(attacker.crxBuffer.byteLength) }),
+          async arrayBuffer() {
+            return attacker.crxBuffer.buffer.slice(
+              attacker.crxBuffer.byteOffset,
+              attacker.crxBuffer.byteOffset + attacker.crxBuffer.byteLength,
+            );
+          },
+        }),
+      },
+    });
+
+    const res = await coordinator.startShellInstall(expectedKey.extensionId);
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? '', /mismatch/i);
+    assert.equal(coordinator.getPrompt()?.stage, 'error');
+    assert.equal(fs.readdirSync(stagingRoot).length, 0);
+
+    // Dismissing error clears prompt cleanly
+    assert.equal(coordinator.cancelInstall(coordinator.getPrompt()!.requestId), true);
+    assert.equal(coordinator.getPrompt(), null);
+
+    coordinator.dispose();
     manager.dispose();
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
