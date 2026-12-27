@@ -20,7 +20,7 @@
  * `setWindowButtonPosition` when the tab bar is in `top` / `side` mode.
  */
 
-import { app, BaseWindow, clipboard, dialog, ipcMain, screen, WebContentsView } from 'electron';
+import { app, BaseWindow, clipboard, dialog, ipcMain, nativeTheme, screen, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
 import {
   linkTitleFallback,
@@ -54,6 +54,7 @@ import {
   type PermissionDecision,
   type Point,
   type Rect,
+  type ResolvedTheme,
   type ProfileAvatarIcon,
   type ProfileSummary,
   type SiteInfoSnapshot,
@@ -132,6 +133,7 @@ import {
   createTrafficLightState,
   planWindowGlass,
   resetTrafficLightState,
+  syncWindowGlassTheme,
   syncWindowTrafficLights,
   type GlassBackend,
   type TrafficLightState,
@@ -375,6 +377,7 @@ export function storeSettingsToContract(stored: StoreTildeSettings): ContractTil
     blankLinkTarget: stored.general.newLinkBehavior,
     downloadDir: stored.general.downloadDirectory,
     askWhereToSave: stored.general.askWhereToSave,
+    theme: stored.appearance.theme,
     defaultTabBarMode: stored.appearance.defaultTabBarMode,
     paneHeaderAutoHide: stored.appearance.paneHeaderAutoHide,
     defaultZoomLevel: stored.appearance.defaultZoomFactor,
@@ -403,6 +406,9 @@ export function contractSettingsPatchToStore(
   if (Object.keys(general).length > 0) result.general = general;
 
   const appearance: NonNullable<StoreTildeSettingsPatch['appearance']> = {};
+  if (patch.theme !== undefined) {
+    appearance.theme = patch.theme;
+  }
   if (patch.defaultTabBarMode !== undefined) {
     appearance.defaultTabBarMode = patch.defaultTabBarMode;
   }
@@ -644,6 +650,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
   private fallbackSettings: ContractTildeSettings = storeSettingsToContract(DEFAULT_TILDE_SETTINGS);
   private reducedMotion = false;
+  private resolvedTheme: ResolvedTheme = 'dark';
   private topPopoverState: TopPopoverState = { kind: 'none' };
   private hoveredLinkUrl: string | null = null;
   private toasts: ToastSnapshot[] = [];
@@ -694,6 +701,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
     const initialStoredSettings = this.settingsStore?.get() ?? DEFAULT_TILDE_SETTINGS;
     this.reducedMotion = initialStoredSettings.appearance.reducedMotion;
+    this.resolvedTheme =
+      typeof nativeTheme?.shouldUseDarkColors === 'boolean'
+        ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+        : 'dark';
     this.controller.setSearchSettings({
       searchEngine: initialStoredSettings.general.searchEngine,
       customSearchUrl: initialStoredSettings.general.customSearchUrl,
@@ -701,7 +712,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       blankLinkTarget: initialStoredSettings.general.newLinkBehavior,
     });
 
-    const glass = planWindowGlass(this.log);
+    const glass = planWindowGlass(this.log, this.resolvedTheme);
     const initialRect = options.initialWindowBounds;
     const restoredWidth =
       initialRect && initialRect.width >= 800 ? Math.round(initialRect.width) : 1440;
@@ -780,6 +791,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       panePreloadPath,
       memorySaver: this.memorySaver,
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
+      resolvedTheme: this.resolvedTheme,
       callbacks: {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
@@ -914,6 +926,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       options.overlayPreloadPath,
       options.log,
       (webContents) => this.attachGlobalKeyboardHandler(webContents),
+      this.resolvedTheme,
     );
 
     // 5. Auto-hide tiled pane titlebar, attached above tiled panes only while revealed.
@@ -941,6 +954,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       preloadPath: commandPreloadPath,
       userAgent: options.userAgent,
       log: options.log,
+      resolvedTheme: this.resolvedTheme,
       onWebContentsCreated: (webContents) => this.attachGlobalKeyboardHandler(webContents),
       onOpenChange: (open) => {
         this.controller.setCommandBarOpen(open);
@@ -984,6 +998,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.passiveHud = new PassiveHudController({
       window: this.window,
       log: options.log,
+      resolvedTheme: this.resolvedTheme,
     });
 
     // 7b3. Dedicated top-layer Settings overlay host (#settings), stacked above popovers & extensions manager.
@@ -1004,6 +1019,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       preloadPath: options.preloadPath,
       userAgent: options.userAgent,
       log: options.log,
+      resolvedTheme: this.resolvedTheme,
     });
 
     // 8. Session download manager streaming live progress snapshots to the shell UI.
@@ -1049,6 +1065,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       },
       show: this.shouldShow,
       log: options.log,
+      resolvedTheme: this.resolvedTheme,
     });
 
     if (this.extensionManager) {
@@ -1857,6 +1874,29 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.refresh(false);
   }
 
+  /** Returns the current resolved theme (`'dark' | 'light'`) applied to this window. */
+  getResolvedTheme(): ResolvedTheme {
+    return this.resolvedTheme;
+  }
+
+  /**
+   * Applies a live Dark/Light theme change across the window backdrop, blank/DevTools
+   * pane canvases, inline Electron overlays, extension popup host, and all shell views.
+   */
+  setResolvedTheme(theme: ResolvedTheme): void {
+    if (this.disposed) return;
+    if (this.resolvedTheme === theme) return;
+    this.resolvedTheme = theme;
+    syncWindowGlassTheme(this.window, this.glassBackend, theme, this.log);
+    this.paneViews.setTheme(theme);
+    this.passiveHud.setTheme(theme);
+    this.overlay.setTheme(theme);
+    this.swipeIndicator.setTheme(theme);
+    this.commandBar.setTheme(theme);
+    this.extensionPopup.setTheme(theme);
+    this.refresh(false);
+  }
+
   getSettings(): ContractTildeSettings {
     if (this.settingsStore) {
       return storeSettingsToContract(this.settingsStore.get());
@@ -1897,6 +1937,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       downloadDir: this.fallbackSettings.downloadDir,
       askWhereToSave: this.fallbackSettings.askWhereToSave,
     });
+    if (patch.theme !== undefined) {
+      const nextResolved: ResolvedTheme =
+        patch.theme === 'light'
+          ? 'light'
+          : patch.theme === 'dark'
+            ? 'dark'
+            : (nativeTheme?.shouldUseDarkColors ? 'dark' : 'light');
+      this.setResolvedTheme(nextResolved);
+    }
     this.refresh(false);
     return this.getSettings();
   }
@@ -4934,6 +4983,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
+      resolvedTheme: this.resolvedTheme,
       ...(this.tabRenameRequestId !== undefined
         ? {
             tabRenameRequestId: this.tabRenameRequestId,

@@ -47,6 +47,8 @@ import type {
   CreateProfileInput,
   ProfileSummary,
   Rect,
+  ResolvedTheme,
+  ThemePreference,
   UpdateProfileInput,
 } from '../shared/contract';
 import {
@@ -107,6 +109,8 @@ let profileRuntimeManager: ProfileRuntimeManager | null = null;
 let memorySaver: MemorySaverScheduler | null = null;
 let unsubscribeSettingsSync: (() => void) | null = null;
 let unsubscribeProfileStore: (() => void) | null = null;
+let nativeThemeListener: (() => void) | null = null;
+let lastBroadcastResolvedTheme: ResolvedTheme | null = null;
 const windowExtrasById = new Map<number, PersistedWorkspaceExtras>();
 const lastClosedWindowEntryByProfile = new Map<string, PersistedWindowStateInput>();
 const profileLastUsedAt = new Map<string, number>();
@@ -172,6 +176,29 @@ function applyDockIcon(): void {
   }
 }
 
+function getResolvedTheme(): ResolvedTheme {
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+}
+
+function broadcastResolvedThemeToWindows(): void {
+  const resolved = getResolvedTheme();
+  if (resolved === lastBroadcastResolvedTheme) return;
+  lastBroadcastResolvedTheme = resolved;
+  for (const win of mainWindowRegistry.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    win.setResolvedTheme(resolved);
+  }
+}
+
+function syncNativeThemeSource(preference: ThemePreference): void {
+  const nextSource: ThemePreference =
+    preference === 'light' || preference === 'dark' ? preference : 'system';
+  if (nativeTheme.themeSource !== nextSource) {
+    nativeTheme.themeSource = nextSource;
+  }
+  broadcastResolvedThemeToWindows();
+}
+
 function toMemorySaverConfig(settings: TildeSettings): MemorySaverConfig {
   return {
     enabled: settings.memorySaver.enabled,
@@ -183,6 +210,10 @@ function toMemorySaverConfig(settings: TildeSettings): MemorySaverConfig {
 }
 
 function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettings): void {
+  if (!previous || previous.appearance.theme !== next.appearance.theme) {
+    syncNativeThemeSource(next.appearance.theme);
+  }
+
   if (profileRuntimeManager) {
     for (const runtime of profileRuntimeManager.getLoadedRuntimes()) {
       runtime.downloadManager.updateSettings({
@@ -898,9 +929,6 @@ function installApplicationMenu(): void {
 async function bootstrap(): Promise<void> {
   await app.whenReady();
 
-  // Tilde is a dark shell: keep the window glass smoked in system Light mode too.
-  nativeTheme.themeSource = 'dark';
-
   const staleWorkspaceBundles =
     !app.isPackaged && !VERIFY_DRM ? checkDevWorkspaceBundleFreshness() : [];
   if (staleWorkspaceBundles.length > 0) {
@@ -955,6 +983,14 @@ async function bootstrap(): Promise<void> {
 
   applyDockIcon();
   const services = ensureStores();
+  syncNativeThemeSource(services.settings.get().appearance.theme);
+  if (!nativeThemeListener) {
+    nativeThemeListener = () => {
+      broadcastResolvedThemeToWindows();
+    };
+    nativeTheme.on('updated', nativeThemeListener);
+  }
+
   setProfileIpcHandlers({
     listProfiles: () => buildProfileSummaries(),
     createProfile: async (input: CreateProfileInput) => {
@@ -1061,6 +1097,10 @@ async function bootstrap(): Promise<void> {
   app.on('will-quit', () => {
     appQuitting = true;
     flushPersistenceOnQuit();
+    if (nativeThemeListener) {
+      nativeTheme.removeListener('updated', nativeThemeListener);
+      nativeThemeListener = null;
+    }
     unsubscribeSettingsSync?.();
     unsubscribeSettingsSync = null;
     unsubscribeProfileStore?.();
