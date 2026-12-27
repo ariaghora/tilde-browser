@@ -3122,8 +3122,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
             if (removed?.emptyWindow) {
               this.closeWindow();
             }
-            targetWin.window.show();
-            targetWin.window.focus();
+            if (targetWin.shouldShow) {
+              targetWin.window.show();
+              targetWin.window.focus();
+            }
             targetWin.paneViews.focusPaneView(newPaneId);
             return;
           }
@@ -3202,11 +3204,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (removed?.emptyWindow) {
       sourceWin.closeWindow();
     }
-    try {
-      this.window.show();
-      this.window.focus();
-    } catch {
-      // ignore
+    if (this.shouldShow) {
+      try {
+        this.window.show();
+        this.window.focus();
+      } catch {
+        // ignore
+      }
     }
     const nextActivePane = this.controller.getSnapshot().activePaneId;
     if (nextActivePane) {

@@ -44,6 +44,8 @@ export interface DrmStatus {
 export interface InitDrmOptions {
   /** How long to wait for `components.whenReady()` before giving up (default 90s). */
   timeoutMs?: number;
+  /** Apply reduced Chrome UA & session identity without waiting for Widevine CDM components. */
+  skipComponents?: boolean;
   log?: (message: string) => void;
 }
 
@@ -203,6 +205,12 @@ export async function initDrm(options: InitDrmOptions = {}): Promise<DrmStatus> 
 
   applyUserAgent(userAgent, log);
   configureDrmSession();
+
+  if (options.skipComponents) {
+    log('skipping castLabs ECS Widevine CDM wait (not requested by selected smoke suites)');
+    currentStatus = status;
+    return status;
+  }
 
   const components = getEcsComponents();
   status.ecsAvailable = components !== null;

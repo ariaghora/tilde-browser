@@ -526,11 +526,18 @@ export class OverlayWindowController {
     this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
     if (!win.isVisible()) {
       this.syncBoundsTo(win);
-      try {
-        win.showInactive();
-        (win as unknown as { moveTop?: () => void }).moveTop?.();
-      } catch (error) {
-        this.log(`showInactive failed: ${String(error)}`);
+      const hostVisible =
+        typeof (this.mainWindow as unknown as { isVisible?: () => boolean }).isVisible ===
+        'function'
+          ? (this.mainWindow as unknown as { isVisible: () => boolean }).isVisible()
+          : true;
+      if (hostVisible) {
+        try {
+          win.showInactive();
+          (win as unknown as { moveTop?: () => void }).moveTop?.();
+        } catch (error) {
+          this.log(`showInactive failed: ${String(error)}`);
+        }
       }
     }
     this.push(themedState);

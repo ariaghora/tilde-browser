@@ -654,6 +654,19 @@ export class PassiveHudController {
     }
   }
 
+  /**
+   * Ensures the backing hidden child BrowserWindow exists and receives the
+   * current theme/state without revealing any OS window or calling `showInactive()`.
+   */
+  prepareHiddenWindow(): PassiveHudWindowLike | null {
+    if (this.destroyed || this.hostWindow.isDestroyed()) return null;
+    const win = this.ensureWindow();
+    this.enforceClickThrough(win);
+    this.syncBoundsTo(win);
+    this.pushStateToWindow(win);
+    return win;
+  }
+
   dispose(): void {
     if (this.destroyed) return;
     this.destroyed = true;
@@ -725,7 +738,11 @@ export class PassiveHudController {
     this.enforceClickThrough(win);
     this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
     this.syncBoundsTo(win);
-    if (!win.isVisible() && this.isHostFocused()) {
+    const hostVisible =
+      typeof (this.hostWindow as unknown as { isVisible?: () => boolean }).isVisible === 'function'
+        ? (this.hostWindow as unknown as { isVisible: () => boolean }).isVisible()
+        : true;
+    if (hostVisible && !win.isVisible() && this.isHostFocused()) {
       try {
         // Never call `moveTop()` here: `parent: hostWindow` already orders
         // this child window directly above the focused parent on macOS, while

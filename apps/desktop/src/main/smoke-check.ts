@@ -100,6 +100,7 @@ import type {
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
+import type { SmokeSuiteName } from './smoke/suites';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -107,6 +108,8 @@ export interface SmokeCheckOptions {
   overlayPreloadPath: string;
   commandPreloadPath?: string;
   panePreloadPath?: string;
+  suites?: readonly SmokeSuiteName[];
+  allowVisibleWindows?: boolean;
 }
 
 interface EmeResult {

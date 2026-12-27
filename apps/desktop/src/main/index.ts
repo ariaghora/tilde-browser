@@ -43,6 +43,7 @@ import {
   type ProfileRuntimeManager,
 } from './profile-runtime';
 import { runSmokeCheck } from './smoke-check';
+import { formatSuiteList, parseSmokeCliArgs } from './smoke/suites';
 import { createAppUpdaterManager, type AppUpdaterManager } from './updater';
 import type {
   CreateProfileInput,
@@ -81,6 +82,31 @@ import { computeCascadedWindowBounds } from './window-registry';
 
 const SMOKE_CHECK = process.argv.includes('--smoke-check');
 const VERIFY_DRM = process.argv.includes('--verify-drm');
+const SMOKE_CLI = parseSmokeCliArgs(process.argv, process.env);
+
+function hideDockForHeadlessMode(): void {
+  if (process.platform !== 'darwin') return;
+  try {
+    const dock = (app as unknown as { dock?: { hide?: () => void } }).dock;
+    dock?.hide?.();
+  } catch {
+    // ignore
+  }
+}
+
+if (SMOKE_CLI.listSuites) {
+  console.log(formatSuiteList());
+  app.exit(0);
+}
+
+if (SMOKE_CHECK && !SMOKE_CLI.ok) {
+  console.error(`[tilde:smoke] ${SMOKE_CLI.error}`);
+  app.exit(1);
+}
+
+if (SMOKE_CHECK || VERIFY_DRM) {
+  hideDockForHeadlessMode();
+}
 
 let isolatedSmokeUserDataDir: string | null = null;
 if (SMOKE_CHECK) {
@@ -89,7 +115,7 @@ if (SMOKE_CHECK) {
   // Seed cached Widevine CDM if present so isolated smoke runs stay fast and never
   // contend with a live Tilde profile's LevelDB/Storage locks or clear user data.
   const cachedWidevine = path.join(defaultUserDataDir, 'WidevineCdm');
-  if (existsSync(cachedWidevine)) {
+  if (SMOKE_CLI.needsDrm && existsSync(cachedWidevine)) {
     try {
       cpSync(cachedWidevine, path.join(isolatedSmokeUserDataDir, 'WidevineCdm'), {
         recursive: true,
@@ -1052,13 +1078,20 @@ function installApplicationMenu(): void {
 async function bootstrap(): Promise<void> {
   await app.whenReady();
 
+  if (SMOKE_CHECK || VERIFY_DRM) {
+    hideDockForHeadlessMode();
+  }
+
   const staleWorkspaceBundles =
     !app.isPackaged && !VERIFY_DRM ? checkDevWorkspaceBundleFreshness() : [];
   if (staleWorkspaceBundles.length > 0) {
     console.error(formatStaleBundleWarning(staleWorkspaceBundles));
   }
 
-  const drmStatus = await initDrm({ log: (message) => console.log(`[tilde:drm] ${message}`) });
+  const drmStatus = await initDrm({
+    skipComponents: SMOKE_CHECK && !SMOKE_CLI.needsDrm,
+    log: (message) => console.log(`[tilde:drm] ${message}`),
+  });
 
   if (SMOKE_CHECK) {
     const rawTimeoutMs = Number(process.env.TILDE_SMOKE_TIMEOUT_MS);
@@ -1089,6 +1122,8 @@ async function bootstrap(): Promise<void> {
         overlayPreloadPath: overlayPreloadPath(),
         commandPreloadPath: commandPreloadPath(),
         panePreloadPath: panePreloadPath(),
+        suites: SMOKE_CLI.suites,
+        allowVisibleWindows: SMOKE_CLI.allowVisibleWindows,
       });
     } finally {
       clearTimeout(watchdog);
