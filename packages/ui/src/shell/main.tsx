@@ -364,6 +364,17 @@ function SettingsHostApp() {
     return await bridge.quitAndInstallUpdate?.();
   }, [bridge]);
 
+  const handleCancelUpdateDownload = useCallback(async (): Promise<boolean | void> => {
+    const cancelled = await bridge.cancelUpdateDownload?.();
+    if (cancelled) {
+      const next = await bridge.getUpdateStatus?.();
+      if (next) {
+        setDirectUpdateStatus(next);
+      }
+    }
+    return cancelled;
+  }, [bridge]);
+
   if (!settings) {
     return null;
   }
@@ -407,6 +418,7 @@ function SettingsHostApp() {
       updateStatus={state?.updateStatus ?? directUpdateStatus}
       onCheckForUpdates={handleCheckForUpdates}
       onQuitAndInstallUpdate={handleQuitAndInstallUpdate}
+      onCancelUpdateDownload={bridge.cancelUpdateDownload ? handleCancelUpdateDownload : undefined}
     />
   );
 }

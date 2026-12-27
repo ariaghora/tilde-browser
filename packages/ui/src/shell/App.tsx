@@ -464,6 +464,10 @@ export function App() {
     return bridge.quitAndInstallUpdate?.();
   }, [bridge]);
 
+  const handleCancelUpdateDownload = useCallback(() => {
+    return bridge.cancelUpdateDownload?.();
+  }, [bridge]);
+
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
@@ -593,6 +597,9 @@ export function App() {
           updateStatus={state.updateStatus ?? null}
           onCheckForUpdates={handleCheckForUpdates}
           onQuitAndInstallUpdate={handleQuitAndInstallUpdate}
+          onCancelUpdateDownload={
+            bridge.cancelUpdateDownload ? handleCancelUpdateDownload : undefined
+          }
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}

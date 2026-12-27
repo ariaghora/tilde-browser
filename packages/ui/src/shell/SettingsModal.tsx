@@ -39,6 +39,7 @@ import {
   XIcon,
   type IconProps,
 } from '../shared/icons';
+import { formatBytes } from '../shared/format';
 import {
   Button,
   IconButton,
@@ -114,6 +115,7 @@ export interface SettingsModalProps {
   updateStatus?: UpdateStatusSnapshot | null;
   onCheckForUpdates?: () => Promise<UpdateStatusSnapshot | void> | void;
   onQuitAndInstallUpdate?: () => Promise<boolean | void> | void;
+  onCancelUpdateDownload?: () => Promise<boolean | void> | void;
 }
 
 interface NavSectionMeta {
@@ -226,6 +228,61 @@ function formatUpdateCheckedAt(checkedAt: number | null | undefined): string | n
   }
   const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
   return `Last checked ${dateStr}`;
+}
+
+function formatVersionTag(version: string | null | undefined): string | null {
+  const trimmed = version?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return /^v/i.test(trimmed) ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
+function formatDownloadSpeed(bytesPerSecond: number | null | undefined): string | null {
+  if (
+    typeof bytesPerSecond !== 'number' ||
+    !Number.isFinite(bytesPerSecond) ||
+    bytesPerSecond <= 0
+  ) {
+    return null;
+  }
+  return `${formatBytes(bytesPerSecond)}/s`;
+}
+
+function formatEtaRemaining(etaSeconds: number | null | undefined): string | null {
+  if (typeof etaSeconds !== 'number' || !Number.isFinite(etaSeconds) || etaSeconds < 0) {
+    return null;
+  }
+  if (etaSeconds < 1) {
+    return '< 1s remaining';
+  }
+  const rounded = Math.round(etaSeconds);
+  if (rounded < 60) {
+    return `~${rounded}s remaining`;
+  }
+  if (rounded < 3600) {
+    const mins = Math.floor(rounded / 60);
+    const secs = rounded % 60;
+    return secs > 0 ? `~${mins}m ${secs}s remaining` : `~${mins}m remaining`;
+  }
+  const hrs = Math.floor(rounded / 3600);
+  const mins = Math.round((rounded % 3600) / 60);
+  return mins > 0 ? `~${hrs}h ${mins}m remaining` : `~${hrs}h remaining`;
+}
+
+function formatElapsedDuration(elapsedSeconds: number): string {
+  const safe = Math.max(0, Math.floor(elapsedSeconds));
+  if (safe < 60) {
+    return `${safe}s elapsed`;
+  }
+  if (safe < 3600) {
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return secs > 0 ? `${mins}m ${secs}s elapsed` : `${mins}m elapsed`;
+  }
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  return mins > 0 ? `${hrs}h ${mins}m elapsed` : `${hrs}h elapsed`;
 }
 
 const SEARCH_ENGINES: ReadonlyArray<SearchEngineOption> = [
@@ -431,6 +488,7 @@ export function SettingsModal({
   updateStatus = null,
   onCheckForUpdates,
   onQuitAndInstallUpdate,
+  onCancelUpdateDownload,
 }: SettingsModalProps) {
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(initialSection);
   const [customUrlDraft, setCustomUrlDraft] = useState(settings.customSearchUrl);
@@ -480,10 +538,13 @@ export function SettingsModal({
   // Software Updates action states
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [restartingForUpdate, setRestartingForUpdate] = useState(false);
+  const [cancellingUpdate, setCancellingUpdate] = useState(false);
+  const [updateTickMs, setUpdateTickMs] = useState<number>(() => Date.now());
 
   const titleId = useId();
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const wasOpenRef = useRef(false);
+  const updateFallbackStartedAtRef = useRef<number | null>(null);
 
   const currentSection = activeSection ?? internalSection;
 
@@ -516,9 +577,45 @@ export function SettingsModal({
       setCreateProfileNote(null);
       setCheckingUpdate(false);
       setRestartingForUpdate(false);
+      setCancellingUpdate(false);
     }
     wasOpenRef.current = open;
   }, [open, initialSection, activeSection]);
+
+  const updateSupported = Boolean(updateStatus?.supported) && updateStatus?.state !== 'disabled';
+  const rawUpdateState: UpdateStateKind = !updateSupported
+    ? 'disabled'
+    : updateStatus?.state ?? 'idle';
+  const updateEffectiveState: UpdateStateKind =
+    checkingUpdate &&
+    (rawUpdateState === 'idle' || rawUpdateState === 'up-to-date' || rawUpdateState === 'error')
+      ? 'checking'
+      : rawUpdateState;
+  const isUpdateTransferActive =
+    updateEffectiveState === 'available' || updateEffectiveState === 'verifying';
+  const updateProgressStartedAt = updateStatus?.downloadProgress?.startedAt;
+
+  useEffect(() => {
+    if (!isUpdateTransferActive) {
+      updateFallbackStartedAtRef.current = null;
+      setCancellingUpdate(false);
+      return;
+    }
+    if (updateFallbackStartedAtRef.current === null) {
+      updateFallbackStartedAtRef.current =
+        typeof updateProgressStartedAt === 'number' && Number.isFinite(updateProgressStartedAt)
+          ? updateProgressStartedAt
+          : Date.now();
+    }
+    if (!open) {
+      return;
+    }
+    setUpdateTickMs(Date.now());
+    const timer = window.setInterval(() => {
+      setUpdateTickMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, isUpdateTransferActive, updateProgressStartedAt]);
 
   useEffect(() => {
     setCustomUrlDraft(settings.customSearchUrl);
@@ -996,6 +1093,20 @@ export function SettingsModal({
       setRestartingForUpdate(false);
     } finally {
       setRestartingForUpdate(false);
+    }
+  };
+
+  const handleCancelUpdateDownload = async (): Promise<void> => {
+    if (!onCancelUpdateDownload || cancellingUpdate) {
+      return;
+    }
+    setCancellingUpdate(true);
+    try {
+      await onCancelUpdateDownload();
+    } catch (error) {
+      console.error('[tilde] cancel update download failed', error);
+    } finally {
+      setCancellingUpdate(false);
     }
   };
 
@@ -2028,19 +2139,49 @@ export function SettingsModal({
     </div>
   );
 
+  const updateDownloadProgress = updateStatus?.downloadProgress ?? null;
+  const hasDeterminatePercent =
+    updateDownloadProgress !== null &&
+    typeof updateDownloadProgress.percent === 'number' &&
+    Number.isFinite(updateDownloadProgress.percent);
+  const updateDeterminatePercent = hasDeterminatePercent
+    ? Math.max(0, Math.min(100, Math.round(updateDownloadProgress.percent as number)))
+    : null;
+  const updateProgressWidthPct = hasDeterminatePercent
+    ? Math.max(0, Math.min(100, updateDownloadProgress.percent as number))
+    : null;
+
   const renderAboutSection = () => {
     const currentVersion = updateStatus?.currentVersion ?? '0.1.0';
-    const isSupported = Boolean(updateStatus?.supported) && updateStatus?.state !== 'disabled';
-    const rawState: UpdateStateKind = !isSupported
-      ? 'disabled'
-      : updateStatus?.state ?? 'idle';
-    const effectiveState: UpdateStateKind =
-      checkingUpdate && (rawState === 'idle' || rawState === 'up-to-date' || rawState === 'error')
-        ? 'checking'
-        : rawState;
+    const isSupported = updateSupported;
+    const effectiveState = updateEffectiveState;
     const checkedAtLabel = formatUpdateCheckedAt(updateStatus?.checkedAt);
     const releaseNotes = updateStatus?.releaseNotes?.trim() || null;
-    const availableVersion = updateStatus?.availableVersion?.trim() || null;
+    const availableVersionTag = formatVersionTag(updateStatus?.availableVersion);
+
+    const downloadedBytes =
+      updateDownloadProgress !== null &&
+      typeof updateDownloadProgress.downloadedBytes === 'number' &&
+      Number.isFinite(updateDownloadProgress.downloadedBytes) &&
+      updateDownloadProgress.downloadedBytes > 0
+        ? updateDownloadProgress.downloadedBytes
+        : 0;
+    const totalBytes =
+      updateDownloadProgress !== null &&
+      typeof updateDownloadProgress.totalBytes === 'number' &&
+      Number.isFinite(updateDownloadProgress.totalBytes) &&
+      updateDownloadProgress.totalBytes > 0
+        ? updateDownloadProgress.totalBytes
+        : null;
+
+    const effectiveStartedAt =
+      typeof updateProgressStartedAt === 'number' && Number.isFinite(updateProgressStartedAt)
+        ? updateProgressStartedAt
+        : (updateFallbackStartedAtRef.current ?? updateTickMs);
+    const elapsedSeconds = Math.max(0, Math.floor((updateTickMs - effectiveStartedAt) / 1000));
+    const elapsedLabel = formatElapsedDuration(elapsedSeconds);
+    const speedLabel = formatDownloadSpeed(updateDownloadProgress?.bytesPerSecond);
+    const etaLabel = formatEtaRemaining(updateDownloadProgress?.etaSeconds);
 
     let statusLabel = 'Tilde is up to date';
     let statusDetail: string | null = checkedAtLabel;
@@ -2052,12 +2193,20 @@ export function SettingsModal({
         statusDetail = null;
         break;
       case 'available':
-        statusLabel = `Downloading Tilde ${availableVersion ?? 'update'}…`;
+        statusLabel = availableVersionTag
+          ? `Downloading Tilde ${availableVersionTag}…`
+          : 'Downloading update…';
+        statusDetail = null;
+        break;
+      case 'verifying':
+        statusLabel = availableVersionTag
+          ? `Verifying Tilde ${availableVersionTag}…`
+          : 'Verifying update…';
         statusDetail = null;
         break;
       case 'downloaded':
-        statusLabel = availableVersion
-          ? `Tilde ${availableVersion} is ready to install`
+        statusLabel = availableVersionTag
+          ? `Tilde ${availableVersionTag} is ready to install`
           : 'Tilde is ready to install';
         statusDetail = null;
         break;
@@ -2083,7 +2232,35 @@ export function SettingsModal({
       !isSupported ||
       effectiveState === 'checking' ||
       effectiveState === 'available' ||
+      effectiveState === 'verifying' ||
       checkingUpdate;
+
+    const downloadPrimaryMeta =
+      updateDeterminatePercent !== null && totalBytes !== null
+        ? `${formatBytes(downloadedBytes)} of ${formatBytes(totalBytes)} (${updateDeterminatePercent}%)`
+        : updateDeterminatePercent !== null
+          ? `${updateDeterminatePercent}% downloaded`
+          : downloadedBytes > 0
+            ? `${formatBytes(downloadedBytes)} downloaded`
+            : 'Connecting to GitHub Releases…';
+
+    const downloadSecondaryMetaItems: string[] = [];
+    if (updateDeterminatePercent !== null) {
+      if (speedLabel) {
+        downloadSecondaryMetaItems.push(speedLabel);
+      }
+      if (etaLabel) {
+        downloadSecondaryMetaItems.push(etaLabel);
+      }
+      if (downloadSecondaryMetaItems.length === 0) {
+        downloadSecondaryMetaItems.push('Calculating…');
+      }
+    } else {
+      if (speedLabel) {
+        downloadSecondaryMetaItems.push(speedLabel);
+      }
+      downloadSecondaryMetaItems.push(elapsedLabel);
+    }
 
     return (
       <div className="tilde-settings-stack">
@@ -2103,56 +2280,134 @@ export function SettingsModal({
         <div className="tilde-settings-group">
           <h3 className="tilde-settings-group-title">Software Updates</h3>
           <div className="tilde-settings-card">
-            <div className="tilde-settings-row tilde-settings-row--desc tilde-settings-about-status-row">
-              <div className="tilde-settings-row-info">
-                <span
-                  className={`tilde-settings-row-label${
-                    effectiveState === 'disabled' ? ' tilde-settings-about-status--muted' : ''
-                  }`}
-                >
-                  {statusLabel}
-                </span>
-                {statusDetail ? (
-                  <span className="tilde-settings-row-desc">{statusDetail}</span>
-                ) : null}
-                {effectiveState === 'downloaded' && releaseNotes ? (
-                  <p className="tilde-settings-about-notes">{releaseNotes}</p>
-                ) : null}
-                {statusError ? (
-                  <span className="tilde-settings-helper tilde-settings-helper--error" role="alert">
-                    {statusError}
+            {effectiveState === 'available' || effectiveState === 'verifying' ? (
+              <div className="tilde-settings-row tilde-settings-row--stacked tilde-settings-about-update-row">
+                <div className="tilde-settings-about-update-header">
+                  <span className="tilde-settings-about-title-line">
+                    {effectiveState === 'verifying' ? (
+                      <span className="tilde-settings-update-spinner" aria-hidden="true" />
+                    ) : null}
+                    <span className="tilde-settings-row-label">{statusLabel}</span>
                   </span>
-                ) : null}
-              </div>
+                  <div className="tilde-settings-row-control">
+                    {effectiveState === 'verifying' ? (
+                      <Button variant="secondary" disabled>
+                        Verifying…
+                      </Button>
+                    ) : onCancelUpdateDownload ? (
+                      <Button
+                        variant="secondary"
+                        disabled={cancellingUpdate}
+                        onClick={() => void handleCancelUpdateDownload()}
+                      >
+                        {cancellingUpdate ? 'Cancelling…' : 'Cancel'}
+                      </Button>
+                    ) : (
+                      <Button variant="secondary" disabled>
+                        Downloading…
+                      </Button>
+                    )}
+                  </div>
+                </div>
 
-              <div className="tilde-settings-row-control">
-                {effectiveState === 'downloaded' ? (
-                  <Button
-                    variant="default"
-                    disabled={!onQuitAndInstallUpdate || restartingForUpdate}
-                    onClick={() => void handleQuitAndInstallUpdate()}
-                  >
-                    {restartingForUpdate ? 'Restarting…' : 'Restart to Update'}
-                  </Button>
-                ) : effectiveState === 'error' ? (
-                  <Button
-                    variant="secondary"
-                    disabled={!onCheckForUpdates || checkingUpdate}
-                    onClick={() => void handleCheckForUpdates()}
-                  >
-                    Try Again
-                  </Button>
-                ) : (
-                  <Button
-                    variant="secondary"
-                    disabled={checkDisabled}
-                    onClick={() => void handleCheckForUpdates()}
-                  >
-                    Check for Updates
-                  </Button>
-                )}
+                <div
+                  className="tilde-settings-update-progress"
+                  role="progressbar"
+                  aria-label={statusLabel}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={
+                    effectiveState === 'available' && updateDeterminatePercent !== null
+                      ? updateDeterminatePercent
+                      : undefined
+                  }
+                >
+                  <div
+                    className={`tilde-settings-update-progress-fill${
+                      effectiveState === 'available' && updateProgressWidthPct !== null
+                        ? ''
+                        : ' is-indeterminate'
+                    }`}
+                    style={
+                      effectiveState === 'available' && updateProgressWidthPct !== null
+                        ? { width: `${updateProgressWidthPct}%` }
+                        : undefined
+                    }
+                  />
+                </div>
+
+                <div className="tilde-settings-update-meta" aria-live="polite">
+                  <span className="tilde-settings-update-meta-primary">
+                    {effectiveState === 'verifying'
+                      ? 'Checking code signature and preparing installer…'
+                      : downloadPrimaryMeta}
+                  </span>
+                  <span className="tilde-settings-update-meta-secondary">
+                    {effectiveState === 'verifying' ? (
+                      <span>{elapsedLabel}</span>
+                    ) : (
+                      downloadSecondaryMetaItems.map((item, idx) => <span key={idx}>{item}</span>)
+                    )}
+                  </span>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="tilde-settings-row tilde-settings-row--desc tilde-settings-about-status-row">
+                <div className="tilde-settings-row-info">
+                  <span className="tilde-settings-about-title-line">
+                    {effectiveState === 'checking' ? (
+                      <span className="tilde-settings-update-spinner" aria-hidden="true" />
+                    ) : null}
+                    <span
+                      className={`tilde-settings-row-label${
+                        effectiveState === 'disabled' ? ' tilde-settings-about-status--muted' : ''
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </span>
+                  {statusDetail ? (
+                    <span className="tilde-settings-row-desc">{statusDetail}</span>
+                  ) : null}
+                  {effectiveState === 'downloaded' && releaseNotes ? (
+                    <p className="tilde-settings-about-notes">{releaseNotes}</p>
+                  ) : null}
+                  {statusError ? (
+                    <span className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                      {statusError}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="tilde-settings-row-control">
+                  {effectiveState === 'downloaded' ? (
+                    <Button
+                      variant="default"
+                      disabled={!onQuitAndInstallUpdate || restartingForUpdate}
+                      onClick={() => void handleQuitAndInstallUpdate()}
+                    >
+                      {restartingForUpdate ? 'Restarting…' : 'Restart to Update'}
+                    </Button>
+                  ) : effectiveState === 'error' ? (
+                    <Button
+                      variant="secondary"
+                      disabled={!onCheckForUpdates || checkingUpdate}
+                      onClick={() => void handleCheckForUpdates()}
+                    >
+                      Try Again
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      disabled={checkDisabled}
+                      onClick={() => void handleCheckForUpdates()}
+                    >
+                      {effectiveState === 'checking' ? 'Checking…' : 'Check for Updates'}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="tilde-settings-row">
               <span className="tilde-settings-row-label">Automatically check for updates</span>
@@ -2223,7 +2478,15 @@ export function SettingsModal({
             {NAV_SECTIONS.map((section, index) => {
               const active = section.id === currentSection;
               const SectionIcon = section.Icon;
-              const showUpdateBadge = section.id === 'about' && updateStatus?.state === 'downloaded';
+              const showUpdateBadge =
+                section.id === 'about' && updateEffectiveState === 'downloaded';
+              const showUpdatePercent =
+                section.id === 'about' &&
+                updateEffectiveState === 'available' &&
+                updateDeterminatePercent !== null;
+              const showUpdateActivity =
+                section.id === 'about' &&
+                (updateEffectiveState === 'available' || updateEffectiveState === 'verifying');
               const badgeCount =
                 section.id === 'permissions' && permissions.length > 0
                   ? permissions.length
@@ -2252,6 +2515,15 @@ export function SettingsModal({
                   <span className="tilde-settings-nav-label">{section.label}</span>
                   {showUpdateBadge ? (
                     <span className="tilde-settings-nav-pill">Update</span>
+                  ) : showUpdatePercent ? (
+                    <span
+                      className="tilde-settings-nav-progress"
+                      aria-label={`Downloading update ${updateDeterminatePercent}%`}
+                    >
+                      {`${updateDeterminatePercent}%`}
+                    </span>
+                  ) : showUpdateActivity ? (
+                    <span className="tilde-settings-nav-spinner" aria-hidden="true" />
                   ) : badgeCount !== null ? (
                     <span className="tilde-settings-nav-count">{badgeCount}</span>
                   ) : null}
