@@ -247,6 +247,43 @@ export interface ExtensionLoadResult {
   error?: string;
 }
 
+export interface ExtensionPermissionSummary {
+  id: string;
+  label: string;
+  detail?: string;
+  highImpact?: boolean;
+}
+
+export type WebStoreInstallStage = 'fetching' | 'confirm' | 'installing' | 'error';
+
+export type WebStoreInstallSource = 'webstore-api' | 'pane-header' | 'extensions-manager';
+
+export interface WebStoreInstallPromptSnapshot {
+  requestId: string;
+  extensionId: string;
+  source: WebStoreInstallSource;
+  stage: WebStoreInstallStage;
+  name: string;
+  version?: string;
+  description?: string;
+  iconDataUrl?: string | null;
+  profileName?: string;
+  permissions: ExtensionPermissionSummary[];
+  hostPermissions: string[];
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  errorMessage?: string | null;
+  paneId?: string | null;
+}
+
+export interface WebStoreInstallResult {
+  ok: boolean;
+  cancelled?: boolean;
+  extension?: ExtensionItemSnapshot;
+  error?: string;
+}
+
 export type DevToolsMode = 'companion-split' | 'detached';
 
 export type SearchEnginePreset =
@@ -404,9 +441,21 @@ export type UpdateStateKind =
   | 'idle'
   | 'checking'
   | 'available'
+  | 'verifying'
   | 'downloaded'
   | 'up-to-date'
   | 'error';
+
+export interface UpdateDownloadProgress {
+  phase: 'downloading' | 'verifying';
+  downloadedBytes: number;
+  totalBytes: number | null;
+  /** 0..100 when totalBytes is known, null for indeterminate. */
+  percent: number | null;
+  bytesPerSecond: number | null;
+  etaSeconds: number | null;
+  startedAt: number;
+}
 
 export interface UpdateStatusSnapshot {
   state: UpdateStateKind;
@@ -419,6 +468,7 @@ export interface UpdateStatusSnapshot {
   errorMessage: string | null;
   feedUrl: string | null;
   supported: boolean;
+  downloadProgress?: UpdateDownloadProgress | null;
 }
 
 export type TopPopoverKind =
@@ -506,6 +556,8 @@ export interface WorkspaceSnapshot {
   extensions?: ExtensionItemSnapshot[];
   /** Top-layer Extensions Manager popover state (mounted above native pane views). */
   extensionsManager?: ExtensionsManagerSnapshot | null;
+  /** Pending Chrome Web Store extension install prompt awaiting confirmation or in progress. */
+  pendingExtensionInstall?: WebStoreInstallPromptSnapshot | null;
   /** Current persisted user settings for Tilde. */
   settings?: TildeSettings;
   /** Identifier of the currently zoomed pane, or `null` when no pane is zoomed. */
@@ -715,6 +767,12 @@ export interface TildeShellBridge {
   closeExtensionPopup?(): Promise<void>;
   toggleExtensionsManager?(anchorRect?: Rect, placement?: 'top' | 'side'): Promise<void>;
   closeExtensionsManager?(): Promise<void>;
+  installExtensionFromWebStore?(
+    input: string,
+    options?: { paneId?: string; source?: WebStoreInstallSource },
+  ): Promise<WebStoreInstallResult>;
+  confirmWebStoreInstall?(requestId: string): Promise<WebStoreInstallResult>;
+  cancelWebStoreInstall?(requestId: string): Promise<boolean>;
   /** Per-pane DevTools controls (companion split ⌥⌘I or detached window). */
   openDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
   toggleDevTools?(paneId: string, mode?: DevToolsMode): Promise<void>;
@@ -802,6 +860,7 @@ export interface TildeShellBridge {
   getUpdateStatus?(): Promise<UpdateStatusSnapshot>;
   checkForUpdates?(): Promise<UpdateStatusSnapshot>;
   quitAndInstallUpdate?(): Promise<boolean>;
+  cancelUpdateDownload?(): Promise<boolean>;
 }
 
 export interface TildeOverlayBridge {

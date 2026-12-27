@@ -34,6 +34,8 @@ import type {
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebStoreInstallResult,
+  WebStoreInstallSource,
   WorkspaceSnapshot,
 } from '../shared/contract';
 
@@ -101,6 +103,9 @@ const CH: typeof IPC_CHANNELS.shell = {
   closeExtensionPopup: 'tilde:close-extension-popup',
   toggleExtensionsManager: 'tilde:toggle-extensions-manager',
   closeExtensionsManager: 'tilde:close-extensions-manager',
+  installExtensionFromWebStore: 'tilde:install-extension-from-webstore',
+  confirmWebStoreInstall: 'tilde:confirm-webstore-install',
+  cancelWebStoreInstall: 'tilde:cancel-webstore-install',
   openDevTools: 'tilde:open-devtools',
   toggleDevTools: 'tilde:toggle-devtools',
   closeDevTools: 'tilde:close-devtools',
@@ -158,6 +163,7 @@ const CH: typeof IPC_CHANNELS.shell = {
   getUpdateStatus: 'tilde:get-update-status',
   checkForUpdates: 'tilde:check-for-updates',
   quitAndInstallUpdate: 'tilde:quit-and-install-update',
+  cancelUpdateDownload: 'tilde:cancel-update-download',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -466,6 +472,28 @@ const bridge: Required<TildeShellBridge> = {
     return invokeVoid(CH.closeExtensionsManager);
   },
 
+  installExtensionFromWebStore(
+    input: string,
+    options?: { paneId?: string; source?: WebStoreInstallSource },
+  ): Promise<WebStoreInstallResult> {
+    return ipcRenderer.invoke(
+      CH.installExtensionFromWebStore,
+      input,
+      options,
+    ) as Promise<WebStoreInstallResult>;
+  },
+
+  confirmWebStoreInstall(requestId: string): Promise<WebStoreInstallResult> {
+    return ipcRenderer.invoke(
+      CH.confirmWebStoreInstall,
+      requestId,
+    ) as Promise<WebStoreInstallResult>;
+  },
+
+  cancelWebStoreInstall(requestId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.cancelWebStoreInstall, requestId) as Promise<boolean>;
+  },
+
   openDevTools(paneId: string, mode?: DevToolsMode): Promise<void> {
     return invokeVoid(CH.openDevTools, paneId, mode);
   },
@@ -724,6 +752,10 @@ const bridge: Required<TildeShellBridge> = {
 
   quitAndInstallUpdate(): Promise<boolean> {
     return ipcRenderer.invoke(CH.quitAndInstallUpdate) as Promise<boolean>;
+  },
+
+  cancelUpdateDownload(): Promise<boolean> {
+    return ipcRenderer.invoke(CH.cancelUpdateDownload) as Promise<boolean>;
   },
 };
 
