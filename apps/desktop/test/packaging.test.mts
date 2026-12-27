@@ -56,6 +56,9 @@ test('macOS packaging, EVS signing, release, and DRM verification scripts pass b
     assert.equal(existsSync(fullPath), true, `${script} must exist`);
     execFileSync('bash', ['-n', fullPath], { stdio: 'pipe' });
   }
+  const releaseTagScript = path.join(repoRoot, 'scripts', 'release-tag.sh');
+  assert.equal(existsSync(releaseTagScript), true, 'scripts/release-tag.sh must exist');
+  execFileSync('bash', ['-n', releaseTagScript], { stdio: 'pipe' });
 });
 
 test('release-mac.sh --dry-run sequences EVS VMP strictly before Apple codesign and notarization', () => {
@@ -115,6 +118,7 @@ test('package.json scripts expose packaging, release, and DRM verification comma
     'install:mac',
     'release:mac',
     'release:mac:unsigned',
+    'release:tag',
     'verify:drm',
   ]) {
     assert.ok(rootPkg.scripts[key], `root package.json missing script "${key}"`);
@@ -817,4 +821,324 @@ test('release-mac.sh --dry-run supports --keychain without leaking the keychain 
     'dry-run should show redacted --keychain flag on codesign commands',
   );
   assert.equal(output.includes(fakeKeychain), false, 'dry-run must not echo raw keychain path');
+});
+
+test('scripts/release-tag.sh enforces strict incremental semver, syncs manifests, and pushes atomically in an isolated git repo', () => {
+  const releaseTagScript = path.join(repoRoot, 'scripts', 'release-tag.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-release-tag-test-'));
+  const bareRemote = path.join(tempRoot, 'origin.git');
+  const workRepo = path.join(tempRoot, 'work');
+
+  const manifestPaths = [
+    'package.json',
+    'apps/desktop/package.json',
+    'packages/tiling-core/package.json',
+    'packages/ui/package.json',
+  ];
+
+  const git = (cwd: string, args: string[]): string =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+
+  const runReleaseTag = (args: string[], cwd = workRepo): string =>
+    execFileSync('bash', [releaseTagScript, ...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+
+  const expectReleaseTagFail = (
+    args: string[],
+    expectedStderr: RegExp,
+    expectedStatus?: number,
+    cwd = workRepo,
+  ): void => {
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseTagScript, ...args], {
+          cwd,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        }),
+      (err: unknown) => {
+        const e = err as { status?: number; stderr?: string | Buffer };
+        assert.notEqual(e.status, 0, `expected non-zero exit for args: ${args.join(' ')}`);
+        if (expectedStatus !== undefined) {
+          assert.equal(
+            e.status,
+            expectedStatus,
+            `expected exit ${expectedStatus} for args: ${args.join(' ')}, got ${e.status}; stderr=${String(e.stderr ?? '')}`,
+          );
+        }
+        const stderr = String(e.stderr ?? '');
+        assert.match(
+          stderr,
+          expectedStderr,
+          `stderr did not match ${expectedStderr} for args [${args.join(' ')}]:\n${stderr}`,
+        );
+        return true;
+      },
+    );
+  };
+
+  const readAllManifestVersions = (): Record<string, string> => {
+    const versions: Record<string, string> = {};
+    for (const rel of manifestPaths) {
+      const parsed = JSON.parse(readFileSync(path.join(workRepo, rel), 'utf8')) as {
+        version: string;
+      };
+      versions[rel] = parsed.version;
+    }
+    return versions;
+  };
+
+  const assertAllManifestVersions = (expected: string): void => {
+    const versions = readAllManifestVersions();
+    for (const rel of manifestPaths) {
+      assert.equal(versions[rel], expected, `${rel} must have version ${expected}`);
+    }
+  };
+
+  const remoteTagNames = (): string[] => {
+    const out = git(bareRemote, ['tag', '-l']);
+    return out ? out.split('\n').sort() : [];
+  };
+
+  const localTagNames = (): string[] => {
+    const out = git(workRepo, ['tag', '-l']);
+    return out ? out.split('\n').sort() : [];
+  };
+
+  try {
+    // 1. --help exits 0 and documents usage
+    const helpOut = runReleaseTag(['--help'], tempRoot);
+    assert.ok(helpOut.includes('--current'), 'help must document --current');
+    assert.ok(helpOut.includes('--pre'), 'help must document --pre');
+    assert.ok(helpOut.includes('--remote'), 'help must document --remote');
+    assert.ok(helpOut.includes('--dry-run'), 'help must document --dry-run');
+    assert.ok(helpOut.includes('--no-push'), 'help must document --no-push');
+    assert.ok(helpOut.includes('--no-fetch'), 'help must document --no-fetch');
+    assert.ok(helpOut.includes('--yes'), 'help must document --yes');
+    assert.ok(helpOut.includes('--message'), 'help must document --message');
+
+    // Set up isolated bare remote + working repository with all 4 manifests
+    mkdirSync(bareRemote, { recursive: true });
+    mkdirSync(workRepo, { recursive: true });
+    git(bareRemote, ['init', '--bare']);
+    git(workRepo, ['init']);
+    git(workRepo, ['checkout', '-b', 'main']);
+    git(workRepo, ['config', 'user.name', 'Tilde Release Test']);
+    git(workRepo, ['config', 'user.email', 'release-test@example.invalid']);
+    git(workRepo, ['config', 'commit.gpgsign', 'false']);
+    git(workRepo, ['config', 'tag.gpgsign', 'false']);
+    git(workRepo, ['remote', 'add', 'origin', bareRemote]);
+
+    for (const rel of manifestPaths) {
+      const fullPath = path.join(workRepo, rel);
+      mkdirSync(path.dirname(fullPath), { recursive: true });
+      const pkgName = rel === 'package.json' ? 'tilde' : rel.replace('/package.json', '');
+      writeFileSync(
+        fullPath,
+        `${JSON.stringify({ name: pkgName, version: '0.1.0', private: true }, null, 2)}\n`,
+        'utf8',
+      );
+    }
+    git(workRepo, ['add', '.']);
+    git(workRepo, ['commit', '-m', 'chore: initial workspace']);
+    git(workRepo, ['push', '-u', 'origin', 'main']);
+
+    const initialHead = git(workRepo, ['rev-parse', 'HEAD']);
+    const initialCommitCount = Number(git(workRepo, ['rev-list', '--count', 'HEAD']));
+
+    // 2. --dry-run makes zero edits, zero commits, zero local tags, zero remote pushes
+    const dryOut = runReleaseTag(['--dry-run', 'patch']);
+    assert.ok(dryOut.includes('Mode:             dry-run'), 'dry-run must report dry-run mode');
+    assert.ok(dryOut.includes('Target version:   0.1.1 (stable)'), 'dry-run must print target version');
+    assert.ok(dryOut.includes('Target tag:       v0.1.1'), 'dry-run must print target tag');
+    assert.ok(dryOut.includes('chore(release): v0.1.1'), 'dry-run must print planned commit message');
+    assert.ok(
+      dryOut.includes('git push --atomic origin refs/heads/main refs/tags/v0.1.1'),
+      'dry-run must print exact atomic push command',
+    );
+    assertAllManifestVersions('0.1.0');
+    assert.equal(git(workRepo, ['rev-parse', 'HEAD']), initialHead, 'dry-run must not commit');
+    assert.deepEqual(localTagNames(), [], 'dry-run must not create local tags');
+    assert.deepEqual(remoteTagNames(), [], 'dry-run must not push remote tags');
+    assert.equal(git(workRepo, ['status', '--porcelain']), '', 'dry-run must leave working tree clean');
+
+    // Non-TTY without --yes or --dry-run must fail cleanly
+    expectReleaseTagFail(['--current'], /interactive confirmation requires a TTY/i, 2);
+
+    // 3. Initial release --current --yes tags v0.1.0 without an unnecessary bump commit and pushes to origin
+    const initialOut = runReleaseTag(['--current', '--yes']);
+    assert.ok(initialOut.includes('Release v0.1.0 complete.'), 'initial --current should succeed');
+    assert.equal(
+      Number(git(workRepo, ['rev-list', '--count', 'HEAD'])),
+      initialCommitCount,
+      '--current must not create an unnecessary commit when manifests already match',
+    );
+    assert.equal(git(workRepo, ['rev-parse', 'HEAD']), initialHead);
+    assert.equal(git(workRepo, ['cat-file', '-t', 'v0.1.0']), 'tag', 'v0.1.0 must be an annotated tag');
+    assert.equal(
+      git(workRepo, ['for-each-ref', '--format=%(contents:subject)', 'refs/tags/v0.1.0']),
+      'Release v0.1.0',
+    );
+    assert.deepEqual(localTagNames(), ['v0.1.0']);
+    assert.deepEqual(remoteTagNames(), ['v0.1.0']);
+    assert.equal(git(bareRemote, ['rev-parse', 'refs/heads/main']), initialHead);
+
+    // 4. Relative increments: patch, minor, major, prerelease, prerelease switch, explicit promote
+    // patch: 0.1.0 -> 0.1.1
+    runReleaseTag(['patch', '--yes']);
+    assertAllManifestVersions('0.1.1');
+    assert.equal(git(workRepo, ['log', '-1', '--pretty=%s']), 'chore(release): v0.1.1');
+    assert.equal(git(bareRemote, ['rev-parse', 'refs/heads/main']), git(workRepo, ['rev-parse', 'HEAD']));
+    assert.ok(remoteTagNames().includes('v0.1.1'));
+
+    // minor: 0.1.1 -> 0.2.0
+    runReleaseTag(['minor', '--yes']);
+    assertAllManifestVersions('0.2.0');
+    assert.equal(git(workRepo, ['log', '-1', '--pretty=%s']), 'chore(release): v0.2.0');
+    assert.ok(remoteTagNames().includes('v0.2.0'));
+
+    // major: 0.2.0 -> 1.0.0 (also verify custom --message)
+    runReleaseTag(['major', '--yes', '--message', 'First major release']);
+    assertAllManifestVersions('1.0.0');
+    assert.equal(
+      git(workRepo, ['for-each-ref', '--format=%(contents:subject)', 'refs/tags/v1.0.0']),
+      'First major release',
+    );
+    assert.ok(remoteTagNames().includes('v1.0.0'));
+
+    // patch --pre beta: 1.0.0 -> 1.0.1-beta.1
+    const beta1Out = runReleaseTag(['patch', '--pre', 'beta', '--yes']);
+    assert.ok(beta1Out.includes('Target version:   1.0.1-beta.1 (prerelease)'));
+    assertAllManifestVersions('1.0.1-beta.1');
+    assert.ok(remoteTagNames().includes('v1.0.1-beta.1'));
+
+    // prerelease: 1.0.1-beta.1 -> 1.0.1-beta.2
+    runReleaseTag(['prerelease', '--yes']);
+    assertAllManifestVersions('1.0.1-beta.2');
+    assert.ok(remoteTagNames().includes('v1.0.1-beta.2'));
+
+    // prerelease --pre rc: 1.0.1-beta.2 -> 1.0.1-rc.1
+    runReleaseTag(['prerelease', '--pre', 'rc', '--yes']);
+    assertAllManifestVersions('1.0.1-rc.1');
+    assert.ok(remoteTagNames().includes('v1.0.1-rc.1'));
+
+    // explicit 1.0.1 promotes cleanly from 1.0.1-rc.1
+    runReleaseTag(['1.0.1', '--yes']);
+    assertAllManifestVersions('1.0.1');
+    assert.equal(git(workRepo, ['log', '-1', '--pretty=%s']), 'chore(release): v1.0.1');
+    assert.ok(remoteTagNames().includes('v1.0.1'));
+
+    // Verify trailing newline preserved on all 4 manifests
+    for (const rel of manifestPaths) {
+      const raw = readFileSync(path.join(workRepo, rel), 'utf8');
+      assert.equal(raw.endsWith('\n'), true, `${rel} must preserve trailing newline`);
+    }
+
+    // Snapshot repo & remote state before rejection suite
+    const headBeforeRejections = git(workRepo, ['rev-parse', 'HEAD']);
+    const remoteHeadBeforeRejections = git(bareRemote, ['rev-parse', 'refs/heads/main']);
+    const localTagsBeforeRejections = localTagNames();
+    const remoteTagsBeforeRejections = remoteTagNames();
+
+    const assertStateUntouched = (label: string): void => {
+      assertAllManifestVersions('1.0.1');
+      assert.equal(git(workRepo, ['rev-parse', 'HEAD']), headBeforeRejections, `${label}: local HEAD mutated`);
+      assert.equal(
+        git(bareRemote, ['rev-parse', 'refs/heads/main']),
+        remoteHeadBeforeRejections,
+        `${label}: remote HEAD mutated`,
+      );
+      assert.deepEqual(localTagNames(), localTagsBeforeRejections, `${label}: local tags mutated`);
+      assert.deepEqual(remoteTagNames(), remoteTagsBeforeRejections, `${label}: remote tags mutated`);
+    };
+
+    // 5. Strict incremental rejections
+    // Same version as latest tag (1.0.1) and --current
+    expectReleaseTagFail(['1.0.1', '--yes'], /already exists/, 2);
+    assertStateUntouched('same version 1.0.1');
+
+    expectReleaseTagFail(['v1.0.1', '--yes'], /already exists/, 2);
+    assertStateUntouched('same version v1.0.1');
+
+    expectReleaseTagFail(['--current', '--yes'], /already exists/, 2);
+    assertStateUntouched('--current after tagged');
+
+    // Lower version / downgrade
+    expectReleaseTagFail(['1.0.0', '--yes'], /already exists|lower than/, 2);
+    assertStateUntouched('downgrade 1.0.0');
+
+    expectReleaseTagFail(['0.9.9', '--yes'], /lower than highest existing tag 'v1\.0\.1'/, 2);
+    assertStateUntouched('downgrade 0.9.9');
+
+    // Prerelease of already-released version (1.0.1-rc.2 after v1.0.1)
+    expectReleaseTagFail(['1.0.1-rc.1', '--yes'], /already exists|lower than/, 2);
+    assertStateUntouched('prerelease 1.0.1-rc.1 after v1.0.1');
+
+    expectReleaseTagFail(
+      ['1.0.1-rc.2', '--yes'],
+      /lower than highest existing tag 'v1\.0\.1'/,
+      2,
+    );
+    assertStateUntouched('prerelease 1.0.1-rc.2 after v1.0.1');
+
+    // Invalid semver targets
+    for (const invalidTarget of ['foo', '1.2', '01.2.3', '1.0.2+build.1', '1.0.2-']) {
+      expectReleaseTagFail([invalidTarget, '--yes'], /invalid SemVer 2\.0\.0 target/, 2);
+      assertStateUntouched(`invalid target ${invalidTarget}`);
+    }
+
+    // Dirty working tree (untracked file & modified tracked file)
+    const dirtyFile = path.join(workRepo, 'untracked-dirty.tmp');
+    writeFileSync(dirtyFile, 'dirty\n', 'utf8');
+    expectReleaseTagFail(['patch', '--yes'], /working tree or index is dirty/);
+    rmSync(dirtyFile);
+    assertStateUntouched('dirty working tree');
+
+    // Detached HEAD
+    git(workRepo, ['checkout', '--detach', 'HEAD']);
+    expectReleaseTagFail(['patch', '--yes'], /detached HEAD is not allowed/);
+    git(workRepo, ['checkout', 'main']);
+    assertStateUntouched('detached HEAD');
+
+    // Tag already exists on remote (origin) even if missing locally
+    git(bareRemote, ['tag', 'v1.0.2', remoteHeadBeforeRejections]);
+    assert.equal(localTagNames().includes('v1.0.2'), false, 'v1.0.2 should only exist on remote');
+    assert.equal(remoteTagNames().includes('v1.0.2'), true, 'v1.0.2 should exist on bare remote');
+
+    expectReleaseTagFail(
+      ['1.0.2', '--yes'],
+      /tag 'v1\.0\.2' already exists on remote 'origin'/,
+      2,
+    );
+    assert.equal(git(workRepo, ['rev-parse', 'HEAD']), headBeforeRejections);
+    assert.deepEqual(localTagNames(), localTagsBeforeRejections);
+
+    // Relative bump when remote tag v1.0.2 is ahead of local package.json (1.0.1) moves strictly forward to 1.0.3
+    const aheadDryOut = runReleaseTag(['--dry-run', 'patch']);
+    assert.ok(
+      aheadDryOut.includes("Highest v* tag:   v1.0.2 (remote 'origin')"),
+      `expected remote tag v1.0.2 to be detected, got:\n${aheadDryOut}`,
+    );
+    assert.ok(
+      aheadDryOut.includes('Target version:   1.0.3 (stable)'),
+      `expected patch bump to advance past remote tag v1.0.2 to 1.0.3, got:\n${aheadDryOut}`,
+    );
+
+    // --no-push creates local commit + annotated tag without pushing to remote
+    const remoteHeadBeforeNoPush = git(bareRemote, ['rev-parse', 'refs/heads/main']);
+    runReleaseTag(['patch', '--no-push', '--yes']);
+    assertAllManifestVersions('1.0.3');
+    assert.ok(localTagNames().includes('v1.0.3'), '--no-push must create local tag v1.0.3');
+    assert.equal(remoteTagNames().includes('v1.0.3'), false, '--no-push must not push tag to remote');
+    assert.equal(
+      git(bareRemote, ['rev-parse', 'refs/heads/main']),
+      remoteHeadBeforeNoPush,
+      '--no-push must not push branch to remote',
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

@@ -205,15 +205,31 @@ pnpm --dir apps/desktop verify:drm:dev
 
 ### Cutting a Release
 
+Use `pnpm release:tag` (`scripts/release-tag.sh`) to cut and push an incremental release tag. The script checks git hygiene (clean working tree, named branch, up-to-date with remote), enforces strict SemVer 2.0.0 monotonicity against all local and remote `v*` tags, syncs all four workspace `package.json` manifests, commits the bump when versions change, creates an annotated `v<semver>` tag, and atomically pushes both the branch and tag to trigger `.github/workflows/release-mac.yml`.
+
 ```bash
-# 1. Bump version in package.json files and commit
-# 2. Tag and push to trigger the automated arm64 release build + GitHub Release
-git tag v0.1.0
-git push origin v0.1.0
+# Preview the version transition, manifest edits, tag, and push command without modifying git
+pnpm release:tag -- --dry-run patch
+
+# Initial release: tag the current workspace version (e.g. v0.1.0) without a no-op bump commit
+pnpm release:tag -- --current
+
+# Incremental bumps (computed from max(package.json, highest local/remote v* tag))
+pnpm release:tag -- patch
+pnpm release:tag -- minor
+pnpm release:tag -- 0.2.0
+
+# Prerelease flow (tags containing "-" are published as GitHub prereleases)
+pnpm release:tag -- patch --pre beta      # e.g. 0.2.0 -> 0.2.1-beta.1
+pnpm release:tag -- prerelease            # e.g. 0.2.1-beta.1 -> 0.2.1-beta.2
+pnpm release:tag -- prerelease --pre rc   # e.g. 0.2.1-beta.2 -> 0.2.1-rc.1
+pnpm release:tag -- 0.2.1                 # promote to stable
 
 # Optional: manually dispatch an x64 or universal build and attach it to the same release
 gh workflow run release-mac.yml -f arch=universal -f version=0.1.0 -f create_release=true
 ```
+
+`scripts/release-tag.sh` is intentionally kept separate from `apps/desktop/scripts/release-mac.sh`: `release-mac.sh` is the artifact build, castLabs EVS VMP signing, Apple codesigning, notarization, and Widevine DRM verification pipeline invoked both locally (including by `install-mac.sh`) and inside `.github/workflows/release-mac.yml`, whereas `scripts/release-tag.sh` is the upstream git release-trigger script that bumps manifests, creates an annotated `v<semver>` tag, and pushes to trigger GitHub Actions.
 
 ### Required GitHub Actions Secrets
 
