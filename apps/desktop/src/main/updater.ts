@@ -297,6 +297,12 @@ interface ElectronUpdaterDefaults {
 }
 
 function loadElectronUpdaterDefaults(): ElectronUpdaterDefaults {
+  // Never invoke `require('electron')` outside an Electron runtime: the npm
+  // package shim resolves/returns the binary path instead of Electron APIs.
+  if (!process.versions?.electron) {
+    return { autoUpdater: null };
+  }
+
   try {
     // Lazy require keeps this module runnable in pure-Node unit tests without Electron.
     // Note: outside Electron, `require('electron')` resolves to the binary path string.
