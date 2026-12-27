@@ -6,7 +6,8 @@
  * ONLY for interactive top-layer surfaces:
  * - Full-window bounds strictly for backdrop-dismissed interactive popovers
  *   (Downloads, URL autocomplete, Site Info, Tab Context Menu, Tab Group Menu,
- *   Pane DevTools Menu) and modal HTTP Basic Auth dialogs.
+ *   Pane DevTools Menu), modal HTTP Basic Auth dialogs, and Chrome Web Store
+ *   extension install confirmation sheets (`pendingExtensionInstall`).
  * - Tight compact top-center pill bounds when ONLY a `pendingPermission` prompt
  *   is visible, so the rest of the web page stays 100% clickable and hoverable.
  *
@@ -80,6 +81,9 @@ export function requiresFullWindowTopLayerSurface(snapshot: WorkspaceSnapshot): 
     return true;
   }
   if (snapshot.pendingHttpAuth) {
+    return true;
+  }
+  if (snapshot.pendingExtensionInstall) {
     return true;
   }
   return false;

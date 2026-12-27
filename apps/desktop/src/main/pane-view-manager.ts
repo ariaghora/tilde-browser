@@ -45,6 +45,10 @@ import {
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import {
+  isChromeWebStoreOrigin,
+  type WebStoreManagementEventPayload,
+} from './extensions';
+import {
   DEFAULT_MEMORY_SAVER_CONFIG,
   MemorySaverScheduler,
   type MemorySaverConfig,
@@ -992,6 +996,36 @@ export class PaneViewManager {
         // ignore
       }
     }
+  }
+
+  /**
+   * Broadcasts a `chrome.management` lifecycle event strictly to top-level
+   * `https://chromewebstore.google.com` main frames owned by this window.
+   */
+  broadcastWebStoreManagementEvent(payload: WebStoreManagementEventPayload): number {
+    let sentCount = 0;
+    for (const [paneId, record] of this.records.entries()) {
+      if (this.targetByCompanion.has(paneId)) continue;
+      const wc = record.view.webContents;
+      if (wc.isDestroyed()) continue;
+      const mainFrame = wc.mainFrame;
+      const frameUrl = mainFrame?.url ?? '';
+      const currentUrl = wc.getURL();
+      if (!isChromeWebStoreOrigin(frameUrl) || !isChromeWebStoreOrigin(currentUrl)) {
+        continue;
+      }
+      try {
+        if (mainFrame && typeof mainFrame.send === 'function') {
+          mainFrame.send(IPC_CHANNELS.webstore.managementEvent, payload);
+        } else {
+          wc.send(IPC_CHANNELS.webstore.managementEvent, payload);
+        }
+        sentCount += 1;
+      } catch {
+        // ignore
+      }
+    }
+    return sentCount;
   }
 
   /** Returns current back/forward history capabilities for `paneId`. */

@@ -72,6 +72,9 @@ import {
   type UpdateProfileInput,
   type UpdateStatusSnapshot,
   type UrlSuggestion,
+  type WebStoreInstallPromptSnapshot,
+  type WebStoreInstallResult,
+  type WebStoreInstallSource,
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import {
@@ -98,10 +101,21 @@ import type { ClearDataRange, SiteDataManager } from './site-data-manager';
 import type { PermissionManager } from './permission-manager';
 import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from './memory-saver';
 import {
+  assertChromeWebStoreIpcEvent,
+  CHROME_WEBSTORE_ORIGIN,
   ExtensionPopupHost,
+  isChromeWebStoreOrigin,
+  normalizeChromeExtensionId,
   SHELL_SESSION_PARTITION,
+  toWebStoreManagementEventPayload,
+  verifyChromeWebStoreIpcEvent,
+  WebStoreInstallCoordinator,
   type ActiveTabTarget,
+  type BeginWebStoreApiInstallInput,
+  type ExtensionLifecycleEvent,
   type ExtensionManager,
+  type StartShellWebStoreInstallOptions,
+  type WebStoreInjectableDownloadOptions,
 } from './extensions';
 import {
   formatSearchEngineLabel,
@@ -170,6 +184,7 @@ export interface MainWindowUpdateCallbacks {
   getUpdateStatus?: () => UpdateStatusSnapshot;
   checkForUpdates?: () => Promise<UpdateStatusSnapshot> | UpdateStatusSnapshot;
   quitAndInstallUpdate?: () => Promise<boolean> | boolean;
+  cancelUpdateDownload?: () => Promise<boolean> | boolean;
 }
 
 export interface MainWindowOptions {
@@ -191,6 +206,8 @@ export interface MainWindowOptions {
   browsingStore?: BrowsingStore;
   /** Optional Chrome extension registry & loader (shared across windows). */
   extensionManager?: ExtensionManager;
+  /** Optional injectable Omaha CRX downloader options (for deterministic offline tests). */
+  webStoreDownloadOptions?: WebStoreInjectableDownloadOptions | null;
   /** Optional shared download manager (when omitted, window creates its own). */
   downloadManager?: DownloadManager;
   /** Optional shared persistent settings store. */
@@ -356,6 +373,14 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'profile-switcher'
     ? value
     : 'none';
+}
+
+function sanitizeWebStoreInstallSource(value: unknown): WebStoreInstallSource | undefined {
+  return value === 'webstore-api' ||
+    value === 'pane-header' ||
+    value === 'extensions-manager'
+    ? value
+    : undefined;
 }
 
 const VALID_PROFILE_AVATAR_ICONS = new Set<ProfileAvatarIcon>([
@@ -628,6 +653,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeState: () => void = () => undefined;
   private unsubscribeDrag: () => void = () => undefined;
   private unsubscribeExtensions: () => void = () => undefined;
+  private unsubscribeExtensionLifecycle: () => void = () => undefined;
   private unsubscribeDownloads: () => void = () => undefined;
   private unsubscribeSettings: () => void = () => undefined;
   private unsubscribePermissions: () => void = () => undefined;
@@ -641,6 +667,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private history: CommandHistoryEntry[] = [];
   private readonly browsingStore?: BrowsingStore;
   private readonly extensionManager?: ExtensionManager;
+  private readonly webStoreCoordinator: WebStoreInstallCoordinator;
   private readonly settingsStore?: SettingsStore;
   private readonly siteDataManager?: SiteDataManager;
   private readonly permissionManager?: PermissionManager;
@@ -670,6 +697,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private downloadSnapshots: DownloadItemSnapshot[] = [];
   private extensionSnapshots: ExtensionSnapshot[] = [];
   private extensionsManagerState: ExtensionsManagerSnapshot | null = null;
+  private pendingExtensionInstall: WebStoreInstallPromptSnapshot | null = null;
   private fallbackSettings: ContractTildeSettings = storeSettingsToContract(DEFAULT_TILDE_SETTINGS);
   private reducedMotion = false;
   private resolvedTheme: ResolvedTheme = 'dark';
@@ -1102,12 +1130,31 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       resolvedTheme: this.resolvedTheme,
     });
 
+    this.webStoreCoordinator = new WebStoreInstallCoordinator({
+      extensionManager: this.extensionManager,
+      getProfileName: () => this.resolveActiveProfileName(),
+      downloadOptions: options.webStoreDownloadOptions ?? null,
+      onPromptChange: (prompt) => {
+        this.handlePendingExtensionInstallChange(prompt);
+      },
+      onToast: (message, tone) => {
+        this.pushToast(message, tone);
+      },
+      log: (message) => this.log(`[webstore] ${message}`),
+    });
+
     if (this.extensionManager) {
       this.extensionSnapshots = this.extensionManager.listExtensions();
       this.unsubscribeExtensions = this.extensionManager.subscribe((extensions) => {
         this.extensionSnapshots = extensions;
         this.extensionPopup.handleExtensionsChanged(extensions);
         this.refresh(false);
+      });
+      this.unsubscribeExtensionLifecycle = this.extensionManager.subscribeLifecycle((event) => {
+        if (this.disposed) return;
+        this.paneViews.broadcastWebStoreManagementEvent(
+          toWebStoreManagementEventPayload(event),
+        );
       });
     }
 
@@ -4520,6 +4567,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.floatingChrome.isFocused();
   }
 
+  getExtensionManager(): ExtensionManager | undefined {
+    return this.extensionManager;
+  }
+
   listExtensions(): ExtensionSnapshot[] {
     return this.extensionManager ? this.extensionManager.listExtensions() : [];
   }
@@ -4608,6 +4659,109 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (!this.extensionsManagerState) return;
     this.extensionsManagerState = null;
     this.refresh(false);
+  }
+
+  /** Overrides Omaha CRX download options for deterministic offline tests. */
+  setWebStoreDownloadOptions(options: WebStoreInjectableDownloadOptions | null): void {
+    this.webStoreCoordinator.setDownloadOptions(options);
+  }
+
+  getPendingExtensionInstall(): WebStoreInstallPromptSnapshot | null {
+    return this.pendingExtensionInstall;
+  }
+
+  installExtensionFromWebStore(
+    input: string,
+    options: StartShellWebStoreInstallOptions = {},
+  ): Promise<WebStoreInstallResult> {
+    return this.webStoreCoordinator.startShellInstall(input, options);
+  }
+
+  confirmWebStoreInstall(requestId: string): Promise<WebStoreInstallResult> {
+    return this.webStoreCoordinator.confirmInstall(requestId);
+  }
+
+  cancelWebStoreInstall(requestId: string): boolean {
+    return this.webStoreCoordinator.cancelInstall(requestId);
+  }
+
+  beginWebStoreApiInstall(input: BeginWebStoreApiInstallInput): Promise<string> {
+    return this.webStoreCoordinator.beginWebStoreApiInstall(input);
+  }
+
+  completeWebStoreApiInstall(expectedId: string): Promise<WebStoreInstallResult> {
+    return this.webStoreCoordinator.completeWebStoreApiInstall(expectedId);
+  }
+
+  broadcastWebStoreManagementEvent(event: ExtensionLifecycleEvent): number {
+    if (this.disposed) return 0;
+    return this.paneViews.broadcastWebStoreManagementEvent(
+      toWebStoreManagementEventPayload(event),
+    );
+  }
+
+  private resolveActiveProfileName(): string {
+    const provided = this.getProfilesSnapshot?.();
+    if (provided && provided.length > 0) {
+      const match =
+        provided.find((entry) => entry.id === this.profileId) ??
+        provided.find((entry) => entry.isDefault) ??
+        provided[0];
+      if (match?.name?.trim()) {
+        return match.name.trim();
+      }
+    }
+    return this.profileId === DEFAULT_PROFILE_ID ? DEFAULT_PROFILE_NAME : this.profileId;
+  }
+
+  private handlePendingExtensionInstallChange(
+    prompt: WebStoreInstallPromptSnapshot | null,
+  ): void {
+    if (this.disposed) return;
+    const prev = this.pendingExtensionInstall;
+    const wasOpen = prev !== null;
+    const isOpen = prompt !== null;
+    const stageChanged = prev?.stage !== prompt?.stage || prev?.requestId !== prompt?.requestId;
+    this.pendingExtensionInstall = prompt;
+
+    if (prompt && (!wasOpen || prompt.stage === 'confirm')) {
+      if (this.extensionsManagerState?.open) {
+        this.extensionsManagerState = null;
+      }
+      if (this.extensionPopup.isOpen()) {
+        this.extensionPopup.close({ restoreFocus: false });
+      }
+      if (this.topPopoverState.kind !== 'none') {
+        this.topPopoverState = { kind: 'none' };
+      }
+      this.paneViews.clearPendingFocus();
+      this.setHoveredLinkUrl(null);
+    }
+
+    if (!wasOpen || !isOpen || stageChanged || !this.presented) {
+      this.refresh(false);
+      if (prompt && (!wasOpen || prompt.stage === 'confirm')) {
+        this.topPopoverOverlay.focus();
+      }
+      return;
+    }
+
+    // Lightweight live progress tick: update presented snapshot and push to
+    // `#top-popover` + chrome without re-running pane layout or view-stack sync.
+    const nextSnapshot: WorkspaceSnapshot = {
+      ...this.presented,
+      pendingExtensionInstall: this.htmlFullScreenPaneId ? null : prompt,
+    };
+    this.presented = nextSnapshot;
+    this.topPopoverOverlay.pushState(nextSnapshot);
+    const wc = this.chromeView.webContents;
+    if (!wc.isDestroyed()) {
+      try {
+        wc.send(IPC_CHANNELS.shell.stateChanged, nextSnapshot);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   openExtensionOptions(extensionId: string): void {
@@ -4822,9 +4976,27 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   }
 
   /** Re-presents the current workspace snapshot so updated auto-update status reaches shell & Settings views. */
-  pushUpdateStatus(): void {
+  pushUpdateStatus(nextStatus?: UpdateStatusSnapshot): void {
     if (this.disposed) return;
-    this.refresh(false);
+    const updateStatus = nextStatus ?? this.getUpdateStatusSnapshot();
+    if (!this.presented) {
+      this.refresh(false);
+      return;
+    }
+    const snapshot: WorkspaceSnapshot = {
+      ...this.presented,
+      ...(updateStatus ? { updateStatus } : {}),
+    };
+    this.presented = snapshot;
+    this.settingsOverlay.pushState(snapshot);
+    const wc = this.chromeView.webContents;
+    if (!wc.isDestroyed()) {
+      try {
+        wc.send(IPC_CHANNELS.shell.stateChanged, snapshot);
+      } catch (error) {
+        this.log(`update status IPC send failed: ${String(error)}`);
+      }
+    }
   }
 
   private resolveProfilesForSnapshot(target: WorkspaceSnapshot): {
@@ -5160,6 +5332,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       history: this.getRecentHistory(),
       extensions: this.extensionSnapshots,
       extensionsManager: htmlFsActive ? null : this.extensionsManagerState,
+      pendingExtensionInstall: htmlFsActive ? null : this.pendingExtensionInstall,
       settings: this.getSettings(),
       zoomedPaneId: target.zoomedPaneId ?? null,
       settingsOpen: htmlFsActive ? false : this.settingsOverlay.isOpen(),
@@ -5220,6 +5393,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       !this.settingsOverlay.isOpen() &&
       !this.extensionsManagerState?.open &&
       this.topPopoverState.kind === 'none' &&
+      !this.pendingExtensionInstall &&
       !urlFocusJustRequested
     ) {
       this.paneViews.focusPaneView(activePaneId);
@@ -5252,6 +5426,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.settingsOverlay.isOpen() ||
         this.extensionsManagerState?.open ||
         this.topPopoverState.kind !== 'none' ||
+        Boolean(this.pendingExtensionInstall) ||
         this.topPopoverOverlay.isMounted(),
     );
   }
@@ -5421,6 +5596,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       !this.commandBar.isOpen() &&
       !this.settingsOverlay.isOpen() &&
       !this.extensionsManagerState?.open &&
+      !this.pendingExtensionInstall &&
       !this.isPaneHeaderFocused() &&
       !this.isFloatingChromeFocused()
     ) {
@@ -5498,6 +5674,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.settingsOverlay.isOpen() ||
         this.extensionsManagerState?.open ||
         this.extensionPopup.isOpen() ||
+        Boolean(this.pendingExtensionInstall) ||
         this.getActiveHttpAuthPrompt(),
     );
   }
@@ -5936,6 +6113,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           this.closeExtensionsManager();
           return;
         }
+        if (this.pendingExtensionInstall) {
+          event.preventDefault();
+          if (this.webStoreCoordinator.isActiveCancellable()) {
+            this.cancelWebStoreInstall(this.pendingExtensionInstall.requestId);
+          }
+          return;
+        }
         const activeHttpAuth = this.getActiveHttpAuthPrompt();
         if (activeHttpAuth) {
           event.preventDefault();
@@ -6068,6 +6252,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       // ignore
     }
     try {
+      this.unsubscribeExtensionLifecycle();
+    } catch {
+      // ignore
+    }
+    this.webStoreCoordinator.dispose();
+    try {
       this.unsubscribeDownloads();
     } catch {
       // ignore
@@ -6111,6 +6301,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 /** Canonical alias for multi-window architecture consumers. */
 export { MainWindow as MainWindowController };
 
+/** Re-export origin verification helpers for tests and IPC consumers. */
+export {
+  assertChromeWebStoreIpcEvent,
+  CHROME_WEBSTORE_ORIGIN,
+  isChromeWebStoreOrigin,
+  verifyChromeWebStoreIpcEvent,
+};
+
 // ---------------------------------------------------------------------------
 // Multi-window registry & per-sender IPC registration
 // ---------------------------------------------------------------------------
@@ -6131,6 +6329,7 @@ export interface UpdateIpcHandlers {
   getUpdateStatus(): UpdateStatusSnapshot;
   checkForUpdates(): Promise<UpdateStatusSnapshot> | UpdateStatusSnapshot;
   quitAndInstallUpdate(): Promise<boolean> | boolean;
+  cancelUpdateDownload?(): Promise<boolean> | boolean;
 }
 
 export const mainWindowRegistry = new WindowRegistry<MainWindow, WebContents>();
@@ -6779,6 +6978,36 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  ipcMain.handle(
+    S.installExtensionFromWebStore,
+    shellHandler(async (win, input: unknown, rawOptions?: unknown) => {
+      const record =
+        rawOptions && typeof rawOptions === 'object'
+          ? (rawOptions as Record<string, unknown>)
+          : {};
+      const source = sanitizeWebStoreInstallSource(record.source);
+      const paneId = asOptionalString(record.paneId);
+      return await win.installExtensionFromWebStore(asString(input), {
+        ...(source ? { source } : {}),
+        ...(paneId ? { paneId } : {}),
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    S.confirmWebStoreInstall,
+    shellHandler(async (win, requestId: unknown) => {
+      return await win.confirmWebStoreInstall(asString(requestId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.cancelWebStoreInstall,
+    shellHandler((win, requestId: unknown) => {
+      return win.cancelWebStoreInstall(asString(requestId));
+    }),
+  );
+
   // Pane-aware DevTools IPC handlers.
   ipcMain.handle(
     S.openDevTools,
@@ -7297,6 +7526,20 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  ipcMain.handle(
+    S.cancelUpdateDownload,
+    shellHandler(async (win) => {
+      const callbacks = win.getUpdateCallbacks();
+      if (callbacks?.cancelUpdateDownload) {
+        return await callbacks.cancelUpdateDownload();
+      }
+      if (updateIpcHandlers?.cancelUpdateDownload) {
+        return await updateIpcHandlers.cancelUpdateDownload();
+      }
+      return false;
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     if (mainWindowRegistry.size === 0) return null;
     const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
@@ -7432,6 +7675,139 @@ export function registerShellIpcHandlers(): void {
   paneListener(P.pointerDown, (win, paneId) => {
     win.handlePanePointerDown(paneId);
   });
+
+  // Origin-locked Chrome Web Store (`chrome.webstorePrivate` & `chrome.management`) IPC handlers.
+  const WS = IPC_CHANNELS.webstore;
+  const webstoreHandler = <Args extends unknown[], Result>(
+    handler: (
+      win: MainWindow,
+      paneId: string,
+      extensionManager: ExtensionManager,
+      ...args: Args
+    ) => Result,
+  ): ((event: IpcMainInvokeEvent, ...args: Args) => Result) => {
+    return (event, ...args) => {
+      assertChromeWebStoreIpcEvent(event);
+      const match = mainWindowRegistry.resolvePaneForSender(event.sender);
+      if (!match) {
+        throw new Error('Rejected Chrome Web Store IPC from unregistered pane sender');
+      }
+      const extMgr = match.window.getExtensionManager();
+      if (!extMgr) {
+        throw new Error('Extension manager is not initialized for this profile');
+      }
+      return handler(match.window, match.paneId, extMgr, ...args);
+    };
+  };
+
+  ipcMain.handle(
+    WS.getExtensionStatus,
+    webstoreHandler((_win, _paneId, extMgr, rawId: unknown) => {
+      const id = normalizeChromeExtensionId(asString(rawId));
+      if (!id) {
+        throw new Error('Invalid Chrome Web Store extension ID.');
+      }
+      return extMgr.getWebStoreStatus(id);
+    }),
+  );
+
+  ipcMain.handle(
+    WS.beginInstall,
+    webstoreHandler(async (win, paneId, _extMgr, rawDetails: unknown) => {
+      const record =
+        rawDetails && typeof rawDetails === 'object'
+          ? (rawDetails as Record<string, unknown>)
+          : {};
+      const id = asString(record.id);
+      const manifest =
+        typeof record.manifest === 'string' ||
+        (record.manifest && typeof record.manifest === 'object')
+          ? (record.manifest as string | Record<string, unknown>)
+          : '';
+      return await win.beginWebStoreApiInstall({
+        id,
+        manifest,
+        localizedName: asOptionalString(record.localizedName),
+        iconUrl: asOptionalString(record.iconUrl),
+        paneId,
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    WS.completeInstall,
+    webstoreHandler(async (win, _paneId, _extMgr, rawExpectedId: unknown) => {
+      const expectedId =
+        typeof rawExpectedId === 'string'
+          ? rawExpectedId
+          : rawExpectedId && typeof rawExpectedId === 'object'
+            ? asString((rawExpectedId as Record<string, unknown>).expectedId)
+            : '';
+      return await win.completeWebStoreApiInstall(expectedId);
+    }),
+  );
+
+  ipcMain.handle(
+    WS.managementGetAll,
+    webstoreHandler((_win, _paneId, extMgr) => {
+      return extMgr.listChromeManagementInfo();
+    }),
+  );
+
+  ipcMain.handle(
+    WS.managementGet,
+    webstoreHandler((_win, _paneId, extMgr, rawId: unknown) => {
+      const id = normalizeChromeExtensionId(asString(rawId));
+      if (!id) {
+        return { ok: false, error: 'Invalid extension ID.' };
+      }
+      const ext = extMgr.getExtensionById(id);
+      if (!ext) {
+        return { ok: false, error: `Failed to find extension with id ${id}.` };
+      }
+      return { ok: true, info: extMgr.toChromeManagementInfo(ext) };
+    }),
+  );
+
+  ipcMain.handle(
+    WS.managementSetEnabled,
+    webstoreHandler(async (_win, _paneId, extMgr, rawPayload: unknown) => {
+      const record =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      const id = normalizeChromeExtensionId(asString(record.id));
+      if (!id) {
+        return { ok: false, error: 'Invalid extension ID.' };
+      }
+      const existing = extMgr.getExtensionById(id);
+      if (!existing) {
+        return { ok: false, error: `Failed to find extension with id ${id}.` };
+      }
+      await extMgr.toggleEnabled(id, record.enabled === true);
+      return { ok: true };
+    }),
+  );
+
+  ipcMain.handle(
+    WS.managementUninstall,
+    webstoreHandler((_win, _paneId, extMgr, rawPayload: unknown) => {
+      const record =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      const id = normalizeChromeExtensionId(asString(record.id));
+      if (!id) {
+        return { ok: false, error: 'Invalid extension ID.' };
+      }
+      const existing = extMgr.getExtensionById(id);
+      if (!existing) {
+        return { ok: false, error: `Failed to find extension with id ${id}.` };
+      }
+      extMgr.removeExtension(id);
+      return { ok: true };
+    }),
+  );
 
   // Command Bar (`⌘K`) IPC handlers.
   ipcMain.handle(IPC_CHANNELS.command.getState, (event) => {

@@ -413,15 +413,16 @@ function getUpdateReadyVersion(status?: UpdateStatusSnapshot | null): string | n
   return candidate.length > 0 ? candidate : null;
 }
 
-function broadcastUpdateStatus(): void {
+function broadcastUpdateStatus(status?: UpdateStatusSnapshot): void {
+  const snapshot = status ?? updaterManager?.getStatus();
   for (const win of mainWindowRegistry.getAllWindows()) {
     if (win.isDestroyed()) continue;
-    win.pushUpdateStatus();
+    win.pushUpdateStatus(snapshot);
   }
 }
 
 function handleUpdateStatusChange(status: UpdateStatusSnapshot): void {
-  broadcastUpdateStatus();
+  broadcastUpdateStatus(status);
 
   const nextReadyVersion = getUpdateReadyVersion(status);
   if (nextReadyVersion !== lastMenuUpdateReadyVersion) {
@@ -463,6 +464,15 @@ function triggerQuitAndInstallUpdate(): boolean {
     quitFlushed = false;
   }
   return started;
+}
+
+function triggerCancelUpdateDownload(): boolean {
+  if (!updaterManager) return false;
+  const cancelled = updaterManager.cancelUpdateDownload();
+  if (cancelled) {
+    broadcastUpdateStatus(updaterManager.getStatus());
+  }
+  return cancelled;
 }
 
 function buildProfileSummaries(): ProfileSummary[] {
@@ -671,6 +681,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
       getUpdateStatus: () => updater.getStatus(),
       checkForUpdates: () => updater.checkForUpdates({ manual: true }),
       quitAndInstallUpdate: () => triggerQuitAndInstallUpdate(),
+      cancelUpdateDownload: () => triggerCancelUpdateDownload(),
     },
     onWindowBoundsChange: (bounds) => {
       const prev = windowExtrasById.get(win.windowId) ?? {};
@@ -1201,6 +1212,7 @@ async function bootstrap(): Promise<void> {
     getUpdateStatus: () => services.updater.getStatus(),
     checkForUpdates: () => services.updater.checkForUpdates({ manual: true }),
     quitAndInstallUpdate: () => triggerQuitAndInstallUpdate(),
+    cancelUpdateDownload: () => triggerCancelUpdateDownload(),
   });
   registerShellIpcHandlers();
 
