@@ -1006,7 +1006,7 @@ function buildSignedTestCrx(name: string, permissions: string[] = ['storage', 't
     { name: 'manifest.json', content: JSON.stringify(manifest) },
     { name: 'icon48.png', content: TINY_PNG },
   ]);
-  const crxBuffer = buildCrx2(key.derPubKey, zip);
+  const crxBuffer = buildCrx2(zip, key.publicKeyDer);
   return { key, manifest, crxBuffer };
 }
 
