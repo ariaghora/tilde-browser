@@ -582,6 +582,10 @@ export async function downloadChromeWebStoreCrx(
 
   if (body && isWebReadableStream(body)) {
     const reader = body.getReader();
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
       while (true) {
         if (signal?.aborted) {
@@ -617,6 +621,7 @@ export async function downloadChromeWebStoreCrx(
         emitProgress(false);
       }
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       try {
         reader.releaseLock();
       } catch {

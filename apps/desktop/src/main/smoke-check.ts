@@ -4678,6 +4678,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               3000,
               40,
             );
+            if (tpWc && !tpWc.isDestroyed()) {
+              await waitForAsync(
+                async () =>
+                  evaluate<boolean>(tpWc, "!document.querySelector('.tilde-ext-install-sheet')"),
+                3000,
+                30,
+              );
+            }
             const stagedDirsAfterCancelConfirm = listStageDirs2();
             const cancelConfirmOk = Boolean(
               confirm2Observed &&
@@ -4715,7 +4723,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 cancelFetchBtnRect = await evaluate<typeof cancelFetchBtnRect>(
                   tpWc,
                   `(() => {
+                    if (!document.querySelector('.tilde-ext-install-progress')) return null;
                     const buttons = Array.from(document.querySelectorAll('.tilde-ext-install-actions button'));
+                    if (buttons.some((b) => (b.textContent || '').trim() === 'Add Extension')) return null;
                     const btn = buttons.find((b) => (b.textContent || '').trim() === 'Cancel') || null;
                     const r = btn ? btn.getBoundingClientRect() : null;
                     return r && r.width > 0 && r.height > 0
@@ -4732,9 +4742,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               tpWc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
               tpWc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
             }
-            const cancelFetchResult = await evaluate<WebStoreInstallResult | null>(
-              cwsChromeWc,
-              'window.__cwsCancelFetchPromise',
+            const cancelFetchResult = await withTimeout(
+              evaluate<WebStoreInstallResult | null>(
+                cwsChromeWc,
+                'window.__cwsCancelFetchPromise',
+                6000,
+              ).catch(() => null),
+              6500,
+              null,
             );
             const detachedAfterCancelFetch = await waitFor(
               () => !cwsWindow!.topPopoverOverlay.isMounted(),
@@ -10770,7 +10785,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         return (
           st.state === 'idle' &&
           st.errorMessage === null &&
-          st.downloadProgress === null &&
+          !st.downloadProgress &&
           ui.hasCheckBtn &&
           !ui.hasProgressbar
         );
