@@ -264,7 +264,7 @@
 .tilde-dl-list::-webkit-scrollbar-thumb,
 .tilde-ext-list::-webkit-scrollbar-thumb,
 .tilde-top-popover-ac__list::-webkit-scrollbar-thumb {
-  background: var(--hairline-pane);
+  background: var(--color-scrollbar-thumb);
   border-radius: var(--radius-pill);
 }
 
@@ -377,7 +377,7 @@
   border: none;
   border-radius: var(--radius-pill);
   color: var(--color-text-secondary);
-  background: var(--color-hover);
+  background: var(--color-surface-control);
   box-shadow: inset 0 0 0 1px var(--hairline-surface);
   cursor: default;
   outline: none;
@@ -395,7 +395,7 @@
 
 .tilde-downloads-pill:hover,
 .tilde-downloads-pill.is-open {
-  background: var(--color-pressed);
+  background: var(--color-surface-control-hover);
   color: var(--color-text);
 }
 
@@ -804,7 +804,7 @@
 
 .tilde-top-popover-ac .url-ac__match {
   background: transparent;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: var(--font-weight-semibold);
 }
 

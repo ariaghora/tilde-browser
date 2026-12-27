@@ -262,7 +262,7 @@ body {
   padding: 0 8px;
   border-radius: var(--radius-pill);
   background: var(--color-accent-fill);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-medium);
   white-space: nowrap;

@@ -103,7 +103,7 @@
   padding: 0 8px;
   border-radius: var(--radius-control);
   background: var(--color-accent-fill);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-medium);
 }
@@ -141,7 +141,7 @@
   overflow-y: auto;
   padding: 6px;
   scrollbar-width: thin;
-  scrollbar-color: var(--hairline-pane) transparent;
+  scrollbar-color: var(--color-scrollbar-thumb) transparent;
 }
 
 .cmd-results::-webkit-scrollbar {
@@ -150,7 +150,7 @@
 
 .cmd-results::-webkit-scrollbar-thumb {
   border-radius: var(--radius-pill);
-  background: var(--hairline-pane);
+  background: var(--color-scrollbar-thumb);
 }
 
 .cmd-group + .cmd-group {
@@ -250,7 +250,7 @@
 
 .cmd-match {
   background: transparent;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: var(--font-weight-semibold);
 }
 
@@ -272,7 +272,7 @@
   padding: 0 6px;
   border-radius: var(--radius-keycap);
   background: var(--color-accent-fill);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;

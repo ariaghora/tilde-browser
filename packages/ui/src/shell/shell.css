@@ -65,7 +65,7 @@ img {
 /* Scrollbars across shell chrome & overlay panels. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--hairline-surface) transparent;
+  scrollbar-color: var(--color-scrollbar-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -78,19 +78,19 @@ img {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: var(--hairline-surface);
+  background: var(--color-scrollbar-thumb);
   border-radius: var(--radius-pill);
   border: 1.5px solid transparent;
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: var(--hairline-pane);
+  background: var(--color-scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
 *::-webkit-scrollbar-thumb:active {
-  background: var(--color-pressed);
+  background: var(--color-scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
@@ -109,7 +109,7 @@ img {
 }
 
 /* Electron: the native window carries macOS vibrancy; the shell lays a flat
-   dark backdrop wash over it while pane islands remain opaque. */
+   theme-adaptive window tint over it while pane islands remain opaque. */
 :root[data-runtime='electron'],
 :root[data-runtime='electron'] body,
 :root[data-runtime='electron'] #root {
@@ -117,7 +117,7 @@ img {
 }
 
 :root[data-runtime='electron'] .app-root {
-  background: var(--color-scrim);
+  background: var(--color-window-tint);
   box-shadow: inset 0 0 0 1px var(--hairline-surface);
 }
 
@@ -244,17 +244,18 @@ img {
 
 .tab-pill:hover {
   color: var(--color-text);
-  background-color: var(--color-hover);
+  background-color: var(--color-tab-hover-bg);
 }
 
 .tab-pill.is-active {
   color: var(--color-text);
-  background-color: var(--color-pressed);
+  background-color: var(--color-tab-active-bg);
   box-shadow: inset 0 0 0 1px var(--hairline-surface);
 }
 
 .tab-pill.is-active:hover {
   color: var(--color-text);
+  background-color: var(--color-tab-active-bg);
 }
 
 .tab-pill:active {
@@ -306,7 +307,7 @@ img {
   height: 16px;
   padding: 0 4px;
   border-radius: var(--radius-keycap);
-  background: var(--color-hover);
+  background: var(--color-badge-bg);
   color: var(--color-text-muted);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
@@ -503,7 +504,7 @@ img {
 
 .profile-trigger-btn.is-active {
   background: var(--color-accent-fill);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .profile-trigger-btn--side {
@@ -570,13 +571,19 @@ img {
   height: 40px;
   margin-top: -20px;
   border-radius: var(--radius-pill);
-  background: var(--color-accent);
+  background: var(--color-gutter-hover);
   opacity: 0;
-  transition: opacity var(--dur-hover) var(--ease-fast-out);
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out);
 }
 
-.sidebar-resize-handle:hover::after,
+.sidebar-resize-handle:hover::after {
+  opacity: 1;
+}
+
 .sidebar-resize-handle.is-dragging::after {
+  background: var(--color-accent);
   opacity: 1;
 }
 
@@ -601,7 +608,7 @@ img {
   inset: 0;
   z-index: 5;
   border-radius: inherit;
-  box-shadow: inset 0 0 0 1px var(--hairline-pane);
+  box-shadow: inset 0 0 0 1px var(--color-pane-rim);
   pointer-events: none;
   transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
@@ -612,7 +619,7 @@ img {
 
 .pane-island.is-active::after,
 .pane-island.is-zoomed::after {
-  box-shadow: inset 0 0 0 1px var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pane-rim-active);
 }
 
 .app-root[data-focused='false'] .pane-island.is-active::after {
@@ -715,7 +722,7 @@ body.is-dragging-pane * {
   height: 20px;
   padding: 0 6px;
   border-radius: var(--radius-pill);
-  background: var(--color-hover);
+  background: var(--color-badge-bg);
   box-shadow: inset 0 0 0 1px var(--hairline-divider);
   color: var(--color-text-secondary);
   font-family: var(--font-mono);
@@ -788,7 +795,7 @@ body.is-dragging-pane * {
   height: 22px;
   padding: 0 6px 0 5px;
   border-radius: var(--radius-control);
-  background: var(--color-backdrop);
+  background: var(--color-surface-input);
   box-shadow: inset 0 0 0 1px var(--color-accent-ring);
 }
 
@@ -1052,7 +1059,7 @@ body.is-dragging-pane * {
   pointer-events: auto;
   background: var(--color-island);
   border-radius: var(--radius-pane);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--shadow-floating-pane);
   animation: floating-pane-lift var(--dur-enter) var(--ease-fast-out);
   transition: box-shadow var(--dur-control) var(--ease-fast-out);
 }
@@ -1066,7 +1073,7 @@ body.is-dragging-pane * {
   to {
     opacity: 1;
     transform: none;
-    box-shadow: var(--shadow-sheet);
+    box-shadow: var(--shadow-floating-pane);
   }
 }
 
@@ -1083,7 +1090,7 @@ body.is-dragging-pane * {
 }
 
 .floating-pane.is-active {
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--shadow-floating-pane);
 }
 
 .floating-pane.is-active::after,
@@ -1403,10 +1410,12 @@ body.is-resizing-floating * {
   top: 50%;
   transform: translate(-50%, -50%);
   border-radius: var(--radius-pill);
-  background: var(--color-accent);
+  background: var(--color-gutter-hover);
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--dur-hover) var(--ease-fast-out);
+  transition:
+    opacity var(--dur-hover) var(--ease-fast-out),
+    background-color var(--dur-hover) var(--ease-fast-out);
 }
 
 .gutter--vertical-bar::after {
@@ -1419,8 +1428,12 @@ body.is-resizing-floating * {
   height: 4px;
 }
 
-.gutter:hover::after,
+.gutter:hover::after {
+  opacity: 1;
+}
+
 .gutter.is-dragging::after {
+  background: var(--color-accent);
   opacity: 1;
 }
 
@@ -1466,7 +1479,7 @@ body.is-resizing-floating * {
 }
 
 .mock-docs-link.is-current {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .mock-docs-article {
@@ -1514,7 +1527,7 @@ body.is-resizing-floating * {
   margin-top: 4px;
   padding: 14px 16px;
   border-radius: var(--radius-control);
-  background: var(--color-backdrop);
+  background: var(--color-surface-group);
   border: 1px solid var(--hairline-divider);
   font-family: var(--font-mono);
   font-size: var(--font-size-sm);
@@ -1565,7 +1578,7 @@ body.is-resizing-floating * {
   flex-direction: column;
   border-radius: var(--radius-control);
   border: 1px solid var(--hairline-divider);
-  background: var(--color-backdrop);
+  background: var(--color-surface-group);
   overflow: hidden;
 }
 
@@ -1640,7 +1653,7 @@ body.is-resizing-floating * {
   gap: 10px;
   width: 100%;
   padding: 16px;
-  background: var(--color-scrim);
+  background: var(--color-surface-popover);
 }
 
 .mock-player-now {
@@ -1842,7 +1855,7 @@ body.is-resizing-floating * {
 
 .find-bar__case.is-active {
   background: var(--color-accent-fill);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .find-bar__case:focus-visible {
@@ -1932,7 +1945,7 @@ body.is-resizing-floating * {
 .url-ac__list::-webkit-scrollbar-thumb,
 .downloads-popover__list::-webkit-scrollbar-thumb,
 .ext-popover__list::-webkit-scrollbar-thumb {
-  background: var(--hairline-surface);
+  background: var(--color-scrollbar-thumb);
   border-radius: var(--radius-pill);
 }
 
@@ -2026,7 +2039,7 @@ body.is-resizing-floating * {
 
 .url-ac__match {
   background: transparent;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   font-weight: var(--font-weight-semibold);
 }
 
@@ -2061,7 +2074,7 @@ body.is-resizing-floating * {
   padding: 0 7px 0 4px;
   border-radius: var(--radius-pill);
   color: var(--color-text-secondary);
-  background: var(--color-hover);
+  background: var(--color-surface-control);
   box-shadow: inset 0 0 0 1px var(--hairline-divider);
   transition:
     background-color var(--dur-hover) var(--ease-fast-out),
@@ -2079,7 +2092,7 @@ body.is-resizing-floating * {
 
 .downloads-pill:hover,
 .downloads-pill.is-open {
-  background: var(--color-pressed);
+  background: var(--color-surface-control-hover);
   color: var(--color-text);
   box-shadow: inset 0 0 0 1px var(--hairline-surface);
 }
@@ -2777,7 +2790,7 @@ body.is-resizing-floating * {
 }
 
 .ext-row__action.is-pinned {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
   background: var(--color-accent-fill);
   box-shadow: inset 0 0 0 1px var(--color-accent-ring);
 }
@@ -2889,7 +2902,7 @@ body.is-resizing-floating * {
   flex: 0 0 auto;
   padding: 1px 5px;
   border-radius: var(--radius-keycap);
-  background: var(--color-hover);
+  background: var(--color-badge-bg);
   box-shadow: inset 0 0 0 1px var(--hairline-divider);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);

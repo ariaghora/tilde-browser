@@ -115,7 +115,7 @@
 }
 
 .tilde-site-info-body::-webkit-scrollbar-thumb {
-  background: var(--hairline-pane);
+  background: var(--color-scrollbar-thumb);
   border-radius: var(--radius-pill);
 }
 

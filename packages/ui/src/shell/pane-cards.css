@@ -1,6 +1,6 @@
 /* ==========================================================================
    Tilde Pane Recovery & Sleeping States
-   Restrained native macOS dark-mode content directly on the pane surface.
+   Restrained native macOS content directly on the pane surface.
    Anchored strictly to packages/ui/src/tokens.css and packages/ui/src/primitives/.
    Scoped strictly to .tilde-pane-error-* and .tilde-pane-sleep-*.
    ========================================================================== */
@@ -143,7 +143,7 @@
   margin: 0;
   padding: 10px 12px;
   border-radius: var(--radius-group);
-  background: var(--color-backdrop);
+  background: var(--color-surface-group);
   box-shadow: inset 0 0 0 1px var(--hairline-divider);
   font-size: var(--font-size-sm);
   line-height: 1.4;
