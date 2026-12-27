@@ -23,6 +23,7 @@ import {
   type CommandExecutionRequest,
   type CommandHistoryEntry,
   type Rect,
+  type ResolvedTheme,
   type SwapDirection,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -307,6 +308,7 @@ export interface CommandBarControllerOptions {
   onWebContentsCreated?: (webContents: WebContents) => void;
   onOpenChange?: (open: boolean) => void;
   onClosed?: (restoreFocus: boolean) => void;
+  resolvedTheme?: ResolvedTheme;
 }
 
 /** Matches `EXIT_DURATION_MS` in `packages/ui/src/command/CommandBar.tsx` + 15ms buffer. */
@@ -325,6 +327,10 @@ export const FALLBACK_COMMAND_HTML = `<!doctype html>
   #backdrop.open { display: flex; }
   #box { width: 560px; max-width: calc(100vw - 32px); border-radius: 14px; background: rgba(20, 22, 28, 0.96); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6); padding: 12px; }
   input { width: 100%; box-sizing: border-box; background: transparent; border: 0; outline: 0; color: #ededf0; font-size: 15px; }
+  html[data-theme="light"], html[data-theme="light"] body { color: #1d1d1f; }
+  html[data-theme="light"] #backdrop { background: rgba(0, 0, 0, 0.28); }
+  html[data-theme="light"] #box { background: rgba(249, 249, 251, 0.96); border-color: rgba(0, 0, 0, 0.12); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.10); }
+  html[data-theme="light"] input { color: #1d1d1f; }
 </style>
 </head>
 <body>
@@ -339,6 +345,10 @@ export const FALLBACK_COMMAND_HTML = `<!doctype html>
   var state = null;
   function render(next) {
     state = next;
+    var theme = next && (next.resolvedTheme || (next.workspace && next.workspace.resolvedTheme));
+    if (theme === 'light' || theme === 'dark') {
+      document.documentElement.dataset.theme = theme;
+    }
     var open = Boolean(next && next.open);
     backdrop.className = open ? 'open' : '';
     if (open) {
@@ -394,12 +404,14 @@ export class CommandBarController {
   private appliedBounds: Rect | null = null;
   private detachTimer: NodeJS.Timeout | null = null;
   private currentState: CommandBarSnapshot | null = null;
+  private resolvedTheme: ResolvedTheme;
 
   constructor(options: CommandBarControllerOptions) {
     this.window = options.window;
     this.log = options.log ?? ((message) => console.log(`[tilde:command] ${message}`));
     this.onOpenChange = options.onOpenChange;
     this.onClosed = options.onClosed;
+    this.resolvedTheme = options.resolvedTheme ?? 'dark';
 
     this.view = new WebContentsView({
       webPreferences: {
@@ -492,14 +504,46 @@ export class CommandBarController {
     return this.readyPromise;
   }
 
+  /** Updates the resolved theme (`'dark' | 'light'`) and pushes an updated snapshot. */
+  setTheme(theme: ResolvedTheme): void {
+    if (this.disposed || this.resolvedTheme === theme) return;
+    this.resolvedTheme = theme;
+    if (this.currentState) {
+      this.currentState = {
+        ...this.currentState,
+        resolvedTheme: theme,
+        workspace: {
+          ...this.currentState.workspace,
+          resolvedTheme: theme,
+        },
+      };
+      if (this.loaded) {
+        this.push(this.currentState);
+      }
+    } else if (this.loaded && !this.view.webContents.isDestroyed()) {
+      const wc = this.view.webContents;
+      try {
+        const result = wc.executeJavaScript(
+          `document.documentElement.dataset.theme = ${JSON.stringify(theme)};`,
+          false,
+        );
+        if (result && typeof result.catch === 'function') result.catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   getState(
     fallbackWorkspace: WorkspaceSnapshot,
     history: CommandHistoryEntry[],
     bookmarks?: BookmarkEntry[],
   ): CommandBarSnapshot {
+    const resolvedTheme = fallbackWorkspace.resolvedTheme ?? this.resolvedTheme;
     if (this.currentState) {
       return {
         ...this.currentState,
+        resolvedTheme,
         workspace: fallbackWorkspace,
         history,
         ...(bookmarks ? { bookmarks } : {}),
@@ -507,6 +551,7 @@ export class CommandBarController {
     }
     return {
       open: false,
+      resolvedTheme,
       workspace: fallbackWorkspace,
       history,
       ...(bookmarks ? { bookmarks } : {}),
@@ -524,8 +569,10 @@ export class CommandBarController {
     this.openState = true;
     this.openedAt = Date.now();
 
+    const resolvedTheme = workspace.resolvedTheme ?? this.resolvedTheme;
     const next: CommandBarSnapshot = {
       open: true,
+      resolvedTheme,
       workspace,
       history,
       ...(options.bookmarks ? { bookmarks: options.bookmarks } : {}),
@@ -554,6 +601,7 @@ export class CommandBarController {
     if (this.currentState) {
       this.currentState = {
         open: false,
+        resolvedTheme: this.currentState.resolvedTheme ?? this.resolvedTheme,
         workspace: this.currentState.workspace,
         history: this.currentState.history,
       };
@@ -593,9 +641,11 @@ export class CommandBarController {
     bookmarks?: BookmarkEntry[],
   ): void {
     if (this.disposed) return;
+    const resolvedTheme = workspace.resolvedTheme ?? this.resolvedTheme;
     const next: CommandBarSnapshot = {
       ...(this.currentState ?? { open: this.openState }),
       open: this.openState,
+      resolvedTheme,
       workspace,
       history,
       ...(bookmarks ? { bookmarks } : {}),

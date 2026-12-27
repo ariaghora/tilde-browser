@@ -21,7 +21,7 @@
 
 import { BrowserWindow } from 'electron';
 import type { BaseWindow, BrowserWindowConstructorOptions, WebContents } from 'electron';
-import type { Rect, ToastSnapshot } from '../shared/contract';
+import type { Rect, ResolvedTheme, ToastSnapshot } from '../shared/contract';
 import { SHELL_SESSION_PARTITION } from './extensions';
 import { applyMacSpacesBehavior } from './swipe-gesture';
 
@@ -30,6 +30,7 @@ export interface PassiveHudState {
   toasts: ToastSnapshot[];
   workspaceLeftOffset: number;
   suppressed: boolean;
+  resolvedTheme?: ResolvedTheme;
 }
 
 export interface PassiveHudWebContentsLike {
@@ -69,6 +70,7 @@ export interface PassiveHudControllerOptions {
   log?: (message: string) => void;
   fadeOutHideDelayMs?: number;
   createWindow?: (options: BrowserWindowConstructorOptions) => PassiveHudWindowLike;
+  resolvedTheme?: ResolvedTheme;
 }
 
 const DEFAULT_FADE_OUT_HIDE_DELAY_MS = 95;
@@ -224,6 +226,41 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
     min-width: 0;
     overflow-wrap: anywhere;
   }
+  html[data-theme="light"] #hover-pill,
+  html[data-theme="light"] .toast-pill {
+    background: rgba(249, 249, 251, 0.96);
+    box-shadow:
+      inset 0 0 0 1px rgba(0, 0, 0, 0.12),
+      0 8px 24px rgba(0, 0, 0, 0.12),
+      0 1px 3px rgba(0, 0, 0, 0.08);
+    color: #1d1d1f;
+  }
+  html[data-theme="light"] .hover-tail,
+  html[data-theme="light"] .toast-icon {
+    color: rgba(29, 29, 31, 0.68);
+  }
+  html[data-theme="light"] .toast-pill--success .toast-icon {
+    color: #248a3d;
+  }
+  html[data-theme="light"] .toast-pill--warning .toast-icon {
+    color: #b25000;
+  }
+  html[data-theme="light"] .toast-pill--error {
+    box-shadow:
+      inset 0 0 0 1px rgba(215, 0, 21, 0.28),
+      0 8px 24px rgba(0, 0, 0, 0.12),
+      0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+  html[data-theme="light"] .toast-pill--error .toast-icon {
+    color: #d70015;
+  }
+  @media (prefers-color-scheme: light) {
+    html:not([data-theme="dark"]) #hover-pill,
+    html:not([data-theme="dark"]) .toast-pill {
+      background: rgba(249, 249, 251, 0.96);
+      color: #1d1d1f;
+    }
+  }
   @keyframes toast-in {
     from { opacity: 0; transform: translate3d(0, 3px, 0); }
     to { opacity: 1; transform: translate3d(0, 0, 0); }
@@ -358,6 +395,9 @@ export const PASSIVE_HUD_HTML = `<!doctype html>
 
     window.__tildePassiveHudUpdate = function (state) {
       if (!state || typeof state !== 'object') return;
+      if (state.resolvedTheme === 'light' || state.resolvedTheme === 'dark') {
+        document.documentElement.dataset.theme = state.resolvedTheme;
+      }
       var suppressed = Boolean(state.suppressed);
       applyHover(state.hoveredLinkUrl || null, state.workspaceLeftOffset || 0, suppressed);
       applyToasts(state.toasts || [], suppressed);
@@ -428,6 +468,7 @@ export class PassiveHudController {
     toasts: [],
     workspaceLeftOffset: 0,
     suppressed: false,
+    resolvedTheme: 'dark',
   };
 
   constructor(options: PassiveHudControllerOptions) {
@@ -437,6 +478,10 @@ export class PassiveHudController {
     this.createWindowFn =
       options.createWindow ??
       ((winOptions) => new BrowserWindow(winOptions) as unknown as PassiveHudWindowLike);
+    this.state = {
+      ...this.state,
+      resolvedTheme: options.resolvedTheme ?? 'dark',
+    };
     this.hostFocused = this.readHostWindowFocused();
   }
 
@@ -463,6 +508,20 @@ export class PassiveHudController {
   isSender(sender: WebContents): boolean {
     const win = this.getWindow();
     return Boolean(win && (win.webContents as unknown) === sender);
+  }
+
+  /** Updates the resolved theme (`'dark' | 'light'`) and pushes it to the HUD if mounted. */
+  setTheme(theme: ResolvedTheme): void {
+    if (this.destroyed) return;
+    if (this.state.resolvedTheme === theme) return;
+    this.state = {
+      ...this.state,
+      resolvedTheme: theme,
+    };
+    const win = this.getWindow();
+    if (win) {
+      this.pushStateToWindow(win);
+    }
   }
 
   /**
@@ -532,11 +591,16 @@ export class PassiveHudController {
         : this.state.workspaceLeftOffset;
     const nextSuppressed =
       patch.suppressed !== undefined ? Boolean(patch.suppressed) : this.state.suppressed;
+    const nextTheme: ResolvedTheme =
+      patch.resolvedTheme === 'light' || patch.resolvedTheme === 'dark'
+        ? patch.resolvedTheme
+        : (this.state.resolvedTheme ?? 'dark');
 
     const changed =
       nextHover !== this.state.hoveredLinkUrl ||
       nextLeft !== this.state.workspaceLeftOffset ||
       nextSuppressed !== this.state.suppressed ||
+      nextTheme !== this.state.resolvedTheme ||
       toastsSignature(nextToasts) !== toastsSignature(this.state.toasts);
 
     if (!changed) return;
@@ -546,6 +610,7 @@ export class PassiveHudController {
       toasts: nextToasts,
       workspaceLeftOffset: nextLeft,
       suppressed: nextSuppressed,
+      resolvedTheme: nextTheme,
     };
     this.syncPresentation(immediateHide || nextSuppressed);
   }

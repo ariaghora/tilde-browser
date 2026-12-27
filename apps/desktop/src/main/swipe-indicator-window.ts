@@ -14,6 +14,7 @@ import type { BaseWindow, WebContents } from 'electron';
 import {
   IPC_CHANNELS,
   type Rect,
+  type ResolvedTheme,
   type SwipeGestureSnapshot,
 } from '../shared/contract';
 import { SHELL_SESSION_PARTITION } from './extensions';
@@ -25,6 +26,7 @@ export interface SwipeIndicatorControllerOptions {
   preloadPath: string;
   userAgent: string;
   log?: (message: string) => void;
+  resolvedTheme?: ResolvedTheme;
 }
 
 interface GuardedView {
@@ -63,6 +65,16 @@ export const FALLBACK_SWIPE_HTML = `<!doctype html>
     transition: transform 70ms cubic-bezier(0.4, 0, 1, 1), opacity 70ms cubic-bezier(0.4, 0, 1, 1);
     opacity: 0 !important;
   }
+  html[data-theme="light"] #pill {
+    background: rgba(249, 249, 251, 0.96);
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
+    color: #1d1d1f;
+  }
+  html[data-theme="light"] #pill.is-ready {
+    background: #007aff;
+    color: #ffffff;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
 </style>
 </head>
 <body>
@@ -78,6 +90,9 @@ export const FALLBACK_SWIPE_HTML = `<!doctype html>
   const pill = document.getElementById('pill');
   const chev = document.getElementById('chev');
   function apply(state) {
+    if (state && (state.resolvedTheme === 'light' || state.resolvedTheme === 'dark')) {
+      document.documentElement.dataset.theme = state.resolvedTheme;
+    }
     if (!state) {
       pill.classList.add('is-closing');
       pill.style.opacity = '0';
@@ -122,10 +137,12 @@ export class SwipeIndicatorController {
   private appliedBounds: Rect | null = null;
   private currentState: SwipeGestureSnapshot | null = null;
   private detachTimer: NodeJS.Timeout | null = null;
+  private resolvedTheme: ResolvedTheme;
 
   constructor(options: SwipeIndicatorControllerOptions) {
     this.window = options.window;
     this.log = options.log ?? ((message) => console.log(`[tilde:swipe] ${message}`));
+    this.resolvedTheme = options.resolvedTheme ?? 'dark';
 
     this.view = new WebContentsView({
       webPreferences: {
@@ -155,8 +172,11 @@ export class SwipeIndicatorController {
 
     wc.once('did-finish-load', () => {
       this.loaded = true;
-      if (!this.disposed && this.currentState) {
-        this.push(this.currentState);
+      if (!this.disposed) {
+        this.applyDocumentTheme(this.resolvedTheme);
+        if (this.currentState) {
+          this.push(this.currentState);
+        }
       }
     });
 
@@ -179,6 +199,23 @@ export class SwipeIndicatorController {
     return this.mounted;
   }
 
+  /** Updates the resolved theme (`'dark' | 'light'`) for the swipe indicator overlay. */
+  setTheme(theme: ResolvedTheme): void {
+    if (this.disposed || this.resolvedTheme === theme) return;
+    this.resolvedTheme = theme;
+    if (this.currentState) {
+      this.currentState = {
+        ...this.currentState,
+        resolvedTheme: theme,
+      };
+      if (this.loaded) {
+        this.push(this.currentState);
+      }
+    } else if (this.loaded) {
+      this.applyDocumentTheme(theme);
+    }
+  }
+
   show(state: SwipeGestureSnapshot, paneContentRect: Rect): void {
     if (this.disposed || this.window.isDestroyed()) return;
     this.clearDetachTimer();
@@ -187,11 +224,15 @@ export class SwipeIndicatorController {
       this.hideImmediate();
       return;
     }
-    this.currentState = state;
+    const themedState: SwipeGestureSnapshot = {
+      ...state,
+      resolvedTheme: state.resolvedTheme ?? this.resolvedTheme,
+    };
+    this.currentState = themedState;
     this.applyBounds(bounds);
     this.mount();
     if (this.loaded) {
-      this.push(state);
+      this.push(themedState);
     }
   }
 
@@ -201,6 +242,7 @@ export class SwipeIndicatorController {
     const closingState: SwipeGestureSnapshot = {
       ...this.currentState,
       phase,
+      resolvedTheme: this.currentState.resolvedTheme ?? this.resolvedTheme,
     };
     this.currentState = closingState;
     if (paneContentRect) {
@@ -313,6 +355,20 @@ export class SwipeIndicatorController {
       this.view.setBounds(bounds);
     } catch (error) {
       this.log(`swipe indicator setBounds failed: ${String(error)}`);
+    }
+  }
+
+  private applyDocumentTheme(theme: ResolvedTheme): void {
+    const wc = this.view.webContents;
+    if (wc.isDestroyed()) return;
+    try {
+      const result = wc.executeJavaScript(
+        `document.documentElement.dataset.theme = ${JSON.stringify(theme)};`,
+        false,
+      );
+      if (result && typeof result.catch === 'function') result.catch(() => undefined);
+    } catch {
+      // ignore
     }
   }
 

@@ -22,7 +22,7 @@
  */
 
 import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
-import type { ExtensionSnapshot, Rect } from '../../shared/contract';
+import type { ExtensionSnapshot, Rect, ResolvedTheme } from '../../shared/contract';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -38,6 +38,12 @@ export const POPUP_DEFAULT_WIDTH = 360;
 export const POPUP_DEFAULT_HEIGHT = 420;
 export const POPUP_ANCHOR_GAP = 6;
 export const POPUP_SCREEN_MARGIN = 8;
+/**
+ * Standard white base canvas for Chrome extension popups (`chrome-extension://`),
+ * preventing dark margins on unthemed extension HTML documents in dark mode
+ * while still allowing dark-themed extensions to paint their own CSS background.
+ */
+export const EXTENSION_POPUP_BACKGROUND_COLOR = '#ffffff';
 
 const OPEN_BLUR_GUARD_MS = 140;
 const TOGGLE_REOPEN_GUARD_MS = 220;
@@ -247,6 +253,8 @@ export interface ExtensionPopupHostOptions {
   /** Set to false in headless smoke checks so popups stay hidden on screen. Default true. */
   show?: boolean;
   log?: (message: string) => void;
+  /** Initial resolved window theme (`'dark' | 'light'`). */
+  resolvedTheme?: ResolvedTheme;
 }
 
 interface ElectronRuntime {
@@ -291,6 +299,7 @@ export class ExtensionPopupHost {
   private lastClosedAt = 0;
   private disposed = false;
   private hostFullScreen = false;
+  private resolvedTheme: ResolvedTheme;
 
   private readonly handleParentGeometryChange = (): void => {
     if (this.isOpen()) {
@@ -307,10 +316,16 @@ export class ExtensionPopupHost {
     this.onOpenChange = options.onOpenChange;
     this.shouldShow = options.show !== false;
     this.log = options.log ?? ((message) => console.log(`[tilde:ext-popup] ${message}`));
+    this.resolvedTheme = options.resolvedTheme ?? 'dark';
 
     this.hostWindow.on('move', this.handleParentGeometryChange);
     this.hostWindow.on('resize', this.handleParentGeometryChange);
     this.hostWindow.on('hide', this.handleParentGeometryChange);
+  }
+
+  /** Updates the tracked resolved theme (`'dark' | 'light'`). */
+  setTheme(theme: ResolvedTheme): void {
+    this.resolvedTheme = theme;
   }
 
   /** Updates the tracked active browsing pane so extension popups and `activeTab` target it. */
@@ -448,7 +463,7 @@ export class ExtensionPopupHost {
       skipTaskbar: true,
       hasShadow: true,
       roundedCorners: true,
-      backgroundColor: '#16171b',
+      backgroundColor: EXTENSION_POPUP_BACKGROUND_COLOR,
       show: false,
       webPreferences: {
         // Profile browsing session (never SHELL_SESSION_PARTITION) so the loaded

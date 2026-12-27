@@ -13,7 +13,7 @@
 
 import { BrowserWindow } from 'electron';
 import type { BaseWindow, WebContents } from 'electron';
-import { IPC_CHANNELS, type DragOverlaySnapshot } from '../shared/contract';
+import { IPC_CHANNELS, type DragOverlaySnapshot, type ResolvedTheme } from '../shared/contract';
 import { SHELL_SESSION_PARTITION } from './extensions';
 import { resolveUiEntryPath } from './paths';
 import {
@@ -44,6 +44,17 @@ export const OVERLAY_HTML = `<!doctype html>
   .label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 5px 10px; border-radius: 10px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34); -webkit-backdrop-filter: blur(24px) saturate(1.3); backdrop-filter: blur(24px) saturate(1.3); font-size: 12px; font-weight: 500; color: #ededf0; white-space: nowrap; }
   .edge-hint { position: absolute; border-radius: 10px; background: rgba(28, 29, 33, 0.96); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); }
   .edge-hint.active { background: #0a84ff; color: #ffffff; box-shadow: inset 0 0 0 1px #0a84ff, 0 0 0 2px rgba(10, 132, 255, 0.40); }
+  html[data-theme="light"] #root { color: #1d1d1f; }
+  html[data-theme="light"] #root.is-active { background: rgba(0, 0, 0, 0.14); }
+  html[data-theme="light"] .source-slot,
+  html[data-theme="light"] .remainder { border-color: rgba(0, 0, 0, 0.22); background: rgba(227, 228, 232, 0.45); }
+  html[data-theme="light"] .ghost,
+  html[data-theme="light"] .link-pill,
+  html[data-theme="light"] .label { background: rgba(249, 249, 251, 0.96); box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08); color: #1d1d1f; }
+  html[data-theme="light"] .link-pill .badge { background: #007aff; color: #ffffff; }
+  html[data-theme="light"] .preview { background: rgba(0, 122, 255, 0.14); box-shadow: inset 0 0 0 1.5px #007aff, 0 0 0 2px rgba(0, 122, 255, 0.40); }
+  html[data-theme="light"] .edge-hint { background: rgba(249, 249, 251, 0.96); box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12); }
+  html[data-theme="light"] .edge-hint.active { background: #007aff; color: #ffffff; box-shadow: inset 0 0 0 1px #007aff, 0 0 0 2px rgba(0, 122, 255, 0.40); }
 </style>
 </head>
 <body>
@@ -140,6 +151,9 @@ export const OVERLAY_HTML = `<!doctype html>
   }
 
   function render(state) {
+    if (state && (state.resolvedTheme === 'light' || state.resolvedTheme === 'dark')) {
+      document.documentElement.dataset.theme = state.resolvedTheme;
+    }
     var wasActive = Boolean(currentState && currentState.active);
     var isActive = Boolean(state && state.active);
     var prevKey = currentState ? (currentState.dragKind || 'pane') + ':' + (currentState.draggedPaneId || '') + ':' + (currentState.draggedUrl || '') : '';
@@ -339,17 +353,20 @@ export class OverlayWindowController {
   private destroyed = false;
   private hostFullScreen = false;
   private appliedSpaceFullScreen = false;
+  private resolvedTheme: ResolvedTheme = 'dark';
 
   constructor(
     mainWindow: BaseWindow,
     preloadPath: string,
     log?: (message: string) => void,
     onWebContentsCreated?: (webContents: WebContents) => void,
+    resolvedTheme: ResolvedTheme = 'dark',
   ) {
     this.mainWindow = mainWindow;
     this.preloadPath = preloadPath;
     this.log = log ?? ((message) => console.log(`[tilde:overlay] ${message}`));
     this.onWebContentsCreated = onWebContentsCreated;
+    this.resolvedTheme = resolvedTheme;
   }
 
   getWindow(): BrowserWindow | null {
@@ -366,6 +383,23 @@ export class OverlayWindowController {
 
   isClickThrough(): boolean {
     return this.clickThrough;
+  }
+
+  /** Updates the resolved theme (`'dark' | 'light'`) for the drag overlay. */
+  setTheme(theme: ResolvedTheme): void {
+    if (this.destroyed || this.resolvedTheme === theme) return;
+    this.resolvedTheme = theme;
+    if (this.pendingState) {
+      this.pendingState = {
+        ...this.pendingState,
+        resolvedTheme: theme,
+      };
+      this.push(this.pendingState);
+      return;
+    }
+    if (this.loaded) {
+      this.applyDocumentTheme(theme);
+    }
   }
 
   ensureWindow(): BrowserWindow {
@@ -422,6 +456,7 @@ export class OverlayWindowController {
         clearTimeout(timer);
         this.loaded = true;
         done();
+        this.applyDocumentTheme(this.resolvedTheme);
         this.push(this.pendingState);
       });
       win.webContents.once('did-fail-load', () => {
@@ -481,8 +516,12 @@ export class OverlayWindowController {
       this.hide();
       return;
     }
+    const themedState: DragOverlaySnapshot = {
+      ...state,
+      resolvedTheme: state.resolvedTheme ?? this.resolvedTheme,
+    };
     const win = this.ensureWindow();
-    this.pendingState = state;
+    this.pendingState = themedState;
     this.setClickThrough(win, false);
     this.syncWindowSpaceBehaviorIfNeeded(win, this.isHostFullScreen());
     if (!win.isVisible()) {
@@ -494,7 +533,7 @@ export class OverlayWindowController {
         this.log(`showInactive failed: ${String(error)}`);
       }
     }
-    this.push(state);
+    this.push(themedState);
   }
 
   hide(): void {
@@ -585,6 +624,20 @@ export class OverlayWindowController {
       win.setBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height });
     } catch (error) {
       this.log(`sync bounds failed: ${String(error)}`);
+    }
+  }
+
+  private applyDocumentTheme(theme: ResolvedTheme): void {
+    const win = this.overlayWindow;
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+    try {
+      const result = win.webContents.executeJavaScript(
+        `document.documentElement.dataset.theme = ${JSON.stringify(theme)};`,
+        false,
+      );
+      if (result && typeof result.catch === 'function') result.catch(() => undefined);
+    } catch {
+      // ignore
     }
   }
 

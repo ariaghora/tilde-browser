@@ -17,7 +17,7 @@
 
 import type { BaseWindow } from 'electron';
 import { getTrafficLightPosition, TRAFFIC_LIGHT_DIAMETER } from '@tilde/tiling-core';
-import type { TabBarMode } from '../shared/contract';
+import type { ResolvedTheme, TabBarMode } from '../shared/contract';
 
 export type GlassBackend = 'liquid-glass' | 'vibrancy' | 'opaque';
 
@@ -51,9 +51,15 @@ export interface SyncWindowTrafficLightsOptions {
   onWarn?: (message: string) => void;
 }
 
-const OPAQUE_BACKGROUND = '#08090b';
+const OPAQUE_BACKGROUND_DARK = '#08090b';
+const OPAQUE_BACKGROUND_LIGHT = '#e3e4e8';
 const CLEAR_BACKGROUND = '#00000000';
 const WINDOW_CORNER_RADIUS = 16;
+
+/** Returns the canonical opaque window frame background (`--color-backdrop`) for `theme`. */
+export function resolveOpaqueWindowBackground(theme: ResolvedTheme): string {
+  return theme === 'light' ? OPAQUE_BACKGROUND_LIGHT : OPAQUE_BACKGROUND_DARK;
+}
 
 function macOsMajorVersion(): number {
   try {
@@ -86,13 +92,19 @@ function loadLiquidGlass(): LiquidGlassModule | null {
 }
 
 /** Chooses the backdrop and the BaseWindow options it needs. Call before creating the window. */
-export function planWindowGlass(log: (message: string) => void): WindowGlassPlan {
+export function planWindowGlass(
+  log: (message: string) => void,
+  resolvedTheme: ResolvedTheme = 'dark',
+): WindowGlassPlan {
   const preference = (process.env.TILDE_WINDOW_GLASS ?? '').trim().toLowerCase();
 
   if (process.platform !== 'darwin' || preference === 'off') {
     return {
       backend: 'opaque',
-      windowOptions: { backgroundColor: OPAQUE_BACKGROUND, titleBarStyle: 'hidden' },
+      windowOptions: {
+        backgroundColor: resolveOpaqueWindowBackground(resolvedTheme),
+        titleBarStyle: 'hidden',
+      },
       liquidGlass: null,
     };
   }
@@ -295,5 +307,25 @@ export function applyWindowGlass(
   } catch (error) {
     log(`setVibrancy failed: ${String(error)}`);
     return 'opaque';
+  }
+}
+
+/**
+ * Synchronizes the window backdrop color on theme changes.
+ * macOS `vibrancy` and `liquid-glass` follow `nativeTheme.themeSource` natively;
+ * the `opaque` backend updates `BaseWindow.setBackgroundColor()` explicitly.
+ */
+export function syncWindowGlassTheme(
+  window: BaseWindow,
+  backend: GlassBackend,
+  resolvedTheme: ResolvedTheme,
+  log?: (message: string) => void,
+): void {
+  if (window.isDestroyed() || backend !== 'opaque') return;
+  const guarded = window as unknown as { setBackgroundColor?: (color: string) => void };
+  try {
+    guarded.setBackgroundColor?.(resolveOpaqueWindowBackground(resolvedTheme));
+  } catch (error) {
+    log?.(`setBackgroundColor failed: ${String(error)}`);
   }
 }
