@@ -857,6 +857,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track2BookmarkToggle = false;
   let track2AutocompleteRanking = false;
   let track2PageZoom = false;
+  let track2PinchToZoom = false;
+  let track2PinchToZoomReport: Record<string, unknown> = {};
   let track2AudioMuteToggle = false;
   let track2FindInPageLifecycle = false;
   let track2PopupRouting = false;
@@ -3257,6 +3259,194 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           Math.abs(mainWindow.paneViews.getZoomFactor(paneA.id) - 1.0) < 0.02 &&
           Math.abs(paneAWc.getZoomFactor() - 1.0) < 0.05;
         track2PageZoom = zoomedOk && resetOk;
+      }
+
+      // 4b. Smooth macOS trackpad pinch-to-zoom E2E (initial page, cross-origin
+      // navigation, swipe-back suppression while zoomed, Cmd+0 reset, shell
+      // chromeView locked at 1.0, and DevTools companion pane locked at 1.0)
+      if (paneAWc) {
+        const readVisualScale = async (wc: WebContents): Promise<number> => {
+          try {
+            const val = await evaluate<number>(
+              wc,
+              'window.visualViewport ? Number(window.visualViewport.scale) : 1',
+              2500,
+            );
+            return typeof val === 'number' && Number.isFinite(val) ? val : 1;
+          } catch {
+            return 1;
+          }
+        };
+
+        const runSilentPinch = async (
+          wc: WebContents,
+          scaleFactor: number,
+          options?: { keepFocusEmulation?: boolean },
+        ): Promise<{ ok: boolean; error?: string }> => {
+          const wasAttached = wc.debugger.isAttached();
+          if (!wasAttached) wc.debugger.attach('1.3');
+          try {
+            await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+            await delay(60);
+            await withTimeout(
+              wc.debugger.sendCommand('Input.synthesizePinchGesture', {
+                x: 200,
+                y: 160,
+                scaleFactor,
+                relativeSpeed: 450,
+                gestureSourceType: 'mouse',
+              }),
+              3000,
+              undefined,
+            );
+            await delay(140);
+            return { ok: true };
+          } catch (error) {
+            return { ok: false, error: String(error) };
+          } finally {
+            if (!options?.keepFocusEmulation) {
+              try {
+                await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
+              } catch {
+                // ignore
+              }
+              if (!wasAttached && wc.debugger.isAttached()) {
+                wc.debugger.detach();
+              }
+            }
+          }
+        };
+
+        // 4b.1 Initial tiled pane pinch-in (scale > 1.3, layout zoomFactor still 1.0) & pinch-out (back to ~1.0)
+        const initialScaleBefore = await readVisualScale(paneAWc);
+        await runSilentPinch(paneAWc, 2.0);
+        const initialScaleZoomedIn = await readVisualScale(paneAWc);
+        const initialLayoutZoomAfterPinch = paneAWc.getZoomFactor();
+        await runSilentPinch(paneAWc, 0.5);
+        const initialScaleZoomedOut = await readVisualScale(paneAWc);
+        const initialPinchOk =
+          initialScaleBefore <= 1.05 &&
+          initialScaleZoomedIn > 1.3 &&
+          Math.abs(initialLayoutZoomAfterPinch - 1.0) < 0.05 &&
+          initialScaleZoomedOut <= 1.05;
+
+        // 4b.2 Cross-origin navigation (127.0.0.1 -> localhost) preserves pinch-to-zoom
+        const localhostAlphaUrl = alphaUrl.replace('127.0.0.1', 'localhost');
+        const crossWc = await navigateAndWait(paneA.id, localhostAlphaUrl, 'Alpha Research Hub');
+        let crossPinchInScale = 1;
+        let swipeSuppressedWhileZoomedOk = false;
+        let resetClearsVisualZoomOk = false;
+        if (crossWc) {
+          await runSilentPinch(crossWc, 2.0, { keepFocusEmulation: true });
+          crossPinchInScale = await readVisualScale(crossWc);
+
+          // 4b.3 While visually zoomed in (with canGoBack === true), horizontal
+          // two-finger wheel panning MUST NOT trigger back navigation.
+          const canGoBackBeforePan = mainWindow.paneViews.getNavigationCapabilities(paneA.id).canGoBack;
+          mainWindow.paneViews.broadcastScrollTouchPhase('begin');
+          try {
+            for (let i = 0; i < 6; i += 1) {
+              await crossWc.debugger.sendCommand('Input.dispatchMouseEvent', {
+                type: 'mouseWheel',
+                x: 200,
+                y: 160,
+                deltaX: -65,
+                deltaY: 0,
+              });
+              await delay(20);
+            }
+          } catch {
+            // ignore
+          }
+          mainWindow.paneViews.broadcastScrollTouchPhase('end');
+          await delay(220);
+          const urlAfterZoomedPan = crossWc.getURL();
+          swipeSuppressedWhileZoomedOk = Boolean(
+            canGoBackBeforePan && urlAfterZoomedPan === localhostAlphaUrl,
+          );
+
+          // 4b.4 resetPaneZoom (Cmd+0) resets visual pinch scale back to 1.0 and keeps pinch enabled
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.resetPaneZoom(${JSON.stringify(paneA.id)})`,
+          );
+          const resetSettled = await waitForAsync(
+            async () => (await readVisualScale(crossWc)) <= 1.05,
+            2000,
+            50,
+          );
+          const scaleAfterReset = await readVisualScale(crossWc);
+          resetClearsVisualZoomOk = Boolean(resetSettled && scaleAfterReset <= 1.05);
+
+          try {
+            await crossWc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
+          } catch {
+            // ignore
+          }
+          if (crossWc.debugger.isAttached()) crossWc.debugger.detach();
+        }
+        const crossOriginPinchOk = crossPinchInScale > 1.3;
+
+        // 4b.5 Tilde shell chromeView stays strictly locked at visualViewport.scale === 1
+        await runSilentPinch(chromeWc, 2.0);
+        const chromeScaleAfterPinch = await readVisualScale(chromeWc);
+        const chromeLockedOk = chromeScaleAfterPinch <= 1.01;
+
+        // 4b.6 Companion DevTools pane stays strictly locked at visualViewport.scale === 1
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.toggleDevTools(${JSON.stringify(paneA.id)}, 'companion-split')`,
+        );
+        const dtCompanionReady = await waitFor(() => {
+          const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(paneA.id);
+          if (!cId) return false;
+          const cWc = mainWindow?.paneViews.getWebContents(cId);
+          return Boolean(cWc && !cWc.isDestroyed() && !cWc.isLoading());
+        }, 6000, 80);
+        const dtCompanionId = mainWindow.paneViews.getDevToolsCompanionPaneId(paneA.id);
+        const dtCompanionWc = dtCompanionId ? mainWindow.paneViews.getWebContents(dtCompanionId) : null;
+        let devToolsScaleAfterPinch = -1;
+        if (dtCompanionReady && dtCompanionWc && !dtCompanionWc.isDestroyed()) {
+          await runSilentPinch(dtCompanionWc, 2.0);
+          devToolsScaleAfterPinch = await readVisualScale(dtCompanionWc);
+        }
+        const devToolsLockedOk = Boolean(dtCompanionReady && devToolsScaleAfterPinch >= 0.99 && devToolsScaleAfterPinch <= 1.01);
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.toggleDevTools(${JSON.stringify(dtCompanionId ?? paneA.id)}, 'companion-split')`,
+        );
+        await waitFor(
+          () => mainWindow?.paneViews.getDevToolsCompanionPaneId(paneA.id) === null,
+          4000,
+          60,
+        );
+
+        // Restore paneA back to alphaUrl for downstream browsing checks
+        await navigateAndWait(paneA.id, alphaUrl, 'Alpha Research Hub');
+
+        track2PinchToZoom =
+          initialPinchOk &&
+          crossOriginPinchOk &&
+          swipeSuppressedWhileZoomedOk &&
+          resetClearsVisualZoomOk &&
+          chromeLockedOk &&
+          devToolsLockedOk;
+        track2PinchToZoomReport = {
+          ok: track2PinchToZoom,
+          initialPinchOk,
+          initialScaleBefore,
+          initialScaleZoomedIn,
+          initialLayoutZoomAfterPinch,
+          initialScaleZoomedOut,
+          crossOriginPinchOk,
+          crossPinchInScale,
+          swipeSuppressedWhileZoomedOk,
+          resetClearsVisualZoomOk,
+          chromeLockedOk,
+          chromeScaleAfterPinch,
+          devToolsLockedOk,
+          devToolsScaleAfterPinch,
+        };
       }
 
       // 5. Audio mute toggle (pane mute + tab mute)
@@ -8901,6 +9091,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           bookmarkToggle: track2BookmarkToggle,
           autocompleteRanking: track2AutocompleteRanking,
           pageZoom: track2PageZoom,
+          pinchToZoom: track2PinchToZoomReport,
           audioMuteToggle: track2AudioMuteToggle,
           findInPageLifecycle: track2FindInPageLifecycle,
           popupRouting: track2PopupRouting,
@@ -12443,6 +12634,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       track2HistoryRecorded,
       track2BookmarkToggle,
       track2PageZoom,
+      track2PinchToZoom,
       track2AudioMuteToggle,
       track2FindInPageLifecycle,
       track2PopupRouting,

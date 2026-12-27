@@ -9,6 +9,7 @@ import type * as SwipeGestureMod from '../src/main/swipe-gesture';
 import type * as WorkspaceStoreMod from '../src/main/storage/workspace-store';
 import type * as TilingControllerMod from '../src/main/tiling-core-controller';
 import type * as WindowGlassMod from '../src/main/window-glass';
+import type * as BrowsingHelpersMod from '../src/main/browsing-helpers';
 
 const require = createRequire(import.meta.url);
 const registryMod = require('../dist/main/window-registry.js') as typeof WindowRegistryMod;
@@ -16,6 +17,7 @@ const swipeMod = require('../dist/main/swipe-gesture.js') as typeof SwipeGesture
 const storeMod = require('../dist/main/storage/workspace-store.js') as typeof WorkspaceStoreMod;
 const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingControllerMod;
 const windowGlassMod = require('../dist/main/window-glass.js') as typeof WindowGlassMod;
+const browsingHelpersMod = require('../dist/main/browsing-helpers.js') as typeof BrowsingHelpersMod;
 
 const {
   WindowRegistry,
@@ -30,10 +32,22 @@ const {
   SWIPE_DEADZONE_PX,
   SWIPE_COMMIT_THRESHOLD_PX,
   SWIPE_COOLDOWN_MS,
+  VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE,
+  isVisualViewportZoomed,
   swipeIndicatorBoundsFor,
   planMacSpacesBehavior,
   applyMacSpacesBehavior,
 } = swipeMod;
+
+const {
+  WEB_PANE_VISUAL_ZOOM_MIN,
+  WEB_PANE_VISUAL_ZOOM_MAX,
+  LOCKED_VISUAL_ZOOM_MIN,
+  LOCKED_VISUAL_ZOOM_MAX,
+  resolveVisualZoomLevelLimits,
+  applyPaneVisualZoomLimits,
+  resetPaneVisualZoom,
+} = browsingHelpersMod;
 
 const { WorkspaceStore } = storeMod;
 const {
@@ -640,4 +654,165 @@ test('WindowRegistry enforces strict profile filtering for window lookups and cr
     registry.findWindowAtScreenPoint({ x: 300, y: 200 }, workA.windowId, 'work'),
     null,
   );
+});
+
+test('Visual pinch-to-zoom limits enable (1, 5) on live web panes, lock DevTools/shell to (1, 1), and reset visual scale cleanly', async () => {
+  assert.equal(WEB_PANE_VISUAL_ZOOM_MIN, 1);
+  assert.equal(WEB_PANE_VISUAL_ZOOM_MAX, 5);
+  assert.equal(LOCKED_VISUAL_ZOOM_MIN, 1);
+  assert.equal(LOCKED_VISUAL_ZOOM_MAX, 1);
+
+  assert.deepEqual(resolveVisualZoomLevelLimits(false), { min: 1, max: 5 });
+  assert.deepEqual(resolveVisualZoomLevelLimits(true), { min: 1, max: 1 });
+
+  const webCalls: Array<[number, number]> = [];
+  const webWc = {
+    isDestroyed: () => false,
+    setVisualZoomLevelLimits(min: number, max: number) {
+      webCalls.push([min, max]);
+      return Promise.resolve();
+    },
+  };
+  assert.deepEqual(applyPaneVisualZoomLimits(webWc, false), { min: 1, max: 5 });
+  assert.deepEqual(webCalls, [[1, 5]]);
+
+  // DevTools / shell chrome is strictly locked to (1, 1).
+  const lockedCalls: Array<[number, number]> = [];
+  const lockedWc = {
+    isDestroyed: () => false,
+    setVisualZoomLevelLimits(min: number, max: number) {
+      lockedCalls.push([min, max]);
+      return Promise.resolve();
+    },
+  };
+  assert.deepEqual(applyPaneVisualZoomLimits(lockedWc, true), { min: 1, max: 1 });
+  assert.deepEqual(lockedCalls, [[1, 1]]);
+
+  // Destroyed WebContents is a safe no-op.
+  const destroyedCalls: Array<[number, number]> = [];
+  const destroyedWc = {
+    isDestroyed: () => true,
+    setVisualZoomLevelLimits(min: number, max: number) {
+      destroyedCalls.push([min, max]);
+      return Promise.resolve();
+    },
+  };
+  applyPaneVisualZoomLimits(destroyedWc, false);
+  resetPaneVisualZoom(destroyedWc, false);
+  assert.deepEqual(destroyedCalls, []);
+
+  // Pre-navigation / disposed-frame Promise rejections are swallowed without unhandled rejection.
+  const rejectingWc = {
+    isDestroyed: () => false,
+    setVisualZoomLevelLimits() {
+      return Promise.reject(new Error('Render frame was disposed before WebFrameMain could be accessed'));
+    },
+  };
+  assert.deepEqual(applyPaneVisualZoomLimits(rejectingWc, false), { min: 1, max: 5 });
+
+  // resetPaneVisualZoom clamps a web pane to (1, 1) and then restores (1, 5).
+  webCalls.length = 0;
+  resetPaneVisualZoom(webWc, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(webCalls, [
+    [1, 1],
+    [1, 5],
+  ]);
+
+  // resetPaneVisualZoom keeps DevTools/shell locked at (1, 1).
+  lockedCalls.length = 0;
+  resetPaneVisualZoom(lockedWc, true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(lockedCalls, [[1, 1]]);
+});
+
+test('SwipeGestureRecognizer suppresses horizontal back/forward navigation while visually pinched in or panned', () => {
+  assert.equal(VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE, 1.01);
+  assert.equal(isVisualViewportZoomed(undefined), false);
+  assert.equal(isVisualViewportZoomed(1), false);
+  assert.equal(isVisualViewportZoomed(1.01), false);
+  assert.equal(isVisualViewportZoomed(1.02), true);
+  assert.equal(isVisualViewportZoomed(2.5), true);
+
+  const rec = new SwipeGestureRecognizer();
+  let t = 5000;
+  rec.onScrollTouchBegin();
+
+  // 1. Visually zoomed page (visualViewportScale > 1.01) suppresses horizontal back swipe even with large deltaX.
+  for (let i = 0; i < 4; i += 1) {
+    const res = rec.onWheel({
+      deltaX: -60,
+      deltaY: 0,
+      canGoBack: true,
+      canGoForward: true,
+      canScrollLeft: false,
+      canScrollRight: false,
+      visualViewportScale: 1.5,
+      now: (t += 16),
+    });
+    assert.deepEqual(res, { action: 'none' });
+  }
+  assert.deepEqual(rec.onScrollTouchEnd((t += 16)), { action: 'none' });
+
+  // 2. Horizontal pan offset (visualViewportOffsetLeft > 1) suppresses back swipe.
+  rec.onScrollTouchBegin();
+  assert.deepEqual(
+    rec.onWheel({
+      deltaX: -60,
+      deltaY: 0,
+      canGoBack: true,
+      canGoForward: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+      visualViewportScale: 1.0,
+      visualViewportOffsetLeft: 48,
+      now: (t += 16),
+    }),
+    { action: 'none' },
+  );
+  rec.onScrollTouchEnd((t += 16));
+
+  // 3. Pinching mid-swipe (ctrlKey OR visualViewportScale > 1.01) cancels an active swipe cleanly.
+  rec.onScrollTouchBegin();
+  const started = rec.onWheel({
+    deltaX: -40,
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    visualViewportScale: 1.0,
+    visualViewportOffsetLeft: 0,
+    now: (t += 16),
+  });
+  assert.equal(started.action, 'update');
+
+  const cancelledByPinchScale = rec.onWheel({
+    deltaX: -40,
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    visualViewportScale: 1.25,
+    now: (t += 16),
+  });
+  assert.deepEqual(cancelledByPinchScale, { action: 'cancel', direction: 'back' });
+  rec.onScrollTouchEnd((t += 16));
+
+  // 4. Unzoomed (scale = 1, offsetLeft = 0) still commits back swipe normally.
+  rec.onScrollTouchBegin();
+  const active = rec.onWheel({
+    deltaX: -(SWIPE_COMMIT_THRESHOLD_PX + 20),
+    deltaY: 0,
+    canGoBack: true,
+    canGoForward: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    visualViewportScale: 1.0,
+    visualViewportOffsetLeft: 0,
+    now: (t += 16),
+  });
+  assert.equal(active.action, 'update');
+  assert.deepEqual(rec.onScrollTouchEnd((t += 16)), { action: 'commit', direction: 'back' });
 });
