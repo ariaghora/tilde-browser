@@ -8938,6 +8938,35 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             !blankWc.isLoadingMainFrame(),
         );
       }, 4000, 40);
+      const nudgeBlankCompositor = async (wc: WebContents | null, seq: number): Promise<void> => {
+        if (!wc || wc.isDestroyed()) return;
+        try {
+          wc.setBackgroundThrottling(false);
+        } catch {
+          // ignore
+        }
+        try {
+          await evaluate<boolean>(
+            wc,
+            `(() => {
+              let el = document.getElementById('__tilde_hidden_frame_nudge');
+              if (!el) {
+                el = document.createElement('div');
+                el.id = '__tilde_hidden_frame_nudge';
+                el.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;background:rgba(128,128,128,0.01);pointer-events:none;';
+                document.body.appendChild(el);
+              }
+              el.style.transform = 'translateZ(0) translateX(' + (${seq} % 2) + 'px)';
+              void el.offsetHeight;
+              return true;
+            })()`,
+            3000,
+          );
+        } catch {
+          // ignore
+        }
+      };
+      await nudgeBlankCompositor(blankWc, 1);
       await delay(180);
       const blankDarkPixels = blankWc
         ? await capturePixels(blankWc, [
@@ -8954,6 +8983,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       } catch {
         // ignore
       }
+      await nudgeBlankCompositor(blankWc, 2);
       await delay(180);
       const blankLightPixels = blankWc
         ? await capturePixels(blankWc, [

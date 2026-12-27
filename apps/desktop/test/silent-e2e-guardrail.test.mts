@@ -135,7 +135,7 @@ test('child overlay/HUD controllers guard showInactive() on host window visibili
 
   assert.match(
     overlaySource,
-    /hostVisible\s*&&\s*!win\.isVisible\(\)/,
+    /if\s*\(\s*hostVisible\s*\)\s*\{[\s\S]{0,160}win\.showInactive\(\)/,
     'OverlayWindowController must not call win.showInactive() when its parent window is hidden',
   );
   assert.match(
