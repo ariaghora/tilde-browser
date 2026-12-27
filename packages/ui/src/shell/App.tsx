@@ -33,6 +33,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectio
   'permissions',
   'performance',
   'shortcuts',
+  'about',
 ]);
 
 function normalizeSettingsSection(section?: string | null): SettingsSectionId {
@@ -455,6 +456,14 @@ export function App() {
     [bridge, refreshMockProfiles],
   );
 
+  const handleCheckForUpdates = useCallback(() => {
+    return bridge.checkForUpdates?.();
+  }, [bridge]);
+
+  const handleQuitAndInstallUpdate = useCallback(() => {
+    return bridge.quitAndInstallUpdate?.();
+  }, [bridge]);
+
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
@@ -579,6 +588,9 @@ export function App() {
           onUpdateProfile={handleUpdateProfile}
           onDeleteProfile={handleDeleteProfile}
           onOpenProfileWindow={handleOpenProfileWindow}
+          updateStatus={state.updateStatus ?? null}
+          onCheckForUpdates={handleCheckForUpdates}
+          onQuitAndInstallUpdate={handleQuitAndInstallUpdate}
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}

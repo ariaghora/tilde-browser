@@ -19,6 +19,8 @@ import type {
   TildeSettings,
   TildeSettingsPatch,
   UpdateProfileInput,
+  UpdateStateKind,
+  UpdateStatusSnapshot,
 } from '../bridge-types';
 import {
   BookOpenIcon,
@@ -27,6 +29,7 @@ import {
   Code2Icon,
   CommandIcon,
   GlobeIcon,
+  InfoIcon,
   LayersIcon,
   LockIcon,
   SearchIcon,
@@ -54,7 +57,8 @@ export type SettingsSectionId =
   | 'privacy'
   | 'permissions'
   | 'performance'
-  | 'shortcuts';
+  | 'shortcuts'
+  | 'about';
 
 export interface SettingsModalProps {
   open: boolean;
@@ -102,6 +106,10 @@ export interface SettingsModalProps {
   ) => Promise<ProfileSummary | void> | void;
   onDeleteProfile?: (profileId: string) => Promise<boolean | void> | void;
   onOpenProfileWindow?: (profileId: string) => Promise<void> | void;
+  /** Application auto-update status snapshot shown in About. */
+  updateStatus?: UpdateStatusSnapshot | null;
+  onCheckForUpdates?: () => Promise<UpdateStatusSnapshot | void> | void;
+  onQuitAndInstallUpdate?: () => Promise<boolean | void> | void;
 }
 
 interface NavSectionMeta {
@@ -158,6 +166,7 @@ const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'permissions', label: 'Site Permissions', title: 'Site Permissions', Icon: GlobeIcon },
   { id: 'performance', label: 'Performance', title: 'Performance', Icon: BoltGaugeIcon },
   { id: 'shortcuts', label: 'Shortcuts', title: 'Shortcuts', Icon: CommandIcon },
+  { id: 'about', label: 'About', title: 'About Tilde', Icon: InfoIcon },
 ];
 
 interface ProfileIconOption {
@@ -191,6 +200,28 @@ function formatWindowCount(count: number): string {
 function formatTabCount(count: number): string {
   const safe = Math.max(0, count);
   return `${safe} ${safe === 1 ? 'tab' : 'tabs'}`;
+}
+
+function formatUpdateCheckedAt(checkedAt: number | null | undefined): string | null {
+  if (typeof checkedAt !== 'number' || !Number.isFinite(checkedAt)) {
+    return null;
+  }
+  const diffMs = Date.now() - checkedAt;
+  if (diffMs < 60_000) {
+    return 'Last checked just now';
+  }
+  const date = new Date(checkedAt);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    const timeStr = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return `Last checked today at ${timeStr}`;
+  }
+  const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return `Last checked ${dateStr}`;
 }
 
 const SEARCH_ENGINES: ReadonlyArray<SearchEngineOption> = [
@@ -391,6 +422,9 @@ export function SettingsModal({
   onUpdateProfile,
   onDeleteProfile,
   onOpenProfileWindow,
+  updateStatus = null,
+  onCheckForUpdates,
+  onQuitAndInstallUpdate,
 }: SettingsModalProps) {
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(initialSection);
   const [customUrlDraft, setCustomUrlDraft] = useState(settings.customSearchUrl);
@@ -437,6 +471,10 @@ export function SettingsModal({
   const [createProfileError, setCreateProfileError] = useState<string | null>(null);
   const [createProfileNote, setCreateProfileNote] = useState<string | null>(null);
 
+  // Software Updates action states
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [restartingForUpdate, setRestartingForUpdate] = useState(false);
+
   const titleId = useId();
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const wasOpenRef = useRef(false);
@@ -470,6 +508,8 @@ export function SettingsModal({
       setNewProfileIcon('briefcase');
       setCreateProfileError(null);
       setCreateProfileNote(null);
+      setCheckingUpdate(false);
+      setRestartingForUpdate(false);
     }
     wasOpenRef.current = open;
   }, [open, initialSection, activeSection]);
@@ -918,6 +958,38 @@ export function SettingsModal({
       );
     } finally {
       setCreatingProfile(false);
+    }
+  };
+
+  const handleCheckForUpdates = async (): Promise<void> => {
+    if (!onCheckForUpdates || checkingUpdate) {
+      return;
+    }
+    setCheckingUpdate(true);
+    try {
+      await onCheckForUpdates();
+    } catch (error) {
+      console.error('[tilde] check for updates failed', error);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleQuitAndInstallUpdate = async (): Promise<void> => {
+    if (!onQuitAndInstallUpdate || restartingForUpdate) {
+      return;
+    }
+    setRestartingForUpdate(true);
+    try {
+      const installed = await onQuitAndInstallUpdate();
+      if (installed === false) {
+        setRestartingForUpdate(false);
+      }
+    } catch (error) {
+      console.error('[tilde] quit and install update failed', error);
+      setRestartingForUpdate(false);
+    } finally {
+      setRestartingForUpdate(false);
     }
   };
 
@@ -1949,6 +2021,146 @@ export function SettingsModal({
     </div>
   );
 
+  const renderAboutSection = () => {
+    const currentVersion = updateStatus?.currentVersion ?? '0.1.0';
+    const isSupported = Boolean(updateStatus?.supported) && updateStatus?.state !== 'disabled';
+    const rawState: UpdateStateKind = !isSupported
+      ? 'disabled'
+      : updateStatus?.state ?? 'idle';
+    const effectiveState: UpdateStateKind =
+      checkingUpdate && (rawState === 'idle' || rawState === 'up-to-date' || rawState === 'error')
+        ? 'checking'
+        : rawState;
+    const checkedAtLabel = formatUpdateCheckedAt(updateStatus?.checkedAt);
+    const releaseNotes = updateStatus?.releaseNotes?.trim() || null;
+    const availableVersion = updateStatus?.availableVersion?.trim() || null;
+
+    let statusLabel = 'Tilde is up to date';
+    let statusDetail: string | null = checkedAtLabel;
+    let statusError: string | null = null;
+
+    switch (effectiveState) {
+      case 'checking':
+        statusLabel = 'Checking for updates…';
+        statusDetail = null;
+        break;
+      case 'available':
+        statusLabel = `Downloading Tilde ${availableVersion ?? 'update'}…`;
+        statusDetail = null;
+        break;
+      case 'downloaded':
+        statusLabel = availableVersion
+          ? `Tilde ${availableVersion} is ready to install`
+          : 'Tilde is ready to install';
+        statusDetail = null;
+        break;
+      case 'error':
+        statusLabel = 'Unable to check for updates';
+        statusDetail = null;
+        statusError = updateStatus?.errorMessage?.trim() || null;
+        break;
+      case 'disabled':
+        statusLabel = 'Automatic updates are available in packaged builds of Tilde.';
+        statusDetail = null;
+        break;
+      case 'idle':
+      case 'up-to-date':
+      default:
+        statusLabel = 'Tilde is up to date';
+        statusDetail = checkedAtLabel;
+        break;
+    }
+
+    const checkDisabled =
+      !onCheckForUpdates ||
+      !isSupported ||
+      effectiveState === 'checking' ||
+      effectiveState === 'available' ||
+      checkingUpdate;
+
+    return (
+      <div className="tilde-settings-stack">
+        <div className="tilde-settings-group">
+          <h3 className="tilde-settings-group-title">Tilde</h3>
+          <div className="tilde-settings-card">
+            <div className="tilde-settings-row tilde-settings-row--desc">
+              <div className="tilde-settings-row-info">
+                <span className="tilde-settings-about-name">Tilde</span>
+                <span className="tilde-settings-row-desc">macOS tiling browser</span>
+              </div>
+              <span className="tilde-settings-about-version">{`v${currentVersion}`}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="tilde-settings-group">
+          <h3 className="tilde-settings-group-title">Software Updates</h3>
+          <div className="tilde-settings-card">
+            <div className="tilde-settings-row tilde-settings-row--desc tilde-settings-about-status-row">
+              <div className="tilde-settings-row-info">
+                <span
+                  className={`tilde-settings-row-label${
+                    effectiveState === 'disabled' ? ' tilde-settings-about-status--muted' : ''
+                  }`}
+                >
+                  {statusLabel}
+                </span>
+                {statusDetail ? (
+                  <span className="tilde-settings-row-desc">{statusDetail}</span>
+                ) : null}
+                {effectiveState === 'downloaded' && releaseNotes ? (
+                  <p className="tilde-settings-about-notes">{releaseNotes}</p>
+                ) : null}
+                {statusError ? (
+                  <span className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                    {statusError}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="tilde-settings-row-control">
+                {effectiveState === 'downloaded' ? (
+                  <Button
+                    variant="default"
+                    disabled={!onQuitAndInstallUpdate || restartingForUpdate}
+                    onClick={() => void handleQuitAndInstallUpdate()}
+                  >
+                    {restartingForUpdate ? 'Restarting…' : 'Restart to Update'}
+                  </Button>
+                ) : effectiveState === 'error' ? (
+                  <Button
+                    variant="secondary"
+                    disabled={!onCheckForUpdates || checkingUpdate}
+                    onClick={() => void handleCheckForUpdates()}
+                  >
+                    Try Again
+                  </Button>
+                ) : (
+                  <Button
+                    variant="secondary"
+                    disabled={checkDisabled}
+                    onClick={() => void handleCheckForUpdates()}
+                  >
+                    Check for Updates
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="tilde-settings-row">
+              <span className="tilde-settings-row-label">Automatically check for updates</span>
+              <Switch
+                checked={settings.autoCheckUpdates ?? true}
+                aria-label="Automatically check for updates"
+                onCheckedChange={(checked) => handlePatch({ autoCheckUpdates: checked })}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderSectionContent = () => {
     switch (currentSection) {
       case 'general':
@@ -1965,6 +2177,8 @@ export function SettingsModal({
         return renderPerformanceSection();
       case 'shortcuts':
         return renderShortcutsSection();
+      case 'about':
+        return renderAboutSection();
     }
   };
 
@@ -2002,6 +2216,7 @@ export function SettingsModal({
             {NAV_SECTIONS.map((section, index) => {
               const active = section.id === currentSection;
               const SectionIcon = section.Icon;
+              const showUpdateBadge = section.id === 'about' && updateStatus?.state === 'downloaded';
               const badgeCount =
                 section.id === 'permissions' && permissions.length > 0
                   ? permissions.length
@@ -2028,7 +2243,9 @@ export function SettingsModal({
                     <SectionIcon size={16} />
                   </span>
                   <span className="tilde-settings-nav-label">{section.label}</span>
-                  {badgeCount !== null ? (
+                  {showUpdateBadge ? (
+                    <span className="tilde-settings-nav-pill">Update</span>
+                  ) : badgeCount !== null ? (
                     <span className="tilde-settings-nav-count">{badgeCount}</span>
                   ) : null}
                 </button>

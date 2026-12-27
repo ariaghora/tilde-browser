@@ -16,6 +16,7 @@ import type {
   TildeSettings,
   TildeSettingsPatch,
   UpdateProfileInput,
+  UpdateStatusSnapshot,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
@@ -38,6 +39,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectio
   'permissions',
   'performance',
   'shortcuts',
+  'about',
 ]);
 
 function normalizeSettingsSection(section?: string | null): SettingsSectionId {
@@ -85,6 +87,7 @@ function SettingsHostApp() {
   const mockMode = !hasInjectedShellBridge();
   const [state, setState] = useState<WorkspaceSnapshot | null>(null);
   const [directSettings, setDirectSettings] = useState<TildeSettings | null>(null);
+  const [directUpdateStatus, setDirectUpdateStatus] = useState<UpdateStatusSnapshot | null>(null);
   const [permissions, setPermissions] = useState<SitePermissionEntry[]>([]);
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
@@ -152,6 +155,17 @@ function SettingsHostApp() {
       })
       .catch((error) => {
         console.error('[tilde] failed to read settings', error);
+      });
+
+    bridge
+      .getUpdateStatus?.()
+      .then((nextStatus) => {
+        if (alive && nextStatus) {
+          setDirectUpdateStatus(nextStatus);
+        }
+      })
+      .catch((error) => {
+        console.error('[tilde] failed to read update status', error);
       });
 
     const unsubscribe = bridge.onStateChange((next) => {
@@ -338,6 +352,18 @@ function SettingsHostApp() {
     [bridge, refreshProfiles],
   );
 
+  const handleCheckForUpdates = useCallback(async (): Promise<UpdateStatusSnapshot | void> => {
+    const next = await bridge.checkForUpdates?.();
+    if (next) {
+      setDirectUpdateStatus(next);
+    }
+    return next;
+  }, [bridge]);
+
+  const handleQuitAndInstallUpdate = useCallback(async (): Promise<boolean | void> => {
+    return await bridge.quitAndInstallUpdate?.();
+  }, [bridge]);
+
   if (!settings) {
     return null;
   }
@@ -376,6 +402,9 @@ function SettingsHostApp() {
       onUpdateProfile={handleUpdateProfile}
       onDeleteProfile={handleDeleteProfile}
       onOpenProfileWindow={handleOpenProfileWindow}
+      updateStatus={state?.updateStatus ?? directUpdateStatus}
+      onCheckForUpdates={handleCheckForUpdates}
+      onQuitAndInstallUpdate={handleQuitAndInstallUpdate}
     />
   );
 }

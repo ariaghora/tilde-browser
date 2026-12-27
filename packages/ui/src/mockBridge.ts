@@ -40,6 +40,7 @@ import type {
   ToastSnapshot,
   TopPopoverState,
   UpdateProfileInput,
+  UpdateStatusSnapshot,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from './bridge-types';
@@ -154,6 +155,8 @@ interface MockStore {
   toasts: ToastSnapshot[];
   profiles: ProfileSummary[];
   activeProfileId: string;
+  updateStatus: UpdateStatusSnapshot;
+  updateCheckTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Geometry {
@@ -203,6 +206,7 @@ function createDefaultSettings(): TildeSettings {
     memorySaverEnabled: true,
     memorySaverIdleMinutes: 30,
     memorySaverNeverSleepHosts: ['lofi.example', 'nightharbor.example'],
+    autoCheckUpdates: true,
   };
 }
 
@@ -765,6 +769,19 @@ function createInitialStore(): MockStore {
       },
     ],
     activeProfileId: 'default',
+    updateStatus: {
+      state: 'up-to-date',
+      currentVersion: '0.2.0',
+      availableVersion: null,
+      releaseName: null,
+      releaseNotes: null,
+      releaseDate: null,
+      checkedAt: now - 60_000 * 18,
+      errorMessage: null,
+      feedUrl: 'https://github.com/tilde-browser/tilde/releases/latest/download/releases.json',
+      supported: true,
+    },
+    updateCheckTimer: null,
   };
 }
 
@@ -1351,6 +1368,7 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     profiles: store.profiles.map((entry) =>
       entry.id === store.activeProfileId ? { ...entry, tabCount: store.tabs.length } : { ...entry },
     ),
+    updateStatus: { ...store.updateStatus },
   };
 }
 
@@ -3703,6 +3721,9 @@ export function createMockShellBridge(): TildeShellBridge {
             ? patch.theme
             : 'system';
       }
+      if (patch.autoCheckUpdates !== undefined) {
+        next.autoCheckUpdates = Boolean(patch.autoCheckUpdates);
+      }
       store.settings = next;
       if (patch.paneHeaderAutoHide !== undefined) {
         store.paneHeaderAutoHide = next.paneHeaderAutoHide;
@@ -4573,6 +4594,87 @@ export function createMockShellBridge(): TildeShellBridge {
       pushToast(`Opened “${target.name}” window`, 'neutral');
       emit();
     },
+
+    async getUpdateStatus(): Promise<UpdateStatusSnapshot> {
+      return { ...store.updateStatus };
+    },
+
+    async checkForUpdates(): Promise<UpdateStatusSnapshot> {
+      if (!store.updateStatus.supported || store.updateStatus.state === 'disabled') {
+        return { ...store.updateStatus };
+      }
+      if (store.updateStatus.state === 'checking') {
+        return { ...store.updateStatus };
+      }
+      if (store.updateCheckTimer !== null) {
+        globalThis.clearTimeout(store.updateCheckTimer);
+        store.updateCheckTimer = null;
+      }
+      store.updateStatus = {
+        ...store.updateStatus,
+        state: 'checking',
+        errorMessage: null,
+      };
+      emit();
+
+      store.updateCheckTimer = globalThis.setTimeout(() => {
+        store.updateCheckTimer = null;
+        const hasNextRelease = store.updateStatus.currentVersion === '0.2.0';
+        if (hasNextRelease) {
+          store.updateStatus = {
+            ...store.updateStatus,
+            state: 'downloaded',
+            availableVersion: '0.3.0',
+            releaseName: 'Tilde 0.3.0',
+            releaseNotes:
+              'Faster split resizing, refined Dark and Light appearance, and automatic updates.',
+            releaseDate: new Date().toISOString(),
+            checkedAt: Date.now(),
+            errorMessage: null,
+          };
+        } else {
+          store.updateStatus = {
+            ...store.updateStatus,
+            state: 'up-to-date',
+            availableVersion: null,
+            releaseName: null,
+            releaseNotes: null,
+            releaseDate: null,
+            checkedAt: Date.now(),
+            errorMessage: null,
+          };
+        }
+        emit();
+      }, 650);
+
+      return { ...store.updateStatus };
+    },
+
+    async quitAndInstallUpdate(): Promise<boolean> {
+      if (store.updateStatus.state !== 'downloaded') {
+        return false;
+      }
+      if (store.updateCheckTimer !== null) {
+        globalThis.clearTimeout(store.updateCheckTimer);
+        store.updateCheckTimer = null;
+      }
+      const installedVersion =
+        store.updateStatus.availableVersion ?? store.updateStatus.currentVersion;
+      store.updateStatus = {
+        ...store.updateStatus,
+        state: 'up-to-date',
+        currentVersion: installedVersion,
+        availableVersion: null,
+        releaseName: null,
+        releaseNotes: null,
+        releaseDate: null,
+        checkedAt: Date.now(),
+        errorMessage: null,
+      };
+      pushToast(`Tilde updated to v${installedVersion}`, 'success');
+      emit();
+      return true;
+    },
   };
 
   runtime.shellBridge = bridge;
@@ -4823,6 +4925,13 @@ export function createMockCommandBridge(): TildeCommandBridge {
           break;
         case 'manage-profiles':
           await shell.openSettings?.('profiles');
+          break;
+        case 'check-for-updates':
+          await shell.openSettings?.('about');
+          await shell.checkForUpdates?.();
+          break;
+        case 'install-update':
+          await shell.quitAndInstallUpdate?.();
           break;
         default:
           break;

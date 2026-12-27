@@ -19,6 +19,7 @@ import {
   Columns2Icon,
   CommandIcon,
   CopyIcon,
+  DownloadIcon,
   ExternalLinkIcon,
   GlobeIcon,
   HistoryIcon,
@@ -38,6 +39,7 @@ import {
   PlusIcon,
   PrinterIcon,
   ProfileGlyph,
+  RefreshCwIcon,
   ReloadIcon,
   RotateCwIcon,
   Rows2Icon,
@@ -569,6 +571,25 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         keywords: 'manage profiles settings create rename delete account session',
         icon: <SettingsIcon size={16} />,
       },
+      {
+        actionId: 'check-for-updates',
+        title: 'Check for Updates…',
+        keywords: 'update upgrade version about software check',
+        icon: <RefreshCwIcon size={16} />,
+      },
+      ...(workspace.updateStatus?.state === 'downloaded'
+        ? [
+            {
+              actionId: 'install-update',
+              title: 'Restart to Install Update',
+              subtitle: workspace.updateStatus.availableVersion
+                ? `Version ${workspace.updateStatus.availableVersion}`
+                : undefined,
+              keywords: 'update install restart upgrade relaunch version',
+              icon: <DownloadIcon size={16} />,
+            },
+          ]
+        : []),
     ];
 
     const workspaceProfiles = workspace.profiles ?? [];
