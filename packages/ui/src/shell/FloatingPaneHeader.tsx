@@ -175,6 +175,8 @@ export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}
             pane={pane}
             bridge={dragBridge}
             workspace={state}
+            extensions={state?.extensions}
+            pendingExtensionInstall={state?.pendingExtensionInstall}
             editingUrl={editing && visible}
             onStartUrlEdit={() => setEditing(true)}
             onStopUrlEdit={() => setEditing(false)}

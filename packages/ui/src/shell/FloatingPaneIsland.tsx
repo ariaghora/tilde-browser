@@ -14,10 +14,12 @@ import { invoke } from '../bridge';
 import { displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   LockIcon,
   MoreHorizontalIcon,
+  PuzzleIcon,
   ReloadIcon,
   StarIcon,
   Volume2Icon,
@@ -30,6 +32,9 @@ import {
   type PaneErrorSnapshot as CardPaneErrorSnapshot,
 } from './PaneErrorCard';
 import { PaneSleepCard } from './PaneSleepCard';
+import {
+  extractChromeWebStoreIdFromUrl,
+} from './PaneHeader';
 import {
   UrlAutocompletePopover,
   useOmniboxInput,
@@ -750,6 +755,72 @@ export function FloatingPaneIsland({
             >
               <ReloadIcon />
             </button>
+            {(() => {
+              const cwsExtensionId = extractChromeWebStoreIdFromUrl(pane.url ?? '');
+              if (!cwsExtensionId) {
+                return null;
+              }
+              const activePending = workspace?.pendingExtensionInstall ?? null;
+              const isCwsInstalling = Boolean(
+                activePending &&
+                  activePending.extensionId.toLowerCase() === cwsExtensionId &&
+                  activePending.stage !== 'error',
+              );
+              const isCwsInstalled = Boolean(
+                workspace?.extensions?.some((ext) => ext.id.toLowerCase() === cwsExtensionId),
+              );
+              if (isCwsInstalling) {
+                return (
+                  <button
+                    type="button"
+                    className="pane-cws-pill pane-cws-pill--installing"
+                    disabled
+                    title="Installing extension from Chrome Web Store"
+                    aria-label="Installing extension"
+                  >
+                    <span className="pane-cws-pill__spinner" aria-hidden="true" />
+                    <span>Installing…</span>
+                  </button>
+                );
+              }
+              if (isCwsInstalled) {
+                return (
+                  <button
+                    type="button"
+                    className="pane-cws-pill pane-cws-pill--installed"
+                    disabled={!bridge.toggleExtensionsManager}
+                    title="Extension installed. Click to manage extensions."
+                    aria-label="Extension installed"
+                    onClick={() => invoke(bridge.toggleExtensionsManager?.(undefined, 'top'))}
+                  >
+                    <CheckIcon size={12} className="pane-cws-pill__check" />
+                    <span>Installed</span>
+                  </button>
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  className="pane-cws-pill pane-cws-pill--install"
+                  disabled={!bridge.installExtensionFromWebStore}
+                  title="Add this extension from the Chrome Web Store"
+                  aria-label="Add Extension"
+                  onClick={() =>
+                    void bridge
+                      .installExtensionFromWebStore?.(pane.url, {
+                        paneId: pane.id,
+                        source: 'pane-header',
+                      })
+                      ?.catch((error) => {
+                        console.error('[tilde] installExtensionFromWebStore failed', error);
+                      })
+                  }
+                >
+                  <PuzzleIcon size={13} />
+                  <span>Add Extension</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               className={`pane-action${overflowMenuOpen ? ' is-on' : ''}`}

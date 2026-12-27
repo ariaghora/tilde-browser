@@ -4,22 +4,26 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  ExtensionItemSnapshot,
   PaneSnapshot,
   Rect,
   SiteSecurityState,
   TildeShellBridge,
+  WebStoreInstallPromptSnapshot,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { invoke } from '../bridge';
 import { displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   InfoIcon,
   Minimize2Icon,
   MoonIcon,
   MoreHorizontalIcon,
+  PuzzleIcon,
   ReloadIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
@@ -37,6 +41,10 @@ export interface PaneHeaderProps {
   pane: PaneSnapshot;
   bridge: TildeShellBridge;
   workspace?: WorkspaceSnapshot | null;
+  /** Optional extensions override (defaults to `workspace?.extensions`). */
+  extensions?: ExtensionItemSnapshot[];
+  /** Optional pending CWS install override (defaults to `workspace?.pendingExtensionInstall`). */
+  pendingExtensionInstall?: WebStoreInstallPromptSnapshot | null;
   editingUrl: boolean;
   onStartUrlEdit: (paneId: string) => void;
   onStopUrlEdit: () => void;
@@ -54,6 +62,73 @@ interface ProgressBarState {
   fading: boolean;
   /** Determinate progress in `[0, 1]`, or `null` for indeterminate shimmer. */
   progress: number | null;
+}
+
+const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/i;
+
+/**
+ * Extracts a 32-character Chrome Web Store extension ID from a Chrome Web Store
+ * detail page URL (`chromewebstore.google.com/detail/.../<id>` or legacy
+ * `chrome.google.com/webstore/detail/.../<id>`).
+ */
+export function extractChromeWebStoreIdFromUrl(url: string): string | null {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+
+  let detailIndex = -1;
+  if (host === 'chromewebstore.google.com') {
+    detailIndex = segments.findIndex((seg) => seg.toLowerCase() === 'detail');
+  } else if (host === 'chrome.google.com') {
+    const webstoreIndex = segments.findIndex((seg) => seg.toLowerCase() === 'webstore');
+    if (webstoreIndex >= 0 && segments[webstoreIndex + 1]?.toLowerCase() === 'detail') {
+      detailIndex = webstoreIndex + 1;
+    }
+  } else {
+    return null;
+  }
+
+  if (detailIndex < 0) {
+    return null;
+  }
+
+  for (const offset of [1, 2]) {
+    const candidate = segments[detailIndex + offset];
+    if (candidate && CHROME_EXTENSION_ID_RE.test(candidate)) {
+      return candidate.toLowerCase();
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a 32-character Chrome Web Store extension ID from either a Chrome
+ * Web Store detail URL or a bare 32-character extension ID.
+ */
+export function extractChromeWebStoreIdFromInput(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (CHROME_EXTENSION_ID_RE.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  if (/^(?:chromewebstore\.google\.com|chrome\.google\.com)\//i.test(trimmed)) {
+    return extractChromeWebStoreIdFromUrl(`https://${trimmed}`);
+  }
+  return extractChromeWebStoreIdFromUrl(trimmed);
 }
 
 function resolveSecurityState(pane: PaneSnapshot): SiteSecurityState {
@@ -206,6 +281,8 @@ export function PaneHeader({
   pane,
   bridge,
   workspace,
+  extensions,
+  pendingExtensionInstall,
   editingUrl,
   onStartUrlEdit,
   onStopUrlEdit,
@@ -560,6 +637,22 @@ export function PaneHeader({
     !editingUrl && pane.zoomLevel !== undefined && Math.abs(pane.zoomLevel - 1) > 0.005;
   const reservesTrafficLights =
     pane.reservesTrafficLights && workspace?.tabBarMode !== 'hidden';
+  const resolvedExtensions = extensions ?? workspace?.extensions;
+  const activePendingInstall =
+    pendingExtensionInstall !== undefined
+      ? pendingExtensionInstall
+      : (workspace?.pendingExtensionInstall ?? null);
+  const cwsExtensionId = !editingUrl ? extractChromeWebStoreIdFromUrl(pane.url ?? '') : null;
+  const isCwsInstalled = Boolean(
+    cwsExtensionId &&
+      resolvedExtensions?.some((ext) => ext.id.toLowerCase() === cwsExtensionId),
+  );
+  const isCwsInstalling = Boolean(
+    cwsExtensionId &&
+      activePendingInstall &&
+      activePendingInstall.extensionId.toLowerCase() === cwsExtensionId &&
+      activePendingInstall.stage !== 'error',
+  );
 
   return (
     <div
@@ -759,6 +852,53 @@ export function PaneHeader({
           >
             <ReloadIcon />
           </button>
+          {cwsExtensionId ? (
+            isCwsInstalling ? (
+              <button
+                type="button"
+                className="pane-cws-pill pane-cws-pill--installing"
+                disabled
+                title="Installing extension from Chrome Web Store"
+                aria-label="Installing extension"
+              >
+                <span className="pane-cws-pill__spinner" aria-hidden="true" />
+                <span>Installing…</span>
+              </button>
+            ) : isCwsInstalled ? (
+              <button
+                type="button"
+                className="pane-cws-pill pane-cws-pill--installed"
+                disabled={!bridge.toggleExtensionsManager}
+                title="Extension installed. Click to manage extensions."
+                aria-label="Extension installed"
+                onClick={() => invoke(bridge.toggleExtensionsManager?.(undefined, 'top'))}
+              >
+                <CheckIcon size={12} className="pane-cws-pill__check" />
+                <span>Installed</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="pane-cws-pill pane-cws-pill--install"
+                disabled={!bridge.installExtensionFromWebStore}
+                title="Add this extension from the Chrome Web Store"
+                aria-label="Add Extension"
+                onClick={() =>
+                  void bridge
+                    .installExtensionFromWebStore?.(pane.url, {
+                      paneId: pane.id,
+                      source: 'pane-header',
+                    })
+                    ?.catch((error) => {
+                      console.error('[tilde] installExtensionFromWebStore failed', error);
+                    })
+                }
+              >
+                <PuzzleIcon size={13} />
+                <span>Add Extension</span>
+              </button>
+            )
+          ) : null}
           <button
             type="button"
             className={`pane-action${overflowMenuOpen ? ' is-on' : ''}`}

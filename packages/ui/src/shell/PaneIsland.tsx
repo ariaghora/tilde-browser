@@ -123,6 +123,8 @@ export function PaneIsland({
       pane={pane}
       bridge={bridge}
       workspace={workspace}
+      extensions={workspace?.extensions}
+      pendingExtensionInstall={workspace?.pendingExtensionInstall}
       editingUrl={editingUrl}
       onStartUrlEdit={onStartUrlEdit}
       onStopUrlEdit={onStopUrlEdit}
