@@ -91,20 +91,33 @@ class FakeWebContents extends EventEmitter {
   }
 }
 
-class FakeWebContentsView {
-  readonly webContents = new FakeWebContents();
+class FakeView {
   bounds = { x: 0, y: 0, width: 0, height: 0 };
   backgroundColor = '';
+  backgroundBlur: number | null = null;
+  backgroundBlurHistory: number[] = [];
   borderRadius: number | null = null;
   borderRadiusHistory: number[] = [];
   visible = true;
+  children: FakeView[] = [];
+  setBoundsCalls = 0;
+
+  getBounds(): { x: number; y: number; width: number; height: number } {
+    return { ...this.bounds };
+  }
 
   setBounds(bounds: { x: number; y: number; width: number; height: number }): void {
     this.bounds = { ...bounds };
+    this.setBoundsCalls += 1;
   }
 
   setBackgroundColor(color: string): void {
     this.backgroundColor = color;
+  }
+
+  setBackgroundBlur(blurRadius: number): void {
+    this.backgroundBlur = blurRadius;
+    this.backgroundBlurHistory.push(blurRadius);
   }
 
   setBorderRadius(radius: number): void {
@@ -115,9 +128,25 @@ class FakeWebContentsView {
   setVisible(visible: boolean): void {
     this.visible = visible;
   }
+
+  addChildView(view: FakeView): void {
+    const idx = this.children.indexOf(view);
+    if (idx !== -1) this.children.splice(idx, 1);
+    this.children.push(view);
+  }
+
+  removeChildView(view: FakeView): void {
+    const idx = this.children.indexOf(view);
+    if (idx !== -1) this.children.splice(idx, 1);
+  }
+}
+
+class FakeWebContentsView extends FakeView {
+  readonly webContents = new FakeWebContents();
 }
 
 const electronMock = {
+  View: FakeView,
   WebContentsView: FakeWebContentsView,
   Menu: { buildFromTemplate: () => ({ popup: () => {} }) },
   clipboard: { writeText: () => {} },
@@ -143,12 +172,17 @@ const paneViewMod = require('../dist/main/pane-view-manager.js') as typeof PaneV
 moduleInternals._load = originalModuleLoad;
 
 const {
+  BOTTOM_CLIP_MIN_DIMENSION,
   PANE_VIEW_RADIUS,
   PANE_VIEW_BACKGROUND_COLOR,
   WEB_PAGE_BASE_BACKGROUND_COLOR,
   PaneViewManager,
+  canUseBottomClipForBounds,
+  computeBottomClipGeometry,
   makeDevToolsPaneUrl,
+  paneViewBoundsFor,
   resolveBlankPaneBackgroundColor,
+  resolvePaneCornerClipPlan,
   resolvePaneViewBorderRadius,
 } = paneViewMod;
 
@@ -400,6 +434,79 @@ test('resolvePaneViewBorderRadius enforces 0 below any visible titlebar or in fu
     }),
     0,
   );
+
+  // Canonical corner clip plan:
+  // - Auto-hide tiled -> all-corners (11)
+  // - Pinned tiled & floating -> bottom-only (11 bottom, 0 sharp top)
+  // - HTML5 fullscreen -> none (0 all four corners)
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: false,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: false,
+      pane: fullIslandPane,
+    }),
+    { mode: 'all-corners', radius: PANE_VIEW_RADIUS },
+  );
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: false,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: false,
+      pane: pinnedTiledPane,
+    }),
+    { mode: 'bottom-only', radius: PANE_VIEW_RADIUS },
+  );
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: true,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: false,
+      pane: floatingPane,
+    }),
+    { mode: 'bottom-only', radius: PANE_VIEW_RADIUS },
+  );
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: true,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: false,
+      pane: floatingPane,
+    }),
+    { mode: 'bottom-only', radius: PANE_VIEW_RADIUS },
+  );
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: false,
+      paneHeaderAutoHide: true,
+      isHtmlFullScreen: true,
+      pane: fullIslandPane,
+    }),
+    { mode: 'none', radius: 0 },
+  );
+  assert.deepEqual(
+    resolvePaneCornerClipPlan({
+      isFloating: true,
+      paneHeaderAutoHide: false,
+      isHtmlFullScreen: true,
+      pane: floatingPane,
+    }),
+    { mode: 'none', radius: 0 },
+  );
+
+  // Bottom-clip geometry math & 32px Chromium RoundedRectCutoutPathBuilder guard
+  assert.equal(BOTTOM_CLIP_MIN_DIMENSION, 32);
+  const geom = computeBottomClipGeometry({ x: 21, y: 48, width: 358, height: 231 }, 11);
+  assert.deepEqual(geom, {
+    outerBounds: { x: 21, y: 48, width: 358, height: 231 },
+    innerBounds: { x: 0, y: -11, width: 358, height: 242 },
+    webViewBounds: { x: 0, y: 11, width: 358, height: 231 },
+    radius: 11,
+  });
+  assert.equal(canUseBottomClipForBounds({ x: 0, y: 0, width: 32, height: 21 }, 11), true);
+  assert.equal(canUseBottomClipForBounds({ x: 0, y: 0, width: 31, height: 100 }, 11), false);
+  assert.equal(canUseBottomClipForBounds({ x: 0, y: 0, width: 100, height: 20 }, 11), false);
+  assert.equal(canUseBottomClipForBounds({ x: 0, y: 0, width: 100, height: 0 }, 11), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -407,7 +514,7 @@ test('resolvePaneViewBorderRadius enforces 0 below any visible titlebar or in fu
 // ---------------------------------------------------------------------------
 
 test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop and enforces corner radius across auto-hide, pinned, floating, float->dock->float, HTML5 fullscreen, sleep->wake, zoomed, and DevTools panes', () => {
-  const { manager } = createTestManager();
+  const { manager, children } = createTestManager();
   try {
     // A. Auto-hide tiled panes -> 11pt radius + standard white web canvas (real web URLs)
     const tiledA = makePane('pane-a', { autoHide: true, isActive: true });
@@ -427,7 +534,11 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
     );
     assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
     assert.equal(manager.getAppliedBorderRadius('pane-b'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getAppliedCornerClipMode('pane-a'), 'all-corners');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getBottomClipViews('pane-a'), null);
     const viewA = manager.getView('pane-a') as unknown as FakeWebContentsView;
+    assert.equal(manager.getHostView('pane-a'), viewA as unknown);
     assert.equal(viewA.borderRadius, PANE_VIEW_RADIUS);
     assert.equal(viewA.backgroundColor, WEB_PAGE_BASE_BACKGROUND_COLOR);
     assert.equal(WEB_PAGE_BASE_BACKGROUND_COLOR, '#ffffff');
@@ -435,40 +546,152 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
     assert.equal(resolveBlankPaneBackgroundColor('dark'), '#16171a');
     assert.equal(resolveBlankPaneBackgroundColor('light'), '#f7f7f9');
 
-    // B. Toggle pinned titlebars (paneHeaderAutoHide = false) -> 0
+    // B. Toggle pinned titlebars (paneHeaderAutoHide = false) -> direct 0 (sharp 90° top) + bottom-only 11px clip
+    const pinnedA = makePane('pane-a', { autoHide: false, isActive: true });
+    const pinnedB = makePane('pane-b', {
+      autoHide: false,
+      rect: { x: 716, y: 44, width: 716, height: 840 },
+    });
     manager.sync(
       makeSnapshot({
         paneHeaderAutoHide: false,
-        panes: [
-          makePane('pane-a', { autoHide: false, isActive: true }),
-          makePane('pane-b', {
-            autoHide: false,
-            rect: { x: 716, y: 44, width: 716, height: 840 },
-          }),
-        ],
+        panes: [pinnedA, pinnedB],
         activePaneId: 'pane-a',
       }),
       { openPaneIds: openIds },
     );
     assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
     assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-a'), 'bottom-only');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-a'), PANE_VIEW_RADIUS);
     assert.equal(viewA.borderRadius, 0);
+    const clipA = manager.getBottomClipViews('pane-a') as unknown as { outer: FakeView; inner: FakeView } | null;
+    assert.ok(clipA, 'Pinned tiled pane must mount bottom-clip outer/inner Views');
+    assert.equal(manager.getHostView('pane-a'), clipA.outer as unknown);
+    assert.ok(children.includes(clipA.outer), 'contentView must host bottomClipOuter');
+    assert.equal(children.includes(viewA), false, 'contentView must not directly host wrapped WebContentsView');
+    assert.deepEqual(clipA.outer.children, [clipA.inner]);
+    assert.deepEqual(clipA.inner.children, [viewA]);
+    const expectedPinnedABounds = paneViewBoundsFor(pinnedA);
+    assert.deepEqual(clipA.outer.bounds, expectedPinnedABounds);
+    assert.deepEqual(clipA.inner.bounds, {
+      x: 0,
+      y: -PANE_VIEW_RADIUS,
+      width: expectedPinnedABounds.width,
+      height: expectedPinnedABounds.height + PANE_VIEW_RADIUS,
+    });
+    assert.deepEqual(viewA.bounds, {
+      x: 0,
+      y: PANE_VIEW_RADIUS,
+      width: expectedPinnedABounds.width,
+      height: expectedPinnedABounds.height,
+    });
+    assert.equal(clipA.inner.backgroundBlur, 0, 'Inner clip view must allocate ui::Layer with 0 blur');
+    assert.deepEqual(
+      clipA.inner.borderRadiusHistory,
+      [PANE_VIEW_RADIUS],
+      'Inner clip view must apply 11px mask radius and NEVER 0 (empty SkPath would hide view)',
+    );
+    assert.deepEqual(manager.getAppliedBounds('pane-a'), expectedPinnedABounds);
 
     // C. Restore auto-hide -> 11, then float pane-b -> pane-b MUST immediately drop to 0
-    //    while tiled pane-a stays 11.
+    //    direct radius with bottom-only 11px clip while tiled pane-a stays all-corners 11.
+    const floatB = makeFloatingPane('pane-b', { isActive: true });
     manager.sync(
       makeSnapshot({
         paneHeaderAutoHide: true,
         panes: [makePane('pane-a', { autoHide: true, isActive: false })],
-        floatingPanes: [makeFloatingPane('pane-b', { isActive: true })],
+        floatingPanes: [floatB],
         activePaneId: 'pane-b',
       }),
       { openPaneIds: openIds },
     );
     assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
+    assert.equal(manager.getAppliedCornerClipMode('pane-a'), 'all-corners');
+    assert.equal(manager.getBottomClipViews('pane-a'), null);
+    // Previous pinned clip wrapper for pane-a must have detached all child views cleanly
+    assert.deepEqual(clipA.outer.children, []);
+    assert.deepEqual(clipA.inner.children, []);
+    assert.deepEqual(clipA.inner.borderRadiusHistory, [PANE_VIEW_RADIUS]);
+
     assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-b'), 'bottom-only');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-b'), PANE_VIEW_RADIUS);
     const viewB = manager.getView('pane-b') as unknown as FakeWebContentsView;
     assert.equal(viewB.borderRadius, 0);
+    const clipB = manager.getBottomClipViews('pane-b') as unknown as { outer: FakeView; inner: FakeView } | null;
+    assert.ok(clipB, 'Floating pane must mount bottom-clip outer/inner Views');
+    assert.equal(manager.getHostView('pane-b'), clipB.outer as unknown);
+    assert.equal(clipB.inner.borderRadius, PANE_VIEW_RADIUS);
+    assert.equal(clipB.inner.backgroundBlur, 0);
+
+    // Dragging floating pane (position-only change) updates ONLY outer.setBounds — zero inner mask churn!
+    const innerBoundsCallsBeforeDrag = clipB.inner.setBoundsCalls;
+    const webViewBoundsCallsBeforeDrag = viewB.setBoundsCalls;
+    const movedFloatB = makeFloatingPane('pane-b', {
+      isActive: true,
+      rect: { x: 240, y: 160, width: floatB.rect.width, height: floatB.rect.height },
+    });
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true, isActive: false })],
+        floatingPanes: [movedFloatB],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.deepEqual(clipB.outer.bounds, paneViewBoundsFor(movedFloatB));
+    assert.equal(clipB.inner.setBoundsCalls, innerBoundsCallsBeforeDrag);
+    assert.equal(viewB.setBoundsCalls, webViewBoundsCallsBeforeDrag);
+
+    // Resizing floating pane updates outer, inner, and webView cleanly
+    const resizedFloatB = makeFloatingPane('pane-b', {
+      isActive: true,
+      rect: { x: 240, y: 160, width: 600, height: 420 },
+    });
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true, isActive: false })],
+        floatingPanes: [resizedFloatB],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    const resizedBounds = paneViewBoundsFor(resizedFloatB);
+    assert.deepEqual(clipB.outer.bounds, resizedBounds);
+    assert.deepEqual(clipB.inner.bounds, {
+      x: 0,
+      y: -PANE_VIEW_RADIUS,
+      width: resizedBounds.width,
+      height: resizedBounds.height + PANE_VIEW_RADIUS,
+    });
+    assert.deepEqual(viewB.bounds, {
+      x: 0,
+      y: PANE_VIEW_RADIUS,
+      width: resizedBounds.width,
+      height: resizedBounds.height,
+    });
+
+    // Tiny pane (< 32px) gracefully falls back to direct mount (0) without setting inner radius to 0
+    const tinyFloatB = makeFloatingPane('pane-b', {
+      isActive: true,
+      rect: { x: 240, y: 160, width: 24, height: 40 },
+    });
+    manager.sync(
+      makeSnapshot({
+        paneHeaderAutoHide: true,
+        panes: [makePane('pane-a', { autoHide: true, isActive: false })],
+        floatingPanes: [tinyFloatB],
+        activePaneId: 'pane-b',
+      }),
+      { openPaneIds: openIds },
+    );
+    assert.equal(manager.getAppliedCornerClipMode('pane-b'), 'none');
+    assert.equal(manager.getBottomClipViews('pane-b'), null);
+    assert.equal(manager.getHostView('pane-b'), viewB as unknown);
+    assert.deepEqual(clipB.inner.borderRadiusHistory, [PANE_VIEW_RADIUS]);
 
     // Brand-new floating pane created while autoHide=true MUST start at 0 without ever getting 11
     openIds.add('pane-float-fresh');
@@ -563,6 +786,12 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
       0,
       'Exiting HTML5 fullscreen on a pinned tiled pane must restore radius 0, never 11',
     );
+    assert.equal(
+      manager.getAppliedCornerClipMode('pane-a'),
+      'bottom-only',
+      'Exiting HTML5 fullscreen on a pinned tiled pane must restore bottom-only 11px clip',
+    );
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-a'), PANE_VIEW_RADIUS);
     assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
 
     // E2. Floating pane (while paneHeaderAutoHide=true): 0 during fullscreen, MUST restore to 0 on exit
@@ -578,6 +807,9 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
       windowContentSize: { width: 1440, height: 900 },
     });
     assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-b'), 'none');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-b'), 0);
+    assert.equal(manager.getBottomClipViews('pane-b'), null);
     manager.sync(floatFsSnap, {
       openPaneIds: openIds,
       htmlFullScreenPaneId: null,
@@ -588,6 +820,12 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
       0,
       'Exiting HTML5 fullscreen on a floating pane must restore radius 0, never 11',
     );
+    assert.equal(
+      manager.getAppliedCornerClipMode('pane-b'),
+      'bottom-only',
+      'Exiting HTML5 fullscreen on a floating pane must restore bottom-only 11px clip',
+    );
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-b'), PANE_VIEW_RADIUS);
     assert.equal(manager.getAppliedBorderRadius('pane-a'), PANE_VIEW_RADIUS);
 
     // E3. Auto-hide tiled pane: 0 during fullscreen, restores to 11 on exit
@@ -611,6 +849,8 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
     assert.equal(manager.isSleeping('pane-b'), true);
     assert.equal(manager.wakePaneView('pane-b'), true);
     assert.equal(manager.getAppliedBorderRadius('pane-b'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-b'), 'bottom-only');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-b'), PANE_VIEW_RADIUS);
     const wokenFloatView = manager.getView('pane-b') as unknown as FakeWebContentsView;
     assert.deepEqual(
       wokenFloatView.borderRadiusHistory,
@@ -623,6 +863,8 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
     assert.equal(manager.discardPaneView('pane-a'), true);
     assert.equal(manager.wakePaneView('pane-a'), true);
     assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-a'), 'bottom-only');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-a'), PANE_VIEW_RADIUS);
     const wokenPinnedView = manager.getView('pane-a') as unknown as FakeWebContentsView;
     assert.deepEqual(
       wokenPinnedView.borderRadiusHistory,
@@ -666,6 +908,8 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
       { openPaneIds: openIds },
     );
     assert.equal(manager.getAppliedBorderRadius('pane-a'), 0);
+    assert.equal(manager.getAppliedCornerClipMode('pane-a'), 'bottom-only');
+    assert.equal(manager.getAppliedBottomBorderRadius('pane-a'), PANE_VIEW_RADIUS);
 
     // H. DevTools companion pane: follows exact same canonical rule
     openIds.add('pane-devtools');
@@ -739,8 +983,14 @@ test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop
       0,
       'Switching tabs away from a floating pane must not reset its borderRadius to 11',
     );
+    assert.equal(
+      manager.getBottomClipViews('pane-devtools'),
+      null,
+      'Background tab switch must tear down bottom-clip wrappers to prevent idle layers',
+    );
   } finally {
     manager.disposeAll();
+    assert.deepEqual(children, [], 'disposeAll() must leave zero mounted views in contentView');
   }
 });
 

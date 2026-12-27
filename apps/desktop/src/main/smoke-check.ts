@@ -46,7 +46,9 @@ import {
 } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import {
+  computeBottomClipGeometry,
   paneViewBoundsFor,
+  resolvePaneCornerClipPlan,
   resolvePaneViewBorderRadius,
 } from './pane-view-manager';
 import { resolveDockIconPath, resolveUiEntryPath } from './paths';
@@ -1028,6 +1030,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let tiledRoundedWhileFloating = false;
   let floatingChromeBackdropDark = false;
   let dockedPaneBorderRadiusRestored = false;
+  let bottomCornerClipAndInputVerified = false;
+  let bottomCornerClipReport: Record<string, unknown> | null = null;
   let postFullscreenFloatingRadiusZero = false;
   let postWakePinnedRadiusZero = false;
   let postWakeFloatingRadiusZero = false;
@@ -1251,7 +1255,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       });
     notes.push(
       paneCapabilities.borderRadiusSupported && paneCapabilities.borderRadiusApplied
-        ? `WebContentsView.setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied via unified resolvePaneViewBorderRadius policy. Auto-hide tiled panes fill the island interior with 11 pt radius; floating panes, pinned-header tiled panes, and HTML5 fullscreen panes use 0 pt radius so upper corners never round below a titlebar.`
+        ? `View/WebContentsView setBorderRadius(${paneCapabilities.borderRadiusRadius}) supported and applied via unified resolvePaneCornerClipPlan policy. Auto-hide tiled panes use 11 pt all-corners radius; floating panes and pinned-header tiled panes use bottom-only 11 pt native View clipping with 0 pt direct WebContentsView radius (sharp 90° top corners + concentrically clipped 11 pt bottom corners); HTML5 fullscreen panes use 0 pt full-bleed.`
         : 'WebContentsView.setBorderRadius support could not be confirmed on this Electron build.',
     );
 
@@ -1346,9 +1350,22 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           pane,
           islandRadius: paneCapabilities.borderRadiusRadius,
         });
+        const expectedPlan = resolvePaneCornerClipPlan({
+          isFloating: false,
+          paneHeaderAutoHide: snapshot.paneHeaderAutoHide === true,
+          isHtmlFullScreen: false,
+          pane,
+          islandRadius: paneCapabilities.borderRadiusRadius,
+        });
         const appliedRadius = mainWindow?.paneViews.getAppliedBorderRadius(pane.id) ?? null;
+        const appliedMode = mainWindow?.paneViews.getAppliedCornerClipMode(pane.id) ?? null;
+        const appliedBottomRadius =
+          mainWindow?.paneViews.getAppliedBottomBorderRadius(pane.id) ?? null;
         const radiusMatches =
-          !paneCapabilities.borderRadiusSupported || appliedRadius === expectedRadius;
+          !paneCapabilities.borderRadiusSupported ||
+          (appliedRadius === expectedRadius &&
+            appliedMode === expectedPlan.mode &&
+            appliedBottomRadius === expectedPlan.radius);
         return (
           applied !== null &&
           applied.x === pane.rect.x + 1 &&
@@ -1629,27 +1646,34 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       );
       floatingPaneBorderRadiusZero =
         !paneCapabilities.borderRadiusSupported ||
-        mainWindow.paneViews.getAppliedBorderRadius(floatTargetPane.id) === 0;
+        (mainWindow.paneViews.getAppliedBorderRadius(floatTargetPane.id) === 0 &&
+          mainWindow.paneViews.getAppliedCornerClipMode(floatTargetPane.id) === 'bottom-only' &&
+          mainWindow.paneViews.getAppliedBottomBorderRadius(floatTargetPane.id) ===
+            paneCapabilities.borderRadiusRadius &&
+          mainWindow.paneViews.getBottomClipViews(floatTargetPane.id) !== null);
       tiledRoundedWhileFloating =
         afterFloat.panes.length > 0 &&
         afterFloat.panes.every(
           (pane) =>
             !paneCapabilities.borderRadiusSupported ||
-            mainWindow?.paneViews.getAppliedBorderRadius(pane.id) ===
-              paneCapabilities.borderRadiusRadius,
+            (mainWindow?.paneViews.getAppliedBorderRadius(pane.id) ===
+              paneCapabilities.borderRadiusRadius &&
+              mainWindow?.paneViews.getAppliedCornerClipMode(pane.id) === 'all-corners' &&
+              mainWindow?.paneViews.getBottomClipViews(pane.id) === null),
         );
 
       const childrenAfterFloat = win.contentView.children;
       const chromeIdx = childrenAfterFloat.indexOf(mainWindow.chromeView);
       const tiledIndices = afterFloat.panes.map((pane) => {
-        const view = mainWindow?.paneViews.getView(pane.id) ?? null;
+        const view = mainWindow?.paneViews.getHostView(pane.id) ?? null;
         return view ? childrenAfterFloat.indexOf(view) : -1;
       });
       const maxTiledIdx = tiledIndices.length > 0 ? Math.max(...tiledIndices) : -1;
       const floatChromeIdx = floatingChromeView
         ? childrenAfterFloat.indexOf(floatingChromeView)
         : -1;
-      const floatWebIdx = floatedView ? childrenAfterFloat.indexOf(floatedView) : -1;
+      const floatedHostView = mainWindow.paneViews.getHostView(floatTargetPane.id);
+      const floatWebIdx = floatedHostView ? childrenAfterFloat.indexOf(floatedHostView) : -1;
       floatingPaneZOrderAboveTiled = Boolean(
         chromeIdx === 0 &&
           tiledIndices.every((idx) => idx > chromeIdx) &&
@@ -1754,7 +1778,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           const focusChildren = win.contentView.children;
           const fp1Chrome = mainWindow.floatingChrome.getView(floatTargetPane.id);
-          const fp1Web = mainWindow.paneViews.getView(floatTargetPane.id);
+          const fp1Web = mainWindow.paneViews.getHostView(floatTargetPane.id);
           const fp2Chrome = mainWindow.floatingChrome.getView(secondFloatCandidate.id);
           if (fp2Chrome && !fp2Chrome.webContents.isDestroyed()) {
             await waitForAsync(
@@ -1767,10 +1791,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               50,
             );
           }
-          const fp2Web = mainWindow.paneViews.getView(secondFloatCandidate.id);
+          const fp2Web = mainWindow.paneViews.getHostView(secondFloatCandidate.id);
           const maxTiledNow = Math.max(
             ...afterFocusFp.panes.map((pane) => {
-              const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+              const v = mainWindow?.paneViews.getHostView(pane.id) ?? null;
               return v ? focusChildren.indexOf(v) : -1;
             }),
           );
@@ -1829,9 +1853,385 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (!paneCapabilities.borderRadiusSupported ||
                 (mainWindow.paneViews.getAppliedBorderRadius(floatTargetPane.id) ===
                   paneCapabilities.borderRadiusRadius &&
+                  mainWindow.paneViews.getAppliedCornerClipMode(floatTargetPane.id) ===
+                    'all-corners' &&
+                  mainWindow.paneViews.getBottomClipViews(floatTargetPane.id) === null &&
                   mainWindow.paneViews.getAppliedBorderRadius(secondFloatCandidate.id) ===
-                    paneCapabilities.borderRadiusRadius)),
+                    paneCapabilities.borderRadiusRadius &&
+                  mainWindow.paneViews.getAppliedCornerClipMode(secondFloatCandidate.id) ===
+                    'all-corners')),
           );
+
+          // Silent live E2E verification of bottom-only corner clipping + sharp 90° top corners +
+          // intact #0A84FF 1px rim geometry + real sendInputEvent clicks (pinned tiled + floating).
+          try {
+            const contrastHtml =
+              '<!doctype html><html><body style="margin:0;background:#ff2222;height:100vh;width:100vw;overflow:hidden;">' +
+              '<script>window.__tildeClipClicks=[];document.addEventListener("mousedown",(e)=>{window.__tildeClipClicks.push({x:e.clientX,y:e.clientY});});</script>' +
+              '</body></html>';
+            const contrastUrl = `data:text/html;charset=utf-8,${encodeURIComponent(contrastHtml)}`;
+
+            // Toggle pinned titlebars on (paneHeaderAutoHide = false)
+            await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+            const pinnedState = await getShellState();
+            const tiledCheckPane = pinnedState.panes[0];
+            const floatCandidate = pinnedState.panes[1] ?? pinnedState.panes[0];
+            let pinnedTiledOk = false;
+            let floatingClipOk = false;
+            let autoHideRestoredOk = false;
+            let pinnedDetails: Record<string, unknown> = {};
+            let floatingDetails: Record<string, unknown> = {};
+
+            if (tiledCheckPane) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.focusPane(${JSON.stringify(tiledCheckPane.id)})`,
+              );
+              const tiledWc = mainWindow.paneViews.getWebContents(tiledCheckPane.id);
+              if (tiledWc && !tiledWc.isDestroyed()) {
+                await tiledWc.loadURL(contrastUrl);
+                await delay(80);
+              }
+              const activePinnedSnap = await getShellState();
+              const activeTiled = activePinnedSnap.panes.find((p) => p.id === tiledCheckPane.id);
+              const tiledClip = mainWindow.paneViews.getBottomClipViews(tiledCheckPane.id);
+              const tiledWebView = mainWindow.paneViews.getView(tiledCheckPane.id);
+              const expectedTiledBounds = activeTiled ? paneViewBoundsFor(activeTiled) : null;
+              const expectedTiledGeom = expectedTiledBounds
+                ? computeBottomClipGeometry(expectedTiledBounds, paneCapabilities.borderRadiusRadius)
+                : null;
+
+              const tiledRimStyle = await evaluate<{
+                borderRadius: string;
+                rimShadow: string;
+              } | null>(
+                chromeWc,
+                `(() => {
+                  const el = document.querySelector('.pane-island.is-active');
+                  if (!el) return null;
+                  const after = getComputedStyle(el, '::after');
+                  return {
+                    borderRadius: getComputedStyle(el).borderRadius,
+                    rimShadow: after ? after.boxShadow : '',
+                  };
+                })()`,
+              );
+
+              // Real sendInputEvent click on the pinned titlebar right above contentRect.y
+              // (inside the [contentRect.y - 11, contentRect.y) band) + top & bottom of webpage.
+              let tiledHeaderHit = false;
+              let tiledPageHits: Array<{ x: number; y: number }> = [];
+              let tiledPageInfo: { bg: string; w: number; h: number } | null = null;
+              if (activeTiled && tiledWc && !tiledWc.isDestroyed()) {
+                await evaluate<boolean>(
+                  chromeWc,
+                  `(() => {
+                    window.__tildePinnedHdrHits = [];
+                    const el = document.querySelector('.pane-island.is-active .pane-header');
+                    if (!el) return false;
+                    el.addEventListener('mousedown', (e) => {
+                      window.__tildePinnedHdrHits.push({ x: e.clientX, y: e.clientY });
+                    }, { once: true });
+                    return true;
+                  })()`,
+                );
+                const hdrClickX = Math.round(activeTiled.headerRect.x + Math.min(80, activeTiled.headerRect.width / 2));
+                const hdrClickY = Math.round(activeTiled.contentRect.y - 5);
+                chromeWc.sendInputEvent({ type: 'mouseDown', x: hdrClickX, y: hdrClickY, button: 'left', clickCount: 1 });
+                chromeWc.sendInputEvent({ type: 'mouseUp', x: hdrClickX, y: hdrClickY, button: 'left', clickCount: 1 });
+
+                const topClickX = 6;
+                const topClickY = 2;
+                const botClickX = Math.max(20, Math.round((expectedTiledBounds?.width ?? 100) / 2));
+                const botClickY = Math.max(10, (expectedTiledBounds?.height ?? 100) - 14);
+                tiledWc.sendInputEvent({ type: 'mouseDown', x: topClickX, y: topClickY, button: 'left', clickCount: 1 });
+                tiledWc.sendInputEvent({ type: 'mouseUp', x: topClickX, y: topClickY, button: 'left', clickCount: 1 });
+                tiledWc.sendInputEvent({ type: 'mouseDown', x: botClickX, y: botClickY, button: 'left', clickCount: 1 });
+                tiledWc.sendInputEvent({ type: 'mouseUp', x: botClickX, y: botClickY, button: 'left', clickCount: 1 });
+                await delay(80);
+
+                const hdrHits = await evaluate<Array<{ x: number; y: number }>>(
+                  chromeWc,
+                  'window.__tildePinnedHdrHits || []',
+                );
+                tiledHeaderHit = Array.isArray(hdrHits) && hdrHits.length >= 1;
+                tiledPageHits = await evaluate<Array<{ x: number; y: number }>>(
+                  tiledWc,
+                  'window.__tildeClipClicks || []',
+                );
+                tiledPageInfo = await evaluate<{ bg: string; w: number; h: number }>(
+                  tiledWc,
+                  '({ bg: getComputedStyle(document.body).backgroundColor, w: window.innerWidth, h: window.innerHeight })',
+                );
+              }
+
+              const tiledHierarchyOk = Boolean(
+                tiledClip &&
+                  tiledWebView &&
+                  expectedTiledGeom &&
+                  rectMatches(tiledClip.outer.getBounds(), expectedTiledGeom.outerBounds) &&
+                  rectMatches(tiledClip.inner.getBounds(), expectedTiledGeom.innerBounds) &&
+                  rectMatches(tiledWebView.getBounds(), expectedTiledGeom.webViewBounds) &&
+                  tiledClip.outer.children.length === 1 &&
+                  tiledClip.outer.children[0] === tiledClip.inner &&
+                  tiledClip.inner.children.length === 1 &&
+                  tiledClip.inner.children[0] === tiledWebView &&
+                  win.contentView.children.includes(tiledClip.outer) &&
+                  !win.contentView.children.includes(tiledWebView),
+              );
+              const tiledRimOk = Boolean(
+                tiledRimStyle &&
+                  tiledRimStyle.borderRadius === '12px' &&
+                  (tiledRimStyle.rimShadow.includes('rgb(10, 132, 255)') ||
+                    tiledRimStyle.rimShadow.includes('rgb(0, 122, 255)')),
+              );
+              pinnedTiledOk = Boolean(
+                activePinnedSnap.paneHeaderAutoHide === false &&
+                  mainWindow.paneViews.getAppliedCornerClipMode(tiledCheckPane.id) === 'bottom-only' &&
+                  mainWindow.paneViews.getAppliedBorderRadius(tiledCheckPane.id) === 0 &&
+                  mainWindow.paneViews.getAppliedBottomBorderRadius(tiledCheckPane.id) ===
+                    paneCapabilities.borderRadiusRadius &&
+                  tiledHierarchyOk &&
+                  tiledRimOk &&
+                  tiledHeaderHit &&
+                  tiledPageHits.length >= 2 &&
+                  tiledPageInfo &&
+                  tiledPageInfo.bg === 'rgb(255, 34, 34)' &&
+                  expectedTiledBounds &&
+                  tiledPageInfo.w === expectedTiledBounds.width &&
+                  tiledPageInfo.h === expectedTiledBounds.height,
+              );
+              pinnedDetails = {
+                pinnedTiledOk,
+                tiledHierarchyOk,
+                tiledRimOk,
+                tiledRimStyle,
+                tiledHeaderHit,
+                tiledPageHitsCount: tiledPageHits.length,
+                tiledPageInfo,
+                expectedTiledBounds,
+              };
+            }
+
+            // Float a pane with high-contrast #ff2222 page + #0A84FF active rim and verify
+            // bottom-only 11px clip, sharp 90° top corners, drag/resize tracking, and real input.
+            if (floatCandidate) {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.floatPane(${JSON.stringify(floatCandidate.id)}, ${JSON.stringify({
+                  x: 220,
+                  y: 120,
+                  width: 500,
+                  height: 340,
+                })})`,
+              );
+              await delay(60);
+              const fpWc = mainWindow.paneViews.getWebContents(floatCandidate.id);
+              if (fpWc && !fpWc.isDestroyed()) {
+                await fpWc.loadURL(contrastUrl);
+                await delay(80);
+              }
+              const fpChromeView = mainWindow.floatingChrome.getView(floatCandidate.id);
+              if (fpChromeView && !fpChromeView.webContents.isDestroyed()) {
+                await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      fpChromeView.webContents,
+                      "Boolean(document.querySelector('.floating-pane.is-active'))",
+                    ),
+                  3000,
+                  50,
+                );
+              }
+              const fpSnap = await getShellState();
+              const activeFp = fpSnap.floatingPanes.find((p) => p.id === floatCandidate.id);
+              const fpClip = mainWindow.paneViews.getBottomClipViews(floatCandidate.id);
+              const fpWebView = mainWindow.paneViews.getView(floatCandidate.id);
+              const expectedFpBounds = activeFp ? paneViewBoundsFor(activeFp) : null;
+              const expectedFpGeom = expectedFpBounds
+                ? computeBottomClipGeometry(expectedFpBounds, paneCapabilities.borderRadiusRadius)
+                : null;
+
+              const fpRimStyle =
+                fpChromeView && !fpChromeView.webContents.isDestroyed()
+                  ? await evaluate<{ borderRadius: string; rimShadow: string } | null>(
+                      fpChromeView.webContents,
+                      `(() => {
+                        const el = document.querySelector('.floating-pane.is-active');
+                        if (!el) return null;
+                        const after = getComputedStyle(el, '::after');
+                        return {
+                          borderRadius: getComputedStyle(el).borderRadius,
+                          rimShadow: after ? after.boxShadow : '',
+                        };
+                      })()`,
+                    )
+                  : null;
+
+              let fpHeaderHit = false;
+              let fpPageHits: Array<{ x: number; y: number }> = [];
+              let fpPageInfo: { bg: string; w: number; h: number } | null = null;
+              if (
+                activeFp &&
+                fpWc &&
+                !fpWc.isDestroyed() &&
+                fpChromeView &&
+                !fpChromeView.webContents.isDestroyed()
+              ) {
+                await evaluate<boolean>(
+                  fpChromeView.webContents,
+                  `(() => {
+                    window.__tildeFpHdrHits = [];
+                    const el = document.querySelector('.floating-pane__header');
+                    if (!el) return false;
+                    el.addEventListener('mousedown', (e) => {
+                      window.__tildeFpHdrHits.push({ x: e.clientX, y: e.clientY });
+                    }, { once: true });
+                    return true;
+                  })()`,
+                );
+                // Floating chrome view is outset by 6px, so header sits at y=[6..34] inside chromeView;
+                // click at y = 29 (5px above contentRect.y, inside the [y-11, y) band).
+                const fpHdrX = 80;
+                const fpHdrY = Math.round(6 + activeFp.headerRect.height - 5);
+                fpChromeView.webContents.sendInputEvent({
+                  type: 'mouseDown',
+                  x: fpHdrX,
+                  y: fpHdrY,
+                  button: 'left',
+                  clickCount: 1,
+                });
+                fpChromeView.webContents.sendInputEvent({
+                  type: 'mouseUp',
+                  x: fpHdrX,
+                  y: fpHdrY,
+                  button: 'left',
+                  clickCount: 1,
+                });
+                const fpBotX = Math.max(20, Math.round((expectedFpBounds?.width ?? 100) / 2));
+                const fpBotY = Math.max(10, (expectedFpBounds?.height ?? 100) - 14);
+                fpWc.sendInputEvent({ type: 'mouseDown', x: 6, y: 2, button: 'left', clickCount: 1 });
+                fpWc.sendInputEvent({ type: 'mouseUp', x: 6, y: 2, button: 'left', clickCount: 1 });
+                fpWc.sendInputEvent({ type: 'mouseDown', x: fpBotX, y: fpBotY, button: 'left', clickCount: 1 });
+                fpWc.sendInputEvent({ type: 'mouseUp', x: fpBotX, y: fpBotY, button: 'left', clickCount: 1 });
+                await delay(80);
+
+                const hits = await evaluate<Array<{ x: number; y: number }>>(
+                  fpChromeView.webContents,
+                  'window.__tildeFpHdrHits || []',
+                );
+                fpHeaderHit = Array.isArray(hits) && hits.length >= 1;
+                fpPageHits = await evaluate<Array<{ x: number; y: number }>>(
+                  fpWc,
+                  'window.__tildeClipClicks || []',
+                );
+                fpPageInfo = await evaluate<{ bg: string; w: number; h: number }>(
+                  fpWc,
+                  '({ bg: getComputedStyle(document.body).backgroundColor, w: window.innerWidth, h: window.innerHeight })',
+                );
+              }
+
+              const fpHierarchyOk = Boolean(
+                fpClip &&
+                  fpWebView &&
+                  fpChromeView &&
+                  expectedFpGeom &&
+                  rectMatches(fpClip.outer.getBounds(), expectedFpGeom.outerBounds) &&
+                  rectMatches(fpClip.inner.getBounds(), expectedFpGeom.innerBounds) &&
+                  rectMatches(fpWebView.getBounds(), expectedFpGeom.webViewBounds) &&
+                  fpClip.outer.children.length === 1 &&
+                  fpClip.outer.children[0] === fpClip.inner &&
+                  fpClip.inner.children.length === 1 &&
+                  fpClip.inner.children[0] === fpWebView &&
+                  win.contentView.children.indexOf(fpClip.outer) >
+                    win.contentView.children.indexOf(fpChromeView),
+              );
+              const fpRimOk = Boolean(
+                fpRimStyle &&
+                  fpRimStyle.borderRadius === '12px' &&
+                  (fpRimStyle.rimShadow.includes('rgb(10, 132, 255)') ||
+                    fpRimStyle.rimShadow.includes('rgb(0, 122, 255)')),
+              );
+              floatingClipOk = Boolean(
+                mainWindow.paneViews.getAppliedCornerClipMode(floatCandidate.id) === 'bottom-only' &&
+                  mainWindow.paneViews.getAppliedBorderRadius(floatCandidate.id) === 0 &&
+                  mainWindow.paneViews.getAppliedBottomBorderRadius(floatCandidate.id) ===
+                    paneCapabilities.borderRadiusRadius &&
+                  fpHierarchyOk &&
+                  fpRimOk &&
+                  fpHeaderHit &&
+                  fpPageHits.length >= 2 &&
+                  fpPageInfo &&
+                  fpPageInfo.bg === 'rgb(255, 34, 34)' &&
+                  expectedFpBounds &&
+                  fpPageInfo.w === expectedFpBounds.width &&
+                  fpPageInfo.h === expectedFpBounds.height,
+              );
+              floatingDetails = {
+                floatingClipOk,
+                fpHierarchyOk,
+                fpRimOk,
+                fpRimStyle,
+                fpHeaderHit,
+                fpPageHitsCount: fpPageHits.length,
+                fpPageInfo,
+                expectedFpBounds,
+              };
+
+              // Restore auto-hide (paneHeaderAutoHide = true) while floating pane stays bottom-only,
+              // then dock the floating pane back so downstream suites keep clean auto-hide tiled state.
+              await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+              const afterRestoreAutoHide = await getShellState();
+              autoHideRestoredOk = Boolean(
+                afterRestoreAutoHide.paneHeaderAutoHide === true &&
+                  afterRestoreAutoHide.panes.every(
+                    (p) =>
+                      mainWindow?.paneViews.getAppliedCornerClipMode(p.id) === 'all-corners' &&
+                      mainWindow?.paneViews.getAppliedBorderRadius(p.id) ===
+                        paneCapabilities.borderRadiusRadius &&
+                      mainWindow?.paneViews.getBottomClipViews(p.id) === null,
+                  ) &&
+                  mainWindow.paneViews.getAppliedCornerClipMode(floatCandidate.id) === 'bottom-only' &&
+                  mainWindow.paneViews.getAppliedBorderRadius(floatCandidate.id) === 0 &&
+                  mainWindow.paneViews.getAppliedBottomBorderRadius(floatCandidate.id) ===
+                    paneCapabilities.borderRadiusRadius,
+              );
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.dockFloatingPane(${JSON.stringify(floatCandidate.id)})`,
+              );
+              await delay(40);
+            } else {
+              await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+            }
+
+            bottomCornerClipAndInputVerified = Boolean(
+              pinnedTiledOk && floatingClipOk && autoHideRestoredOk,
+            );
+            bottomCornerClipReport = {
+              ok: bottomCornerClipAndInputVerified,
+              pinnedDetails,
+              floatingDetails,
+              autoHideRestoredOk,
+            };
+          } catch (error) {
+            notes.push(`bottom-corner clip live verification failed: ${String(error)}`);
+            bottomCornerClipReport = { ok: false, error: String(error) };
+            try {
+              const cur = await getShellState();
+              if (cur.paneHeaderAutoHide === false) {
+                await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+              }
+              for (const fp of cur.floatingPanes) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.dockFloatingPane(${JSON.stringify(fp.id)})`,
+                );
+              }
+            } catch {
+              // ignore cleanup errors
+            }
+          }
         }
       }
     } else {
@@ -2198,14 +2598,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const createdFloat = afterFloatLink.floatingPanes.find(
           (p) => p.url === 'https://example.com/link-float',
         );
-        const floatLinkWebView = createdFloat ? mainWindow.paneViews.getView(createdFloat.id) : null;
+        const floatLinkWebView = createdFloat
+          ? mainWindow.paneViews.getHostView(createdFloat.id)
+          : null;
         const floatLinkChromeView = createdFloat
           ? mainWindow.floatingChrome.getView(createdFloat.id)
           : null;
         const floatLinkChildren = win.contentView.children;
         const maxTiledFloatIdx = Math.max(
           ...afterFloatLink.panes.map((pane) => {
-            const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+            const v = mainWindow?.paneViews.getHostView(pane.id) ?? null;
             return v ? floatLinkChildren.indexOf(v) : -1;
           }),
         );
@@ -3507,13 +3909,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             return origLoadUrl(record, url);
           };
           contentView.addChildView = ((view: Parameters<typeof origAddChildView>[0], index?: number) => {
-            if (trackingActive && view === mainWindow!.paneViews.getView(e2ePane.id)) {
+            if (
+              trackingActive &&
+              (view === mainWindow!.paneViews.getHostView(e2ePane.id) ||
+                view === mainWindow!.paneViews.getView(e2ePane.id))
+            ) {
               viewChurnOps.push({ phase: currentPhase, op: 'addChildView' });
             }
             return index === undefined ? origAddChildView(view) : origAddChildView(view, index);
           }) as typeof origAddChildView;
           contentView.removeChildView = ((view: Parameters<typeof origRemoveChildView>[0]) => {
-            if (trackingActive && view === mainWindow!.paneViews.getView(e2ePane.id)) {
+            if (
+              trackingActive &&
+              (view === mainWindow!.paneViews.getHostView(e2ePane.id) ||
+                view === mainWindow!.paneViews.getView(e2ePane.id))
+            ) {
               viewChurnOps.push({ phase: currentPhase, op: 'removeChildView' });
             }
             return origRemoveChildView(view);
@@ -3851,7 +4261,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const allPanesBelowMgr =
               mgrIdx > 0 &&
               (await getShellState()).panes.every((pane) => {
-                const pv = mainWindow?.paneViews.getView(pane.id);
+                const pv = mainWindow?.paneViews.getHostView(pane.id);
                 return !pv || childrenWhileMgrOpen.indexOf(pv) < mgrIdx;
               });
             await evaluate<void>(chromeWc, 'window.tilde.closeExtensionsManager()');
@@ -4464,11 +4874,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               const tpIdx = tpView ? children.indexOf(tpView) : -1;
               const indices: number[] = [];
               for (const p of snap.panes) {
-                const v = cwsWindow!.paneViews.getView(p.id);
+                const v = cwsWindow!.paneViews.getHostView(p.id);
                 if (v) indices.push(children.indexOf(v));
               }
               for (const fp of snap.floatingPanes) {
-                const webV = cwsWindow!.paneViews.getView(fp.id);
+                const webV = cwsWindow!.paneViews.getHostView(fp.id);
                 const chromeV = cwsWindow!.floatingChrome.getView(fp.id);
                 if (webV) indices.push(children.indexOf(webV));
                 if (chromeV) indices.push(children.indexOf(chromeV));
@@ -4960,7 +5370,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const contentDuringFs = win.getContentBounds();
             const fsBoundsDuring = mainWindow.paneViews.getAppliedBounds(fsPane.id);
             const fsRadiusDuring = mainWindow.paneViews.getAppliedBorderRadius(fsPane.id);
-            const fsViewDuring = mainWindow.paneViews.getView(fsPane.id);
+            const fsViewDuring = mainWindow.paneViews.getHostView(fsPane.id);
             const childrenDuringFs = win.contentView.children;
             const siblingMountedDuringFs = mainWindow.paneViews.isMounted(siblingPane.id);
             const siblingWcIdDuringFs = mainWindow.paneViews.getWebContents(siblingPane.id)?.id ?? null;
@@ -4972,7 +5382,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               fsBoundsDuring.width === Math.max(0, Math.round(contentDuringFs.width)) &&
               fsBoundsDuring.height === Math.max(0, Math.round(contentDuringFs.height));
             const radiusZeroDuringFs =
-              !paneCapabilities.borderRadiusSupported || fsRadiusDuring === 0;
+              !paneCapabilities.borderRadiusSupported ||
+              (fsRadiusDuring === 0 &&
+                mainWindow.paneViews.getAppliedCornerClipMode(fsPane.id) === 'none' &&
+                mainWindow.paneViews.getAppliedBottomBorderRadius(fsPane.id) === 0 &&
+                mainWindow.paneViews.getBottomClipViews(fsPane.id) === null);
             const topZOrderDuringFs =
               fsViewDuring !== null &&
               childrenDuringFs.length >= 2 &&
@@ -5146,6 +5560,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               (floatRadiusBeforeFs === 0 &&
                 floatRadiusDuringFs === 0 &&
                 floatRadiusAfterFs === 0 &&
+                mainWindow.paneViews.getAppliedCornerClipMode(fsPane.id) === 'bottom-only' &&
+                mainWindow.paneViews.getAppliedBottomBorderRadius(fsPane.id) ===
+                  paneCapabilities.borderRadiusRadius &&
+                mainWindow.paneViews.getBottomClipViews(fsPane.id) !== null &&
                 siblingRadiusAfterFloatFs === paneCapabilities.borderRadiusRadius);
             // Dock the floating pane back so downstream checks start with the same tiled grid.
             await evaluate<void>(
@@ -6411,7 +6829,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
           await delay(40);
           const sleepWcBefore = mainWindow.paneViews.getWebContents(ddPaneB.id);
-          const sleepViewBefore = mainWindow.paneViews.getView(ddPaneB.id);
+          const sleepViewBefore = mainWindow.paneViews.getHostView(ddPaneB.id);
           const sleepWcIdBefore = sleepWcBefore?.id ?? null;
 
           await evaluate<void>(
@@ -6553,11 +6971,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const children = win.contentView.children;
             const indices: number[] = [];
             for (const pane of overlayBaseSnap.panes) {
-              const v = mainWindow?.paneViews.getView(pane.id) ?? null;
+              const v = mainWindow?.paneViews.getHostView(pane.id) ?? null;
               if (v) indices.push(children.indexOf(v));
             }
             for (const fp of overlayBaseSnap.floatingPanes) {
-              const webV = mainWindow?.paneViews.getView(fp.id) ?? null;
+              const webV = mainWindow?.paneViews.getHostView(fp.id) ?? null;
               const chromeV = mainWindow?.floatingChrome.getView(fp.id) ?? null;
               if (webV) indices.push(children.indexOf(webV));
               if (chromeV) indices.push(children.indexOf(chromeV));
@@ -8918,12 +9336,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const children = personalWindow.window.contentView.children;
         let maxIdx = -1;
         for (const p of withFloatSnap.panes) {
-          const v = personalWindow.paneViews.getView(p.id);
+          const v = personalWindow.paneViews.getHostView(p.id);
           if (v) maxIdx = Math.max(maxIdx, children.indexOf(v));
         }
         for (const fp of withFloatSnap.floatingPanes) {
           const cv = personalWindow.floatingChrome.getView(fp.id);
-          const wv = personalWindow.paneViews.getView(fp.id);
+          const wv = personalWindow.paneViews.getHostView(fp.id);
           if (cv) maxIdx = Math.max(maxIdx, children.indexOf(cv));
           if (wv) maxIdx = Math.max(maxIdx, children.indexOf(wv));
         }
@@ -10436,7 +10854,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const settingsIdx = settingsView ? children.indexOf(settingsView) : -1;
         const currentSnap = await getAutoUpdateState();
         const paneIndices = currentSnap.panes.map((pane) => {
-          const v = autoUpdateWindow!.paneViews.getView(pane.id);
+          const v = autoUpdateWindow!.paneViews.getHostView(pane.id);
           return v ? children.indexOf(v) : -1;
         });
         const maxPaneIdx = paneIndices.length > 0 ? Math.max(...paneIndices) : -1;
@@ -11667,8 +12085,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       tiledRoundedWhileFloating,
       floatingChromeBackdropDark,
       dockedPaneBorderRadiusRestored,
+      bottomCornerClipAndInputVerified,
     });
-    details.floating = slice2Report;
+    details.floating = {
+      ...(slice2Report ?? {}),
+      bottomCornerClipReport,
+    };
   }
 
   if (hasSuite('command-bar')) {
@@ -11891,6 +12313,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       tiledRoundedWhileFloating &&
       floatingChromeBackdropDark &&
       dockedPaneBorderRadiusRestored &&
+      bottomCornerClipAndInputVerified &&
       postFullscreenFloatingRadiusZero &&
       postWakeAutoHideRadius11 &&
       postWakePinnedRadiusZero &&
@@ -11906,6 +12329,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       tiledRoundedWhileFloating,
       floatingChromeBackdropDark,
       dockedPaneBorderRadiusRestored,
+      bottomCornerClipAndInputVerified,
       postFullscreenFloatingRadiusZero,
       postWakeAutoHideRadius11,
       postWakePinnedRadiusZero,
