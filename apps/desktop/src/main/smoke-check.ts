@@ -4171,6 +4171,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               );
               await delay(150);
 
+              const e2eDebuggerWasAttached = e2eWc.debugger.isAttached();
+              try {
+                if (!e2eDebuggerWasAttached) e2eWc.debugger.attach('1.3');
+                await e2eWc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+                await delay(50);
+              } catch {
+                // ignore
+              }
+
               const readRenderedHeaderUrl = async (): Promise<string | null> =>
                 evaluate<string | null>(
                   chromeWc,
@@ -4192,6 +4201,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   })()`,
                 );
                 if (!rect) return false;
+                e2eWc.focus();
                 e2eWc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y });
                 e2eWc.sendInputEvent({
                   type: 'mouseDown',
@@ -4280,7 +4290,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
               // Step 4: Real keyboard Meta+R reload -> must reload /e2e-nav-d, NEVER revert
               currentPhase = 'cmd-r-reload-d';
-              mainWindow!.paneViews.focusPaneView(e2ePane.id);
+              mainWindow!.paneViews.focusPaneView(e2ePane.id, { allowUnfocusedWindow: true });
               await delay(60);
               e2eWc.sendInputEvent({ type: 'keyDown', keyCode: 'r', modifiers: ['meta'] });
               e2eWc.sendInputEvent({ type: 'keyUp', keyCode: 'r', modifiers: ['meta'] });
@@ -4353,6 +4363,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 urlReversions,
                 hits: { ...e2eNavHits },
               };
+              try {
+                await e2eWc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
+              } catch {
+                // ignore
+              }
+              if (!e2eDebuggerWasAttached && e2eWc.debugger.isAttached()) {
+                e2eWc.debugger.detach();
+              }
             }
           } finally {
             trackingActive = false;
