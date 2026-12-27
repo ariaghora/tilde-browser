@@ -162,8 +162,55 @@ Optional packaging overrides:
    - Packages the signed `Tilde.app` and an `/Applications` symlink into `Tilde-<version>-<arch>.dmg` (`hdiutil create -format UDZO`), then signs the `.dmg` with `APPLE_SIGNING_IDENTITY`.
 5. **Apple Notarization & Stapling**:
    - Submits the signed `.dmg` via `xcrun notarytool submit ... --wait --output-format json`, verifies `status == "Accepted"` (dumping `xcrun notarytool log` on failure), staples and strictly validates tickets on both the `.dmg` and `Tilde.app` (falling back to notarizing a zipped `Tilde.app` directly if needed), and assesses Gatekeeper acceptance via `spctl --assess`.
-6. **Widevine / DRM & Signature Verification (`apps/desktop/scripts/verify-drm.sh`)**:
+6. **Squirrel.Mac Update Archive & Static JSON Feed**:
+   - Runs strictly **after** Stage 5 notarization and stapling so the update archive wraps the final EVS VMP-signed, Developer ID Hardened Runtime codesigned, and Apple-stapled `Tilde.app` bundle.
+   - Creates `Tilde-<version>-<arch>.zip` with `ditto -c -k --keepParent` (preserving macOS symlinks, embedded frameworks, extended attributes, and code signatures required by Squirrel.Mac) and writes + validates static JSON feed(s) (`releases-<arch>.json`) using Electron's `autoUpdater` (`serverType: 'json'`) schema.
+   - Skipped automatically when `--no-dmg` is passed (keeping `install-mac.sh` fast) unless `--update-assets` is explicitly specified, or when `--no-update-assets` is passed.
+7. **Widevine / DRM & Signature Verification (`apps/desktop/scripts/verify-drm.sh`)**:
    - Verifies `Info.plist`, `Tilde.icns`, EVS VMP signature, Apple Developer ID + Hardened Runtime entitlements, notarization stapler ticket, Gatekeeper `spctl --assess`, and executes `Tilde.app/Contents/MacOS/Tilde --verify-drm` (`apps/desktop/src/main/drm-verify.ts`) to confirm live castLabs ECS `components.whenReady()`, Widevine CDM status, reduced Chrome User-Agent, and EME `navigator.requestMediaKeySystemAccess('com.widevine.alpha', ...)` + `createMediaKeys()`.
+
+## Squirrel.Mac Auto-Update Artifacts & Static JSON Feeds
+
+Electron's built-in macOS `autoUpdater` (`serverType: 'json'`) polls a static JSON feed hosted directly on GitHub Releases—no custom update server is required:
+
+- **Feed URL**: `https://github.com/<owner>/<repo>/releases/latest/download/releases-<arch>.json`
+- **Archive artifact**: `Tilde-<version>-<arch>.zip` (built via `ditto -c -k --keepParent` after Stage 5 stapling so every installed update preserves EVS VMP signatures, Apple Developer ID signatures, and the stapled notarization ticket).
+- **Per-architecture feed emission**:
+  - `--arch arm64` emits `releases-arm64.json` pointing to `Tilde-<version>-arm64.zip`.
+  - `--arch x64` emits `releases-x64.json` pointing to `Tilde-<version>-x64.zip`.
+  - `--arch universal` emits `releases-universal.json`, `releases-arm64.json`, and `releases-x64.json`, all pointing to `Tilde-<version>-universal.zip` so both Apple Silicon and Intel Macs update seamlessly from a universal release.
+- **Prerelease isolation**: GitHub's `/releases/latest/download/<asset>` endpoint resolves exclusively to the newest published non-prerelease, non-draft release. Pushing a prerelease tag (such as `v0.2.0-rc.1`, published with `--prerelease`) attaches its own assets to that tag without hijacking stable users' auto-updates.
+
+Feed schema (`releases-<arch>.json`):
+
+```json
+{
+  "currentRelease": "0.2.0",
+  "releases": [
+    {
+      "version": "0.2.0",
+      "updateTo": {
+        "version": "0.2.0",
+        "pub_date": "2026-01-15T12:00:00Z",
+        "notes": "Tilde v0.2.0",
+        "name": "Tilde 0.2.0",
+        "url": "https://github.com/ariaghora/tilde-browser/releases/download/v0.2.0/Tilde-0.2.0-arm64.zip"
+      }
+    }
+  ]
+}
+```
+
+`release-mac.sh` flags for auto-update assets:
+
+| Flag / Env Var | Default | Description |
+| --- | --- | --- |
+| `--update-repo <owner/repo>` / `TILDE_GITHUB_REPO` | `ariaghora/tilde-browser` | GitHub `<owner>/<repo>` embedded in the feed's download `url` (CI passes `--update-repo "${{ github.repository }}"`). |
+| `--release-notes <text>` | `"Tilde v<version>"` | Release notes string embedded in `releases[0].updateTo.notes`. |
+| `--release-notes-file <path>` | *(none)* | Read release notes text from a file instead of `--release-notes`. |
+| `--no-update-assets` | *(disabled when building DMG)* | Skip creating `Tilde-<version>-<arch>.zip` and `releases-*.json`. |
+| `--update-assets` | *(enabled unless `--no-dmg`)* | Force creating `Tilde-<version>-<arch>.zip` and `releases-*.json` even when `--no-dmg` is passed. |
+| `--update-assets-only` | *(off)* | Only generate the `.zip` archive and `releases-*.json` from an existing `Tilde.app` (optionally specified via `--app <path>`). |
 
 ## Hardened Runtime Entitlements
 
@@ -196,11 +243,11 @@ pnpm --dir apps/desktop verify:drm:dev
 
 ### Triggers & Defaults
 
-- **Tag push (`v*`)**: Pushing any tag matching `v*` (for example `v0.1.0` or `v0.2.0-rc.1`) builds `arm64` (Apple Silicon) by default, derives `--version` by stripping the leading `v`, runs `pnpm typecheck`, `pnpm test`, `pnpm --dir apps/desktop test`, and `bash apps/desktop/scripts/release-mac.sh --arch arm64 --version <version> --no-sandbox`, generates `SHA256SUMS.txt`, uploads build artifacts, and publishes a GitHub Release with auto-generated release notes (tags containing `-` are automatically marked as prereleases).
+- **Tag push (`v*`)**: Pushing any tag matching `v*` (for example `v0.1.0` or `v0.2.0-rc.1`) builds `arm64` (Apple Silicon) by default, derives `--version` by stripping the leading `v`, runs `pnpm typecheck`, `pnpm test`, `pnpm --dir apps/desktop test`, and `bash apps/desktop/scripts/release-mac.sh --arch arm64 --version <version> --update-repo "${{ github.repository }}" --no-sandbox`, generates `SHA256SUMS-<arch>.txt` (plus merged `SHA256SUMS.txt`) covering both `Tilde-<version>-<arch>.dmg` and `Tilde-<version>-<arch>.zip`, uploads build artifacts (`.dmg`, `.zip`, `releases-*.json`, checksums), and publishes a GitHub Release with auto-generated release notes (tags containing `-` are automatically marked as prereleases so they never hijack `/releases/latest/download/releases-<arch>.json`).
 - **Manual dispatch (`workflow_dispatch`)**: Triggerable from the GitHub Actions UI or `gh workflow run release-mac.yml` with selectable inputs:
   - `arch`: `arm64` (default), `x64`, or `universal`
   - `version`: optional semver override (defaults to `apps/desktop/package.json` version)
-  - `create_release`: `false` by default (set to `true` to publish or attach an additional architecture `.dmg` + merged `SHA256SUMS.txt` to an existing release)
+  - `create_release`: `false` by default (set to `true` to publish or attach an additional architecture `.dmg`, `.zip`, `releases-*.json`, `SHA256SUMS-<arch>.txt`, and merged `SHA256SUMS.txt` to an existing release)
   - `prerelease`: `false` by default
 
 ### Cutting a Release

@@ -70,13 +70,16 @@ test('release-mac.sh --dry-run sequences EVS VMP strictly before Apple codesign 
     { encoding: 'utf8', env: { ...process.env } },
   );
 
-  const stage1Idx = output.indexOf('Stage 1/6: Assemble Tilde.app');
+  const stage1Idx = output.indexOf('Stage 1/7: Assemble Tilde.app');
   const evsIdx = output.indexOf('castlabs_evs.vmp sign-pkg');
   const codesignMainIdx = output.indexOf('entitlements.mac.plist');
   const codesignVerifyIdx = output.indexOf('codesign --verify --deep --strict');
   const dmgIdx = output.indexOf('--dmg-only');
   const notaryIdx = output.indexOf('xcrun notarytool submit');
   const stapleIdx = output.indexOf('xcrun stapler staple');
+  const updateStageIdx = output.indexOf('Stage 6/7: Package Squirrel.Mac Update Assets');
+  const updateZipIdx = output.indexOf('ditto -c -k --keepParent', updateStageIdx);
+  const updateFeedIdx = output.indexOf('write & validate Squirrel.Mac JSON feed', updateStageIdx);
   const verifyDrmIdx = output.indexOf('verify-drm.sh');
 
   assert.ok(stage1Idx !== -1, 'expected Stage 1 assembly step');
@@ -86,7 +89,10 @@ test('release-mac.sh --dry-run sequences EVS VMP strictly before Apple codesign 
   assert.ok(dmgIdx > codesignVerifyIdx, 'DMG packaging must wrap the signed app bundle');
   assert.ok(notaryIdx > dmgIdx, 'notarytool submit must run after DMG packaging');
   assert.ok(stapleIdx > notaryIdx, 'stapler staple must run after notarytool submit');
-  assert.ok(verifyDrmIdx > stapleIdx, 'DRM verification must run after notarization');
+  assert.ok(updateStageIdx > stapleIdx, 'Squirrel.Mac update assets stage must run AFTER Stage 5 stapling');
+  assert.ok(updateZipIdx > updateStageIdx, 'Squirrel.Mac ditto .zip must run inside Stage 6');
+  assert.ok(updateFeedIdx > updateZipIdx, 'Squirrel.Mac JSON feed generation must run after ditto .zip');
+  assert.ok(verifyDrmIdx > updateFeedIdx, 'DRM verification must run after update asset packaging');
   assert.ok(output.includes('--no-adhoc'), 'signed release assembly must pass --no-adhoc');
   assert.ok(output.includes('--options runtime'), 'Apple codesign must enable Hardened Runtime');
 });
@@ -762,7 +768,26 @@ test('GitHub Actions macOS release workflow triggers, cleans up, and uses only d
     workflow.includes('bash apps/desktop/scripts/release-mac.sh') && workflow.includes('--no-sandbox'),
     'workflow must run release-mac.sh with --no-sandbox',
   );
+  assert.ok(
+    workflow.includes('--update-repo "${{ github.repository }}"'),
+    'workflow must pass --update-repo "${{ github.repository }}" to release-mac.sh',
+  );
+  assert.ok(
+    workflow.includes('SHA256SUMS-${ARCH}.txt') && workflow.includes('shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}"'),
+    'workflow must include both DMG and ZIP in SHA256SUMS-<arch>.txt',
+  );
   assert.ok(workflow.includes('SHA256SUMS.txt'), 'workflow must generate SHA256SUMS.txt');
+  assert.ok(
+    workflow.includes('apps/desktop/release/${{ steps.meta.outputs.zip_name }}') &&
+      workflow.includes('apps/desktop/release/releases-*.json'),
+    'workflow must upload Squirrel.Mac .zip and releases-*.json artifacts',
+  );
+  assert.ok(
+    workflow.includes('FEED_FILES=(apps/desktop/release/releases-*.json)') &&
+      workflow.includes('gh release upload "${TAG}" "${UPLOAD_FILES[@]}" --clobber') &&
+      workflow.includes('gh release create "${TAG}" "${UPLOAD_FILES[@]}"'),
+    'workflow must attach .zip and releases-*.json to GitHub Releases',
+  );
   assert.ok(
     workflow.includes('if: always()') && workflow.includes('security delete-keychain'),
     'workflow must clean up temporary keychain and secret files with if: always()',
@@ -1138,6 +1163,290 @@ test('scripts/release-tag.sh enforces strict incremental semver, syncs manifests
       remoteHeadBeforeNoPush,
       '--no-push must not push branch to remote',
     );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('release-mac.sh --dry-run plans Squirrel.Mac update assets across arm64, x64, universal, --no-dmg, --no-update-assets, and --update-repo', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-update-dryrun-test-'));
+  const outDir = path.join(tempRoot, 'out');
+
+  try {
+    // 1. arm64 default repo
+    const arm64Out = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--arch', 'arm64', '--version', '1.4.0', '--out-dir', outDir],
+      { encoding: 'utf8', env: { ...process.env, TILDE_GITHUB_REPO: '' } },
+    );
+    assert.ok(arm64Out.includes('Tilde-1.4.0-arm64.zip'), 'arm64 dry-run should plan arm64 update zip');
+    assert.ok(arm64Out.includes('releases-arm64.json'), 'arm64 dry-run should plan releases-arm64.json');
+    assert.equal(arm64Out.includes('releases-x64.json'), false, 'arm64 dry-run must not emit releases-x64.json');
+    assert.equal(
+      arm64Out.includes('releases-universal.json'),
+      false,
+      'arm64 dry-run must not emit releases-universal.json',
+    );
+    assert.ok(
+      arm64Out.includes('https://github.com/ariaghora/tilde-browser/releases/download/v1.4.0/Tilde-1.4.0-arm64.zip'),
+      'arm64 dry-run should use default ariaghora/tilde-browser update URL',
+    );
+
+    // 2. x64 with custom --update-repo
+    const x64Out = execFileSync(
+      'bash',
+      [
+        releaseScript,
+        '--dry-run',
+        '--arch',
+        'x64',
+        '--version',
+        '1.4.0',
+        '--update-repo',
+        'acme-org/tilde-fork',
+        '--out-dir',
+        outDir,
+      ],
+      { encoding: 'utf8', env: { ...process.env } },
+    );
+    assert.ok(x64Out.includes('Tilde-1.4.0-x64.zip'), 'x64 dry-run should plan x64 update zip');
+    assert.ok(x64Out.includes('releases-x64.json'), 'x64 dry-run should plan releases-x64.json');
+    assert.equal(x64Out.includes('releases-arm64.json'), false, 'x64 dry-run must not emit releases-arm64.json');
+    assert.ok(
+      x64Out.includes('https://github.com/acme-org/tilde-fork/releases/download/v1.4.0/Tilde-1.4.0-x64.zip'),
+      'x64 dry-run should use custom --update-repo URL',
+    );
+
+    // 3. universal emits universal, arm64, and x64 feeds all pointing to universal zip
+    const universalOut = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--arch', 'universal', '--version', '2.0.0', '--out-dir', outDir],
+      { encoding: 'utf8', env: { ...process.env, TILDE_GITHUB_REPO: '' } },
+    );
+    assert.ok(universalOut.includes('Tilde-2.0.0-universal.zip'), 'universal dry-run should plan universal zip');
+    for (const feedName of ['releases-universal.json', 'releases-arm64.json', 'releases-x64.json']) {
+      assert.ok(
+        universalOut.includes(feedName),
+        `universal dry-run must plan ${feedName}`,
+      );
+    }
+    assert.ok(
+      universalOut.includes(
+        'https://github.com/ariaghora/tilde-browser/releases/download/v2.0.0/Tilde-2.0.0-universal.zip',
+      ),
+      'universal feeds must point to universal zip URL',
+    );
+
+    // 4. --no-dmg skips update assets by default (keeps install-mac.sh fast)
+    const noDmgOut = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--arch', 'arm64', '--version', '1.4.0', '--no-dmg', '--out-dir', outDir],
+      { encoding: 'utf8', env: { ...process.env } },
+    );
+    assert.ok(
+      noDmgOut.includes('Stage 6/7: Package Squirrel.Mac Update Assets (skipped via --no-dmg'),
+      '--no-dmg must skip update assets by default',
+    );
+    assert.equal(noDmgOut.includes('releases-arm64.json'), false, '--no-dmg must not plan feed JSON by default');
+    assert.equal(noDmgOut.includes('Tilde-1.4.0-arm64.zip'), false, '--no-dmg must not plan update zip by default');
+
+    // 5. --no-dmg --update-assets explicitly builds update assets without DMG
+    const noDmgWithUpdateOut = execFileSync(
+      'bash',
+      [
+        releaseScript,
+        '--dry-run',
+        '--arch',
+        'arm64',
+        '--version',
+        '1.4.0',
+        '--no-dmg',
+        '--update-assets',
+        '--out-dir',
+        outDir,
+      ],
+      { encoding: 'utf8', env: { ...process.env } },
+    );
+    assert.ok(
+      noDmgWithUpdateOut.includes('Stage 4/7: Package DMG (skipped via --no-dmg)'),
+      'DMG should remain skipped with --no-dmg --update-assets',
+    );
+    assert.ok(
+      noDmgWithUpdateOut.includes('Stage 6/7: Package Squirrel.Mac Update Assets (Tilde-1.4.0-arm64.zip)'),
+      '--update-assets must enable update assets even with --no-dmg',
+    );
+    assert.ok(noDmgWithUpdateOut.includes('releases-arm64.json'));
+
+    // 6. --no-update-assets opts out while keeping DMG enabled
+    const noUpdateAssetsOut = execFileSync(
+      'bash',
+      [
+        releaseScript,
+        '--dry-run',
+        '--arch',
+        'arm64',
+        '--version',
+        '1.4.0',
+        '--no-update-assets',
+        '--out-dir',
+        outDir,
+      ],
+      { encoding: 'utf8', env: { ...process.env } },
+    );
+    assert.ok(
+      noUpdateAssetsOut.includes('Stage 4/7: Package DMG ('),
+      '--no-update-assets must keep DMG creation enabled',
+    );
+    assert.ok(
+      noUpdateAssetsOut.includes('Stage 6/7: Package Squirrel.Mac Update Assets (skipped via --no-update-assets)'),
+      '--no-update-assets must skip Stage 6 update assets',
+    );
+    assert.equal(noUpdateAssetsOut.includes('releases-arm64.json'), false);
+
+    // 7. Dry-run writes zero files
+    assert.equal(existsSync(outDir), false, '--dry-run must not create outDir or write feed/zip files');
+
+    // 8. Invalid flags fail with exit status 2
+    for (const badArgs of [
+      ['--dry-run', '--update-repo', 'invalid-repo-format'],
+      ['--dry-run', '--update-assets', '--no-update-assets'],
+      ['--dry-run', '--update-assets-only', '--no-update-assets'],
+      ['--dry-run', '--release-notes', 'inline', '--release-notes-file', '/tmp/notes.txt'],
+    ]) {
+      assert.throws(
+        () => execFileSync('bash', [releaseScript, ...badArgs], { stdio: 'pipe' }),
+        (err: unknown) => {
+          const e = err as { status?: number };
+          assert.equal(e.status, 2, `args [${badArgs.join(' ')}] must exit with status 2`);
+          return true;
+        },
+      );
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('release-mac.sh generates valid Squirrel.Mac ditto .zip archives and static JSON feeds for arm64 and universal', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-update-assets-test-'));
+
+  interface SquirrelFeed {
+    currentRelease: string;
+    releases: Array<{
+      version: string;
+      updateTo: {
+        version: string;
+        pub_date: string;
+        notes: string;
+        name: string;
+        url: string;
+      };
+    }>;
+  }
+
+  try {
+    const mockApp = path.join(tempRoot, 'src', 'Tilde.app');
+    createMockTildeApp(mockApp, { version: '1.2.3', markerText: 'release-marker\n' });
+
+    // 1. arm64 with inline --release-notes and custom --update-repo
+    const arm64OutDir = path.join(tempRoot, 'out-arm64');
+    const arm64Stdout = execFileSync(
+      'bash',
+      [
+        releaseScript,
+        '--update-assets-only',
+        '--app',
+        mockApp,
+        '--out-dir',
+        arm64OutDir,
+        '--arch',
+        'arm64',
+        '--version',
+        '1.2.3',
+        '--update-repo',
+        'acme/tilde-browser',
+        '--release-notes',
+        'Added Squirrel.Mac auto-updates',
+      ],
+      { encoding: 'utf8' },
+    );
+
+    const arm64Zip = path.join(arm64OutDir, 'Tilde-1.2.3-arm64.zip');
+    const arm64FeedPath = path.join(arm64OutDir, 'releases-arm64.json');
+    assert.equal(existsSync(arm64Zip), true, 'arm64 update zip must exist');
+    assert.equal(existsSync(arm64FeedPath), true, 'releases-arm64.json must exist');
+    assert.equal(existsSync(path.join(arm64OutDir, 'releases-x64.json')), false);
+    assert.ok(arm64Stdout.includes(`ZIP: ${arm64Zip}`), 'summary must print generated ZIP path');
+    assert.ok(arm64Stdout.includes(`Feed: ${arm64FeedPath}`), 'summary must print generated Feed path');
+
+    const arm64Feed = JSON.parse(readFileSync(arm64FeedPath, 'utf8')) as SquirrelFeed;
+    assert.equal(arm64Feed.currentRelease, '1.2.3');
+    assert.equal(arm64Feed.releases.length, 1);
+    assert.equal(arm64Feed.releases[0].version, '1.2.3');
+    assert.equal(arm64Feed.releases[0].updateTo.version, '1.2.3');
+    assert.match(arm64Feed.releases[0].updateTo.pub_date, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    assert.equal(arm64Feed.releases[0].updateTo.notes, 'Added Squirrel.Mac auto-updates');
+    assert.equal(arm64Feed.releases[0].updateTo.name, 'Tilde 1.2.3');
+    assert.equal(
+      arm64Feed.releases[0].updateTo.url,
+      'https://github.com/acme/tilde-browser/releases/download/v1.2.3/Tilde-1.2.3-arm64.zip',
+    );
+
+    // Extract zip with ditto and verify bundle structure + symlinks survived intact
+    const extractedDir = path.join(tempRoot, 'extracted');
+    mkdirSync(extractedDir, { recursive: true });
+    execFileSync('ditto', ['-x', '-k', arm64Zip, extractedDir], { stdio: 'pipe' });
+    const extractedApp = path.join(extractedDir, 'Tilde.app');
+    assert.equal(readFileSync(path.join(extractedApp, 'Contents/Resources/marker.txt'), 'utf8'), 'release-marker\n');
+    const extractedCurrentLink = path.join(extractedApp, 'Contents/Frameworks/Mock.framework/Versions/Current');
+    const extractedTopLink = path.join(extractedApp, 'Contents/Frameworks/Mock.framework/Mock');
+    assert.equal(lstatSync(extractedCurrentLink).isSymbolicLink(), true, 'ditto zip must preserve framework Current symlink');
+    assert.equal(readlinkSync(extractedCurrentLink), 'A');
+    assert.equal(lstatSync(extractedTopLink).isSymbolicLink(), true, 'ditto zip must preserve framework top symlink');
+    assert.equal(readlinkSync(extractedTopLink), 'Versions/Current/Mock');
+
+    // 2. universal with --release-notes-file emits universal, arm64, and x64 feeds all pointing to universal zip
+    const notesFile = path.join(tempRoot, 'notes.md');
+    writeFileSync(notesFile, '## Highlights\n- Universal macOS auto-updates\n', 'utf8');
+    const univOutDir = path.join(tempRoot, 'out-universal');
+    execFileSync(
+      'bash',
+      [
+        releaseScript,
+        '--update-assets-only',
+        '--app',
+        mockApp,
+        '--out-dir',
+        univOutDir,
+        '--arch',
+        'universal',
+        '--version',
+        '2.0.0',
+        '--release-notes-file',
+        notesFile,
+      ],
+      { encoding: 'utf8', env: { ...process.env, TILDE_GITHUB_REPO: '' } },
+    );
+
+    const expectedUnivUrl =
+      'https://github.com/ariaghora/tilde-browser/releases/download/v2.0.0/Tilde-2.0.0-universal.zip';
+    assert.equal(existsSync(path.join(univOutDir, 'Tilde-2.0.0-universal.zip')), true);
+    for (const feedFile of ['releases-universal.json', 'releases-arm64.json', 'releases-x64.json']) {
+      const fullFeedPath = path.join(univOutDir, feedFile);
+      assert.equal(existsSync(fullFeedPath), true, `universal build must emit ${feedFile}`);
+      const feed = JSON.parse(readFileSync(fullFeedPath, 'utf8')) as SquirrelFeed;
+      assert.equal(feed.currentRelease, '2.0.0');
+      assert.equal(feed.releases.length, 1);
+      assert.equal(feed.releases[0].updateTo.url, expectedUnivUrl);
+      assert.equal(feed.releases[0].updateTo.name, 'Tilde 2.0.0');
+      assert.equal(feed.releases[0].updateTo.notes, '## Highlights\n- Universal macOS auto-updates');
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

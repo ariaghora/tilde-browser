@@ -5,7 +5,8 @@
 #   3. Apple Hardened Runtime codesign (inside-out dylibs/helpers/frameworks -> Tilde.app)
 #   4. Package compressed Tilde-<version>-<arch>.dmg & codesign DMG
 #   5. Apple notarization (xcrun notarytool submit --wait) + stapler staple
-#   6. Widevine / DRM & signature verification (verify-drm.sh)
+#   6. Package Squirrel.Mac update archive (.zip) & static JSON feed (releases-<arch>.json)
+#   7. Widevine / DRM & signature verification (verify-drm.sh)
 #
 # Usage:
 #   bash apps/desktop/scripts/release-mac.sh [options]
@@ -32,7 +33,19 @@
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
 #   --skip-notarize                Sign locally with Developer ID but skip Apple notarization
-#   --no-dmg                       Skip DMG creation (notarizes zipped Tilde.app directly)
+#   --no-dmg                       Skip DMG creation (notarizes zipped Tilde.app directly;
+#                                  also skips Squirrel.Mac update assets unless --update-assets is passed)
+#   --update-repo <owner/repo>     GitHub repo for Squirrel.Mac update feed URLs
+#                                  (default: $TILDE_GITHUB_REPO or ariaghora/tilde-browser)
+#   --release-notes <text>         Release notes string for Squirrel.Mac JSON feed
+#                                  (default: "Tilde v<version>")
+#   --release-notes-file <path>    Read Squirrel.Mac JSON feed release notes from a file
+#   --no-update-assets             Skip Squirrel.Mac .zip and releases-<arch>.json generation
+#   --update-assets                Force Squirrel.Mac .zip and releases-<arch>.json generation
+#                                  (even when --no-dmg is set)
+#   --update-assets-only           Only generate Squirrel.Mac .zip and releases-<arch>.json from an
+#                                  existing Tilde.app (optionally set via --app <path>)
+#   --app <path>                   Existing Tilde.app bundle path (for --update-assets-only)
 #   --skip-verify                  Skip post-build verify-drm.sh check
 #   --no-sandbox                   Pass --no-sandbox to verify-drm.sh (for CI/sandboxed runners)
 #   --arm64-app <path>             Pre-fetched arm64 castLabs Electron.app
@@ -84,6 +97,15 @@ SKIP_NOTARIZE=0
 NO_DMG=0
 SKIP_VERIFY=0
 NO_SANDBOX=0
+UPDATE_REPO="${TILDE_GITHUB_REPO:-ariaghora/tilde-browser}"
+RELEASE_NOTES=""
+RELEASE_NOTES_EXPLICIT=0
+RELEASE_NOTES_FILE=""
+UPDATE_ASSETS_MODE="auto"
+EXPLICIT_UPDATE_ASSETS=0
+EXPLICIT_NO_UPDATE_ASSETS=0
+UPDATE_ASSETS_ONLY=0
+APP_OVERRIDE=""
 CREDENTIALS_FILE="${TILDE_APPLE_CREDENTIALS:-}"
 CREDENTIALS_EXPLICIT=0
 if [[ -n "${CREDENTIALS_FILE}" ]]; then
@@ -182,6 +204,78 @@ while [[ $# -gt 0 ]]; do
       NO_DMG=1
       shift
       ;;
+    --update-repo)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --update-repo requires an owner/repo value" >&2
+        exit 2
+      fi
+      UPDATE_REPO="$2"
+      shift 2
+      ;;
+    --update-repo=*)
+      UPDATE_REPO="${1#--update-repo=}"
+      if [[ -z "${UPDATE_REPO}" ]]; then
+        echo "error: --update-repo requires an owner/repo value" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --release-notes)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --release-notes requires a text value" >&2
+        exit 2
+      fi
+      RELEASE_NOTES="$2"
+      RELEASE_NOTES_EXPLICIT=1
+      shift 2
+      ;;
+    --release-notes=*)
+      RELEASE_NOTES="${1#--release-notes=}"
+      RELEASE_NOTES_EXPLICIT=1
+      shift
+      ;;
+    --release-notes-file)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --release-notes-file requires a file path" >&2
+        exit 2
+      fi
+      RELEASE_NOTES_FILE="$2"
+      shift 2
+      ;;
+    --release-notes-file=*)
+      RELEASE_NOTES_FILE="${1#--release-notes-file=}"
+      if [[ -z "${RELEASE_NOTES_FILE}" ]]; then
+        echo "error: --release-notes-file requires a file path" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --update-assets)
+      UPDATE_ASSETS_MODE="on"
+      EXPLICIT_UPDATE_ASSETS=1
+      shift
+      ;;
+    --no-update-assets)
+      UPDATE_ASSETS_MODE="off"
+      EXPLICIT_NO_UPDATE_ASSETS=1
+      shift
+      ;;
+    --update-assets-only)
+      UPDATE_ASSETS_ONLY=1
+      shift
+      ;;
+    --app)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --app requires a path to Tilde.app" >&2
+        exit 2
+      fi
+      APP_OVERRIDE="$2"
+      shift 2
+      ;;
+    --app=*)
+      APP_OVERRIDE="${1#--app=}"
+      shift
+      ;;
     --skip-verify)
       SKIP_VERIFY=1
       shift
@@ -221,6 +315,36 @@ case "${ARCH}" in
     ;;
 esac
 
+if [[ "${EXPLICIT_UPDATE_ASSETS}" -eq 1 && "${EXPLICIT_NO_UPDATE_ASSETS}" -eq 1 ]]; then
+  echo "error: --update-assets cannot be combined with --no-update-assets" >&2
+  exit 2
+fi
+if [[ "${UPDATE_ASSETS_ONLY}" -eq 1 && "${EXPLICIT_NO_UPDATE_ASSETS}" -eq 1 ]]; then
+  echo "error: --update-assets-only cannot be combined with --no-update-assets" >&2
+  exit 2
+fi
+if [[ "${RELEASE_NOTES_EXPLICIT}" -eq 1 && -n "${RELEASE_NOTES_FILE}" ]]; then
+  echo "error: --release-notes cannot be combined with --release-notes-file" >&2
+  exit 2
+fi
+if [[ ! "${UPDATE_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "error: invalid --update-repo '${UPDATE_REPO}' (expected owner/repo)" >&2
+  exit 2
+fi
+
+if [[ "${UPDATE_ASSETS_ONLY}" -eq 1 ]]; then
+  BUILD_UPDATE_ASSETS=1
+  NO_DMG=1
+elif [[ "${UPDATE_ASSETS_MODE}" == "on" ]]; then
+  BUILD_UPDATE_ASSETS=1
+elif [[ "${UPDATE_ASSETS_MODE}" == "off" ]]; then
+  BUILD_UPDATE_ASSETS=0
+elif [[ "${NO_DMG}" -eq 1 ]]; then
+  BUILD_UPDATE_ASSETS=0
+else
+  BUILD_UPDATE_ASSETS=1
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: release-mac.sh must run on macOS (Darwin)" >&2
   exit 1
@@ -248,10 +372,6 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 fi
 
-APP_PATH="${OUT_DIR}/${PRODUCT_NAME}.app"
-DMG_PATH="${OUT_DIR}/${PRODUCT_NAME}-${VERSION}-${ARCH}.dmg"
-EVS_RUNNER_DISPLAY=""
-
 expand_tilde() {
   local p="$1"
   case "${p}" in
@@ -260,6 +380,42 @@ expand_tilde() {
     *) printf '%s\n' "${p}" ;;
   esac
 }
+
+if [[ -n "${APP_OVERRIDE}" ]]; then
+  APP_PATH="$(expand_tilde "${APP_OVERRIDE}")"
+else
+  APP_PATH="${OUT_DIR}/${PRODUCT_NAME}.app"
+fi
+DMG_PATH="${OUT_DIR}/${PRODUCT_NAME}-${VERSION}-${ARCH}.dmg"
+ZIP_NAME="${PRODUCT_NAME}-${VERSION}-${ARCH}.zip"
+ZIP_PATH="${OUT_DIR}/${ZIP_NAME}"
+UPDATE_ZIP_URL="https://github.com/${UPDATE_REPO}/releases/download/v${VERSION}/${ZIP_NAME}"
+UPDATE_FEED_FILES=()
+case "${ARCH}" in
+  arm64)
+    UPDATE_FEED_FILES=("${OUT_DIR}/releases-arm64.json")
+    ;;
+  x64)
+    UPDATE_FEED_FILES=("${OUT_DIR}/releases-x64.json")
+    ;;
+  universal)
+    UPDATE_FEED_FILES=(
+      "${OUT_DIR}/releases-universal.json"
+      "${OUT_DIR}/releases-arm64.json"
+      "${OUT_DIR}/releases-x64.json"
+    )
+    ;;
+esac
+if [[ -n "${RELEASE_NOTES_FILE}" ]]; then
+  RELEASE_NOTES_FILE="$(expand_tilde "${RELEASE_NOTES_FILE}")"
+  if [[ ! -f "${RELEASE_NOTES_FILE}" ]]; then
+    echo "error: release notes file not found: ${RELEASE_NOTES_FILE}" >&2
+    exit 1
+  fi
+elif [[ "${RELEASE_NOTES_EXPLICIT}" -eq 0 ]]; then
+  RELEASE_NOTES="Tilde v${VERSION}"
+fi
+EVS_RUNNER_DISPLAY=""
 
 assert_mode_0600() {
   local target_path="$1"
@@ -304,7 +460,7 @@ NOTARY_APPLE_ID="${APPLE_ID:-}"
 NOTARY_APP_PASSWORD="${APPLE_APP_PASSWORD:-${APPLE_PASSWORD:-}}"
 CREDENTIALS_LOADED_FROM=""
 
-if [[ "${UNSIGNED}" -eq 0 ]]; then
+if [[ "${UNSIGNED}" -eq 0 && "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
   if [[ -z "${CREDENTIALS_FILE}" ]]; then
     XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
     if [[ -f "${XDG_CONFIG_DIR}/tilde/apple-credentials" ]]; then
@@ -480,6 +636,8 @@ SIGNING_IDENTITY_DISPLAY="<APPLE_SIGNING_IDENTITY>"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   MODE_LABEL="dry-run"
+elif [[ "${UPDATE_ASSETS_ONLY}" -eq 1 ]]; then
+  MODE_LABEL="update-assets-only"
 elif [[ "${UNSIGNED}" -eq 1 ]]; then
   MODE_LABEL="unsigned"
 elif [[ "${SKIP_NOTARIZE}" -eq 1 ]]; then
@@ -498,10 +656,17 @@ echo "  App Output:   ${APP_PATH}"
 if [[ "${NO_DMG}" -eq 0 ]]; then
   echo "  DMG Output:   ${DMG_PATH}"
 fi
+if [[ "${BUILD_UPDATE_ASSETS}" -eq 1 ]]; then
+  echo "  Update ZIP:   ${ZIP_PATH}"
+  echo "  Update Repo:  ${UPDATE_REPO}"
+  for feed_path in "${UPDATE_FEED_FILES[@]}"; do
+    echo "  Update Feed:  ${feed_path}"
+  done
+fi
 echo "==================================================================="
 
 # Pre-flight credential & tool validation (strict in full release mode, advisory in --dry-run).
-if [[ "${UNSIGNED}" -eq 0 ]]; then
+if [[ "${UNSIGNED}" -eq 0 && "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
   PREFLIGHT_ERRORS=0
 
   if [[ -n "${CREDENTIALS_LOADED_FROM}" ]]; then
@@ -588,11 +753,12 @@ if [[ "${UNSIGNED}" -eq 0 ]]; then
   fi
 fi
 
+if [[ "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
 # ---------------------------------------------------------------------------
 # Stage 1: Build & assemble Tilde.app
 # ---------------------------------------------------------------------------
 echo ""
-echo ">>> Stage 1/6: Assemble ${PRODUCT_NAME}.app"
+echo ">>> Stage 1/7: Assemble ${PRODUCT_NAME}.app"
 PACKAGE_ARGS=(
   --arch "${ARCH}"
   --out-dir "${OUT_DIR}"
@@ -621,7 +787,7 @@ run_cmd bash "${SCRIPT_DIR}/package-mac.sh" "${PACKAGE_ARGS[@]}"
 # Stage 2: castLabs EVS VMP Signing (STRICTLY BEFORE Apple codesign)
 # ---------------------------------------------------------------------------
 echo ""
-echo ">>> Stage 2/6: castLabs EVS VMP Signing (before Apple codesign)"
+echo ">>> Stage 2/7: castLabs EVS VMP Signing (before Apple codesign)"
 if [[ "${UNSIGNED}" -eq 1 ]]; then
   echo "    skipped (--unsigned mode)"
 elif [[ "${SKIP_EVS}" -eq 1 ]]; then
@@ -638,7 +804,7 @@ fi
 # Stage 3: Apple Hardened Runtime Codesigning (inside-out -> Tilde.app)
 # ---------------------------------------------------------------------------
 echo ""
-echo ">>> Stage 3/6: Apple Hardened Runtime Codesigning"
+echo ">>> Stage 3/7: Apple Hardened Runtime Codesigning"
 
 sign_apple_bundle() {
   local app="$1"
@@ -728,9 +894,9 @@ fi
 # ---------------------------------------------------------------------------
 echo ""
 if [[ "${NO_DMG}" -eq 1 ]]; then
-  echo ">>> Stage 4/6: Package DMG (skipped via --no-dmg)"
+  echo ">>> Stage 4/7: Package DMG (skipped via --no-dmg)"
 else
-  echo ">>> Stage 4/6: Package DMG (${DMG_PATH})"
+  echo ">>> Stage 4/7: Package DMG (${DMG_PATH})"
   run_cmd bash "${SCRIPT_DIR}/package-mac.sh" \
     --dmg-only \
     --arch "${ARCH}" \
@@ -788,7 +954,7 @@ notarize_artifact() {
 }
 
 echo ""
-echo ">>> Stage 5/6: Apple Notarization & Stapling"
+echo ">>> Stage 5/7: Apple Notarization & Stapling"
 if [[ "${UNSIGNED}" -eq 1 ]]; then
   echo "    skipped (--unsigned mode)"
 elif [[ "${SKIP_NOTARIZE}" -eq 1 ]]; then
@@ -846,12 +1012,126 @@ else
     spctl --assess --type open --context context:primary-signature --verbose=4 "${DMG_PATH}"
   fi
 fi
+fi
 
 # ---------------------------------------------------------------------------
-# Stage 6: Widevine / DRM & signature verification
+# Stage 6: Squirrel.Mac Update Archive (.zip) & Static JSON Feed
+# (MUST run AFTER Stage 5 notarization & stapling so the .zip wraps the
+#  final EVS VMP-signed, Apple Developer ID codesigned, stapled Tilde.app)
 # ---------------------------------------------------------------------------
+build_squirrel_update_assets() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run] ditto -c -k --keepParent %q %q\n' "${APP_PATH}" "${ZIP_PATH}"
+    local feed_path
+    for feed_path in "${UPDATE_FEED_FILES[@]}"; do
+      printf '[dry-run] write & validate Squirrel.Mac JSON feed %q (url=%s)\n' "${feed_path}" "${UPDATE_ZIP_URL}"
+    done
+    return 0
+  fi
+
+  if [[ ! -d "${APP_PATH}" ]]; then
+    echo "error: app bundle not found for Squirrel.Mac update archive: ${APP_PATH}" >&2
+    exit 1
+  fi
+
+  echo "==> Creating Squirrel.Mac update archive (${ZIP_NAME})"
+  rm -f "${ZIP_PATH}"
+  ditto -c -k --keepParent "${APP_PATH}" "${ZIP_PATH}"
+
+  if [[ ! -s "${ZIP_PATH}" ]]; then
+    echo "error: Squirrel.Mac update archive was not created or is empty: ${ZIP_PATH}" >&2
+    exit 1
+  fi
+
+  echo "==> Generating and validating Squirrel.Mac static JSON feed(s)"
+  TILDE_UPDATE_VERSION="${VERSION}" \
+  TILDE_UPDATE_URL="${UPDATE_ZIP_URL}" \
+  TILDE_UPDATE_NOTES="${RELEASE_NOTES}" \
+  TILDE_UPDATE_NOTES_FILE="${RELEASE_NOTES_FILE}" \
+  node -e '
+    const fs = require("node:fs");
+    const version = process.env.TILDE_UPDATE_VERSION || "";
+    const url = process.env.TILDE_UPDATE_URL || "";
+    const notesFile = process.env.TILDE_UPDATE_NOTES_FILE || "";
+    const rawNotes = notesFile
+      ? fs.readFileSync(notesFile, "utf8").trim()
+      : (process.env.TILDE_UPDATE_NOTES ?? "");
+    const notes = rawNotes || `Tilde v${version}`;
+    const pubDate = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const feedPaths = process.argv.slice(1);
+
+    if (!version || !url || feedPaths.length === 0) {
+      console.error("error: missing required inputs for Squirrel.Mac JSON feed generation");
+      process.exit(1);
+    }
+
+    const payload = {
+      currentRelease: version,
+      releases: [
+        {
+          version,
+          updateTo: {
+            version,
+            pub_date: pubDate,
+            notes,
+            name: `Tilde ${version}`,
+            url,
+          },
+        },
+      ],
+    };
+
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const isoUtcRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+    for (const feedPath of feedPaths) {
+      fs.writeFileSync(feedPath, serialized, "utf8");
+      const parsed = JSON.parse(fs.readFileSync(feedPath, "utf8"));
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.currentRelease !== version ||
+        !Array.isArray(parsed.releases) ||
+        parsed.releases.length !== 1
+      ) {
+        throw new Error(`Invalid Squirrel.Mac feed root schema in ${feedPath}`);
+      }
+      const entry = parsed.releases[0];
+      if (
+        !entry ||
+        entry.version !== version ||
+        !entry.updateTo ||
+        entry.updateTo.version !== version ||
+        typeof entry.updateTo.pub_date !== "string" ||
+        !isoUtcRe.test(entry.updateTo.pub_date) ||
+        typeof entry.updateTo.notes !== "string" ||
+        entry.updateTo.name !== `Tilde ${version}` ||
+        entry.updateTo.url !== url
+      ) {
+        throw new Error(`Invalid Squirrel.Mac feed entry schema in ${feedPath}`);
+      }
+    }
+  ' "${UPDATE_FEED_FILES[@]}"
+}
+
 echo ""
-echo ">>> Stage 6/6: Widevine / DRM Verification"
+if [[ "${BUILD_UPDATE_ASSETS}" -eq 0 ]]; then
+  if [[ "${UPDATE_ASSETS_MODE}" == "off" ]]; then
+    echo ">>> Stage 6/7: Package Squirrel.Mac Update Assets (skipped via --no-update-assets)"
+  else
+    echo ">>> Stage 6/7: Package Squirrel.Mac Update Assets (skipped via --no-dmg; pass --update-assets to enable)"
+  fi
+else
+  echo ">>> Stage 6/7: Package Squirrel.Mac Update Assets (${ZIP_NAME})"
+  build_squirrel_update_assets
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 7: Widevine / DRM & signature verification
+# ---------------------------------------------------------------------------
+if [[ "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
+echo ""
+echo ">>> Stage 7/7: Widevine / DRM Verification"
 if [[ "${SKIP_VERIFY}" -eq 1 ]]; then
   echo "    skipped (--skip-verify)"
 else
@@ -870,6 +1150,7 @@ else
   fi
   run_cmd bash "${SCRIPT_DIR}/verify-drm.sh" "${VERIFY_ARGS[@]}"
 fi
+fi
 
 echo ""
 echo "==================================================================="
@@ -878,8 +1159,14 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 else
   echo "Release pipeline complete!"
   echo "  App: ${APP_PATH}"
-  if [[ "${NO_DMG}" -eq 0 ]]; then
+  if [[ "${NO_DMG}" -eq 0 && "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
     echo "  DMG: ${DMG_PATH}"
+  fi
+  if [[ "${BUILD_UPDATE_ASSETS}" -eq 1 ]]; then
+    echo "  ZIP: ${ZIP_PATH}"
+    for feed_path in "${UPDATE_FEED_FILES[@]}"; do
+      echo "  Feed: ${feed_path}"
+    done
   fi
 fi
 echo "==================================================================="
