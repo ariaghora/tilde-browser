@@ -235,10 +235,22 @@ export class TopPopoverController {
     attachRendererDiagnostics(wc, 'top-popover', this.diagnostics);
     options.onWebContentsCreated?.(wc);
 
+    try {
+      if (!this.window.isDestroyed()) {
+        const initialBounds = this.resolveTargetBounds(null);
+        if (initialBounds.width > 0 && initialBounds.height > 0) {
+          this.applyBounds(initialBounds);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     wc.once('did-finish-load', () => {
       this.loaded = true;
       if (!this.disposed && this.pendingSnapshot) {
-        this.push(this.pendingSnapshot);
+        const bounds = this.appliedBounds ?? this.resolveTargetBounds(this.pendingSnapshot);
+        this.push(this.prepareSnapshotForView(this.pendingSnapshot, bounds));
       }
     });
 

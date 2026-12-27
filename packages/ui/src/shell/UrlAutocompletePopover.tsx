@@ -1085,6 +1085,8 @@ export function UrlAutocompletePopover({
 
     clearPendingTopClose();
 
+    let rafId: number | null = null;
+
     const syncTopPopover = (): void => {
       const anchor = anchorRef.current;
       const currentBridge = bridgeRef.current;
@@ -1092,15 +1094,27 @@ export function UrlAutocompletePopover({
         return;
       }
       const rect = anchor.getBoundingClientRect();
-      const anchorRect: Rect = {
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      };
+      const hasMeasuredRect = rect.width > 0 && rect.height > 0;
+      const anchorRect: Rect | undefined = hasMeasuredRect
+        ? {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          }
+        : undefined;
+      if (!hasMeasuredRect && rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          syncTopPopover();
+        });
+      }
       const currentSuggestions = suggestionsRef.current;
       const currentSuggestionSig = suggestionListSignature(currentSuggestions);
-      const baseSig = `${paneId}|${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}|${query}|${currentSuggestionSig}`;
+      const anchorSig = anchorRect
+        ? `${anchorRect.x},${anchorRect.y},${anchorRect.width},${anchorRect.height}`
+        : 'pane';
+      const baseSig = `${paneId}|${anchorSig}|${query}|${currentSuggestionSig}`;
       const payloadSig = `${baseSig}|${selectedIndex}`;
       if (openedTopPopoverRef.current && payloadSig === lastPayloadSigRef.current) {
         return;
@@ -1113,7 +1127,7 @@ export function UrlAutocompletePopover({
         currentBridge.openTopPopover({
           kind: 'url-autocomplete',
           paneId,
-          anchorRect,
+          ...(anchorRect ? { anchorRect } : {}),
           placement: 'below',
           query,
           selectedIndex,
@@ -1125,6 +1139,10 @@ export function UrlAutocompletePopover({
     syncTopPopover();
     window.addEventListener('resize', syncTopPopover);
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       window.removeEventListener('resize', syncTopPopover);
     };
   }, [useTopLayer, open, paneId, query, selectedIndex, suggestionSig, anchorRef]);

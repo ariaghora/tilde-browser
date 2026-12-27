@@ -2286,6 +2286,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ...this.topPopoverState,
       ...(state.selectedIndex !== undefined ? { selectedIndex: state.selectedIndex } : {}),
     };
+  } else if (
+    nextState.kind === 'url-autocomplete' &&
+    nextState.anchorRect &&
+    (nextState.anchorRect.width <= 0 || nextState.anchorRect.height <= 0)
+  ) {
+    const { anchorRect: _discarded, ...rest } = nextState;
+    nextState = rest;
   }
   if (MainWindow.topPopoverStatesEqual(this.topPopoverState, nextState)) {
     return;

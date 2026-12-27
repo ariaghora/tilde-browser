@@ -94,11 +94,24 @@ import type {
 import { ToastStack } from './ToastStack';
 import type { ToastItem, ToastTone } from './ToastStack';
 import {
+  computeAutocompleteStyle,
+  resolveReliableAutocompleteViewport,
+  type AutocompleteBoxStyle,
+  type AutocompleteStyleInput,
+} from './autocomplete-layout';
+import {
   buildLocalUrlSuggestions,
   dedupeAndCapSuggestions,
   formatSearchEngineLabel,
 } from './UrlAutocompletePopover';
 import './top-popover-host.css';
+
+export {
+  computeAutocompleteStyle,
+  resolveReliableAutocompleteViewport,
+  type AutocompleteBoxStyle,
+  type AutocompleteStyleInput,
+};
 
 export interface TopPopoverHostProps {
   /** Optional bridge override for testing; defaults to the global shell bridge. */
@@ -385,54 +398,6 @@ function computeDownloadsStyle(
     maxHeight: Math.round(
       Math.max(160, Math.min(420, viewport.height - bottom - EDGE_MARGIN)),
     ),
-  };
-}
-
-function computeAutocompleteStyle(
-  anchorRect: Rect | undefined,
-  workspaceRect: Rect | undefined,
-  viewport: ViewportSize,
-): CSSProperties {
-  const anchorGap = 4;
-  const desiredWidth = anchorRect ? Math.max(anchorRect.width, 320) : 460;
-  const width = Math.min(desiredWidth, Math.min(680, Math.max(240, viewport.width - EDGE_MARGIN * 2)));
-
-  if (!anchorRect) {
-    const left = Math.max(EDGE_MARGIN, Math.round((viewport.width - width) / 2));
-    const top = Math.max(48, Math.round((workspaceRect?.y ?? 40) + 12));
-    return {
-      left,
-      top,
-      width: Math.round(width),
-      maxHeight: Math.round(Math.max(140, Math.min(360, viewport.height - top - EDGE_MARGIN))),
-    };
-  }
-
-  const left = clamp(
-    anchorRect.x,
-    EDGE_MARGIN,
-    Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
-  );
-  const belowTop = anchorRect.y + anchorRect.height + anchorGap;
-  const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
-  const spaceAbove = anchorRect.y - anchorGap - EDGE_MARGIN;
-
-  if (spaceBelow >= 140 || spaceBelow >= spaceAbove) {
-    const top = Math.max(EDGE_MARGIN, belowTop);
-    return {
-      left: Math.round(left),
-      top: Math.round(top),
-      width: Math.round(width),
-      maxHeight: Math.round(Math.max(120, Math.min(360, viewport.height - top - EDGE_MARGIN))),
-    };
-  }
-
-  const bottom = Math.max(EDGE_MARGIN, viewport.height - anchorRect.y + anchorGap);
-  return {
-    left: Math.round(left),
-    bottom: Math.round(bottom),
-    width: Math.round(width),
-    maxHeight: Math.round(Math.max(120, Math.min(360, viewport.height - bottom - EDGE_MARGIN))),
   };
 }
 
@@ -942,9 +907,31 @@ function TopUrlAutocompletePopover({
     };
   }, [keyboardDisabled, suggestions, selectedIndex, activateSuggestion, paneId, query, bridge, onClose]);
 
-  const boxStyle = useMemo(
-    () => computeAutocompleteStyle(topPopover.anchorRect, workspace.workspaceRect, viewport),
-    [topPopover.anchorRect, workspace.workspaceRect, viewport],
+  const floatingHeaderForPane =
+    targetPane &&
+    workspace.floatingHeader?.visible &&
+    workspace.floatingHeader.paneId === targetPane.id
+      ? workspace.floatingHeader
+      : null;
+
+  const boxStyle = useMemo<CSSProperties>(
+    () =>
+      computeAutocompleteStyle({
+        targetPane,
+        floatingHeader: floatingHeaderForPane,
+        anchorRect: topPopover.anchorRect,
+        workspaceRect: workspace.workspaceRect,
+        windowSize: workspace.windowSize,
+        viewport,
+      }),
+    [
+      targetPane,
+      floatingHeaderForPane,
+      topPopover.anchorRect,
+      workspace.workspaceRect,
+      workspace.windowSize,
+      viewport,
+    ],
   );
 
   if (suggestions.length === 0) {

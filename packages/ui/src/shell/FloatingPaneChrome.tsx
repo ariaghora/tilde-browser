@@ -109,14 +109,17 @@ export function FloatingPaneChromeApp() {
             openTopPopover: (popoverState: TopPopoverState) =>
               bridge.openTopPopover!({
                 ...popoverState,
-                anchorRect: popoverState.anchorRect
-                  ? {
-                      x: Math.round(popoverState.anchorRect.x + originRef.current.x),
-                      y: Math.round(popoverState.anchorRect.y + originRef.current.y),
-                      width: Math.round(popoverState.anchorRect.width),
-                      height: Math.round(popoverState.anchorRect.height),
-                    }
-                  : undefined,
+                anchorRect:
+                  popoverState.anchorRect &&
+                  popoverState.anchorRect.width > 0 &&
+                  popoverState.anchorRect.height > 0
+                    ? {
+                        x: Math.round(popoverState.anchorRect.x + originRef.current.x),
+                        y: Math.round(popoverState.anchorRect.y + originRef.current.y),
+                        width: Math.round(popoverState.anchorRect.width),
+                        height: Math.round(popoverState.anchorRect.height),
+                      }
+                    : undefined,
               }),
           }
         : {}),
