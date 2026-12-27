@@ -7,6 +7,10 @@
 
 export type TabBarMode = 'hidden' | 'top' | 'side';
 
+export type ThemePreference = 'system' | 'light' | 'dark';
+
+export type ResolvedTheme = 'dark' | 'light';
+
 export type SplitDirection = 'horizontal' | 'vertical';
 
 export type DockDirection = 'left' | 'right' | 'top' | 'bottom';
@@ -40,6 +44,8 @@ export interface SwipeGestureSnapshot {
   /** True once progress crossed 1.0 and releasing will trigger navigation. */
   ready: boolean;
   phase: SwipeGesturePhase;
+  /** Resolved shell color scheme (`'dark'` | `'light'`) for the swipe overlay. */
+  resolvedTheme?: ResolvedTheme;
 }
 
 export interface Rect {
@@ -254,6 +260,8 @@ export type SearchEnginePreset =
 export type BlankLinkTarget = 'split' | 'tab';
 
 export interface TildeSettings {
+  /** User-selected theme preference (defaults to `'system'`). */
+  theme?: ThemePreference;
   searchEngine: SearchEnginePreset;
   customSearchUrl: string;
   restoreSessionOnStartup: boolean;
@@ -418,6 +426,8 @@ export interface WorkspaceSnapshot {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
   windowFocused: boolean;
+  /** Resolved active color scheme (`'dark'` | `'light'`) derived from user preference and macOS system appearance. */
+  resolvedTheme?: ResolvedTheme;
   /** Stable numeric Electron window identifier for multi-window drag/routing. */
   windowId?: number;
   /** True while the native macOS window is in full-screen mode. */
@@ -542,6 +552,8 @@ export interface DragOverlaySnapshot {
   shiftPressed: boolean;
   /** True while Option (⌥) is held to detach the dragged pane or float a dropped link. */
   altPressed?: boolean;
+  /** Resolved shell color scheme (`'dark'` | `'light'`) for the drag overlay. */
+  resolvedTheme?: ResolvedTheme;
 }
 
 export interface LinkDragStartPayload {
@@ -578,6 +590,8 @@ export interface CommandBarSnapshot {
   workspace: WorkspaceSnapshot;
   history?: CommandHistoryEntry[];
   bookmarks?: BookmarkEntry[];
+  /** Resolved shell color scheme (`'dark'` | `'light'`) for the command bar overlay. */
+  resolvedTheme?: ResolvedTheme;
 }
 
 export type CommandOpenTarget = 'current' | 'split' | 'floating';

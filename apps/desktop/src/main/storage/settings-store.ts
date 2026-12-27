@@ -37,6 +37,8 @@ export type StartupBehavior = 'restore' | 'blank' | 'homepage';
 
 export type NewLinkBehavior = 'split' | 'tab';
 
+export type ThemePreference = 'system' | 'light' | 'dark';
+
 export interface GeneralSettings {
   searchEngine: SearchEngineId;
   customSearchUrl: string;
@@ -48,6 +50,7 @@ export interface GeneralSettings {
 }
 
 export interface AppearanceSettings {
+  theme: ThemePreference;
   defaultTabBarMode: TabBarMode;
   paneHeaderAutoHide: boolean;
   defaultZoomFactor: number;
@@ -117,6 +120,12 @@ const VALID_NEW_LINK_BEHAVIORS = new Set<NewLinkBehavior>(['split', 'tab']);
 
 const VALID_TAB_BAR_MODES = new Set<TabBarMode>(['hidden', 'top', 'side']);
 
+export const VALID_THEME_PREFERENCES: ReadonlySet<ThemePreference> = new Set<ThemePreference>([
+  'system',
+  'light',
+  'dark',
+]);
+
 export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
   general: Object.freeze({
     searchEngine: 'google' as SearchEngineId,
@@ -128,6 +137,7 @@ export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
     askWhereToSave: false,
   }),
   appearance: Object.freeze({
+    theme: 'system' as ThemePreference,
     defaultTabBarMode: 'top' as TabBarMode,
     paneHeaderAutoHide: true,
     defaultZoomFactor: 1.0,
@@ -258,6 +268,11 @@ export function normalizeSettings(raw: unknown): TildeSettings {
       ),
     },
     appearance: {
+      theme: normalizeEnum(
+        appearanceRaw.theme,
+        VALID_THEME_PREFERENCES,
+        DEFAULT_TILDE_SETTINGS.appearance.theme,
+      ),
       defaultTabBarMode: normalizeEnum(
         appearanceRaw.defaultTabBarMode,
         VALID_TAB_BAR_MODES,
@@ -353,6 +368,7 @@ function settingsEqual(a: TildeSettings, b: TildeSettings): boolean {
   }
 
   if (
+    a.appearance.theme !== b.appearance.theme ||
     a.appearance.defaultTabBarMode !== b.appearance.defaultTabBarMode ||
     a.appearance.paneHeaderAutoHide !== b.appearance.paneHeaderAutoHide ||
     a.appearance.defaultZoomFactor !== b.appearance.defaultZoomFactor ||

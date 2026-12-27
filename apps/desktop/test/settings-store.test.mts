@@ -57,6 +57,7 @@ const { TILDE_DATA_DIR_ENV } = atomicFs;
 const {
   DEFAULT_TILDE_SETTINGS,
   SETTINGS_FILE_NAME,
+  VALID_THEME_PREFERENCES,
   SettingsStore,
   createSettingsStore,
   normalizeSettings,
@@ -85,6 +86,7 @@ test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-ex
       askWhereToSave: false,
     },
     appearance: {
+      theme: 'system',
       defaultTabBarMode: 'top',
       paneHeaderAutoHide: true,
       defaultZoomFactor: 1.0,
@@ -109,6 +111,7 @@ test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-ex
   assert.equal(storageBarrel.SettingsStore, SettingsStore);
   assert.equal(storageBarrel.createSettingsStore, createSettingsStore);
   assert.equal(storageBarrel.DEFAULT_TILDE_SETTINGS, DEFAULT_TILDE_SETTINGS);
+  assert.equal(storageBarrel.VALID_THEME_PREFERENCES, VALID_THEME_PREFERENCES);
 });
 
 test('SettingsStore honors TILDE_DATA_DIR, starts with defaults, and returns defensive clones', () => {
@@ -312,6 +315,83 @@ test('SettingsStore clamps numeric bounds, falls back invalid enums, and normali
     assert.equal(rounded.appearance.defaultZoomFactor, 1.33);
     assert.equal(rounded.memorySaver.idleTimeoutMinutes, 15);
     assert.deepEqual(rounded.memorySaver.excludedDomains, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore persists valid appearance.theme values and normalizes missing/invalid values to system', () => {
+  const dir = makeTempDir();
+  try {
+    assert.deepEqual([...VALID_THEME_PREFERENCES], ['system', 'light', 'dark']);
+
+    // 1. Fresh store defaults appearance.theme to 'system'.
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.equal(store.get().appearance.theme, 'system');
+
+    const themeEvents: Array<{ prev: string; next: string }> = [];
+    store.onChange((next, prev) => {
+      themeEvents.push({ prev: prev.appearance.theme, next: next.appearance.theme });
+    });
+
+    // 2. Valid 'light' / 'dark' / 'system' updates notify listeners and round-trip through disk.
+    for (const theme of ['light', 'dark', 'system'] as const) {
+      const updated = store.update({ appearance: { theme } });
+      assert.equal(updated.appearance.theme, theme);
+
+      // No-op update with identical theme must not fire duplicate notifications.
+      const beforeCount = themeEvents.length;
+      store.update({ appearance: { theme } });
+      assert.equal(themeEvents.length, beforeCount);
+
+      const reloaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+      assert.equal(reloaded.get().appearance.theme, theme);
+    }
+    assert.deepEqual(themeEvents, [
+      { prev: 'system', next: 'light' },
+      { prev: 'light', next: 'dark' },
+      { prev: 'dark', next: 'system' },
+    ]);
+
+    // 3. Updating an unrelated appearance field preserves persisted theme.
+    store.update({ appearance: { theme: 'light' } });
+    const afterOtherAppearance = store.update({ appearance: { reducedMotion: true } });
+    assert.equal(afterOtherAppearance.appearance.theme, 'light');
+    assert.equal(afterOtherAppearance.appearance.reducedMotion, true);
+
+    // 4. Persisted legacy settings.json without appearance.theme safely defaults to 'system'.
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({
+        appearance: {
+          defaultTabBarMode: 'side',
+          paneHeaderAutoHide: false,
+          defaultZoomFactor: 1.1,
+          reducedMotion: true,
+        },
+      }),
+      'utf8',
+    );
+    const legacyLoaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.equal(legacyLoaded.get().appearance.theme, 'system');
+    assert.equal(legacyLoaded.get().appearance.defaultTabBarMode, 'side');
+
+    // 5. Invalid persisted or patched values fall back to 'system'.
+    for (const invalid of ['sepia', 'DARK', '', 123, null, {}]) {
+      assert.equal(
+        normalizeSettings({ appearance: { theme: invalid } }).appearance.theme,
+        'system',
+      );
+      const patched = store.update({ appearance: { theme: invalid as never } });
+      assert.equal(patched.appearance.theme, 'system');
+    }
+
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({ appearance: { theme: 'high-contrast' } }),
+      'utf8',
+    );
+    assert.equal(createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().appearance.theme, 'system');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
