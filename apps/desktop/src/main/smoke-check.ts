@@ -8923,7 +8923,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         let settingsCheck = { dataTheme: '', bg: '', exists: false };
         if (settingsWc && !settingsWc.isDestroyed()) {
           await waitForAsync(async () => {
-            settingsCheck = await inspectSurfaceTheme(settingsWc, '.settings-modal');
+            settingsCheck = await inspectSurfaceTheme(settingsWc, '.tilde-settings-dialog');
             return settingsCheck.exists && settingsCheck.dataTheme === expected;
           }, 5000, 50);
         }
@@ -8943,7 +8943,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         let topPopoverCheck = { dataTheme: '', bg: '', exists: false };
         if (topPopWc && !topPopWc.isDestroyed()) {
           await waitForAsync(async () => {
-            topPopoverCheck = await inspectSurfaceTheme(topPopWc, '.tilde-popover-surface');
+            topPopoverCheck = await inspectSurfaceTheme(topPopWc, '.tilde-top-popover-menu');
             return topPopoverCheck.exists && topPopoverCheck.dataTheme === expected;
           }, 5000, 50);
         }
@@ -8972,6 +8972,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         await delay(50);
 
         // (f) PassiveHudController
+        try {
+          app.focus({ steal: true });
+        } catch {
+          // ignore
+        }
+        themeWindow!.window.show();
+        themeWindow!.window.focus();
+        await waitFor(() => Boolean(themeWindow && themeWindow.window.isFocused()), 2000, 30);
         themeWindow!.passiveHud.setHostFocused(true);
         themeWindow!.passiveHud.setHoveredLinkUrl(`${baseUrl}/hn-style`, 0);
         let passiveHudCheck = { dataTheme: '', bg: '', exists: false };

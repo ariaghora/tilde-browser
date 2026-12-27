@@ -509,6 +509,13 @@ function sanitizeSettingsPatch(raw: unknown): ContractTildeSettingsPatch {
   if (typeof record.downloadDir === 'string') patch.downloadDir = record.downloadDir;
   if (typeof record.askWhereToSave === 'boolean') patch.askWhereToSave = record.askWhereToSave;
   if (
+    record.theme === 'system' ||
+    record.theme === 'light' ||
+    record.theme === 'dark'
+  ) {
+    patch.theme = record.theme;
+  }
+  if (
     record.defaultTabBarMode === 'hidden' ||
     record.defaultTabBarMode === 'top' ||
     record.defaultTabBarMode === 'side'
