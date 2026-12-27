@@ -40,6 +40,7 @@ import {
   type PaneSnapshot,
   type Point,
   type Rect,
+  type ResolvedTheme,
   type SiteSecurityState as ContractSiteSecurityState,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -472,6 +473,8 @@ export interface PaneViewManagerOptions {
   memorySaverSweepIntervalMs?: number;
   /** Optional clock for deterministic timestamps (defaults to `Date.now`). */
   now?: () => number;
+  /** Initial resolved window theme (`'dark' | 'light'`) for blank and DevTools pane canvases. */
+  resolvedTheme?: ResolvedTheme;
 }
 
 export interface PaneViewSyncOptions {
@@ -527,6 +530,7 @@ interface PaneViewRecord {
   requestedUrl: string | null;
   appliedBounds: Rect | null;
   appliedBorderRadius: number | null;
+  appliedBackgroundColor: string | null;
   mounted: boolean;
   pageBackground: string | null;
   zoomFactor: number;
@@ -568,8 +572,51 @@ export const PANE_VIEW_RIM_INSET = 1;
 /** Corner radius of a pane view, concentric with the island corners. */
 export const PANE_VIEW_RADIUS = Math.max(0, LAYOUT.islandRadius - PANE_VIEW_RIM_INSET);
 
-/** Default opaque dark island background used behind web pane views (`--color-island`). */
+/**
+ * Standard W3C / Chromium base document canvas for real web pages (`http:`,
+ * `https:`, `file:`, `data:`, `chrome-extension:`, etc.) in BOTH dark and light
+ * shell themes. Sites that opt into dark mode via CSS or `<meta name="color-scheme">`
+ * still render natively dark regardless of `#ffffff` base background; unthemed
+ * sites (such as Hacker News or plain text/HTML docs) get a standard white canvas.
+ */
+export const WEB_PAGE_BASE_BACKGROUND_COLOR = '#ffffff';
+
+/** Default opaque dark island background used behind `about:blank` pane views in dark mode. */
 export const PANE_VIEW_BACKGROUND_COLOR = '#16171a';
+
+/** Returns the theme-matched `--color-island` background for empty `about:blank` panes. */
+export function resolveBlankPaneBackgroundColor(theme: ResolvedTheme): string {
+  return theme === 'light' ? '#f7f7f9' : '#16171a';
+}
+
+/** Returns the theme-matched background color for DevTools companion panes. */
+export function resolveDevToolsBackgroundColor(theme: ResolvedTheme): string {
+  return theme === 'light' ? '#f7f7f9' : '#1e1f22';
+}
+
+/**
+ * Resolves the canonical Chromium `WebContentsView.setBackgroundColor()` value
+ * for a pane:
+ * - DevTools companion hosts use the theme-matched DevTools backdrop.
+ * - Empty / `about:blank` panes use `--color-island` so newly opened blank panes
+ *   blend seamlessly into shell chrome without flashing bright white in dark mode.
+ * - All real web pages (`http:`, `https:`, `file:`, `data:`, `chrome-extension:`,
+ *   etc.) always receive `WEB_PAGE_BASE_BACKGROUND_COLOR` (`#ffffff`).
+ */
+export function resolvePaneViewBackgroundColor(
+  url: string,
+  theme: ResolvedTheme,
+  isDevToolsHost?: boolean,
+): string {
+  if (isDevToolsHost || isDevToolsPaneUrl(url)) {
+    return resolveDevToolsBackgroundColor(theme);
+  }
+  const normalized = typeof url === 'string' ? url.trim().toLowerCase() : '';
+  if (!normalized || normalized === 'about:blank') {
+    return resolveBlankPaneBackgroundColor(theme);
+  }
+  return WEB_PAGE_BASE_BACKGROUND_COLOR;
+}
 
 export interface PaneBorderRadiusContext {
   /** True when the pane is floating (floating panes always render a visible titlebar). */
@@ -754,6 +801,7 @@ export class PaneViewManager {
   private readonly lastUserInteractionAt = new Map<string, number>();
   private lastExplicitFocus: { paneId: string; at: number } | null = null;
   private reassertingFocus = false;
+  private resolvedTheme: ResolvedTheme;
 
   constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
@@ -764,6 +812,7 @@ export class PaneViewManager {
     this.hostWindow = options.window;
     this.log = options.log ?? ((message) => console.log(`[tilde:panes] ${message}`));
     this.now = options.now ?? Date.now;
+    this.resolvedTheme = options.resolvedTheme ?? 'dark';
 
     this.hasExternalResilience = Boolean(options.resilience);
     this.ownsResilience = !options.resilience;
@@ -836,6 +885,31 @@ export class PaneViewManager {
   /** Border radius last applied to a pane's view, or null if unsupported/unset. */
   getAppliedBorderRadius(paneId: string): number | null {
     return this.records.get(paneId)?.appliedBorderRadius ?? null;
+  }
+
+  /** Returns the current resolved theme used for blank and DevTools pane views. */
+  getTheme(): ResolvedTheme {
+    return this.resolvedTheme;
+  }
+
+  /**
+   * Updates the resolved theme (`'dark' | 'light'`) and immediately refreshes
+   * background colors on live `about:blank` and DevTools panes without touching
+   * loaded real web pages.
+   */
+  setTheme(theme: ResolvedTheme): void {
+    if (this.resolvedTheme === theme) return;
+    this.resolvedTheme = theme;
+    for (const record of this.records.values()) {
+      if (record.disposing) continue;
+      const wc = record.view.webContents;
+      const currentUrl =
+        record.requestedUrl ?? (!wc.isDestroyed() ? safeWebContentsUrl(wc) : '') ?? '';
+      const normalized = currentUrl.trim().toLowerCase();
+      if (record.isDevToolsHost || !normalized || normalized === 'about:blank') {
+        this.applyBackgroundColor(record, currentUrl);
+      }
+    }
   }
 
   /** Asks Chromium to exit HTML5 document fullscreen in `paneId` if still active. */
@@ -2187,11 +2261,6 @@ export class PaneViewManager {
     });
 
     const guarded = view as unknown as GuardedView;
-    try {
-      guarded.setBackgroundColor?.(isDevToolsHost ? '#1e1f22' : PANE_VIEW_BACKGROUND_COLOR);
-    } catch {
-      // optional on this Electron version
-    }
 
     if (typeof guarded.setVisible === 'function') {
       this.setVisibleSupported = true;
@@ -2213,6 +2282,7 @@ export class PaneViewManager {
       requestedUrl: null,
       appliedBounds: null,
       appliedBorderRadius: null,
+      appliedBackgroundColor: null,
       mounted: false,
       pageBackground: null,
       zoomFactor: 1.0,
@@ -2224,6 +2294,7 @@ export class PaneViewManager {
       lastTitle: hostnameOf(initialUrl) || 'New Tab',
     };
     this.records.set(paneId, record);
+    this.applyBackgroundColor(record, initialUrl);
     const resolvedInitialRadius =
       initialBorderRadius ?? this.resolveInitialBorderRadiusForPane(paneId);
     this.applyBorderRadius(record, resolvedInitialRadius);
@@ -2282,6 +2353,7 @@ export class PaneViewManager {
 
   private loadUrl(record: PaneViewRecord, url: string): void {
     record.requestedUrl = url;
+    this.applyBackgroundColor(record, url);
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
     try {
@@ -2430,6 +2502,7 @@ export class PaneViewManager {
       ) {
         return;
       }
+      this.applyBackgroundColor(record, url);
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
         record.lastCertificateError = null;
         record.lastCertificateErrorUrl = null;
@@ -2450,6 +2523,7 @@ export class PaneViewManager {
           record.requestedUrl.toLowerCase() !== 'about:blank')
       ) {
         record.requestedUrl = url;
+        this.applyBackgroundColor(record, url);
       }
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
         record.lastCertificateError = null;
@@ -2531,6 +2605,7 @@ export class PaneViewManager {
         return;
       }
       record.requestedUrl = url;
+      this.applyBackgroundColor(record, url);
       const certError = sameOrigin(record.lastCertificateErrorUrl, url)
         ? record.lastCertificateError
         : null;
@@ -3175,6 +3250,27 @@ export class PaneViewManager {
       this.log('WebContentsView.setBorderRadius is not available on this Electron build');
     }
     this.borderRadiusChecked = true;
+  }
+
+  private applyBackgroundColor(record: PaneViewRecord, url?: string): void {
+    const effectiveUrl =
+      url ??
+      record.requestedUrl ??
+      (!record.view.webContents.isDestroyed() ? safeWebContentsUrl(record.view.webContents) : '') ??
+      '';
+    const targetColor = resolvePaneViewBackgroundColor(
+      effectiveUrl,
+      this.resolvedTheme,
+      record.isDevToolsHost,
+    );
+    if (record.appliedBackgroundColor === targetColor) return;
+    const guarded = record.view as unknown as GuardedView;
+    try {
+      guarded.setBackgroundColor?.(targetColor);
+      record.appliedBackgroundColor = targetColor;
+    } catch {
+      // optional on this Electron version
+    }
   }
 
   private watchPageBackground(record: PaneViewRecord): void {
