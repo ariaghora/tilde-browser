@@ -700,10 +700,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.paneHeaderAutoHide = this.controller.isPaneHeaderAutoHide();
 
     const initialStoredSettings = this.settingsStore?.get() ?? DEFAULT_TILDE_SETTINGS;
+    const initialThemePref = initialStoredSettings.appearance.theme;
+    const initialThemeSource =
+      initialThemePref === 'light' || initialThemePref === 'dark' ? initialThemePref : 'system';
+    if (nativeTheme && nativeTheme.themeSource !== initialThemeSource) {
+      nativeTheme.themeSource = initialThemeSource;
+    }
     this.reducedMotion = initialStoredSettings.appearance.reducedMotion;
     this.resolvedTheme =
-      typeof nativeTheme?.shouldUseDarkColors === 'boolean'
-        ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+      initialThemeSource === 'light'
+        ? 'light'
+        : initialThemeSource === 'dark'
+          ? 'dark'
+          : typeof nativeTheme?.shouldUseDarkColors === 'boolean'
+            ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
         : 'dark';
     this.controller.setSearchSettings({
       searchEngine: initialStoredSettings.general.searchEngine,
@@ -1863,6 +1873,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       downloadDir: next.general.downloadDirectory,
       askWhereToSave: next.general.askWhereToSave,
     });
+    if (!previous || previous.appearance.theme !== next.appearance.theme) {
+      const pref = next.appearance.theme;
+      const nextSource = pref === 'light' || pref === 'dark' ? pref : 'system';
+      if (nativeTheme && nativeTheme.themeSource !== nextSource) {
+        nativeTheme.themeSource = nextSource;
+      }
+      const nextResolved: ResolvedTheme =
+        nextSource === 'light'
+          ? 'light'
+          : nextSource === 'dark'
+            ? 'dark'
+            : typeof nativeTheme?.shouldUseDarkColors === 'boolean'
+              ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+              : 'dark';
+      this.setResolvedTheme(nextResolved);
+    }
     if (
       previous &&
       previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide &&
@@ -1938,12 +1964,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       askWhereToSave: this.fallbackSettings.askWhereToSave,
     });
     if (patch.theme !== undefined) {
+      const nextSource =
+        patch.theme === 'light' || patch.theme === 'dark' ? patch.theme : 'system';
+      if (nativeTheme && nativeTheme.themeSource !== nextSource) {
+        nativeTheme.themeSource = nextSource;
+      }
       const nextResolved: ResolvedTheme =
-        patch.theme === 'light'
+        nextSource === 'light'
           ? 'light'
-          : patch.theme === 'dark'
+          : nextSource === 'dark'
             ? 'dark'
-            : (nativeTheme?.shouldUseDarkColors ? 'dark' : 'light');
+            : typeof nativeTheme?.shouldUseDarkColors === 'boolean'
+              ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+              : 'dark';
       this.setResolvedTheme(nextResolved);
     }
     this.refresh(false);

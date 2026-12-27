@@ -7,7 +7,7 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, BrowserWindow, nativeImage, session, WebContentsView } from 'electron';
+import { app, BaseWindow, BrowserWindow, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
 import type { Session as ElectronSession, WebContents } from 'electron';
 import { execFileSync } from 'node:child_process';
 import {
@@ -455,6 +455,30 @@ function startSmokeHttpServer(): Promise<{
         );
         return;
       }
+      if (urlPath === '/hn-style') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>HN Style Unthemed</title></head>` +
+            `<body style="margin:8px"><center><table width="85%" bgcolor="#f6f6ef"><tr><td>HN</td></tr></table></center></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/unstyled-plain') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Unstyled Plain HTML</title></head>` +
+            `<body><p>Unstyled black text on standard white web canvas</p></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/dark-scheme') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="dark"><title>Dark Scheme Native</title></head>` +
+            `<body><h1>Dark Color Scheme</h1></body></html>`,
+        );
+        return;
+      }
       let title = 'Tilde Smoke Page';
       let body = '<h1>Tilde Smoke</h1>';
       if (urlPath === '/alpha') {
@@ -733,6 +757,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let multiProfileCrossWindowDragRejectedOk = false;
   let multiProfileReloadAndDeleteOk = false;
   let multiProfileReport: Record<string, unknown> = {};
+  let unthemedWebCanvasWhiteOk = false;
+  let darkColorSchemeCanvasDarkOk = false;
+  let aboutBlankThemeAwareOk = false;
+  let liveThemeSwitchAllSurfacesOk = false;
+  let webCanvasAndThemeReport: Record<string, unknown> = {};
+  let themeE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
   let trafficLightPositions: Array<{
     mode: string;
     visible: boolean | null;
@@ -1398,8 +1432,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             floatingChromeView.webContents,
             "(() => { const el = document.querySelector('.floating-pane__content'); return el ? getComputedStyle(el).backgroundColor : ''; })()",
           );
+          const activeThemeForFloatChrome = mainWindow.getResolvedTheme();
           floatingChromeBackdropDark =
-            contentBg === 'rgb(22, 23, 26)' || contentBg === '#16171a';
+            activeThemeForFloatChrome === 'light'
+              ? contentBg === 'rgb(247, 247, 249)' || contentBg === '#f7f7f9'
+              : contentBg === 'rgb(22, 23, 26)' || contentBg === '#16171a';
         }
 
         // Move floating pane
@@ -8544,6 +8581,545 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       }
     }
 
+    // -------------------------------------------------------------------------
+    // Live Electron E2E: Standard White Web Canvas Pixel Checks &
+    // System-Adaptive Dark/Light Theme Across Shell + Overlays
+    // -------------------------------------------------------------------------
+    const themeDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-theme-'));
+    const initialNativeThemeSource = nativeTheme.themeSource;
+    let themeSettingsStore: SettingsStore | null = null;
+    let themeWindow: MainWindow | null = null;
+    try {
+      log('e2e: web canvas pixel checks & system-adaptive light/dark theme');
+      themeSettingsStore = createSettingsStore({ dataDir: themeDataDir, log });
+      const themeController = createTilingCoreWorkspaceController({
+        initialUrl: 'about:blank',
+      });
+      for (const pane of themeController.getSnapshot().panes) {
+        themeController.navigatePane(pane.id, 'about:blank');
+      }
+
+      themeWindow = new MainWindow({
+        controller: themeController,
+        preloadPath: options.preloadPath,
+        overlayPreloadPath: options.overlayPreloadPath,
+        commandPreloadPath: options.commandPreloadPath,
+        panePreloadPath: options.panePreloadPath,
+        userAgent: drm.userAgent,
+        settingsStore: themeSettingsStore,
+        show: true,
+        animateLayout: false,
+        log,
+      });
+      setActiveMainWindow(themeWindow);
+      await withTimeout(themeWindow.chromeReady, 8000, undefined);
+      await withTimeout(themeWindow.commandBar.waitForReady(), 8000, undefined);
+      themeWindow.window.show();
+      themeWindow.window.focus();
+
+      const themeChromeWc = themeWindow.chromeView.webContents;
+      await waitForAsync(
+        async () =>
+          (await evaluate<string>(themeChromeWc, 'typeof window.tilde')) === 'object' &&
+          (await evaluate<number>(themeChromeWc, "document.querySelectorAll('.pane-island').length")) > 0,
+        6000,
+        50,
+      );
+
+      const getThemeState = async (): Promise<WorkspaceSnapshot> =>
+        evaluate<WorkspaceSnapshot>(themeChromeWc, 'window.tilde.getState()');
+
+      interface SampledPixel {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        r: number;
+        g: number;
+        b: number;
+        a: number;
+      }
+
+      const waitForPaint = async (wc: WebContents, settleMs = 120): Promise<void> => {
+        try {
+          await evaluate<boolean>(
+            wc,
+            'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+            4000,
+          );
+        } catch {
+          // ignore
+        }
+        await delay(settleMs);
+      };
+
+      const capturePixels = async (
+        wc: WebContents,
+        points: Array<{ xFrac: number; yPx?: number; yFrac?: number }>,
+      ): Promise<SampledPixel[]> => {
+        await waitForPaint(wc, 140);
+        const img = await withTimeout(wc.capturePage(), 6000, nativeImage.createEmpty());
+        const size = img.getSize();
+        if (size.width <= 0 || size.height <= 0) {
+          return [];
+        }
+        const bitmap = img.toBitmap({ scaleFactor: 1 });
+        const expectedBytes = size.width * size.height * 4;
+        if (bitmap.length < expectedBytes) {
+          return [];
+        }
+        const isLittleEndianBgra = process.platform === 'darwin' || process.platform === 'win32';
+        return points.map((pt) => {
+          const x = Math.max(1, Math.min(size.width - 2, Math.floor(size.width * pt.xFrac)));
+          const rawY =
+            typeof pt.yPx === 'number'
+              ? pt.yPx
+              : Math.floor(size.height * (pt.yFrac ?? 0.5));
+          const y = Math.max(1, Math.min(size.height - 2, rawY));
+          const offset = (y * size.width + x) * 4;
+          const c0 = bitmap[offset] ?? 0;
+          const c1 = bitmap[offset + 1] ?? 0;
+          const c2 = bitmap[offset + 2] ?? 0;
+          const a = bitmap[offset + 3] ?? 0;
+          const r = isLittleEndianBgra ? c2 : c0;
+          const g = c1;
+          const b = isLittleEndianBgra ? c0 : c2;
+          return { x, y, width: size.width, height: size.height, r, g, b, a };
+        });
+      };
+
+      const isWhitePixel = (p: SampledPixel | undefined): boolean =>
+        Boolean(p && p.r >= 250 && p.g >= 250 && p.b >= 250);
+      const isDarkCanvasPixel = (p: SampledPixel | undefined): boolean =>
+        Boolean(p && p.r < 60 && p.g < 60 && p.b < 60);
+      const isDarkIslandPixel = (p: SampledPixel | undefined): boolean =>
+        Boolean(p && Math.abs(p.r - 22) <= 18 && Math.abs(p.g - 23) <= 18 && Math.abs(p.b - 26) <= 18);
+      const isLightIslandPixel = (p: SampledPixel | undefined): boolean =>
+        Boolean(
+          p &&
+            Math.abs(p.r - 247) <= 10 &&
+            Math.abs(p.g - 247) <= 10 &&
+            Math.abs(p.b - 249) <= 10,
+        );
+
+      const navigateAndWait = async (
+        paneId: string,
+        targetUrl: string,
+        expectedTitle?: string,
+      ): Promise<WebContents | null> => {
+        await evaluate<void>(
+          themeChromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(paneId)}, ${JSON.stringify(targetUrl)})`,
+        );
+        const paneWc = await waitForPaneWebContents(themeWindow!, paneId, 5000);
+        if (!paneWc) return null;
+        await waitForAsync(
+          async () => {
+            if (paneWc.isDestroyed()) return false;
+            if (paneWc.getURL() !== targetUrl || paneWc.isLoadingMainFrame()) return false;
+            if (!expectedTitle) return true;
+            return paneWc.getTitle() === expectedTitle;
+          },
+          6000,
+          50,
+        );
+        await waitForPaint(paneWc, 160);
+        return paneWc;
+      };
+
+      const setThemePref = async (pref: 'dark' | 'light' | 'system'): Promise<WorkspaceSnapshot> => {
+        await evaluate<void>(
+          themeChromeWc,
+          `window.tilde.updateSettings({ theme: ${JSON.stringify(pref)} })`,
+        );
+        const expectedResolved: 'dark' | 'light' =
+          pref === 'light'
+            ? 'light'
+            : pref === 'dark'
+              ? 'dark'
+              : nativeTheme.shouldUseDarkColors
+                ? 'dark'
+                : 'light';
+        await waitForAsync(async () => {
+          const snap = await getThemeState();
+          const chromeAttr = await evaluate<string>(
+            themeChromeWc,
+            "document.documentElement.dataset.theme || ''",
+          );
+          return (
+            nativeTheme.themeSource === pref &&
+            snap.resolvedTheme === expectedResolved &&
+            chromeAttr === expectedResolved
+          );
+        }, 4000, 40);
+        await delay(100);
+        return getThemeState();
+      };
+
+      const hnUrl = `${baseUrl}/hn-style`;
+      const plainUrl = `${baseUrl}/unstyled-plain`;
+      const darkSchemeUrl = `${baseUrl}/dark-scheme`;
+
+      // 1. Unthemed webpage canvas pixel check (HN-style & unstyled black-text HTML)
+      //    in BOTH Dark and Light themes -> outer canvas MUST be opaque white (#ffffff).
+      const darkSnap = await setThemePref('dark');
+      const primaryPaneId = darkSnap.activePaneId;
+      const hnWc = await navigateAndWait(primaryPaneId, hnUrl, 'HN Style Unthemed');
+      const hnDarkPixels = hnWc
+        ? await capturePixels(hnWc, [
+            { xFrac: 0.03, yPx: 20 },
+            { xFrac: 0.97, yPx: 20 },
+            { xFrac: 0.5, yFrac: 0.75 },
+          ])
+        : [];
+      const hnDarkOuterWhiteOk =
+        hnDarkPixels.length === 3 && hnDarkPixels.every((px) => isWhitePixel(px));
+
+      const plainWc = await navigateAndWait(primaryPaneId, plainUrl, 'Unstyled Plain HTML');
+      const plainDarkPixels = plainWc
+        ? await capturePixels(plainWc, [
+            { xFrac: 0.5, yFrac: 0.75 },
+            { xFrac: 0.9, yFrac: 0.75 },
+          ])
+        : [];
+      const plainDarkWhiteOk =
+        plainDarkPixels.length === 2 && plainDarkPixels.every((px) => isWhitePixel(px));
+
+      await setThemePref('light');
+      const hnLightWc = await navigateAndWait(primaryPaneId, hnUrl, 'HN Style Unthemed');
+      const hnLightPixels = hnLightWc
+        ? await capturePixels(hnLightWc, [
+            { xFrac: 0.03, yPx: 20 },
+            { xFrac: 0.97, yPx: 20 },
+            { xFrac: 0.5, yFrac: 0.75 },
+          ])
+        : [];
+      const hnLightOuterWhiteOk =
+        hnLightPixels.length === 3 && hnLightPixels.every((px) => isWhitePixel(px));
+
+      unthemedWebCanvasWhiteOk = Boolean(
+        hnDarkOuterWhiteOk && plainDarkWhiteOk && hnLightOuterWhiteOk,
+      );
+
+      // 2. `color-scheme: dark` webpage check in Dark theme -> Chromium MUST render dark canvas!
+      await setThemePref('dark');
+      const darkSchemeWc = await navigateAndWait(primaryPaneId, darkSchemeUrl, 'Dark Scheme Native');
+      const darkSchemePixels = darkSchemeWc
+        ? await capturePixels(darkSchemeWc, [
+            { xFrac: 0.5, yFrac: 0.75 },
+            { xFrac: 0.9, yFrac: 0.75 },
+          ])
+        : [];
+      darkColorSchemeCanvasDarkOk =
+        darkSchemePixels.length === 2 && darkSchemePixels.every((px) => isDarkCanvasPixel(px));
+
+      // 3. `about:blank` theme-aware pane check:
+      //    Dark about:blank (#16171a) -> switch to Light (#f7f7f9) -> navigate to /hn-style (#ffffff).
+      const beforeBlankSplit = await getThemeState();
+      await evaluate<void>(
+        themeChromeWc,
+        `window.tilde.splitPane(${JSON.stringify(primaryPaneId)}, 'right', 'about:blank')`,
+      );
+      const afterBlankSplit = await getThemeState();
+      const blankPaneId =
+        afterBlankSplit.panes.find(
+          (pane) => !beforeBlankSplit.panes.some((prev) => prev.id === pane.id),
+        )?.id ?? afterBlankSplit.activePaneId;
+      const blankWc = await waitForPaneWebContents(themeWindow, blankPaneId, 5000);
+      await delay(180);
+      const blankDarkPixels = blankWc
+        ? await capturePixels(blankWc, [
+            { xFrac: 0.5, yFrac: 0.5 },
+            { xFrac: 0.85, yFrac: 0.8 },
+          ])
+        : [];
+      const blankDarkOk =
+        blankDarkPixels.length === 2 && blankDarkPixels.every((px) => isDarkIslandPixel(px));
+
+      await setThemePref('light');
+      await delay(180);
+      const blankLightPixels = blankWc
+        ? await capturePixels(blankWc, [
+            { xFrac: 0.5, yFrac: 0.5 },
+            { xFrac: 0.85, yFrac: 0.8 },
+          ])
+        : [];
+      const blankLightOk =
+        blankLightPixels.length === 2 && blankLightPixels.every((px) => isLightIslandPixel(px));
+
+      // Switch back to Dark before navigating that about:blank pane to /hn-style so
+      // white transition is proven even in Dark mode (and not relying on light theme).
+      await setThemePref('dark');
+      const blankToHnWc = await navigateAndWait(blankPaneId, hnUrl, 'HN Style Unthemed');
+      const blankToHnPixels = blankToHnWc
+        ? await capturePixels(blankToHnWc, [
+            { xFrac: 0.03, yPx: 20 },
+            { xFrac: 0.97, yPx: 20 },
+          ])
+        : [];
+      const blankToHnWhiteOk =
+        blankToHnPixels.length === 2 && blankToHnPixels.every((px) => isWhitePixel(px));
+
+      aboutBlankThemeAwareOk = Boolean(blankDarkOk && blankLightOk && blankToHnWhiteOk);
+
+      // 4. Live system-adaptive theme switching across chromeView, #pane-header,
+      //    #settings, #top-popover, #command, and PassiveHudController.
+      const inspectSurfaceTheme = async (
+        wc: WebContents | null,
+        selector: string,
+      ): Promise<{ dataTheme: string; bg: string; exists: boolean }> => {
+        if (!wc || wc.isDestroyed()) {
+          return { dataTheme: '', bg: '', exists: false };
+        }
+        return evaluate<{ dataTheme: string; bg: string; exists: boolean }>(
+          wc,
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            return {
+              dataTheme: document.documentElement.dataset.theme || '',
+              bg: el ? getComputedStyle(el).backgroundColor : '',
+              exists: Boolean(el),
+            };
+          })()`,
+        );
+      };
+
+      const expectedIslandBg = (theme: 'light' | 'dark'): string =>
+        theme === 'light' ? 'rgb(247, 247, 249)' : 'rgb(22, 23, 26)';
+      const expectedSurfaceBg = (theme: 'light' | 'dark'): string =>
+        theme === 'light' ? 'rgba(249, 249, 251, 0.96)' : 'rgba(28, 29, 33, 0.96)';
+
+      const verifyAllSurfacesForTheme = async (expected: 'light' | 'dark') => {
+        const snap = await setThemePref(expected);
+        const islandBg = expectedIslandBg(expected);
+        const surfaceBg = expectedSurfaceBg(expected);
+
+        // (a) chromeView
+        const chromeCheck = await inspectSurfaceTheme(themeChromeWc, '.pane-island');
+        const chromeOk =
+          chromeCheck.exists &&
+          chromeCheck.dataTheme === expected &&
+          chromeCheck.bg === islandBg;
+
+        // (b) #pane-header (auto-hide floating pane titlebar)
+        themeWindow!.header.setWindowActive(true);
+        themeWindow!.header.reveal(snap.activePaneId, 30_000);
+        const headerWc = themeWindow!.header.getWebContents();
+        let headerCheck = { dataTheme: '', bg: '', exists: false };
+        if (headerWc && !headerWc.isDestroyed()) {
+          await waitForAsync(async () => {
+            headerCheck = await inspectSurfaceTheme(headerWc, '.floating-header');
+            return headerCheck.exists && headerCheck.dataTheme === expected;
+          }, 4000, 40);
+        }
+        const paneHeaderOk =
+          headerCheck.exists &&
+          headerCheck.dataTheme === expected &&
+          headerCheck.bg === islandBg;
+
+        // (c) #settings
+        await evaluate<void>(themeChromeWc, "window.tilde.openSettings('appearance')");
+        const settingsWc = themeWindow!.settingsOverlay.getWebContents();
+        let settingsCheck = { dataTheme: '', bg: '', exists: false };
+        if (settingsWc && !settingsWc.isDestroyed()) {
+          await waitForAsync(async () => {
+            settingsCheck = await inspectSurfaceTheme(settingsWc, '.settings-modal');
+            return settingsCheck.exists && settingsCheck.dataTheme === expected;
+          }, 5000, 50);
+        }
+        const settingsOk =
+          settingsCheck.exists &&
+          settingsCheck.dataTheme === expected &&
+          settingsCheck.bg === surfaceBg;
+        await evaluate<void>(themeChromeWc, 'window.tilde.closeSettings()');
+        await delay(50);
+
+        // (d) #top-popover
+        await evaluate<void>(
+          themeChromeWc,
+          "window.tilde.openTopPopover({ kind: 'tab-bar-overflow', anchorRect: { x: 1200, y: 8, width: 28, height: 28 }, placement: 'bottom-end' })",
+        );
+        const topPopWc = themeWindow!.topPopoverOverlay.getWebContents();
+        let topPopoverCheck = { dataTheme: '', bg: '', exists: false };
+        if (topPopWc && !topPopWc.isDestroyed()) {
+          await waitForAsync(async () => {
+            topPopoverCheck = await inspectSurfaceTheme(topPopWc, '.tilde-popover-surface');
+            return topPopoverCheck.exists && topPopoverCheck.dataTheme === expected;
+          }, 5000, 50);
+        }
+        const topPopoverOk =
+          topPopoverCheck.exists &&
+          topPopoverCheck.dataTheme === expected &&
+          topPopoverCheck.bg === surfaceBg;
+        await evaluate<void>(themeChromeWc, 'window.tilde.closeTopPopover()');
+        await delay(50);
+
+        // (e) #command
+        await evaluate<void>(themeChromeWc, 'window.tilde.openCommandBar()');
+        const cmdWc = themeWindow!.commandBar.getWebContents();
+        let commandCheck = { dataTheme: '', bg: '', exists: false };
+        if (cmdWc && !cmdWc.isDestroyed()) {
+          await waitForAsync(async () => {
+            commandCheck = await inspectSurfaceTheme(cmdWc, '.cmd-dialog');
+            return commandCheck.exists && commandCheck.dataTheme === expected;
+          }, 5000, 50);
+        }
+        const commandOk =
+          commandCheck.exists &&
+          commandCheck.dataTheme === expected &&
+          commandCheck.bg === surfaceBg;
+        await evaluate<void>(themeChromeWc, 'window.tilde.closeCommandBar()');
+        await delay(50);
+
+        // (f) PassiveHudController
+        themeWindow!.passiveHud.setHostFocused(true);
+        themeWindow!.passiveHud.setHoveredLinkUrl(`${baseUrl}/hn-style`, 0);
+        let passiveHudCheck = { dataTheme: '', bg: '', exists: false };
+        await waitForAsync(async () => {
+          const hudWin = themeWindow!.passiveHud.getWindow();
+          if (!hudWin || hudWin.isDestroyed()) return false;
+          passiveHudCheck = await inspectSurfaceTheme(
+            hudWin.webContents as unknown as WebContents,
+            '#hover-pill',
+          );
+          return passiveHudCheck.exists && passiveHudCheck.dataTheme === expected;
+        }, 5000, 50);
+        const passiveHudOk =
+          themeWindow!.passiveHud.getState().resolvedTheme === expected &&
+          passiveHudCheck.exists &&
+          passiveHudCheck.dataTheme === expected &&
+          passiveHudCheck.bg === surfaceBg;
+        themeWindow!.passiveHud.clearHover(true);
+
+        const ok = Boolean(
+          nativeTheme.themeSource === expected &&
+            snap.resolvedTheme === expected &&
+            chromeOk &&
+            paneHeaderOk &&
+            settingsOk &&
+            topPopoverOk &&
+            commandOk &&
+            passiveHudOk,
+        );
+        return {
+          ok,
+          nativeThemeSource: nativeTheme.themeSource,
+          snapshotResolvedTheme: snap.resolvedTheme,
+          chromeOk,
+          chromeCheck,
+          paneHeaderOk,
+          headerCheck,
+          settingsOk,
+          settingsCheck,
+          topPopoverOk,
+          topPopoverCheck,
+          commandOk,
+          commandCheck,
+          passiveHudOk,
+          passiveHudCheck,
+        };
+      };
+
+      const lightSwitchReport = await verifyAllSurfacesForTheme('light');
+      const darkSwitchReport = await verifyAllSurfacesForTheme('dark');
+      const systemSnap = await setThemePref('system');
+      const expectedSystemResolved: 'dark' | 'light' = nativeTheme.shouldUseDarkColors
+        ? 'dark'
+        : 'light';
+      const systemChromeAttr = await evaluate<string>(
+        themeChromeWc,
+        "document.documentElement.dataset.theme || ''",
+      );
+      const systemModeOk = Boolean(
+        nativeTheme.themeSource === 'system' &&
+          systemSnap.resolvedTheme === expectedSystemResolved &&
+          themeWindow.getResolvedTheme() === expectedSystemResolved &&
+          themeWindow.passiveHud.getState().resolvedTheme === expectedSystemResolved &&
+          systemChromeAttr === expectedSystemResolved,
+      );
+
+      liveThemeSwitchAllSurfacesOk = Boolean(
+        lightSwitchReport.ok && darkSwitchReport.ok && systemModeOk,
+      );
+
+      webCanvasAndThemeReport = {
+        unthemedWebCanvasWhiteOk,
+        hnDarkOuterWhiteOk,
+        hnDarkPixels,
+        plainDarkWhiteOk,
+        plainDarkPixels,
+        hnLightOuterWhiteOk,
+        hnLightPixels,
+        darkColorSchemeCanvasDarkOk,
+        darkSchemePixels,
+        aboutBlankThemeAwareOk,
+        blankDarkOk,
+        blankDarkPixels,
+        blankLightOk,
+        blankLightPixels,
+        blankToHnWhiteOk,
+        blankToHnPixels,
+        liveThemeSwitchAllSurfacesOk,
+        lightSwitchReport,
+        darkSwitchReport,
+        systemModeOk,
+        systemDetails: {
+          nativeThemeSource: nativeTheme.themeSource,
+          shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+          expectedSystemResolved,
+          snapshotResolvedTheme: systemSnap.resolvedTheme,
+          systemChromeAttr,
+        },
+      };
+    } catch (error) {
+      notes.push(`web canvas & theme E2E failed: ${String(error)}`);
+    } finally {
+      try {
+        nativeTheme.themeSource = initialNativeThemeSource;
+      } catch {
+        // ignore
+      }
+      if (themeWindow) {
+        themeE2eDiagnostics = {
+          consoleErrors: [
+            ...themeWindow.diagnostics.consoleErrors,
+            ...themeWindow.settingsOverlay.diagnostics.consoleErrors,
+            ...themeWindow.topPopoverOverlay.diagnostics.consoleErrors,
+            ...themeWindow.commandBar.diagnostics.consoleErrors,
+          ],
+          pageCrashes: [
+            ...themeWindow.diagnostics.pageCrashes,
+            ...themeWindow.settingsOverlay.diagnostics.pageCrashes,
+            ...themeWindow.topPopoverOverlay.diagnostics.pageCrashes,
+            ...themeWindow.commandBar.diagnostics.pageCrashes,
+          ],
+          loadFailures: [
+            ...themeWindow.diagnostics.loadFailures,
+            ...themeWindow.settingsOverlay.diagnostics.loadFailures,
+            ...themeWindow.topPopoverOverlay.diagnostics.loadFailures,
+            ...themeWindow.commandBar.diagnostics.loadFailures,
+          ],
+        };
+        try {
+          if (!themeWindow.window.isDestroyed()) {
+            themeWindow.window.destroy();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        themeSettingsStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(themeDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
     } catch {
@@ -8680,6 +9256,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     topPopoverConsoleClean: topPopoverDiagnostics.consoleErrors.length === 0,
     reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
     multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
+    themeE2eConsoleClean: themeE2eDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
@@ -8689,6 +9266,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     topPopoverNoPageCrash: topPopoverDiagnostics.pageCrashes.length === 0,
     reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
     multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
+    themeE2eNoPageCrash: themeE2eDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
@@ -8698,7 +9276,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       settingsDiagnostics.loadFailures.length === 0 &&
       topPopoverDiagnostics.loadFailures.length === 0 &&
       reloadedShellDiagnostics.loadFailures.length === 0 &&
-      multiProfileDiagnostics.loadFailures.length === 0,
+      multiProfileDiagnostics.loadFailures.length === 0 &&
+      themeE2eDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
     commandBridgeExposed,
@@ -8782,6 +9361,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     multiProfileCreateWorkAndIsolationOk,
     multiProfileCrossWindowDragRejectedOk,
     multiProfileReloadAndDeleteOk,
+    unthemedWebCanvasWhiteOk,
+    darkColorSchemeCanvasDarkOk,
+    aboutBlankThemeAwareOk,
+    liveThemeSwitchAllSurfacesOk,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -8863,6 +9446,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       topPopover: topPopoverDiagnostics,
       reloadedShell: reloadedShellDiagnostics,
       multiProfile: multiProfileDiagnostics,
+      themeE2e: themeE2eDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -8887,6 +9471,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     dailyDriver: dailyDriverReport,
     flatSidebar: flatSidebarReport,
     multiProfile: multiProfileReport,
+    webCanvasAndTheme: webCanvasAndThemeReport,
     paneCornerRadius: (paneCornerRadiusReport = {
       ok: paneCornerRadiusPolicyVerified,
       paneHeaderAutoHideDefault,
