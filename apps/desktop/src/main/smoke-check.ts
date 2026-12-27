@@ -7,7 +7,7 @@
  * returns whether the critical checks passed.
  */
 
-import { app, BaseWindow, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
+import { app, BaseWindow, ipcMain, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
 import type { Session as ElectronSession, WebContents } from 'electron';
 import {
   existsSync,
@@ -18,11 +18,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as zlib from 'node:zlib';
 import {
   buildBrowserIdentityProfile,
   configureBrowserIdentitySession,
@@ -33,9 +36,13 @@ import {
 } from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import {
+  assertChromeWebStoreIpcEvent,
   createExtensionManager,
+  encodeChromiumExtensionId,
   SHELL_SESSION_PARTITION,
   type ExtensionManager,
+  type WebStoreFetchLike,
+  type WebStoreResponseLike,
 } from './extensions';
 import { floatingChromeBoundsFor } from './floating-pane-chrome';
 import {
@@ -72,7 +79,9 @@ import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import {
   createAppUpdaterManager,
   resolveUpdateFeedUrl,
+  type AutoUpdaterLike,
   type AppUpdaterManager,
+  type UpdaterFetchLike,
 } from './updater';
 import {
   MainWindow,
@@ -83,6 +92,7 @@ import {
   setProfileIpcHandlers,
   setUpdateIpcHandlers,
 } from './window-manager';
+import { IPC_CHANNELS } from '../shared/contract';
 import type {
   ClearBrowsingDataResult,
   CommandBarSnapshot,
@@ -97,6 +107,7 @@ import type {
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebStoreInstallResult,
   WorkspaceSnapshot,
 } from '../shared/contract';
 import {
@@ -573,6 +584,152 @@ function reserveUnusedLoopbackPort(): Promise<number> {
   });
 }
 
+// Valid 1x1 transparent PNG bytes for synthetic CRX3 smoke fixtures.
+const SMOKE_TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+function smokeCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildSmokeZipBuffer(
+  files: Array<{ name: string; content: Buffer | string; deflate?: boolean }>,
+): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf8');
+    const raw = Buffer.isBuffer(file.content) ? file.content : Buffer.from(file.content, 'utf8');
+    const method = file.deflate ? 8 : 0;
+    const compressed = file.deflate ? zlib.deflateRawSync(raw) : raw;
+    const checksum = smokeCrc32(raw);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(raw.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localParts.push(localHeader, nameBuf, compressed);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(raw.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function smokeEncodeVarint(value: number): Buffer {
+  const bytes: number[] = [];
+  let v = value >>> 0;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+function smokeEncodeBytesField(fieldNumber: number, payload: Buffer): Buffer {
+  return Buffer.concat([
+    smokeEncodeVarint((fieldNumber << 3) | 2),
+    smokeEncodeVarint(payload.length),
+    payload,
+  ]);
+}
+
+function generateSmokeCrx3Fixture(spec: {
+  name: string;
+  version: string;
+  description: string;
+  permissions: string[];
+  hostPermissions: string[];
+}): { extensionId: string; crxBuffer: Buffer } {
+  const { publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+  const publicKeyDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const crxId16 = crypto.createHash('sha256').update(publicKeyDer).digest().subarray(0, 16);
+  const extensionId = encodeChromiumExtensionId(crxId16);
+
+  const manifest = {
+    manifest_version: 3,
+    name: spec.name,
+    version: spec.version,
+    description: spec.description,
+    key: publicKeyDer.toString('base64'),
+    permissions: spec.permissions,
+    host_permissions: spec.hostPermissions,
+    icons: { '128': 'icon.png' },
+    action: { default_title: spec.name },
+  };
+  const zipBuf = buildSmokeZipBuffer([
+    { name: 'manifest.json', content: JSON.stringify(manifest, null, 2), deflate: true },
+    { name: 'icon.png', content: SMOKE_TINY_PNG, deflate: false },
+  ]);
+
+  const proof = Buffer.concat([
+    smokeEncodeBytesField(1, publicKeyDer),
+    smokeEncodeBytesField(2, Buffer.from('synthetic-rsa-signature')),
+  ]);
+  const signedData = smokeEncodeBytesField(1, crxId16);
+  const crxHeader = Buffer.concat([
+    smokeEncodeBytesField(2, proof),
+    smokeEncodeBytesField(10_000, signedData),
+  ]);
+  const prefix = Buffer.alloc(12);
+  prefix.write('Cr24', 0, 'ascii');
+  prefix.writeUInt32LE(3, 4);
+  prefix.writeUInt32LE(crxHeader.length, 8);
+  return {
+    extensionId,
+    crxBuffer: Buffer.concat([prefix, crxHeader, zipBuf]),
+  };
+}
+
 export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean> {
   const runStartedAt = Date.now();
   const log = (message: string): void => {
@@ -722,6 +879,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track3CompanionDevToolsToggle = false;
   let track3CompanionDevToolsCleanup = false;
   let track3DetachedDevToolsToggle = false;
+  let cwsOriginLockOk = false;
+  let cwsInstallTopLayerAndProfileIsolationOk = false;
+  let cwsCancelCleansStagedTempOk = false;
+  let cwsReport: Record<string, unknown> = {};
+  let cwsE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
   let track3Report: Record<string, unknown> = {};
   let htmlFullScreenTakeoverAndRestore = false;
   let htmlFullScreenReport: Record<string, unknown> = {};
@@ -768,6 +934,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let autoUpdatePreloadIpcOk = false;
   let autoUpdateAboutSettingsDarkAndLightOk = false;
   let autoUpdateAutoCheckTogglePersistsOk = false;
+  let autoUpdateStreamProgressAndCancelOk = false;
+  let autoUpdateCompleteToVerifyingOk = false;
   let autoUpdateReport: Record<string, unknown> = {};
   let autoUpdateE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
@@ -3960,6 +4128,725 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           }
         }
 
+        // 3.6 Strict Chrome Web Store origin-lock on live non-CWS http://127.0.0.1 pane
+        //     and main-process IPC_CHANNELS.webstore.* sender rejection.
+        let cwsOriginLockDetails: Record<string, unknown> = {};
+        {
+          const originSnap = await getShellState();
+          const originPane = originSnap.panes[0];
+          if (originPane && baseUrl) {
+            const originUrl = `${baseUrl}/alpha?cws-origin-lock=1`;
+            await evaluate<void>(
+              chromeWc,
+              `window.tilde.navigatePane(${JSON.stringify(originPane.id)}, ${JSON.stringify(originUrl)})`,
+            );
+            const originWc = await waitForPaneWebContents(mainWindow, originPane.id, 6000);
+            if (originWc) {
+              await waitFor(
+                () => !originWc.isDestroyed() && originWc.getURL() === originUrl,
+                5000,
+                50,
+              );
+              await delay(100);
+              const pageGlobals = await evaluate<{
+                webstorePrivateType: string;
+                managementType: string;
+                url: string;
+              }>(
+                originWc,
+                `({
+                  webstorePrivateType: typeof (window.chrome && window.chrome.webstorePrivate),
+                  managementType: typeof (window.chrome && window.chrome.management),
+                  url: window.location.href,
+                })`,
+              );
+              const nonCwsGlobalsAbsent =
+                pageGlobals.webstorePrivateType === 'undefined' &&
+                pageGlobals.managementType === 'undefined';
+
+              // Prove main-process assertChromeWebStoreIpcEvent & every registered
+              // IPC_CHANNELS.webstore.* handler reject non-CWS live WebContents senders.
+              let paneSenderRejected = false;
+              try {
+                assertChromeWebStoreIpcEvent({
+                  sender: originWc,
+                  senderFrame: originWc.mainFrame,
+                });
+              } catch (err) {
+                paneSenderRejected = /disallowed-origin/i.test(String(err));
+              }
+
+              let chromeSenderRejected = false;
+              try {
+                assertChromeWebStoreIpcEvent({
+                  sender: chromeWc,
+                  senderFrame: chromeWc.mainFrame,
+                });
+              } catch (err) {
+                chromeSenderRejected = /disallowed-origin/i.test(String(err));
+              }
+
+              const invokeHandlersMap = (
+                ipcMain as unknown as {
+                  _invokeHandlers?: Map<
+                    string,
+                    (event: unknown, ...args: unknown[]) => unknown
+                  >;
+                }
+              )._invokeHandlers;
+              const wsInvokeChannels = [
+                IPC_CHANNELS.webstore.getExtensionStatus,
+                IPC_CHANNELS.webstore.beginInstall,
+                IPC_CHANNELS.webstore.completeInstall,
+                IPC_CHANNELS.webstore.managementGetAll,
+                IPC_CHANNELS.webstore.managementGet,
+                IPC_CHANNELS.webstore.managementSetEnabled,
+                IPC_CHANNELS.webstore.managementUninstall,
+              ];
+              const rejectedChannels: string[] = [];
+              for (const channel of wsInvokeChannels) {
+                const handler = invokeHandlersMap?.get(channel);
+                if (!handler) continue;
+                try {
+                  await Promise.resolve(
+                    handler(
+                      { sender: originWc, senderFrame: originWc.mainFrame },
+                      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                    ),
+                  );
+                } catch (err) {
+                  if (/Rejected Chrome Web Store IPC/i.test(String(err))) {
+                    rejectedChannels.push(channel);
+                  }
+                }
+              }
+              const allRegisteredHandlersRejected =
+                !invokeHandlersMap || rejectedChannels.length === wsInvokeChannels.length;
+
+              cwsOriginLockOk = Boolean(
+                nonCwsGlobalsAbsent &&
+                  paneSenderRejected &&
+                  chromeSenderRejected &&
+                  allRegisteredHandlersRejected,
+              );
+              cwsOriginLockDetails = {
+                pageGlobals,
+                nonCwsGlobalsAbsent,
+                paneSenderRejected,
+                chromeSenderRejected,
+                rejectedChannelCount: rejectedChannels.length,
+                expectedChannelCount: wsInvokeChannels.length,
+              };
+            }
+          }
+        }
+
+        // 3.7 Live Chrome Web Store install flow via loopback mock Omaha CRX3 server:
+        //     fetching -> confirm -> #top-popover z-order above tiled & floating panes ->
+        //     TopExtensionInstallSheet DOM -> real sendInputEvent confirmation ->
+        //     per-profile isolation -> clean detach -> cancel & temp file cleanup.
+        {
+          const cwsDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-cws-'));
+          const fixture1 = generateSmokeCrx3Fixture({
+            name: 'Tilde Smoke CWS Fixture',
+            version: '2.4.1',
+            description: 'Key-verified CRX3 fixture for live Electron CWS install E2E.',
+            permissions: ['storage', 'tabs'],
+            hostPermissions: ['https://example.com/*'],
+          });
+          const fixture2 = generateSmokeCrx3Fixture({
+            name: 'Tilde Smoke CWS Cancel Fixture',
+            version: '1.0.9',
+            description: 'Cancel and temp cleanup CRX3 fixture.',
+            permissions: ['storage'],
+            hostPermissions: ['https://cancel.example.com/*'],
+          });
+          const crxFixtures = new Map<string, Buffer>([
+            [fixture1.extensionId, fixture1.crxBuffer],
+            [fixture2.extensionId, fixture2.crxBuffer],
+          ]);
+
+          let holdSecondChunk = false;
+          let releaseChunkGate: (() => void) | null = null;
+          let chunk1SentCount = 0;
+          let abortedStreamCount = 0;
+          let omahaRequestsSeen = 0;
+          let omahaServer: http.Server | null = null;
+          let cwsProfileStore: ProfileStore | null = null;
+          let cwsSettingsStore: SettingsStore | null = null;
+          let cwsRuntimeManager: ProfileRuntimeManager | null = null;
+          let cwsWindow: MainWindow | null = null;
+          const previousMainWindow = mainWindow;
+
+          try {
+            log('e2e: CWS install flow (loopback Omaha CRX3, #top-popover z-order, profile isolation, cancel cleanup)');
+            omahaServer = http.createServer((req, res) => {
+              omahaRequestsSeen += 1;
+              const parsedReqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+              const xParam = parsedReqUrl.searchParams.get('x') ?? '';
+              const idMatch = /(?:^|&)id=([a-p]{32})(?:&|$)/i.exec(xParam);
+              const extId = idMatch?.[1]?.toLowerCase() ?? '';
+              const crxBuf = crxFixtures.get(extId);
+              if (!crxBuf) {
+                res.writeHead(204);
+                res.end();
+                return;
+              }
+              const splitAt = Math.max(16, Math.floor(crxBuf.length / 2));
+              const chunk1 = crxBuf.subarray(0, splitAt);
+              const chunk2 = crxBuf.subarray(splitAt);
+
+              res.writeHead(200, {
+                'Content-Type': 'application/x-chrome-extension',
+                'Content-Length': String(crxBuf.length),
+                'Cache-Control': 'no-store',
+              });
+              res.write(chunk1);
+              chunk1SentCount += 1;
+
+              let finished = false;
+              req.on('close', () => {
+                if (!finished) {
+                  abortedStreamCount += 1;
+                }
+              });
+
+              const sendRest = (): void => {
+                if (res.destroyed || res.writableEnded) return;
+                finished = true;
+                res.end(chunk2);
+              };
+
+              if (holdSecondChunk) {
+                releaseChunkGate = sendRest;
+              } else {
+                setTimeout(sendRest, 40);
+              }
+            });
+
+            const omahaPort = await new Promise<number>((resolve, reject) => {
+              omahaServer!.once('error', reject);
+              omahaServer!.listen(0, '127.0.0.1', () => {
+                const addr = omahaServer!.address() as net.AddressInfo | null;
+                if (!addr || typeof addr.port !== 'number') {
+                  reject(new Error('Failed to bind mock Omaha server'));
+                  return;
+                }
+                resolve(addr.port);
+              });
+            });
+
+            const loopbackFetchImpl: WebStoreFetchLike = async (rawUrl, init) => {
+              const parsed = new URL(rawUrl);
+              const targetUrl = `http://127.0.0.1:${omahaPort}${parsed.pathname}${parsed.search}`;
+              const resp = await globalThis.fetch(targetUrl, {
+                method: init?.method,
+                redirect: init?.redirect,
+                signal: init?.signal,
+                headers: init?.headers,
+              });
+              return resp as unknown as WebStoreResponseLike;
+            };
+
+            cwsSettingsStore = createSettingsStore({ dataDir: cwsDataDir, log });
+            cwsProfileStore = createProfileStore({ dataDir: cwsDataDir, log });
+            const personalProfile = cwsProfileStore.get(DEFAULT_PROFILE_ID)!;
+            const workProfile = cwsProfileStore.create({
+              name: 'Work',
+              icon: 'briefcase',
+            });
+            cwsRuntimeManager = createProfileRuntimeManager({
+              dataDir: cwsDataDir,
+              settingsStore: cwsSettingsStore,
+              shellSession: session.fromPartition(SHELL_SESSION_PARTITION),
+              resolvePaneId: (webContents, profileId) => {
+                if (!webContents) return null;
+                const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+                if (!match || match.window.profileId !== profileId) return null;
+                return match.paneId;
+              },
+              log,
+            });
+
+            const personalRuntime = await cwsRuntimeManager.ensureProfileInitialized(
+              personalProfile.id,
+            );
+            const workRuntime = await cwsRuntimeManager.ensureProfileInitialized(workProfile.id);
+
+            const cwsController = createTilingCoreWorkspaceController({
+              initialUrl: 'about:blank',
+            });
+            for (const pane of cwsController.getSnapshot().panes) {
+              cwsController.navigatePane(pane.id, 'about:blank');
+            }
+
+            const buildProfileSummaries = (): ProfileSummary[] =>
+              cwsProfileStore!.list().map((p) => ({
+                id: p.id,
+                name: p.name,
+                icon: normalizeProfileAvatarIcon(p.icon),
+                isDefault: p.isDefault,
+                openWindowCount: p.id === personalProfile.id ? 1 : 0,
+                tabCount: 1,
+                lastUsedAt: 0,
+              }));
+
+            cwsWindow = new MainWindow({
+              controller: cwsController,
+              preloadPath: options.preloadPath,
+              overlayPreloadPath: options.overlayPreloadPath,
+              commandPreloadPath: options.commandPreloadPath,
+              panePreloadPath: options.panePreloadPath,
+              userAgent: drm.userAgent,
+              profileId: personalProfile.id,
+              browsingSession: personalRuntime.session as ElectronSession,
+              browsingStore: personalRuntime.browsingStore,
+              extensionManager: personalRuntime.extensionManager,
+              settingsStore: cwsSettingsStore,
+              getProfilesSnapshot: buildProfileSummaries,
+              webStoreDownloadOptions: { fetchImpl: loopbackFetchImpl },
+              show: false,
+              animateLayout: false,
+              log,
+            });
+            setActiveMainWindow(cwsWindow);
+            await withTimeout(cwsWindow.chromeReady, 8000, undefined);
+            const cwsChromeWc = cwsWindow.chromeView.webContents;
+            await waitForAsync(
+              async () =>
+                (await evaluate<string>(cwsChromeWc, 'typeof window.tilde')) === 'object' &&
+                (await evaluate<number>(
+                  cwsChromeWc,
+                  "document.querySelectorAll('.pane-island').length",
+                )) > 0,
+              6000,
+              50,
+            );
+
+            const getCwsState = async (): Promise<WorkspaceSnapshot> =>
+              evaluate<WorkspaceSnapshot>(cwsChromeWc, 'window.tilde.getState()');
+
+            // Mount BOTH a tiled live web pane AND a floating live web pane so we prove
+            // #top-popover mounts strictly above every tiled and floating WebContentsView.
+            const initCwsSnap = await getCwsState();
+            const tiledPaneId = initCwsSnap.panes[0]?.id;
+            if (tiledPaneId && baseUrl) {
+              await evaluate<void>(
+                cwsChromeWc,
+                `window.tilde.navigatePane(${JSON.stringify(tiledPaneId)}, ${JSON.stringify(`${baseUrl}/alpha`)})`,
+              );
+              await evaluate<void>(
+                cwsChromeWc,
+                `window.tilde.splitPane(${JSON.stringify(tiledPaneId)}, 'right', ${JSON.stringify(`${baseUrl}/beta`)})`,
+              );
+              await delay(80);
+              const afterSplitCws = await getCwsState();
+              const secondPane = afterSplitCws.panes.find((p) => p.id !== tiledPaneId);
+              if (secondPane) {
+                await evaluate<void>(
+                  cwsChromeWc,
+                  `window.tilde.floatPane(${JSON.stringify(secondPane.id)})`,
+                );
+                await delay(80);
+              }
+            }
+
+            const checkTopPopoverAboveAllPanes = async (): Promise<{
+              mounted: boolean;
+              topPopoverIdx: number;
+              maxPaneIdx: number;
+              tiledCount: number;
+              floatingCount: number;
+            }> => {
+              const snap = await getCwsState();
+              const children = cwsWindow!.window.contentView.children;
+              const tpView = cwsWindow!.topPopoverOverlay.getView();
+              const tpIdx = tpView ? children.indexOf(tpView) : -1;
+              const indices: number[] = [];
+              for (const p of snap.panes) {
+                const v = cwsWindow!.paneViews.getView(p.id);
+                if (v) indices.push(children.indexOf(v));
+              }
+              for (const fp of snap.floatingPanes) {
+                const webV = cwsWindow!.paneViews.getView(fp.id);
+                const chromeV = cwsWindow!.floatingChrome.getView(fp.id);
+                if (webV) indices.push(children.indexOf(webV));
+                if (chromeV) indices.push(children.indexOf(chromeV));
+              }
+              const maxPaneIdx = indices.length > 0 ? Math.max(...indices) : -1;
+              return {
+                mounted: cwsWindow!.topPopoverOverlay.isMounted(),
+                topPopoverIdx: tpIdx,
+                maxPaneIdx,
+                tiledCount: snap.panes.length,
+                floatingCount: snap.floatingPanes.length,
+              };
+            };
+
+            // Step A: Trigger CWS install with chunk 2 gated to observe `fetching` -> `confirm`.
+            holdSecondChunk = true;
+            releaseChunkGate = null;
+            const cwsDetailUrl = `https://chromewebstore.google.com/detail/tilde-smoke-cws-fixture/${fixture1.extensionId}`;
+            await evaluate<void>(
+              cwsChromeWc,
+              `window.__cwsInstallPromise = window.tilde.installExtensionFromWebStore(${JSON.stringify(cwsDetailUrl)}, { source: 'pane-header' }); void 0;`,
+            );
+
+            const fetchingObserved = await waitForAsync(async () => {
+              const snap = await getCwsState();
+              return (
+                snap.pendingExtensionInstall?.stage === 'fetching' &&
+                cwsWindow!.topPopoverOverlay.isMounted()
+              );
+            }, 5000, 30);
+            const zOrderDuringFetching = await checkTopPopoverAboveAllPanes();
+            const tpWc = cwsWindow.topPopoverOverlay.getWebContents();
+            const fetchingSheetRendered = tpWc
+              ? await waitForAsync(
+                  async () =>
+                    evaluate<boolean>(
+                      tpWc,
+                      "Boolean(document.querySelector('.tilde-ext-install-sheet') && document.querySelector('.tilde-ext-install-progress'))",
+                    ),
+                  4000,
+                  40,
+                )
+              : false;
+
+            // Release chunk 2 -> transition cleanly to `confirm`.
+            holdSecondChunk = false;
+            if (releaseChunkGate) {
+              const release = releaseChunkGate as () => void;
+              releaseChunkGate = null;
+              release();
+            }
+
+            const confirmObserved = await waitForAsync(async () => {
+              const snap = await getCwsState();
+              return snap.pendingExtensionInstall?.stage === 'confirm';
+            }, 6000, 40);
+            const zOrderDuringConfirm = await checkTopPopoverAboveAllPanes();
+
+            let sheetDom = {
+              title: '',
+              version: '',
+              subtitle: '',
+              note: '',
+              permissionsText: '',
+              confirmBtnText: '',
+              confirmBtnRect: null as { x: number; y: number } | null,
+            };
+            if (tpWc && !tpWc.isDestroyed()) {
+              await waitForAsync(async () => {
+                sheetDom = await evaluate<typeof sheetDom>(
+                  tpWc,
+                  `(() => {
+                    const sheet = document.querySelector('.tilde-ext-install-sheet');
+                    if (!sheet) {
+                      return { title: '', version: '', subtitle: '', note: '', permissionsText: '', confirmBtnText: '', confirmBtnRect: null };
+                    }
+                    const title = (sheet.querySelector('.tilde-ext-install-title')?.textContent || '').trim();
+                    const version = (sheet.querySelector('.tilde-ext-install-version')?.textContent || '').trim();
+                    const subtitle = (sheet.querySelector('.tilde-ext-install-subtitle')?.textContent || '').trim();
+                    const note = (sheet.querySelector('.tilde-ext-install-note')?.textContent || '').trim();
+                    const permissionsText = (sheet.querySelector('.tilde-ext-install-card')?.textContent || '').trim();
+                    const buttons = Array.from(sheet.querySelectorAll('.tilde-ext-install-actions button'));
+                    const confirmBtn = buttons.find((b) => (b.textContent || '').trim() === 'Add Extension') || null;
+                    const r = confirmBtn ? confirmBtn.getBoundingClientRect() : null;
+                    return {
+                      title,
+                      version,
+                      subtitle,
+                      note,
+                      permissionsText,
+                      confirmBtnText: confirmBtn ? (confirmBtn.textContent || '').trim() : '',
+                      confirmBtnRect: r && r.width > 0 && r.height > 0
+                        ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+                        : null,
+                    };
+                  })()`,
+                );
+                return Boolean(
+                  sheetDom.title === 'Tilde Smoke CWS Fixture' &&
+                    sheetDom.confirmBtnRect !== null,
+                );
+              }, 4000, 40);
+            }
+
+            const sheetDomValid = Boolean(
+              sheetDom.title === 'Tilde Smoke CWS Fixture' &&
+                sheetDom.version === 'v2.4.1' &&
+                sheetDom.subtitle.includes('Personal') &&
+                sheetDom.note.includes('Personal') &&
+                /example\.com/i.test(sheetDom.permissionsText) &&
+                /storage|tabs|browsing|data/i.test(sheetDom.permissionsText) &&
+                sheetDom.confirmBtnText === 'Add Extension' &&
+                sheetDom.confirmBtnRect !== null,
+            );
+
+            // Confirm via real sendInputEvent mouse click on "Add Extension" inside #top-popover.
+            if (tpWc && !tpWc.isDestroyed() && sheetDom.confirmBtnRect) {
+              const { x, y } = sheetDom.confirmBtnRect;
+              tpWc.sendInputEvent({ type: 'mouseMove', x, y });
+              tpWc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+              tpWc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+            }
+
+            const installResult = await evaluate<WebStoreInstallResult | null>(
+              cwsChromeWc,
+              'window.__cwsInstallPromise',
+            );
+            const detachedAfterInstall = await waitFor(
+              () =>
+                !cwsWindow!.topPopoverOverlay.isMounted() &&
+                !cwsWindow!.window.contentView.children.includes(
+                  cwsWindow!.topPopoverOverlay.getView()!,
+                ),
+              4000,
+              40,
+            );
+            const snapAfterInstall = await getCwsState();
+            const installedInPersonalMgr = Boolean(
+              personalRuntime.extensionManager.getExtensionById(fixture1.extensionId)?.loaded,
+            );
+            const installedInPersonalSession = Boolean(
+              personalRuntime.session.extensions?.getExtension?.(fixture1.extensionId),
+            );
+            const absentFromWorkMgr =
+              !workRuntime.extensionManager.getExtensionById(fixture1.extensionId) &&
+              !workRuntime.extensionManager
+                .listExtensions()
+                .some((item) => item.id === fixture1.extensionId);
+            const absentFromWorkSession = !workRuntime.session.extensions?.getExtension?.(
+              fixture1.extensionId,
+            );
+
+            cwsInstallTopLayerAndProfileIsolationOk = Boolean(
+              fetchingObserved &&
+                fetchingSheetRendered &&
+                zOrderDuringFetching.mounted &&
+                zOrderDuringFetching.floatingCount >= 1 &&
+                zOrderDuringFetching.topPopoverIdx > zOrderDuringFetching.maxPaneIdx &&
+                zOrderDuringFetching.maxPaneIdx > 0 &&
+                confirmObserved &&
+                zOrderDuringConfirm.mounted &&
+                zOrderDuringConfirm.topPopoverIdx > zOrderDuringConfirm.maxPaneIdx &&
+                sheetDomValid &&
+                installResult?.ok === true &&
+                installResult.extension?.id === fixture1.extensionId &&
+                installResult.extension?.name === 'Tilde Smoke CWS Fixture' &&
+                installResult.extension?.version === '2.4.1' &&
+                installedInPersonalMgr &&
+                installedInPersonalSession &&
+                absentFromWorkMgr &&
+                absentFromWorkSession &&
+                detachedAfterInstall &&
+                snapAfterInstall.pendingExtensionInstall === null,
+            );
+
+            // Step B1: Cancel at `confirm` stage -> verifies staged extracted temp dir is deleted.
+            const stagePrefix2 = `tilde-crx-${fixture2.extensionId.slice(0, 8)}-`;
+            const listStageDirs2 = (): string[] =>
+              readdirSync(tmpdir()).filter((entry) => entry.startsWith(stagePrefix2));
+
+            holdSecondChunk = false;
+            await evaluate<void>(
+              cwsChromeWc,
+              `window.__cwsCancelConfirmPromise = window.tilde.installExtensionFromWebStore(${JSON.stringify(fixture2.extensionId)}, { source: 'extensions-manager' }); void 0;`,
+            );
+            const confirm2Observed = await waitForAsync(async () => {
+              const snap = await getCwsState();
+              return (
+                snap.pendingExtensionInstall?.stage === 'confirm' &&
+                snap.pendingExtensionInstall?.extensionId === fixture2.extensionId
+              );
+            }, 5000, 40);
+            const stagedDirsBeforeCancel = listStageDirs2();
+            const confirm2ReqId = (await getCwsState()).pendingExtensionInstall?.requestId ?? '';
+            const cancelConfirmIpcOk = confirm2ReqId
+              ? await evaluate<boolean>(
+                  cwsChromeWc,
+                  `window.tilde.cancelWebStoreInstall(${JSON.stringify(confirm2ReqId)})`,
+                )
+              : false;
+            const cancelConfirmResult = await evaluate<WebStoreInstallResult | null>(
+              cwsChromeWc,
+              'window.__cwsCancelConfirmPromise',
+            );
+            const detachedAfterCancelConfirm = await waitFor(
+              () => !cwsWindow!.topPopoverOverlay.isMounted(),
+              3000,
+              40,
+            );
+            const stagedDirsAfterCancelConfirm = listStageDirs2();
+            const cancelConfirmOk = Boolean(
+              confirm2Observed &&
+                stagedDirsBeforeCancel.length > 0 &&
+                cancelConfirmIpcOk === true &&
+                cancelConfirmResult?.ok === false &&
+                cancelConfirmResult?.cancelled === true &&
+                detachedAfterCancelConfirm &&
+                stagedDirsAfterCancelConfirm.length === 0 &&
+                !personalRuntime.extensionManager.getExtensionById(fixture2.extensionId),
+            );
+
+            // Step B2: Cancel during `fetching` via real Cancel button click inside #top-popover
+            //          -> aborts in-flight Omaha HTTP stream and leaves zero staged temp files.
+            holdSecondChunk = true;
+            releaseChunkGate = null;
+            const chunk1BeforeFetchCancel = chunk1SentCount;
+            const abortedBeforeFetchCancel = abortedStreamCount;
+            await evaluate<void>(
+              cwsChromeWc,
+              `window.__cwsCancelFetchPromise = window.tilde.installExtensionFromWebStore(${JSON.stringify(fixture2.extensionId)}, { source: 'extensions-manager' }); void 0;`,
+            );
+            const fetching2Observed = await waitForAsync(async () => {
+              const snap = await getCwsState();
+              return (
+                snap.pendingExtensionInstall?.stage === 'fetching' &&
+                chunk1SentCount > chunk1BeforeFetchCancel &&
+                cwsWindow!.topPopoverOverlay.isMounted()
+              );
+            }, 5000, 30);
+
+            let cancelFetchBtnRect: { x: number; y: number } | null = null;
+            if (tpWc && !tpWc.isDestroyed()) {
+              await waitForAsync(async () => {
+                cancelFetchBtnRect = await evaluate<typeof cancelFetchBtnRect>(
+                  tpWc,
+                  `(() => {
+                    const buttons = Array.from(document.querySelectorAll('.tilde-ext-install-actions button'));
+                    const btn = buttons.find((b) => (b.textContent || '').trim() === 'Cancel') || null;
+                    const r = btn ? btn.getBoundingClientRect() : null;
+                    return r && r.width > 0 && r.height > 0
+                      ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+                      : null;
+                  })()`,
+                );
+                return cancelFetchBtnRect !== null;
+              }, 3000, 40);
+            }
+            if (tpWc && !tpWc.isDestroyed() && cancelFetchBtnRect) {
+              const { x, y } = cancelFetchBtnRect;
+              tpWc.sendInputEvent({ type: 'mouseMove', x, y });
+              tpWc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+              tpWc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+            }
+            const cancelFetchResult = await evaluate<WebStoreInstallResult | null>(
+              cwsChromeWc,
+              'window.__cwsCancelFetchPromise',
+            );
+            const detachedAfterCancelFetch = await waitFor(
+              () => !cwsWindow!.topPopoverOverlay.isMounted(),
+              3000,
+              40,
+            );
+            const streamAbortedOk = await waitFor(
+              () => abortedStreamCount > abortedBeforeFetchCancel,
+              3000,
+              30,
+            );
+            const stagedDirsAfterCancelFetch = listStageDirs2();
+            const cancelFetchOk = Boolean(
+              fetching2Observed &&
+                cancelFetchBtnRect !== null &&
+                cancelFetchResult?.ok === false &&
+                cancelFetchResult?.cancelled === true &&
+                detachedAfterCancelFetch &&
+                streamAbortedOk &&
+                stagedDirsAfterCancelFetch.length === 0,
+            );
+
+            cwsCancelCleansStagedTempOk = cancelConfirmOk && cancelFetchOk;
+
+            // Cleanly remove installed fixture1 from personal profile before teardown.
+            try {
+              personalRuntime.extensionManager.removeExtension(fixture1.extensionId);
+            } catch {
+              // ignore
+            }
+
+            cwsReport = {
+              originLock: cwsOriginLockDetails,
+              omahaRequestsSeen,
+              fixture1Id: fixture1.extensionId,
+              fetchingObserved,
+              fetchingSheetRendered,
+              zOrderDuringFetching,
+              confirmObserved,
+              zOrderDuringConfirm,
+              sheetDom,
+              installResult,
+              installedInPersonalMgr,
+              installedInPersonalSession,
+              absentFromWorkMgr,
+              absentFromWorkSession,
+              detachedAfterInstall,
+              cancelConfirmOk,
+              stagedDirsBeforeCancel,
+              stagedDirsAfterCancelConfirm,
+              cancelFetchOk,
+              streamAbortedOk,
+              stagedDirsAfterCancelFetch,
+            };
+          } catch (error) {
+            notes.push(`CWS install E2E failed: ${String(error)}`);
+          } finally {
+            if (cwsWindow) {
+              cwsE2eDiagnostics = {
+                consoleErrors: [
+                  ...cwsWindow.diagnostics.consoleErrors,
+                  ...cwsWindow.topPopoverOverlay.diagnostics.consoleErrors,
+                ],
+                pageCrashes: [
+                  ...cwsWindow.diagnostics.pageCrashes,
+                  ...cwsWindow.topPopoverOverlay.diagnostics.pageCrashes,
+                ],
+                loadFailures: [
+                  ...cwsWindow.diagnostics.loadFailures,
+                  ...cwsWindow.topPopoverOverlay.diagnostics.loadFailures,
+                ],
+              };
+              try {
+                if (!cwsWindow.window.isDestroyed()) {
+                  cwsWindow.window.destroy();
+                }
+              } catch {
+                // ignore
+              }
+            }
+            setActiveMainWindow(previousMainWindow);
+            if (omahaServer) {
+              try {
+                omahaServer.closeAllConnections?.();
+                omahaServer.close();
+              } catch {
+                // ignore
+              }
+            }
+            try {
+              cwsRuntimeManager?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              cwsProfileStore?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              cwsSettingsStore?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              rmSync(cwsDataDir, { recursive: true, force: true });
+            } catch {
+              // ignore
+            }
+          }
+        }
+
         track3Report = {
           sampleExtExists,
           loadedExtId,
@@ -3983,6 +4870,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             inspectedCloseCleanedCompanion,
           },
           detachedDevToolsToggle: track3DetachedDevToolsToggle,
+          cws: {
+            originLockOk: cwsOriginLockOk,
+            installTopLayerAndProfileIsolationOk: cwsInstallTopLayerAndProfileIsolationOk,
+            cancelCleansStagedTempOk: cwsCancelCleansStagedTempOk,
+            details: cwsReport,
+          },
         };
       }
         endSuite('extensions', extT0);
@@ -9305,12 +10198,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     if (hasSuite('updater')) {
     const updaterT0 = beginSuite('updater');
     const autoUpdateDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-updater-'));
+    const liveUpdateTempBaseDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-updater-dl-'));
     const autoUpdateInitialThemeSource = nativeTheme.themeSource;
     let autoUpdateSettingsStore: SettingsStore | null = null;
     let autoUpdateReloadedStoreDisabled: SettingsStore | null = null;
     let autoUpdateReloadedStoreRestored: SettingsStore | null = null;
     let autoUpdaterManager: AppUpdaterManager | null = null;
+    let liveStreamUpdaterManager: AppUpdaterManager | null = null;
+    let unsubLiveStreamUpdater: (() => void) | null = null;
     let unsubAutoUpdateSettings: (() => void) | null = null;
+    let liveUpdateServer: http.Server | null = null;
     let autoUpdateWindow: MainWindow | null = null;
     try {
       log('e2e: auto-update preload IPC, Settings About (dark & light), and autoCheckUpdates persistence');
@@ -9327,10 +10224,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         autoUpdaterManager?.setAutoCheckEnabled(next.general.autoCheckUpdates);
       });
 
+      let activeUpdater: AppUpdaterManager = autoUpdaterManager;
       const updateHandlers = {
-        getUpdateStatus: () => autoUpdaterManager!.getStatus(),
-        checkForUpdates: () => autoUpdaterManager!.checkForUpdates({ manual: true }),
-        quitAndInstallUpdate: () => autoUpdaterManager!.quitAndInstall(),
+        getUpdateStatus: () => activeUpdater.getStatus(),
+        checkForUpdates: () => activeUpdater.checkForUpdates({ manual: true }),
+        quitAndInstallUpdate: () => activeUpdater.quitAndInstall(),
+        cancelUpdateDownload: () => {
+          const cancelled = activeUpdater.cancelUpdateDownload();
+          if (cancelled && autoUpdateWindow && !autoUpdateWindow.isDestroyed()) {
+            autoUpdateWindow.pushUpdateStatus(activeUpdater.getStatus());
+          }
+          return cancelled;
+        },
       };
       setUpdateIpcHandlers(updateHandlers);
 
@@ -9401,6 +10306,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       const ipcUpdateRes = await evaluate<{
         status: UpdateStatusSnapshot | null;
         checked: UpdateStatusSnapshot | null;
+        cancelled: boolean | null;
         installed: boolean | null;
         snapshotStatus: UpdateStatusSnapshot | null;
         error: string | null;
@@ -9410,11 +10316,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           try {
             const status = await window.tilde.getUpdateStatus();
             const checked = await window.tilde.checkForUpdates();
+            const cancelled = await window.tilde.cancelUpdateDownload();
             const installed = await window.tilde.quitAndInstallUpdate();
             const snap = await window.tilde.getState();
-            return { status, checked, installed, snapshotStatus: snap.updateStatus ?? null, error: null };
+            return { status, checked, cancelled, installed, snapshotStatus: snap.updateStatus ?? null, error: null };
           } catch (err) {
-            return { status: null, checked: null, installed: null, snapshotStatus: null, error: String(err) };
+            return { status: null, checked: null, cancelled: null, installed: null, snapshotStatus: null, error: String(err) };
           }
         })()`,
       );
@@ -9438,6 +10345,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           ipcUpdateRes.checked.state === 'disabled' &&
           ipcUpdateRes.checked.supported === false &&
           ipcUpdateRes.checked.currentVersion === expectedVersion &&
+          ipcUpdateRes.cancelled === false &&
           ipcUpdateRes.installed === false &&
           ipcUpdateRes.snapshotStatus &&
           ipcUpdateRes.snapshotStatus.state === 'disabled' &&
@@ -9622,6 +10530,310 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         initialAutoCheckOk && disabledPersistedOk && restoredPersistedOk,
       );
 
+      // 4. Live loopback static JSON feed + streaming `.zip` download progress,
+      //    real Cancel button click -> clean idle + temp file cleanup, and completed
+      //    download -> `verifying` -> `downloaded` in #settings About UI.
+      const syntheticZipChunkSize = 64 * 1024;
+      const syntheticZipTotalBytes = syntheticZipChunkSize * 4;
+      const syntheticZipChunk = Buffer.alloc(syntheticZipChunkSize, 0x5a);
+      const targetVersion = '99.0.0';
+      let holdUpdateStream = false;
+      let updateZipRequests = 0;
+      let updateZipAborts = 0;
+
+      liveUpdateServer = http.createServer((req, res) => {
+        const addr = liveUpdateServer!.address() as net.AddressInfo;
+        const serverOrigin = `http://127.0.0.1:${addr.port}`;
+        const reqPath = (req.url ?? '/').split('?', 1)[0];
+
+        if (reqPath === '/releases-live.json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(
+            JSON.stringify({
+              currentRelease: targetVersion,
+              releases: [
+                {
+                  version: targetVersion,
+                  updateTo: {
+                    version: targetVersion,
+                    name: `Tilde ${targetVersion}`,
+                    notes: 'Live loopback E2E update release',
+                    pub_date: new Date().toISOString(),
+                    url: `${serverOrigin}/Tilde-${targetVersion}.zip`,
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (reqPath === `/Tilde-${targetVersion}.zip`) {
+          updateZipRequests += 1;
+          res.writeHead(200, {
+            'Content-Type': 'application/zip',
+            'Content-Length': String(syntheticZipTotalBytes),
+            'Cache-Control': 'no-store',
+          });
+          let finished = false;
+          let chunksSent = 0;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          req.on('close', () => {
+            if (timer) clearTimeout(timer);
+            if (!finished) {
+              updateZipAborts += 1;
+            }
+          });
+          const pump = (): void => {
+            if (res.destroyed || res.writableEnded) return;
+            res.write(syntheticZipChunk);
+            chunksSent += 1;
+            if (chunksSent >= 4) {
+              finished = true;
+              res.end();
+              return;
+            }
+            if (holdUpdateStream && chunksSent >= 2) {
+              // Hold stream open at 50% until cancelled.
+              return;
+            }
+            timer = setTimeout(pump, 25);
+          };
+          pump();
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+
+      const liveUpdatePort = await new Promise<number>((resolve, reject) => {
+        liveUpdateServer!.once('error', reject);
+        liveUpdateServer!.listen(0, '127.0.0.1', () => {
+          const addr = liveUpdateServer!.address() as net.AddressInfo | null;
+          if (!addr || typeof addr.port !== 'number') {
+            reject(new Error('Failed to bind live update loopback server'));
+            return;
+          }
+          resolve(addr.port);
+        });
+      });
+
+      class SmokeMockAutoUpdater extends EventEmitter implements AutoUpdaterLike {
+        feedCalls: Array<{ url: string; serverType?: string }> = [];
+        checkCalls = 0;
+        quitCalls = 0;
+        setFeedURL(opts: { url: string; serverType?: string }): void {
+          this.feedCalls.push({ url: opts.url, serverType: opts.serverType });
+        }
+        checkForUpdates(): void {
+          this.checkCalls += 1;
+        }
+        quitAndInstall(): void {
+          this.quitCalls += 1;
+        }
+      }
+
+      const mockAutoUpdater = new SmokeMockAutoUpdater();
+      liveStreamUpdaterManager = createAppUpdaterManager({
+        currentVersion: expectedVersion,
+        isPackaged: true,
+        platform: 'darwin',
+        arch: process.arch,
+        feedUrlOverride: `http://127.0.0.1:${liveUpdatePort}/releases-live.json`,
+        autoCheckEnabled: false,
+        autoUpdater: mockAutoUpdater,
+        fetchImpl: globalThis.fetch.bind(globalThis) as unknown as UpdaterFetchLike,
+        tempBaseDir: liveUpdateTempBaseDir,
+        progressThrottleMs: 10,
+        log,
+      });
+      activeUpdater = liveStreamUpdaterManager;
+      unsubLiveStreamUpdater = liveStreamUpdaterManager.onChange((status) => {
+        if (autoUpdateWindow && !autoUpdateWindow.isDestroyed()) {
+          autoUpdateWindow.pushUpdateStatus(status);
+        }
+      });
+      autoUpdateWindow.pushUpdateStatus(liveStreamUpdaterManager.getStatus());
+
+      await evaluate<void>(autoUpdateChromeWc, "window.tilde.openSettings('about')");
+      const liveSettingsWc = autoUpdateWindow.settingsOverlay.getWebContents();
+
+      const clickSettingsButton = async (labelText: string): Promise<boolean> => {
+        if (!liveSettingsWc || liveSettingsWc.isDestroyed()) return false;
+        const rect = await evaluate<{ x: number; y: number } | null>(
+          liveSettingsWc,
+          `(() => {
+            const btns = Array.from(document.querySelectorAll('.tilde-settings-dialog button'));
+            const target = btns.find((b) => !b.disabled && (b.textContent || '').trim() === ${JSON.stringify(labelText)});
+            if (!target) return null;
+            const r = target.getBoundingClientRect();
+            return r.width > 0 && r.height > 0
+              ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+              : null;
+          })()`,
+        );
+        if (!rect) return false;
+        liveSettingsWc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y });
+        liveSettingsWc.sendInputEvent({
+          type: 'mouseDown',
+          x: rect.x,
+          y: rect.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        liveSettingsWc.sendInputEvent({
+          type: 'mouseUp',
+          x: rect.x,
+          y: rect.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        return true;
+      };
+
+      const readLiveAboutProgressUi = async () => {
+        if (!liveSettingsWc || liveSettingsWc.isDestroyed()) {
+          return {
+            label: '',
+            hasProgressbar: false,
+            ariaValueNow: null as number | null,
+            hasCancelBtn: false,
+            hasCheckBtn: false,
+            hasVerifyingBtn: false,
+            hasSpinner: false,
+            hasRestartBtn: false,
+          };
+        }
+        return evaluate<{
+          label: string;
+          hasProgressbar: boolean;
+          ariaValueNow: number | null;
+          hasCancelBtn: boolean;
+          hasCheckBtn: boolean;
+          hasVerifyingBtn: boolean;
+          hasSpinner: boolean;
+          hasRestartBtn: boolean;
+        }>(
+          liveSettingsWc,
+          `(() => {
+            const dialog = document.querySelector('.tilde-settings-dialog');
+            const labelEl = dialog?.querySelector('.tilde-settings-about-update-row .tilde-settings-row-label, .tilde-settings-about-status-row .tilde-settings-row-label');
+            const pb = dialog?.querySelector('.tilde-settings-update-progress[role="progressbar"]');
+            const rawNow = pb ? pb.getAttribute('aria-valuenow') : null;
+            const btns = Array.from(dialog?.querySelectorAll('button') || []).map((b) => ({
+              text: (b.textContent || '').trim(),
+              disabled: b.disabled,
+            }));
+            return {
+              label: labelEl ? (labelEl.textContent || '').trim() : '',
+              hasProgressbar: Boolean(pb),
+              ariaValueNow: rawNow !== null ? Number(rawNow) : null,
+              hasCancelBtn: btns.some((b) => b.text === 'Cancel' && !b.disabled),
+              hasCheckBtn: btns.some((b) => b.text === 'Check for Updates' && !b.disabled),
+              hasVerifyingBtn: btns.some((b) => b.text === 'Verifying…' && b.disabled),
+              hasSpinner: Boolean(dialog?.querySelector('.tilde-settings-update-spinner')),
+              hasRestartBtn: btns.some((b) => b.text === 'Restart to Update' && !b.disabled),
+            };
+          })()`,
+        );
+      };
+
+      // Phase A: Hold stream at 50% -> inspect live progress bar + Cancel button -> click Cancel
+      //          -> verify clean idle return and temp dir deletion.
+      await waitForAsync(async () => (await readLiveAboutProgressUi()).hasCheckBtn, 4000, 40);
+      holdUpdateStream = true;
+      const clickedCheckForCancel = await clickSettingsButton('Check for Updates');
+      let streamingUiSnap = await readLiveAboutProgressUi();
+      const streamingProgressRendered = await waitForAsync(async () => {
+        streamingUiSnap = await readLiveAboutProgressUi();
+        return (
+          streamingUiSnap.label.includes(`v${targetVersion}`) &&
+          streamingUiSnap.hasProgressbar &&
+          streamingUiSnap.ariaValueNow !== null &&
+          streamingUiSnap.ariaValueNow > 0 &&
+          streamingUiSnap.ariaValueNow < 100 &&
+          streamingUiSnap.hasCancelBtn
+        );
+      }, 5000, 40);
+      const tempDirsDuringStream = readdirSync(liveUpdateTempBaseDir).filter((d) =>
+        d.startsWith('tilde-update-'),
+      );
+
+      const clickedCancelBtn = await clickSettingsButton('Cancel');
+      const cancelledBackToIdle = await waitForAsync(async () => {
+        const st = liveStreamUpdaterManager!.getStatus();
+        const ui = await readLiveAboutProgressUi();
+        return (
+          st.state === 'idle' &&
+          st.errorMessage === null &&
+          st.downloadProgress === null &&
+          ui.hasCheckBtn &&
+          !ui.hasProgressbar
+        );
+      }, 4000, 40);
+      const tempDirsAfterCancel = readdirSync(liveUpdateTempBaseDir).filter((d) =>
+        d.startsWith('tilde-update-'),
+      );
+      autoUpdateStreamProgressAndCancelOk = Boolean(
+        clickedCheckForCancel &&
+          streamingProgressRendered &&
+          tempDirsDuringStream.length > 0 &&
+          clickedCancelBtn &&
+          cancelledBackToIdle &&
+          tempDirsAfterCancel.length === 0,
+      );
+
+      // Phase B: Complete download -> transitions cleanly to `verifying` (cancel rejected) ->
+      //          Squirrel.Mac loopback handoff -> `downloaded` renders cleanly in #settings.
+      holdUpdateStream = false;
+      const clickedCheckForComplete = await clickSettingsButton('Check for Updates');
+      let verifyingUiSnap = await readLiveAboutProgressUi();
+      const enteredVerifyingOk = await waitForAsync(async () => {
+        const st = liveStreamUpdaterManager!.getStatus();
+        verifyingUiSnap = await readLiveAboutProgressUi();
+        return (
+          st.state === 'verifying' &&
+          mockAutoUpdater.checkCalls >= 1 &&
+          verifyingUiSnap.label.includes(`v${targetVersion}`) &&
+          verifyingUiSnap.hasVerifyingBtn &&
+          verifyingUiSnap.hasSpinner &&
+          verifyingUiSnap.hasProgressbar
+        );
+      }, 6000, 40);
+      const cancelDuringVerifyingRejected =
+        (await evaluate<boolean>(autoUpdateChromeWc, 'window.tilde.cancelUpdateDownload()')) ===
+        false;
+      const loopbackFeedPassed = mockAutoUpdater.feedCalls.some((c) =>
+        c.url.startsWith('http://127.0.0.1:'),
+      );
+
+      // Emit `update-downloaded` from mock Squirrel.Mac to prove `downloaded` UI transition.
+      mockAutoUpdater.emit('update-downloaded', {}, 'Release notes', `Tilde ${targetVersion}`);
+      let downloadedUiSnap = await readLiveAboutProgressUi();
+      const enteredDownloadedOk = await waitForAsync(async () => {
+        downloadedUiSnap = await readLiveAboutProgressUi();
+        return (
+          liveStreamUpdaterManager!.getStatus().state === 'downloaded' &&
+          downloadedUiSnap.label.includes(`v${targetVersion}`) &&
+          downloadedUiSnap.hasRestartBtn
+        );
+      }, 4000, 40);
+
+      await evaluate<void>(autoUpdateChromeWc, 'window.tilde.closeSettings()');
+      await delay(50);
+
+      autoUpdateCompleteToVerifyingOk = Boolean(
+        clickedCheckForComplete &&
+          enteredVerifyingOk &&
+          cancelDuringVerifyingRejected &&
+          loopbackFeedPassed &&
+          enteredDownloadedOk,
+      );
+
       autoUpdateReport = {
         preloadIpcOk: autoUpdatePreloadIpcOk,
         expectedVersion,
@@ -9635,6 +10847,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         initialAutoCheckOk,
         disabledPersistedOk,
         restoredPersistedOk,
+        streamProgressAndCancelOk: autoUpdateStreamProgressAndCancelOk,
+        streamingUiSnap,
+        tempDirsDuringStream,
+        tempDirsAfterCancel,
+        updateZipRequests,
+        updateZipAborts,
+        completeToVerifyingOk: autoUpdateCompleteToVerifyingOk,
+        verifyingUiSnap,
+        cancelDuringVerifyingRejected,
+        loopbackFeedPassed,
+        downloadedUiSnap,
       };
     } catch (error) {
       notes.push(`auto-update E2E failed: ${String(error)}`);
@@ -9651,9 +10874,27 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // ignore
       }
       try {
+        unsubLiveStreamUpdater?.();
+      } catch {
+        // ignore
+      }
+      try {
+        liveStreamUpdaterManager?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
         autoUpdaterManager?.dispose();
       } catch {
         // ignore
+      }
+      if (liveUpdateServer) {
+        try {
+          liveUpdateServer.closeAllConnections?.();
+          liveUpdateServer.close();
+        } catch {
+          // ignore
+        }
       }
       if (autoUpdateWindow) {
         autoUpdateE2eDiagnostics = {
@@ -9695,6 +10936,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       }
       try {
         rmSync(autoUpdateDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(liveUpdateTempBaseDir, { recursive: true, force: true });
       } catch {
         // ignore
       }
@@ -10480,6 +11726,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   }
 
   if (hasSuite('extensions')) {
+    activeDiagEntries.push(['cwsE2e', cwsE2eDiagnostics]);
     Object.assign(checks, {
       track3ExtensionLoadAndMetadata,
       track3ContentScriptAndIsolation,
@@ -10489,6 +11736,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       track3CompanionDevToolsToggle,
       track3CompanionDevToolsCleanup,
       track3DetachedDevToolsToggle,
+      cwsOriginLockOk,
+      cwsInstallTopLayerAndProfileIsolationOk,
+      cwsCancelCleansStagedTempOk,
+      cwsE2eConsoleClean: cwsE2eDiagnostics.consoleErrors.length === 0,
+      cwsE2eNoPageCrash: cwsE2eDiagnostics.pageCrashes.length === 0,
     });
     details.extensions = track3Report;
   }
@@ -10594,6 +11846,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       autoUpdatePreloadIpcOk,
       autoUpdateAboutSettingsDarkAndLightOk,
       autoUpdateAutoCheckTogglePersistsOk,
+      autoUpdateStreamProgressAndCancelOk,
+      autoUpdateCompleteToVerifyingOk,
       autoUpdateE2eConsoleClean: autoUpdateE2eDiagnostics.consoleErrors.length === 0,
       autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
     });
