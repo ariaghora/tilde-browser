@@ -3264,7 +3264,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       // 4b. Smooth macOS trackpad pinch-to-zoom E2E (initial page, cross-origin
       // navigation, swipe-back suppression while zoomed, Cmd+0 reset, shell
       // chromeView locked at 1.0, and DevTools companion pane locked at 1.0)
+      // Run in a dedicated temporary pane so CDP debugger / DevTools toggling
+      // never alters focus state on paneA for downstream sendInputEvent checks.
       if (paneAWc) {
+        const beforePinchIds = new Set((await getShellState()).panes.map((p) => p.id));
+        await evaluate<void>(
+          chromeWc,
+          `window.tilde.splitPane(${JSON.stringify(paneA.id)}, 'right', 'about:blank')`,
+        );
+        const pinchSplitSnap = await getShellState();
+        const pinchPane = pinchSplitSnap.panes.find((p) => !beforePinchIds.has(p.id));
+        const pinchWc = pinchPane
+          ? await navigateAndWait(pinchPane.id, alphaUrl, 'Alpha Research Hub')
+          : null;
+
+        if (pinchPane && pinchWc) {
         const readVisualScale = async (wc: WebContents): Promise<number> => {
           try {
             const val = await evaluate<number>(
@@ -3318,12 +3332,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         };
 
         // 4b.1 Initial tiled pane pinch-in (scale > 1.3, layout zoomFactor still 1.0) & pinch-out (back to ~1.0)
-        const initialScaleBefore = await readVisualScale(paneAWc);
-        await runSilentPinch(paneAWc, 2.0);
-        const initialScaleZoomedIn = await readVisualScale(paneAWc);
-        const initialLayoutZoomAfterPinch = paneAWc.getZoomFactor();
-        await runSilentPinch(paneAWc, 0.5);
-        const initialScaleZoomedOut = await readVisualScale(paneAWc);
+        const initialScaleBefore = await readVisualScale(pinchWc);
+        await runSilentPinch(pinchWc, 2.0);
+        const initialScaleZoomedIn = await readVisualScale(pinchWc);
+        const initialLayoutZoomAfterPinch = pinchWc.getZoomFactor();
+        await runSilentPinch(pinchWc, 0.5);
+        const initialScaleZoomedOut = await readVisualScale(pinchWc);
         const initialPinchOk =
           initialScaleBefore <= 1.05 &&
           initialScaleZoomedIn > 1.3 &&
@@ -3332,7 +3346,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
         // 4b.2 Cross-origin navigation (127.0.0.1 -> localhost) preserves pinch-to-zoom
         const localhostAlphaUrl = alphaUrl.replace('127.0.0.1', 'localhost');
-        const crossWc = await navigateAndWait(paneA.id, localhostAlphaUrl, 'Alpha Research Hub');
+        const crossWc = await navigateAndWait(pinchPane.id, localhostAlphaUrl, 'Alpha Research Hub');
         let crossPinchInScale = 1;
         let swipeSuppressedWhileZoomedOk = false;
         let resetClearsVisualZoomOk = false;
@@ -3342,7 +3356,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
           // 4b.3 While visually zoomed in (with canGoBack === true), horizontal
           // two-finger wheel panning MUST NOT trigger back navigation.
-          const canGoBackBeforePan = mainWindow.paneViews.getNavigationCapabilities(paneA.id).canGoBack;
+          const canGoBackBeforePan = mainWindow.paneViews.getNavigationCapabilities(pinchPane.id).canGoBack;
           mainWindow.paneViews.broadcastScrollTouchPhase('begin');
           try {
             for (let i = 0; i < 6; i += 1) {
@@ -3368,7 +3382,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           // 4b.4 resetPaneZoom (Cmd+0) resets visual pinch scale back to 1.0 and keeps pinch enabled
           await evaluate<void>(
             chromeWc,
-            `window.tilde.resetPaneZoom(${JSON.stringify(paneA.id)})`,
+            `window.tilde.resetPaneZoom(${JSON.stringify(pinchPane.id)})`,
           );
           const resetSettled = await waitForAsync(
             async () => (await readVisualScale(crossWc)) <= 1.05,
@@ -3395,15 +3409,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // 4b.6 Companion DevTools pane stays strictly locked at visualViewport.scale === 1
         await evaluate<void>(
           chromeWc,
-          `window.tilde.toggleDevTools(${JSON.stringify(paneA.id)}, 'companion-split')`,
+          `window.tilde.toggleDevTools(${JSON.stringify(pinchPane.id)}, 'companion-split')`,
         );
         const dtCompanionReady = await waitFor(() => {
-          const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(paneA.id);
+          const cId = mainWindow?.paneViews.getDevToolsCompanionPaneId(pinchPane.id);
           if (!cId) return false;
           const cWc = mainWindow?.paneViews.getWebContents(cId);
           return Boolean(cWc && !cWc.isDestroyed() && !cWc.isLoading());
         }, 6000, 80);
-        const dtCompanionId = mainWindow.paneViews.getDevToolsCompanionPaneId(paneA.id);
+        const dtCompanionId = mainWindow.paneViews.getDevToolsCompanionPaneId(pinchPane.id);
         const dtCompanionWc = dtCompanionId ? mainWindow.paneViews.getWebContents(dtCompanionId) : null;
         let devToolsScaleAfterPinch = -1;
         if (dtCompanionReady && dtCompanionWc && !dtCompanionWc.isDestroyed()) {
@@ -3413,16 +3427,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const devToolsLockedOk = Boolean(dtCompanionReady && devToolsScaleAfterPinch >= 0.99 && devToolsScaleAfterPinch <= 1.01);
         await evaluate<void>(
           chromeWc,
-          `window.tilde.toggleDevTools(${JSON.stringify(dtCompanionId ?? paneA.id)}, 'companion-split')`,
+          `window.tilde.toggleDevTools(${JSON.stringify(dtCompanionId ?? pinchPane.id)}, 'companion-split')`,
         );
         await waitFor(
-          () => mainWindow?.paneViews.getDevToolsCompanionPaneId(paneA.id) === null,
+          () => mainWindow?.paneViews.getDevToolsCompanionPaneId(pinchPane.id) === null,
           4000,
           60,
         );
-
-        // Restore paneA back to alphaUrl for downstream browsing checks
-        await navigateAndWait(paneA.id, alphaUrl, 'Alpha Research Hub');
 
         track2PinchToZoom =
           initialPinchOk &&
@@ -3447,6 +3458,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           devToolsLockedOk,
           devToolsScaleAfterPinch,
         };
+        }
+        if (pinchPane) {
+          await evaluate<void>(
+            chromeWc,
+            `window.tilde.closePane(${JSON.stringify(pinchPane.id)})`,
+          );
+          await delay(80);
+        }
       }
 
       // 5. Audio mute toggle (pane mute + tab mute)
