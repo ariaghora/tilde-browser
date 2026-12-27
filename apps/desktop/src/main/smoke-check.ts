@@ -4311,36 +4311,60 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 chromeWc,
                 `window.tilde.focusPane(${JSON.stringify(ddPaneA.id)})`,
               );
-              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                'update-target-url',
-                {},
-                ddHoverDestUrl,
-              );
-              hoverPropagated = await waitFor(
-                () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === ddHoverDestUrl),
-                1500,
-              );
-              hoverNoTopPopoverMount = Boolean(
-                hoverPropagated && !mainWindow.topPopoverOverlay.isMounted(),
-              );
-              hoverPassiveHudClickThrough = Boolean(
-                hoverPropagated &&
-                  mainWindow.passiveHud.isClickThrough() &&
+              // 1. While hidden/unfocused, update-target-url must be suppressed (zero focus steal).
+              const emitHover = (targetUrl: string): void => {
+                (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
+                  'update-target-url',
+                  {},
+                  targetUrl,
+                );
+              };
+              emitHover(ddHoverDestUrl);
+              await delay(60);
+              const suppressedWhileUnfocused = Boolean(
+                mainWindow.getHoveredLinkUrl() === null &&
                   !mainWindow.passiveHud.isVisible() &&
-                  mainWindow.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
+                  !mainWindow.topPopoverOverlay.isMounted(),
               );
-              (hoverWc as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit(
-                'update-target-url',
-                {},
-                '',
-              );
-              hoverCleared = await waitFor(
-                () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === null),
-                1500,
-              );
-              hoverPassiveHudCleared = Boolean(
-                hoverCleared && mainWindow.passiveHud.getState().hoveredLinkUrl === null,
-              );
+
+              // 2. Simulate focused host predicate without showing any OS window or stealing focus;
+              //    PassiveHudController still checks hostVisible === false so zero OS windows appear.
+              const winObj = mainWindow.window as unknown as { isFocused: () => boolean };
+              const origIsFocused = winObj.isFocused.bind(mainWindow.window);
+              const hadOwnIsFocused = Object.prototype.hasOwnProperty.call(winObj, 'isFocused');
+              try {
+                winObj.isFocused = () => true;
+                emitHover(ddHoverDestUrl);
+                hoverPropagated = await waitFor(
+                  () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === ddHoverDestUrl),
+                  1500,
+                );
+                hoverNoTopPopoverMount = Boolean(
+                  suppressedWhileUnfocused &&
+                    hoverPropagated &&
+                    !mainWindow.topPopoverOverlay.isMounted(),
+                );
+                hoverPassiveHudClickThrough = Boolean(
+                  hoverPropagated &&
+                    mainWindow.passiveHud.isClickThrough() &&
+                    !mainWindow.passiveHud.isVisible() &&
+                    mainWindow.passiveHud.getState().hoveredLinkUrl === ddHoverDestUrl,
+                );
+                emitHover('');
+                hoverCleared = await waitFor(
+                  () => Boolean(mainWindow && mainWindow.getHoveredLinkUrl() === null),
+                  1500,
+                );
+                hoverPassiveHudCleared = Boolean(
+                  hoverCleared && mainWindow.passiveHud.getState().hoveredLinkUrl === null,
+                );
+              } finally {
+                if (hadOwnIsFocused) {
+                  winObj.isFocused = origIsFocused;
+                } else {
+                  delete (winObj as unknown as { isFocused?: () => boolean }).isFocused;
+                }
+              }
               await navigateAndWait(ddPaneA.id, alphaUrl, 'Alpha Research Hub');
             }
             return {
@@ -8730,10 +8754,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
       const waitForPaint = async (wc: WebContents, settleMs = 120): Promise<void> => {
         try {
+          wc.setBackgroundThrottling(false);
+        } catch {
+          // ignore
+        }
+        try {
           await evaluate<boolean>(
             wc,
-            'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
-            4000,
+            'new Promise((r) => { const t = setTimeout(() => r(true), 120); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(true); })); })',
+            1000,
           );
         } catch {
           // ignore
