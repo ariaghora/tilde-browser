@@ -7525,6 +7525,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 await setDraftValue('n');
                 await waitForAsync(async () => (await readAcRows()).length >= 3, 3000, 40);
                 const rowsN = await readAcRows();
+                if (rowsN[0]) {
+                  acWc.sendInputEvent({ type: 'mouseEnter', x: rowsN[0].cx, y: rowsN[0].cy });
+                }
                 for (let pass = 0; pass < 2; pass += 1) {
                   for (const row of rowsN) {
                     acWc.sendInputEvent({ type: 'mouseMove', x: row.cx, y: row.cy });
@@ -7557,6 +7560,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 const seenSelectedIndices = new Set<number>();
 
                 try {
+                  if (rowsNeBefore[0]) {
+                    acWc.sendInputEvent({ type: 'mouseEnter', x: rowsNeBefore[0].cx, y: rowsNeBefore[0].cy });
+                  }
                   for (let pass = 0; pass < 6; pass += 1) {
                     const order =
                       pass % 2 === 0
