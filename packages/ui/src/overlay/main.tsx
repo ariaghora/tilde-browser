@@ -5,6 +5,9 @@ import '../primitives/primitives.css';
 import '../shared/shared.css';
 import './overlay.css';
 import { DragOverlay } from './DragOverlay';
+import { applyDocumentTheme } from '../shared/theme';
+
+applyDocumentTheme();
 
 const container = document.getElementById('root');
 if (!container) {

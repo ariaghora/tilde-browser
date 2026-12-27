@@ -6,6 +6,7 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { PaneHeader } from './PaneHeader';
 
 export interface FloatingPaneHeaderProps {
@@ -56,6 +57,11 @@ export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}
       unsubscribe();
     };
   }, [bridge]);
+
+  const resolvedTheme = state?.resolvedTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   // Pointer positions and popover anchor rects in this document are relative to
   // the titlebar view; the drag protocol and `#top-popover` speak window coordinates.

@@ -15,6 +15,7 @@ import type {
   SitePermissionEntry,
   SitePermissionKind,
   TabBarMode,
+  ThemePreference,
   TildeSettings,
   TildeSettingsPatch,
   UpdateProfileInput,
@@ -1467,6 +1468,20 @@ export function SettingsModal({
       <div className="tilde-settings-group">
         <h3 className="tilde-settings-group-title">Workspace</h3>
         <div className="tilde-settings-card">
+          <div className="tilde-settings-row">
+            <span className="tilde-settings-row-label">Theme</span>
+            <SegmentedControl<ThemePreference>
+              value={settings.theme ?? 'system'}
+              aria-label="Theme"
+              onValueChange={(value) => handlePatch({ theme: value })}
+              options={[
+                { value: 'system', label: 'System' },
+                { value: 'light', label: 'Light' },
+                { value: 'dark', label: 'Dark' },
+              ]}
+            />
+          </div>
+
           <div className="tilde-settings-row">
             <span className="tilde-settings-row-label">Tab bar</span>
             <SegmentedControl<TabBarMode>

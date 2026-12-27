@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import type { CSSProperties } from 'react';
-import type { SwipeGestureSnapshot } from '../bridge-types';
+import type { ResolvedTheme, SwipeGestureSnapshot } from '../bridge-types';
 import { getShellBridge, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { ChevronLeftIcon, ChevronRightIcon } from '../shared/icons';
 
 export interface SwipeGestureIndicatorProps {
@@ -76,6 +77,7 @@ export function SwipeGestureIndicator({ state }: SwipeGestureIndicatorProps) {
 export function SwipeIndicatorHostApp() {
   const bridge = getShellBridge();
   const [gesture, setGesture] = useState<SwipeGestureSnapshot | null>(null);
+  const [workspaceTheme, setWorkspaceTheme] = useState<ResolvedTheme | undefined>(undefined);
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
@@ -93,11 +95,26 @@ export function SwipeIndicatorHostApp() {
     const unsubscribe = bridge.onSwipeGestureChange?.((next) => {
       if (alive) setGesture(next);
     });
+    bridge
+      .getState()
+      .then((next) => {
+        if (alive) setWorkspaceTheme(next.resolvedTheme);
+      })
+      .catch(() => undefined);
+    const unsubscribeWorkspace = bridge.onStateChange((next) => {
+      if (alive) setWorkspaceTheme(next.resolvedTheme);
+    });
     return () => {
       alive = false;
       unsubscribe?.();
+      unsubscribeWorkspace();
     };
   }, [bridge]);
+
+  const resolvedTheme = gesture?.resolvedTheme ?? workspaceTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   return <SwipeGestureIndicator state={gesture} />;
 }

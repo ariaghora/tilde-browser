@@ -5,8 +5,10 @@ import '../primitives/primitives.css';
 import '../shared/shared.css';
 import './command.css';
 import { CommandBar } from './CommandBar';
+import { applyDocumentTheme } from '../shared/theme';
 
 document.documentElement.dataset.surface = 'command';
+applyDocumentTheme();
 
 const container = document.getElementById('root');
 if (!container) {

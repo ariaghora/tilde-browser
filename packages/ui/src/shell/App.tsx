@@ -12,6 +12,7 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import '../command/command.css';
 import { CommandBar } from '../command/CommandBar';
 import { TopTabBar } from './TopTabBar';
@@ -90,6 +91,7 @@ export function App() {
   const tabRenameRequestSeen = useRef(false);
   const mockMode = !hasInjectedShellBridge();
   const reducedMotion = Boolean(state?.settings?.reducedMotion);
+  const resolvedTheme = state?.resolvedTheme;
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
@@ -118,6 +120,10 @@ export function App() {
       unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   useEffect(() => {
     if (reducedMotion) {

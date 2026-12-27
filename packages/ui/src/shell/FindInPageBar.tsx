@@ -7,6 +7,7 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import {
   ChevronDownIcon,
   ChevronUpIcon,
@@ -263,6 +264,11 @@ export function FindInPageHostApp() {
       unsubscribe();
     };
   }, [bridge]);
+
+  const resolvedTheme = state?.resolvedTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   const find = state?.findInPage;
   if (!find || !find.open) {

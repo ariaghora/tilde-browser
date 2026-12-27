@@ -3,6 +3,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ExtensionItemSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { Button, IconButton, PopoverSurface, Switch } from '../primitives';
 import {
   FolderPlusIcon,
@@ -600,6 +601,11 @@ export function ExtensionsManagerHostApp() {
       window.removeEventListener('resize', handleResize);
     };
   }, [bridge]);
+
+  const resolvedTheme = state?.resolvedTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   const manager = state?.extensionsManager;
   const open = Boolean(manager?.open);

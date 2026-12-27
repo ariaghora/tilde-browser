@@ -45,6 +45,11 @@ import type {
 } from './bridge-types';
 import { fuzzyMatch, looksLikeNavigableUrl } from './command/fuzzy';
 import {
+  detectSystemTheme,
+  resolveThemePreference,
+  subscribeSystemTheme,
+} from './shared/theme';
+import {
   clamp,
   displayTitle,
   formatDimensions,
@@ -192,6 +197,7 @@ function createDefaultSettings(): TildeSettings {
     askWhereToSave: false,
     defaultTabBarMode: 'top',
     paneHeaderAutoHide: true,
+    theme: 'system',
     defaultZoomLevel: 1,
     reducedMotion: false,
     memorySaverEnabled: true,
@@ -1328,6 +1334,7 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
       badge: ext.badge ? { ...ext.badge } : undefined,
     })),
     settings: cloneSettings(store.settings),
+    resolvedTheme: resolveThemePreference(store.settings.theme),
     zoomedPaneId: activeZoomedPaneId,
     settingsOpen: store.settingsOpen,
     settingsSection: store.settingsSection,
@@ -2036,6 +2043,7 @@ function buildDragSnapshot(
     activeDrop,
     shiftPressed,
     altPressed: false,
+    resolvedTheme: resolveThemePreference(store.settings.theme),
   };
 }
 
@@ -2500,13 +2508,17 @@ function getMockRuntime(): MockRuntime {
   const commandListeners = new Set<(state: CommandBarSnapshot) => void>();
   const broadcast = createDragBroadcast();
 
-  const buildCommandSnapshot = (): CommandBarSnapshot => ({
-    open: store.commandBarOpen,
-    initialQuery: store.commandBarInitialQuery || undefined,
-    commandsOnly: store.commandBarCommandsOnly,
-    workspace: buildWorkspaceSnapshot(store),
-    history: [...store.history],
-  });
+  const buildCommandSnapshot = (): CommandBarSnapshot => {
+    const workspace = buildWorkspaceSnapshot(store);
+    return {
+      open: store.commandBarOpen,
+      initialQuery: store.commandBarInitialQuery || undefined,
+      commandsOnly: store.commandBarCommandsOnly,
+      workspace,
+      history: [...store.history],
+      resolvedTheme: workspace.resolvedTheme,
+    };
+  };
 
   const emit = (): void => {
     const snapshot = buildWorkspaceSnapshot(store);
@@ -2526,6 +2538,12 @@ function getMockRuntime(): MockRuntime {
       }
     });
   };
+
+  subscribeSystemTheme(() => {
+    if ((store.settings.theme ?? 'system') === 'system') {
+      emit();
+    }
+  });
 
   const runtime: MockRuntime = {
     store,
@@ -3678,6 +3696,12 @@ export function createMockShellBridge(): TildeShellBridge {
       }
       if (patch.memorySaverIdleMinutes !== undefined) {
         next.memorySaverIdleMinutes = clamp(Math.round(patch.memorySaverIdleMinutes), 1, 1440);
+      }
+      if (patch.theme !== undefined) {
+        next.theme =
+          patch.theme === 'light' || patch.theme === 'dark' || patch.theme === 'system'
+            ? patch.theme
+            : 'system';
       }
       store.settings = next;
       if (patch.paneHeaderAutoHide !== undefined) {
@@ -4957,6 +4981,7 @@ function buildDemoOverlaySnapshot(): DragOverlaySnapshot {
       label: `Split right · ${formatDimensions(previewRect)}`,
     },
     shiftPressed: false,
+    resolvedTheme: detectSystemTheme(),
   };
 }
 
@@ -4989,6 +5014,12 @@ export function createMockOverlayBridge(): TildeOverlayBridge {
     window.addEventListener('resize', () => {
       if (usingDemo && dragState) {
         dragState = buildDemoOverlaySnapshot();
+        notify();
+      }
+    });
+    subscribeSystemTheme((nextTheme) => {
+      if (usingDemo && dragState) {
+        dragState = { ...dragState, resolvedTheme: nextTheme };
         notify();
       }
     });

@@ -12,12 +12,14 @@ import type {
   ProfileSummary,
   SitePermissionEntry,
   SitePermissionKind,
+  ResolvedTheme,
   TildeSettings,
   TildeSettingsPatch,
   UpdateProfileInput,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, hasInjectedShellBridge, invoke, tagDocumentRuntime } from '../bridge';
+import { applyDocumentTheme, resolveThemePreference, syncDocumentTheme } from '../shared/theme';
 import { App } from './App';
 import { FloatingPaneHeaderApp } from './FloatingPaneHeader';
 import { FloatingPaneChromeApp } from './FloatingPaneChrome';
@@ -173,6 +175,13 @@ function SettingsHostApp() {
   const isOpen = mockMode ? mockOpen : (state?.settingsOpen ?? true);
   const settings = state?.settings ?? directSettings;
   const reducedMotion = Boolean(settings?.reducedMotion);
+  const resolvedTheme: ResolvedTheme | undefined =
+    state?.resolvedTheme ??
+    (settings?.theme ? resolveThemePreference(settings.theme) : undefined);
+
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   useEffect(() => {
     if (reducedMotion) {
@@ -373,6 +382,7 @@ function SettingsHostApp() {
 
 function TopPopoverEntrypoint() {
   const bridge = useMemo(() => getShellBridge(), []);
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme | undefined>(undefined);
 
   useLayoutEffect(() => {
     tagDocumentRuntime();
@@ -381,22 +391,27 @@ function TopPopoverEntrypoint() {
 
   useEffect(() => {
     let alive = true;
-    const syncReducedMotion = (next: WorkspaceSnapshot | null): void => {
+    const syncFromWorkspace = (next: WorkspaceSnapshot | null): void => {
       if (!alive) return;
+      setResolvedTheme(next?.resolvedTheme);
       if (next?.settings?.reducedMotion) {
         document.documentElement.dataset.reducedMotion = 'true';
       } else {
         delete document.documentElement.dataset.reducedMotion;
       }
     };
-    bridge.getState().then(syncReducedMotion).catch(() => undefined);
-    const unsubscribe = bridge.onStateChange(syncReducedMotion);
+    bridge.getState().then(syncFromWorkspace).catch(() => undefined);
+    const unsubscribe = bridge.onStateChange(syncFromWorkspace);
     return () => {
       alive = false;
       unsubscribe();
       delete document.documentElement.dataset.reducedMotion;
     };
   }, [bridge]);
+
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   return <TopPopoverHost bridge={bridge} />;
 }
@@ -405,6 +420,8 @@ const container = document.getElementById('root');
 if (!container) {
   throw new Error('Tilde shell: missing #root element');
 }
+
+applyDocumentTheme();
 
 // The same bundle serves the auto-hide titlebar view (`index.html#pane-header`),
 // each floating pane's chrome/rim view (`index.html#floating-pane=<id>`),

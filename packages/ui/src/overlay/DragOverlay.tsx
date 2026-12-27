@@ -7,6 +7,7 @@ import type {
   Rect,
 } from '../bridge-types';
 import { getOverlayBridge, invoke } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { Favicon } from '../shared/Favicon';
 
 function rectStyle(rect: Rect): CSSProperties {
@@ -147,6 +148,11 @@ export function DragOverlay() {
       unsubscribe();
     };
   }, []);
+
+  const resolvedTheme = dragState?.resolvedTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   useEffect(() => {
     const bridge = getOverlayBridge();

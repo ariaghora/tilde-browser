@@ -6,6 +6,7 @@ import type {
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, tagDocumentRuntime } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { FloatingPaneIsland } from './FloatingPaneIsland';
 
 const FLOATING_CHROME_OUTSET = 6;
@@ -59,6 +60,11 @@ export function FloatingPaneChromeApp() {
       unsubscribe();
     };
   }, [bridge]);
+
+  const resolvedTheme = state?.resolvedTheme;
+  useEffect(() => {
+    return syncDocumentTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   const livePane =
     (state?.floatingPanes ?? []).find((candidate) => candidate.id === paneId) ?? null;

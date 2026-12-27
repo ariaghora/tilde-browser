@@ -8,6 +8,7 @@ import type {
   UrlSuggestion,
 } from '../bridge-types';
 import { getCommandBridge } from '../bridge';
+import { syncDocumentTheme } from '../shared/theme';
 import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
 import { SheetSurface } from '../primitives';
@@ -117,6 +118,14 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
       unsubscribe();
     };
   }, [bridge]);
+
+  const resolvedTheme = snapshot?.resolvedTheme ?? snapshot?.workspace?.resolvedTheme;
+  useEffect(() => {
+    if (!standalone && !resolvedTheme) {
+      return undefined;
+    }
+    return syncDocumentTheme(resolvedTheme);
+  }, [standalone, resolvedTheme]);
 
   const isOpen = Boolean(snapshot?.open);
 
