@@ -71,12 +71,18 @@ import {
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import {
+  createAppUpdaterManager,
+  resolveUpdateFeedUrl,
+  type AppUpdaterManager,
+} from './updater';
+import {
   MainWindow,
   mainWindowRegistry,
   normalizeProfileAvatarIcon,
   registerShellIpcHandlers,
   setActiveMainWindow,
   setProfileIpcHandlers,
+  setUpdateIpcHandlers,
 } from './window-manager';
 import type {
   ClearBrowsingDataResult,
@@ -90,6 +96,7 @@ import type {
   SitePermissionEntry,
   TildeSettings,
   UpdateProfileInput,
+  UpdateStatusSnapshot,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -763,6 +770,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let liveThemeSwitchAllSurfacesOk = false;
   let webCanvasAndThemeReport: Record<string, unknown> = {};
   let themeE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let autoUpdatePreloadIpcOk = false;
+  let autoUpdateAboutSettingsDarkAndLightOk = false;
+  let autoUpdateAutoCheckTogglePersistsOk = false;
+  let autoUpdateReport: Record<string, unknown> = {};
+  let autoUpdateE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -9157,6 +9173,406 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       }
     }
 
+    // -------------------------------------------------------------------------
+    // Live Electron E2E: Squirrel.Mac Auto-Update Preload IPC, Settings -> About
+    // (Dark & Light Themes + Z-Order), and autoCheckUpdates Persistence
+    // -------------------------------------------------------------------------
+    const autoUpdateDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-updater-'));
+    const autoUpdateInitialThemeSource = nativeTheme.themeSource;
+    let autoUpdateSettingsStore: SettingsStore | null = null;
+    let autoUpdateReloadedStoreDisabled: SettingsStore | null = null;
+    let autoUpdateReloadedStoreRestored: SettingsStore | null = null;
+    let autoUpdaterManager: AppUpdaterManager | null = null;
+    let unsubAutoUpdateSettings: (() => void) | null = null;
+    let autoUpdateWindow: MainWindow | null = null;
+    try {
+      log('e2e: auto-update preload IPC, Settings About (dark & light), and autoCheckUpdates persistence');
+      autoUpdateSettingsStore = createSettingsStore({ dataDir: autoUpdateDataDir, log });
+      autoUpdaterManager = createAppUpdaterManager({
+        currentVersion: app.getVersion(),
+        isPackaged: app.isPackaged,
+        platform: process.platform,
+        arch: process.arch,
+        autoCheckEnabled: autoUpdateSettingsStore.get().general.autoCheckUpdates,
+        log,
+      });
+      unsubAutoUpdateSettings = autoUpdateSettingsStore.onChange((next) => {
+        autoUpdaterManager?.setAutoCheckEnabled(next.general.autoCheckUpdates);
+      });
+
+      const updateHandlers = {
+        getUpdateStatus: () => autoUpdaterManager!.getStatus(),
+        checkForUpdates: () => autoUpdaterManager!.checkForUpdates({ manual: true }),
+        quitAndInstallUpdate: () => autoUpdaterManager!.quitAndInstall(),
+      };
+      setUpdateIpcHandlers(updateHandlers);
+
+      const autoUpdateController = createTilingCoreWorkspaceController({
+        initialUrl: 'about:blank',
+      });
+      for (const pane of autoUpdateController.getSnapshot().panes) {
+        autoUpdateController.navigatePane(pane.id, 'about:blank');
+      }
+
+      autoUpdateWindow = new MainWindow({
+        controller: autoUpdateController,
+        preloadPath: options.preloadPath,
+        overlayPreloadPath: options.overlayPreloadPath,
+        commandPreloadPath: options.commandPreloadPath,
+        panePreloadPath: options.panePreloadPath,
+        userAgent: drm.userAgent,
+        settingsStore: autoUpdateSettingsStore,
+        updateCallbacks: updateHandlers,
+        show: false,
+        animateLayout: false,
+        log,
+      });
+      setActiveMainWindow(autoUpdateWindow);
+      await withTimeout(autoUpdateWindow.chromeReady, 8000, undefined);
+
+      const autoUpdateChromeWc = autoUpdateWindow.chromeView.webContents;
+      await waitForAsync(
+        async () =>
+          (await evaluate<string>(autoUpdateChromeWc, 'typeof window.tilde')) === 'object' &&
+          (await evaluate<number>(
+            autoUpdateChromeWc,
+            "document.querySelectorAll('.pane-island').length",
+          )) > 0,
+        6000,
+        50,
+      );
+
+      const getAutoUpdateState = async (): Promise<WorkspaceSnapshot> =>
+        evaluate<WorkspaceSnapshot>(autoUpdateChromeWc, 'window.tilde.getState()');
+
+      // Mount a live local web page in the active pane so we can prove #settings
+      // mounts strictly above live pane WebContentsViews.
+      const initialAutoUpdateSnap = await getAutoUpdateState();
+      const livePaneId = initialAutoUpdateSnap.activePaneId;
+      if (livePaneId && baseUrl) {
+        await evaluate<void>(
+          autoUpdateChromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(livePaneId)}, ${JSON.stringify(`${baseUrl}/alpha`)})`,
+        );
+        const livePaneWc = await waitForPaneWebContents(autoUpdateWindow, livePaneId, 5000);
+        if (livePaneWc) {
+          await waitFor(
+            () => !livePaneWc.isDestroyed() && livePaneWc.getURL() === `${baseUrl}/alpha`,
+            5000,
+            50,
+          );
+        }
+      }
+
+      // 1. Preload IPC bridge verification: getUpdateStatus(), checkForUpdates(),
+      //    quitAndInstallUpdate(), WorkspaceSnapshot.updateStatus, and expected GitHub feed URL.
+      const expectedVersion = app.getVersion();
+      const expectedArch = process.arch === 'x64' ? 'x64' : 'arm64';
+      const expectedGitHubFeedUrl = `https://github.com/ariaghora/tilde-browser/releases/latest/download/releases-${expectedArch}.json`;
+      const resolvedGitHubFeedUrl = resolveUpdateFeedUrl({ arch: process.arch });
+
+      const ipcUpdateRes = await evaluate<{
+        status: UpdateStatusSnapshot | null;
+        checked: UpdateStatusSnapshot | null;
+        installed: boolean | null;
+        snapshotStatus: UpdateStatusSnapshot | null;
+        error: string | null;
+      }>(
+        autoUpdateChromeWc,
+        `(async () => {
+          try {
+            const status = await window.tilde.getUpdateStatus();
+            const checked = await window.tilde.checkForUpdates();
+            const installed = await window.tilde.quitAndInstallUpdate();
+            const snap = await window.tilde.getState();
+            return { status, checked, installed, snapshotStatus: snap.updateStatus ?? null, error: null };
+          } catch (err) {
+            return { status: null, checked: null, installed: null, snapshotStatus: null, error: String(err) };
+          }
+        })()`,
+      );
+
+      const validSemver = /^\d+\.\d+\.\d+/.test(expectedVersion);
+      const feedUrlConsistent =
+        resolvedGitHubFeedUrl === expectedGitHubFeedUrl &&
+        (ipcUpdateRes.status?.feedUrl === null ||
+          ipcUpdateRes.status?.feedUrl === expectedGitHubFeedUrl) &&
+        (ipcUpdateRes.checked?.feedUrl === null ||
+          ipcUpdateRes.checked?.feedUrl === expectedGitHubFeedUrl);
+
+      autoUpdatePreloadIpcOk = Boolean(
+        ipcUpdateRes.error === null &&
+          validSemver &&
+          ipcUpdateRes.status &&
+          ipcUpdateRes.status.state === 'disabled' &&
+          ipcUpdateRes.status.supported === false &&
+          ipcUpdateRes.status.currentVersion === expectedVersion &&
+          ipcUpdateRes.checked &&
+          ipcUpdateRes.checked.state === 'disabled' &&
+          ipcUpdateRes.checked.supported === false &&
+          ipcUpdateRes.checked.currentVersion === expectedVersion &&
+          ipcUpdateRes.installed === false &&
+          ipcUpdateRes.snapshotStatus &&
+          ipcUpdateRes.snapshotStatus.state === 'disabled' &&
+          ipcUpdateRes.snapshotStatus.supported === false &&
+          ipcUpdateRes.snapshotStatus.currentVersion === expectedVersion &&
+          feedUrlConsistent,
+      );
+
+      // 2. Settings #settings ('about') mounts strictly above live panes and renders
+      //    About & Updates UI cleanly in both Dark and Light themes.
+      const inspectAboutInTheme = async (theme: 'dark' | 'light') => {
+        const expectedBg =
+          theme === 'light' ? 'rgba(249, 249, 251, 0.96)' : 'rgba(28, 29, 33, 0.96)';
+        await evaluate<void>(
+          autoUpdateChromeWc,
+          `window.tilde.updateSettings({ theme: ${JSON.stringify(theme)} })`,
+        );
+        await waitForAsync(async () => {
+          const snap = await getAutoUpdateState();
+          return snap.resolvedTheme === theme && nativeTheme.themeSource === theme;
+        }, 4000, 40);
+
+        await evaluate<void>(autoUpdateChromeWc, "window.tilde.openSettings('about')");
+        const settingsView = autoUpdateWindow!.settingsOverlay.getView();
+        const settingsWc = autoUpdateWindow!.settingsOverlay.getWebContents();
+
+        let uiDetails = {
+          dataTheme: '',
+          dialogBg: '',
+          panelTitle: '',
+          versionText: '',
+          statusText: '',
+          checkBtnText: '',
+          checkBtnDisabled: false,
+          switchExists: false,
+          switchChecked: '',
+        };
+
+        if (settingsWc && !settingsWc.isDestroyed()) {
+          await waitForAsync(async () => {
+            uiDetails = await evaluate<typeof uiDetails>(
+              settingsWc,
+              `(() => {
+                const dialog = document.querySelector('.tilde-settings-dialog');
+                const title = document.querySelector('.tilde-settings-panel-title');
+                const version = document.querySelector('.tilde-settings-about-version');
+                const statusRow = document.querySelector('.tilde-settings-about-status-row');
+                const statusLabel = statusRow ? statusRow.querySelector('.tilde-settings-row-label') : null;
+                const checkBtn = statusRow ? statusRow.querySelector('button') : null;
+                const sw = document.querySelector('button[role="switch"][aria-label="Automatically check for updates"]');
+                return {
+                  dataTheme: document.documentElement.dataset.theme || '',
+                  dialogBg: dialog ? getComputedStyle(dialog).backgroundColor : '',
+                  panelTitle: title ? (title.textContent || '').trim() : '',
+                  versionText: version ? (version.textContent || '').trim() : '',
+                  statusText: statusLabel ? (statusLabel.textContent || '').trim() : '',
+                  checkBtnText: checkBtn ? (checkBtn.textContent || '').trim() : '',
+                  checkBtnDisabled: Boolean(checkBtn && checkBtn.disabled),
+                  switchExists: Boolean(sw),
+                  switchChecked: sw ? (sw.getAttribute('aria-checked') || '') : '',
+                };
+              })()`,
+            );
+            return (
+              uiDetails.dataTheme === theme &&
+              uiDetails.versionText === `v${expectedVersion}` &&
+              uiDetails.switchExists
+            );
+          }, 5000, 50);
+        }
+
+        const children = autoUpdateWindow!.window.contentView.children;
+        const settingsIdx = settingsView ? children.indexOf(settingsView) : -1;
+        const currentSnap = await getAutoUpdateState();
+        const paneIndices = currentSnap.panes.map((pane) => {
+          const v = autoUpdateWindow!.paneViews.getView(pane.id);
+          return v ? children.indexOf(v) : -1;
+        });
+        const maxPaneIdx = paneIndices.length > 0 ? Math.max(...paneIndices) : -1;
+        const zOrderAbovePanes = settingsIdx > maxPaneIdx && maxPaneIdx >= 0;
+
+        await evaluate<void>(autoUpdateChromeWc, 'window.tilde.closeSettings()');
+        await delay(60);
+        const detachedOnClose =
+          !autoUpdateWindow!.settingsOverlay.isOpen() &&
+          !autoUpdateWindow!.settingsOverlay.isMounted() &&
+          (!settingsView || !autoUpdateWindow!.window.contentView.children.includes(settingsView));
+
+        const ok = Boolean(
+          zOrderAbovePanes &&
+            detachedOnClose &&
+            uiDetails.dataTheme === theme &&
+            uiDetails.dialogBg === expectedBg &&
+            uiDetails.panelTitle === 'About Tilde' &&
+            uiDetails.versionText === `v${expectedVersion}` &&
+            uiDetails.statusText.includes('Automatic updates are available in packaged builds') &&
+            uiDetails.checkBtnText === 'Check for Updates' &&
+            uiDetails.checkBtnDisabled === true &&
+            uiDetails.switchExists &&
+            uiDetails.switchChecked === 'true',
+        );
+        return { ok, zOrderAbovePanes, detachedOnClose, settingsIdx, maxPaneIdx, uiDetails };
+      };
+
+      const aboutDarkReport = await inspectAboutInTheme('dark');
+      const aboutLightReport = await inspectAboutInTheme('light');
+      autoUpdateAboutSettingsDarkAndLightOk = Boolean(aboutDarkReport.ok && aboutLightReport.ok);
+
+      // 3. Toggle autoCheckUpdates via window.tilde.updateSettings({ autoCheckUpdates: false }),
+      //    verify snapshot, UI switch, updater manager, and on-disk SettingsStore persistence,
+      //    then restore cleanly to true.
+      await evaluate<void>(autoUpdateChromeWc, "window.tilde.openSettings('about')");
+      const autoUpdateSettingsWc = autoUpdateWindow.settingsOverlay.getWebContents();
+      const readAboutSwitchChecked = async (): Promise<string> => {
+        if (!autoUpdateSettingsWc || autoUpdateSettingsWc.isDestroyed()) return '';
+        return evaluate<string>(
+          autoUpdateSettingsWc,
+          `(() => {
+            const sw = document.querySelector('button[role="switch"][aria-label="Automatically check for updates"]');
+            return sw ? (sw.getAttribute('aria-checked') || '') : '';
+          })()`,
+        );
+      };
+
+      const initialAutoCheckSnap = await getAutoUpdateState();
+      const initialAutoCheckOk =
+        initialAutoCheckSnap.settings?.autoCheckUpdates === true &&
+        autoUpdateSettingsStore.get().general.autoCheckUpdates === true &&
+        autoUpdaterManager.isAutoCheckEnabled() === true;
+
+      const disabledSettingsRes = await evaluate<TildeSettings>(
+        autoUpdateChromeWc,
+        'window.tilde.updateSettings({ autoCheckUpdates: false })',
+      );
+      await waitForAsync(
+        async () => (await readAboutSwitchChecked()) === 'false',
+        4000,
+        40,
+      );
+      const disabledSnap = await getAutoUpdateState();
+      const disabledSwitchAttr = await readAboutSwitchChecked();
+      const settingsJsonPath = path.join(autoUpdateDataDir, 'settings.json');
+      const rawDiskDisabled = existsSync(settingsJsonPath)
+        ? (JSON.parse(readFileSync(settingsJsonPath, 'utf8')) as {
+            general?: { autoCheckUpdates?: unknown };
+          })
+        : null;
+      autoUpdateReloadedStoreDisabled = createSettingsStore({ dataDir: autoUpdateDataDir, log });
+      const disabledPersistedOk =
+        disabledSettingsRes.autoCheckUpdates === false &&
+        disabledSnap.settings?.autoCheckUpdates === false &&
+        disabledSwitchAttr === 'false' &&
+        autoUpdateSettingsStore.get().general.autoCheckUpdates === false &&
+        autoUpdaterManager.isAutoCheckEnabled() === false &&
+        rawDiskDisabled?.general?.autoCheckUpdates === false &&
+        autoUpdateReloadedStoreDisabled.get().general.autoCheckUpdates === false;
+
+      const restoredSettingsRes = await evaluate<TildeSettings>(
+        autoUpdateChromeWc,
+        'window.tilde.updateSettings({ autoCheckUpdates: true })',
+      );
+      await waitForAsync(
+        async () => (await readAboutSwitchChecked()) === 'true',
+        4000,
+        40,
+      );
+      const restoredSnap = await getAutoUpdateState();
+      const restoredSwitchAttr = await readAboutSwitchChecked();
+      autoUpdateReloadedStoreRestored = createSettingsStore({ dataDir: autoUpdateDataDir, log });
+      const restoredPersistedOk =
+        restoredSettingsRes.autoCheckUpdates === true &&
+        restoredSnap.settings?.autoCheckUpdates === true &&
+        restoredSwitchAttr === 'true' &&
+        autoUpdateSettingsStore.get().general.autoCheckUpdates === true &&
+        autoUpdaterManager.isAutoCheckEnabled() === true &&
+        autoUpdateReloadedStoreRestored.get().general.autoCheckUpdates === true;
+
+      await evaluate<void>(autoUpdateChromeWc, 'window.tilde.closeSettings()');
+      await delay(50);
+
+      autoUpdateAutoCheckTogglePersistsOk = Boolean(
+        initialAutoCheckOk && disabledPersistedOk && restoredPersistedOk,
+      );
+
+      autoUpdateReport = {
+        preloadIpcOk: autoUpdatePreloadIpcOk,
+        expectedVersion,
+        expectedGitHubFeedUrl,
+        resolvedGitHubFeedUrl,
+        ipcUpdateRes,
+        aboutSettingsDarkAndLightOk: autoUpdateAboutSettingsDarkAndLightOk,
+        aboutDarkReport,
+        aboutLightReport,
+        autoCheckTogglePersistsOk: autoUpdateAutoCheckTogglePersistsOk,
+        initialAutoCheckOk,
+        disabledPersistedOk,
+        restoredPersistedOk,
+      };
+    } catch (error) {
+      notes.push(`auto-update E2E failed: ${String(error)}`);
+    } finally {
+      try {
+        nativeTheme.themeSource = autoUpdateInitialThemeSource;
+      } catch {
+        // ignore
+      }
+      setUpdateIpcHandlers(null);
+      try {
+        unsubAutoUpdateSettings?.();
+      } catch {
+        // ignore
+      }
+      try {
+        autoUpdaterManager?.dispose();
+      } catch {
+        // ignore
+      }
+      if (autoUpdateWindow) {
+        autoUpdateE2eDiagnostics = {
+          consoleErrors: [
+            ...autoUpdateWindow.diagnostics.consoleErrors,
+            ...autoUpdateWindow.settingsOverlay.diagnostics.consoleErrors,
+          ],
+          pageCrashes: [
+            ...autoUpdateWindow.diagnostics.pageCrashes,
+            ...autoUpdateWindow.settingsOverlay.diagnostics.pageCrashes,
+          ],
+          loadFailures: [
+            ...autoUpdateWindow.diagnostics.loadFailures,
+            ...autoUpdateWindow.settingsOverlay.diagnostics.loadFailures,
+          ],
+        };
+        try {
+          if (!autoUpdateWindow.window.isDestroyed()) {
+            autoUpdateWindow.window.destroy();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        autoUpdateReloadedStoreDisabled?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        autoUpdateReloadedStoreRestored?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        autoUpdateSettingsStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(autoUpdateDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
     } catch {
@@ -9294,6 +9710,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     reloadedShellConsoleClean: reloadedShellDiagnostics.consoleErrors.length === 0,
     multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
     themeE2eConsoleClean: themeE2eDiagnostics.consoleErrors.length === 0,
+    autoUpdateE2eConsoleClean: autoUpdateE2eDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
@@ -9304,6 +9721,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     reloadedShellNoPageCrash: reloadedShellDiagnostics.pageCrashes.length === 0,
     multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
     themeE2eNoPageCrash: themeE2eDiagnostics.pageCrashes.length === 0,
+    autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
@@ -9314,7 +9732,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       topPopoverDiagnostics.loadFailures.length === 0 &&
       reloadedShellDiagnostics.loadFailures.length === 0 &&
       multiProfileDiagnostics.loadFailures.length === 0 &&
-      themeE2eDiagnostics.loadFailures.length === 0,
+      themeE2eDiagnostics.loadFailures.length === 0 &&
+      autoUpdateE2eDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
     commandBridgeExposed,
@@ -9402,6 +9821,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     darkColorSchemeCanvasDarkOk,
     aboutBlankThemeAwareOk,
     liveThemeSwitchAllSurfacesOk,
+    autoUpdatePreloadIpcOk,
+    autoUpdateAboutSettingsDarkAndLightOk,
+    autoUpdateAutoCheckTogglePersistsOk,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -9484,6 +9906,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       reloadedShell: reloadedShellDiagnostics,
       multiProfile: multiProfileDiagnostics,
       themeE2e: themeE2eDiagnostics,
+      autoUpdateE2e: autoUpdateE2eDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -9509,6 +9932,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     flatSidebar: flatSidebarReport,
     multiProfile: multiProfileReport,
     webCanvasAndTheme: webCanvasAndThemeReport,
+    autoUpdate: autoUpdateReport,
     paneCornerRadius: (paneCornerRadiusReport = {
       ok: paneCornerRadiusPolicyVerified,
       paneHeaderAutoHideDefault,
