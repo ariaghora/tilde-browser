@@ -372,6 +372,8 @@ function SettingsHostApp() {
     <SettingsModal
       open={isOpen}
       settings={settings}
+      currentTabBarMode={state?.tabBarMode}
+      currentPaneHeaderAutoHide={state?.paneHeaderAutoHide}
       activeSection={activeSection}
       onSectionChange={setActiveSection}
       onClose={handleClose}

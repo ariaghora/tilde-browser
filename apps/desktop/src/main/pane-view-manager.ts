@@ -475,6 +475,8 @@ export interface PaneViewManagerOptions {
   now?: () => number;
   /** Initial resolved window theme (`'dark' | 'light'`) for blank and DevTools pane canvases. */
   resolvedTheme?: ResolvedTheme;
+  /** Initial default page zoom factor (`1.0` = 100%) applied to panes without a manual override. */
+  defaultZoomFactor?: number;
 }
 
 export interface PaneViewSyncOptions {
@@ -534,6 +536,8 @@ interface PaneViewRecord {
   mounted: boolean;
   pageBackground: string | null;
   zoomFactor: number;
+  /** True when the user explicitly zoomed this pane away from `defaultZoomFactor`. */
+  hasCustomZoom: boolean;
   isDevToolsHost: boolean;
   isHtmlFullScreen: boolean;
   disposing: boolean;
@@ -802,6 +806,7 @@ export class PaneViewManager {
   private lastExplicitFocus: { paneId: string; at: number } | null = null;
   private reassertingFocus = false;
   private resolvedTheme: ResolvedTheme;
+  private defaultZoomFactor: number;
 
   constructor(options: PaneViewManagerOptions & { window?: BaseWindow }) {
     this.contentView = options.contentView;
@@ -813,6 +818,7 @@ export class PaneViewManager {
     this.log = options.log ?? ((message) => console.log(`[tilde:panes] ${message}`));
     this.now = options.now ?? Date.now;
     this.resolvedTheme = options.resolvedTheme ?? 'dark';
+    this.defaultZoomFactor = clampZoomFactor(options.defaultZoomFactor ?? 1.0);
 
     this.hasExternalResilience = Boolean(options.resilience);
     this.ownsResilience = !options.resilience;
@@ -1394,7 +1400,48 @@ export class PaneViewManager {
   }
 
   getZoomFactor(paneId: string): number {
-    return this.records.get(paneId)?.zoomFactor ?? 1.0;
+    return this.records.get(paneId)?.zoomFactor ?? this.defaultZoomFactor;
+  }
+
+  getDefaultZoomFactor(): number {
+    return this.defaultZoomFactor;
+  }
+
+  /**
+   * Updates the window's default page zoom factor (`1.0` = 100%) and immediately
+   * applies it to all live and sleeping non-DevTools panes that do not have a
+   * manual per-pane zoom override.
+   */
+  setDefaultZoomFactor(factor: number): boolean {
+    const clamped = clampZoomFactor(factor);
+    const previousDefault = this.defaultZoomFactor;
+    this.defaultZoomFactor = clamped;
+    let changed = Math.abs(clamped - previousDefault) >= 0.005;
+    for (const record of this.records.values()) {
+      if (record.isDevToolsHost || record.disposing) continue;
+      if (record.hasCustomZoom && Math.abs(record.zoomFactor - previousDefault) >= 0.005) {
+        continue;
+      }
+      if (Math.abs(record.zoomFactor - clamped) >= 0.005) {
+        record.zoomFactor = clamped;
+        record.hasCustomZoom = false;
+        const wc = record.view.webContents;
+        if (!wc.isDestroyed()) {
+          try {
+            wc.setZoomLevel(zoomFactorToLevel(clamped));
+          } catch (error) {
+            this.log(`setDefaultZoomFactor failed for pane ${record.paneId}: ${String(error)}`);
+          }
+        }
+        changed = true;
+      }
+    }
+    for (const sleeping of this.sleepingPanes.values()) {
+      if (Math.abs(sleeping.zoomFactor - previousDefault) < 0.005) {
+        sleeping.zoomFactor = clamped;
+      }
+    }
+    return changed;
   }
 
   setZoomFactor(paneId: string, factor: number): number {
@@ -1402,6 +1449,7 @@ export class PaneViewManager {
     const record = this.records.get(paneId);
     if (record) {
       record.zoomFactor = clamped;
+      record.hasCustomZoom = Math.abs(clamped - this.defaultZoomFactor) >= 0.005;
       const wc = record.view.webContents;
       if (!wc.isDestroyed()) {
         try {
@@ -1424,7 +1472,7 @@ export class PaneViewManager {
   }
 
   resetZoom(paneId: string): number {
-    return this.setZoomFactor(paneId, 1.0);
+    return this.setZoomFactor(paneId, this.defaultZoomFactor);
   }
 
   setAudioMuted(paneId: string, muted: boolean): boolean {
@@ -1813,7 +1861,7 @@ export class PaneViewManager {
       'Sleeping Pane';
     const faviconUrl = savedSnapshot?.faviconUrl ?? record?.lastFaviconUrl ?? activity?.faviconUrl;
     const isMuted = wc ? this.isMuted(wc) : (activity?.isMuted ?? false);
-    const zoomFactor = record?.zoomFactor ?? 1.0;
+    const zoomFactor = record?.zoomFactor ?? this.defaultZoomFactor;
 
     const sleeping: SleepingPaneSnapshot = {
       paneId,
@@ -2275,6 +2323,15 @@ export class PaneViewManager {
       }
     }
 
+    const initialZoomFactor = isDevToolsHost ? 1.0 : this.defaultZoomFactor;
+    if (!isDevToolsHost && Math.abs(initialZoomFactor - 1.0) > 0.005) {
+      try {
+        wc.setZoomLevel(zoomFactorToLevel(initialZoomFactor));
+      } catch {
+        // ignore
+      }
+    }
+
     const record: PaneViewRecord = {
       paneId,
       view,
@@ -2285,7 +2342,8 @@ export class PaneViewManager {
       appliedBackgroundColor: null,
       mounted: false,
       pageBackground: null,
-      zoomFactor: 1.0,
+      zoomFactor: initialZoomFactor,
+      hasCustomZoom: false,
       isDevToolsHost,
       isHtmlFullScreen: false,
       disposing: false,

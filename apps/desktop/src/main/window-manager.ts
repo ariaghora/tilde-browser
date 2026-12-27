@@ -825,6 +825,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       memorySaver: this.memorySaver,
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
       resolvedTheme: this.resolvedTheme,
+      defaultZoomFactor: initialStoredSettings.appearance.defaultZoomFactor,
       callbacks: {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
@@ -1912,13 +1913,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
               : 'dark';
       this.setResolvedTheme(nextResolved);
     }
+    if (!previous || previous.appearance.defaultZoomFactor !== next.appearance.defaultZoomFactor) {
+      this.paneViews.setDefaultZoomFactor(next.appearance.defaultZoomFactor);
+    }
     if (
-      previous &&
-      previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide &&
+      (!previous || previous.appearance.defaultTabBarMode !== next.appearance.defaultTabBarMode) &&
+      this.controller.getSnapshot().tabBarMode !== next.appearance.defaultTabBarMode
+    ) {
+      this.controller.setTabBarMode(next.appearance.defaultTabBarMode);
+    }
+    if (
+      (!previous || previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide) &&
       this.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide
     ) {
       this.setPaneHeaderAutoHide(next.appearance.paneHeaderAutoHide);
-      return;
     }
     this.refresh(false);
   }
@@ -1959,6 +1967,26 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   updateSettings(patch: ContractTildeSettingsPatch): ContractTildeSettings {
     if (this.settingsStore) {
       const updated = this.settingsStore.update(contractSettingsPatchToStore(patch));
+      // Handle divergence when this window's live state differs from the
+      // already-stored setting (e.g. after toggling via ⌘/, ⌥⌘/, ⇧⌘H, or
+      // setTabBarMode), where SettingsStore.update() does not emit onChange.
+      if (
+        patch.defaultTabBarMode !== undefined &&
+        this.controller.getSnapshot().tabBarMode !== updated.appearance.defaultTabBarMode
+      ) {
+        this.controller.setTabBarMode(updated.appearance.defaultTabBarMode);
+      }
+      if (
+        patch.paneHeaderAutoHide !== undefined &&
+        this.paneHeaderAutoHide !== updated.appearance.paneHeaderAutoHide
+      ) {
+        this.setPaneHeaderAutoHide(updated.appearance.paneHeaderAutoHide);
+      }
+      if (patch.defaultZoomLevel !== undefined) {
+        if (this.paneViews.setDefaultZoomFactor(updated.appearance.defaultZoomFactor)) {
+          this.refresh(false);
+        }
+      }
       return storeSettingsToContract(updated);
     }
     this.fallbackSettings = {
@@ -1982,6 +2010,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       neverSleepPinned: true,
       neverSleepAudible: true,
     });
+    if (!this.fallbackSettings.memorySaverEnabled) {
+      this.paneViews.stopMemorySaver();
+    }
     this.downloads.updateSettings({
       downloadDir: this.fallbackSettings.downloadDir,
       askWhereToSave: this.fallbackSettings.askWhereToSave,
@@ -2002,6 +2033,21 @@ export class MainWindow implements RegistrableWindow<WebContents> {
               : 'dark';
       this.setResolvedTheme(nextResolved);
     }
+    if (patch.defaultZoomLevel !== undefined) {
+      this.paneViews.setDefaultZoomFactor(this.fallbackSettings.defaultZoomLevel);
+    }
+    if (
+      patch.defaultTabBarMode !== undefined &&
+      this.controller.getSnapshot().tabBarMode !== this.fallbackSettings.defaultTabBarMode
+    ) {
+      this.controller.setTabBarMode(this.fallbackSettings.defaultTabBarMode);
+    }
+    if (
+      patch.paneHeaderAutoHide !== undefined &&
+      this.paneHeaderAutoHide !== this.fallbackSettings.paneHeaderAutoHide
+    ) {
+      this.setPaneHeaderAutoHide(this.fallbackSettings.paneHeaderAutoHide);
+    }
     this.refresh(false);
     return this.getSettings();
   }
@@ -2009,6 +2055,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   resetSettings(): ContractTildeSettings {
     if (this.settingsStore) {
       const reset = this.settingsStore.reset();
+      if (this.controller.getSnapshot().tabBarMode !== reset.appearance.defaultTabBarMode) {
+        this.controller.setTabBarMode(reset.appearance.defaultTabBarMode);
+      }
+      if (this.paneHeaderAutoHide !== reset.appearance.paneHeaderAutoHide) {
+        this.setPaneHeaderAutoHide(reset.appearance.paneHeaderAutoHide);
+      }
+      if (this.paneViews.setDefaultZoomFactor(reset.appearance.defaultZoomFactor)) {
+        this.refresh(false);
+      }
       return storeSettingsToContract(reset);
     }
     this.fallbackSettings = storeSettingsToContract(DEFAULT_TILDE_SETTINGS);

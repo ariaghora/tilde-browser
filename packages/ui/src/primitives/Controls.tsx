@@ -163,6 +163,8 @@ export interface SegmentedControlProps<T extends string = string>
   onValueChange: (value: T) => void;
   options: ReadonlyArray<SegmentedOption<T>>;
   disabled?: boolean;
+  /** When true, clicking the already-selected segment still invokes `onValueChange`. */
+  allowReselect?: boolean;
 }
 
 function SegmentedControlInner<T extends string = string>(
@@ -171,6 +173,7 @@ function SegmentedControlInner<T extends string = string>(
     onValueChange,
     options,
     disabled = false,
+    allowReselect = false,
     className,
     role = 'radiogroup',
     onKeyDown,
@@ -259,7 +262,7 @@ function SegmentedControlInner<T extends string = string>(
             title={option.title}
             className="tilde-segmented-item"
             onClick={() => {
-              if (!isDisabled && option.value !== value) {
+              if (!isDisabled && (allowReselect || option.value !== value)) {
                 onValueChange(option.value);
               }
             }}

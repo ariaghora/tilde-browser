@@ -63,6 +63,10 @@ export type SettingsSectionId =
 export interface SettingsModalProps {
   open: boolean;
   settings: TildeSettings;
+  /** Live tab bar mode of the current window (may differ from stored default after shortcut toggles). */
+  currentTabBarMode?: TabBarMode;
+  /** Live pane-header auto-hide state of the current window (may differ after ⇧⌘H). */
+  currentPaneHeaderAutoHide?: boolean;
   /** Initial section when opening uncontrolled. Defaults to `'general'`. */
   initialSection?: SettingsSectionId;
   /** Controlled active section. When provided, `onSectionChange` drives navigation. */
@@ -399,6 +403,8 @@ function normalizeHostEntry(raw: string): { valid: boolean; host: string; error?
 export function SettingsModal({
   open,
   settings,
+  currentTabBarMode,
+  currentPaneHeaderAutoHide,
   initialSection = 'general',
   activeSection,
   onSectionChange,
@@ -1557,7 +1563,8 @@ export function SettingsModal({
           <div className="tilde-settings-row">
             <span className="tilde-settings-row-label">Tab bar</span>
             <SegmentedControl<TabBarMode>
-              value={settings.defaultTabBarMode}
+              value={currentTabBarMode ?? settings.defaultTabBarMode}
+              allowReselect
               aria-label="Default tab bar mode"
               onValueChange={(value) => handlePatch({ defaultTabBarMode: value })}
               options={[
@@ -1571,7 +1578,7 @@ export function SettingsModal({
           <div className="tilde-settings-row">
             <span className="tilde-settings-row-label">Auto-hide pane titlebars</span>
             <Switch
-              checked={settings.paneHeaderAutoHide}
+              checked={currentPaneHeaderAutoHide ?? settings.paneHeaderAutoHide}
               aria-label="Auto-hide pane titlebars"
               onCheckedChange={(checked) => handlePatch({ paneHeaderAutoHide: checked })}
             />

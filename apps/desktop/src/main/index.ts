@@ -253,11 +253,22 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
       blankLinkTarget: next.general.newLinkBehavior,
     });
     if (
-      previous &&
-      previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide &&
+      (!previous || previous.appearance.defaultTabBarMode !== next.appearance.defaultTabBarMode) &&
+      win.controller.getSnapshot().tabBarMode !== next.appearance.defaultTabBarMode
+    ) {
+      win.controller.setTabBarMode(next.appearance.defaultTabBarMode);
+    }
+    if (
+      (!previous || previous.appearance.paneHeaderAutoHide !== next.appearance.paneHeaderAutoHide) &&
       win.isPaneHeaderAutoHide() !== next.appearance.paneHeaderAutoHide
     ) {
       win.setPaneHeaderAutoHide(next.appearance.paneHeaderAutoHide);
+    }
+    if (
+      !previous ||
+      previous.appearance.defaultZoomFactor !== next.appearance.defaultZoomFactor
+    ) {
+      win.paneViews.setDefaultZoomFactor(next.appearance.defaultZoomFactor);
     }
   }
 }

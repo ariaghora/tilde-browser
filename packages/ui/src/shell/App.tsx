@@ -558,6 +558,8 @@ export function App() {
         <SettingsModal
           open
           settings={state.settings}
+          currentTabBarMode={state.tabBarMode}
+          currentPaneHeaderAutoHide={state.paneHeaderAutoHide}
           activeSection={mockSettingsSection}
           onSectionChange={setMockSettingsSection}
           onClose={handleCloseSettings}
