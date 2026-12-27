@@ -908,6 +908,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let newPaneTabAddressBarFocusE2eOk = false;
   let newPaneTabAddressBarFocusReport: Record<string, unknown> = {};
   let pointerFocusAndHoverZeroOcclusion = false;
+  let pointerFocusAndHoverReport: Record<string, unknown> | null = null;
   let unfocusedHoverNoFocusSteal = false;
   let unfocusedHoverNoFocusStealReport: Record<string, unknown> = {};
   let keyboardNavigationE2e = false;
@@ -1883,6 +1884,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             let floatingDetails: Record<string, unknown> = {};
 
             if (tiledCheckPane) {
+              const prevTiledUrl = tiledCheckPane.url;
               await evaluate<void>(
                 chromeWc,
                 `window.tilde.focusPane(${JSON.stringify(tiledCheckPane.id)})`,
@@ -1930,8 +1932,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     const el = document.querySelector('.pane-island.is-active .pane-header');
                     if (!el) return false;
                     el.addEventListener('mousedown', (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
                       window.__tildePinnedHdrHits.push({ x: e.clientX, y: e.clientY });
-                    }, { once: true });
+                    }, { once: true, capture: true });
                     return true;
                   })()`,
                 );
@@ -1963,6 +1967,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   tiledWc,
                   '({ bg: getComputedStyle(document.body).backgroundColor, w: window.innerWidth, h: window.innerHeight })',
                 );
+              }
+              if (prevTiledUrl && prevTiledUrl !== contrastUrl && tiledWc && !tiledWc.isDestroyed()) {
+                await tiledWc.loadURL(prevTiledUrl).catch(() => undefined);
               }
 
               const tiledHierarchyOk = Boolean(
@@ -2016,6 +2023,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             // Float a pane with high-contrast #ff2222 page + #0A84FF active rim and verify
             // bottom-only 11px clip, sharp 90° top corners, drag/resize tracking, and real input.
             if (floatCandidate) {
+              const prevFloatUrl = floatCandidate.url;
               await evaluate<void>(
                 chromeWc,
                 `window.tilde.floatPane(${JSON.stringify(floatCandidate.id)}, ${JSON.stringify({
@@ -2085,8 +2093,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     const el = document.querySelector('.floating-pane__header');
                     if (!el) return false;
                     el.addEventListener('mousedown', (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
                       window.__tildeFpHdrHits.push({ x: e.clientX, y: e.clientY });
-                    }, { once: true });
+                    }, { once: true, capture: true });
                     return true;
                   })()`,
                 );
@@ -2200,6 +2210,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 chromeWc,
                 `window.tilde.dockFloatingPane(${JSON.stringify(floatCandidate.id)})`,
               );
+              if (prevFloatUrl && prevFloatUrl !== contrastUrl && fpWc && !fpWc.isDestroyed()) {
+                await fpWc.loadURL(prevFloatUrl).catch(() => undefined);
+              }
               await delay(40);
             } else {
               await evaluate<void>(chromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
@@ -6245,6 +6258,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               clickToFocusIframeOk &&
               backgroundFocusStealBlockedOk,
           );
+          pointerFocusAndHoverReport = {
+            hoverNoTopPopoverMount: overlayHover.hoverNoTopPopoverMount,
+            hoverPassiveHudClickThrough: overlayHover.hoverPassiveHudClickThrough,
+            hoverPassiveHudCleared: overlayHover.hoverPassiveHudCleared,
+            toastNoTopPopoverMountOk,
+            newSplitPaneFocusedOk,
+            clickToFocusWithoutNativeEventOk,
+            clickToFocusAboutBlankOk,
+            clickToFocusIframeOk,
+            backgroundFocusStealBlockedOk,
+          };
           } // end overlays part 1
 
           // 5. Tiling ergonomics: toggleZoomPane, equalizeSplits, rotateSplit, swapPane,
@@ -12233,6 +12257,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       dailyDriverTopLayerOverlays,
     });
     details.overlays = {
+      pointerFocusAndHoverReport,
       topLayerOverlays: (dailyDriverReport as Record<string, unknown>).topLayerOverlays,
     };
   }
