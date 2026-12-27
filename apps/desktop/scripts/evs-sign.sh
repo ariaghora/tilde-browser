@@ -15,6 +15,8 @@
 #                         (overrides automatic python3 -> uv fallback)
 #   EVS_ACCOUNT_NAME      Optional castLabs EVS account name (if not saved via account signup)
 #   EVS_PASSWD            Optional castLabs EVS account password
+#   EVS_CONFIG_FILE       Optional path to castLabs EVS config.json (default: ~/.config/evs/config.json)
+#   EVS_NO_ASK            When set, disables interactive EVS auth prompts (recommended in CI)
 #
 # Prerequisites:
 #   python3 -m pip install --user castlabs-evs

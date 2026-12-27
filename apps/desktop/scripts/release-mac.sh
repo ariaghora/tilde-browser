@@ -27,6 +27,7 @@
 #                                  (default: $TILDE_APPLE_CREDENTIALS or
 #                                  ${XDG_CONFIG_HOME:-$HOME/.config}/tilde/apple-credentials,
 #                                  falling back to ${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials)
+#   --keychain <path>              Explicit macOS signing keychain path (default: $APPLE_KEYCHAIN_PATH)
 #   --keychain-profile <name>      Use an `xcrun notarytool store-credentials` keychain profile
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
@@ -41,6 +42,7 @@
 # Credentials file / environment variables (for full signed release mode):
 #   APPLE_SIGNING_IDENTITY     Developer ID Application identity name or SHA-1
 #                              (e.g. "Developer ID Application: Your Name (TEAMID)")
+#   APPLE_KEYCHAIN_PATH        Optional path to a dedicated signing keychain (e.g. CI temporary keychain)
 #   APPLE_TEAM_ID              10-character Apple Developer Team ID (optional with API key/profile)
 #   Notarization (choose ONE of the following):
 #     1) APPLE_NOTARY_PROFILE / NOTARY_KEYCHAIN_PROFILE
@@ -53,7 +55,7 @@
 #   castLabs EVS:
 #     castlabs-evs Python package installed + logged in (`python3 -m castlabs_evs.account signup`),
 #     or via `uv run --with castlabs-evs python`,
-#     or EVS_ACCOUNT_NAME + EVS_PASSWD set in environment.
+#     or EVS_CONFIG_FILE / EVS_ACCOUNT_NAME + EVS_PASSWD set in environment.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -87,6 +89,7 @@ CREDENTIALS_EXPLICIT=0
 if [[ -n "${CREDENTIALS_FILE}" ]]; then
   CREDENTIALS_EXPLICIT=1
 fi
+KEYCHAIN_PATH="${APPLE_KEYCHAIN_PATH:-}"
 KEYCHAIN_PROFILE_ARG=""
 ARM64_APP_OVERRIDE="${CASTLABS_ELECTRON_ARM64_APP:-}"
 X64_APP_OVERRIDE="${CASTLABS_ELECTRON_X64_APP:-}"
@@ -137,6 +140,18 @@ while [[ $# -gt 0 ]]; do
     --credentials=*)
       CREDENTIALS_FILE="${1#--credentials=}"
       CREDENTIALS_EXPLICIT=1
+      shift
+      ;;
+    --keychain)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --keychain requires a keychain file path" >&2
+        exit 2
+      fi
+      KEYCHAIN_PATH="$2"
+      shift 2
+      ;;
+    --keychain=*)
+      KEYCHAIN_PATH="${1#--keychain=}"
       shift
       ;;
     --keychain-profile)
@@ -389,9 +404,21 @@ has_evs_cli() {
   return 1
 }
 
+CODESIGN_KEYCHAIN_ARGS=()
+CODESIGN_KEYCHAIN_DISPLAY=""
+if [[ -n "${KEYCHAIN_PATH}" ]]; then
+  KEYCHAIN_PATH="$(expand_tilde "${KEYCHAIN_PATH}")"
+  CODESIGN_KEYCHAIN_ARGS=(--keychain "${KEYCHAIN_PATH}")
+  CODESIGN_KEYCHAIN_DISPLAY="--keychain \"<APPLE_KEYCHAIN_PATH>\" "
+fi
+
 autodetect_developer_id_identity() {
   local matches
-  matches="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' || true)"
+  if [[ -n "${KEYCHAIN_PATH}" ]]; then
+    matches="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' || true)"
+  else
+    matches="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' || true)"
+  fi
   local count
   count="$(printf '%s\n' "${matches}" | sed '/^$/d' | wc -l | tr -d ' ')"
   if [[ "${count}" -eq 1 ]]; then
@@ -402,7 +429,11 @@ autodetect_developer_id_identity() {
 identity_exists_in_keychain() {
   local candidate="$1"
   local identities
-  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if [[ -n "${KEYCHAIN_PATH}" ]]; then
+    identities="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" 2>/dev/null || true)"
+  else
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  fi
   if printf '%s\n' "${identities}" | grep -qF "\"${candidate}\""; then
     return 0
   fi
@@ -616,21 +647,21 @@ sign_apple_bundle() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] xattr -cr \"${app}\""
     echo "[dry-run] # 1. Sign nested .dylib libraries inside Contents/Frameworks with --options runtime --timestamp"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
     echo "[dry-run] # 2. Sign nested helper executables (chrome_crashpad_handler, app_shim_loader, ShipIt)"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
     echo "[dry-run] # 3. Sign embedded frameworks"
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Mantle.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework\""
-    echo "[dry-run] codesign --force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Mantle.framework\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework\""
     echo "[dry-run] # 4. Sign Helper .app bundles with Chromium/Widevine hardened runtime entitlements"
-    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_INHERIT}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/${PRODUCT_NAME} Helper\"*.app"
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_INHERIT}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/${PRODUCT_NAME} Helper\"*.app"
     echo "[dry-run] # 5. Sign main ${PRODUCT_NAME}.app with hardened runtime entitlements"
-    echo "[dry-run] codesign --force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_MAIN}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_MAIN}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}\""
     echo "[dry-run] # 6. Strict deep signature verification"
     echo "[dry-run] codesign --verify --deep --strict --verbose=2 \"${app}\""
     return 0
@@ -641,7 +672,7 @@ sign_apple_bundle() {
 
   # 1. Sign all nested dynamic libraries inside Contents/Frameworks
   while IFS= read -r -d '' dylib; do
-    codesign --force --timestamp --options runtime --sign "${identity}" "${dylib}"
+    codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${dylib}"
   done < <(find "${app}/Contents/Frameworks" -type f -name '*.dylib' -print0)
 
   # 2. Sign nested helper binaries (crashpad, app_shim_loader, Squirrel ShipIt)
@@ -650,7 +681,7 @@ sign_apple_bundle() {
     "${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader" \
     "${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt"; do
     if [[ -f "${helper_bin}" ]]; then
-      codesign --force --timestamp --options runtime --sign "${identity}" "${helper_bin}"
+      codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${helper_bin}"
     fi
   done
 
@@ -661,14 +692,14 @@ sign_apple_bundle() {
     "${app}/Contents/Frameworks/Squirrel.framework" \
     "${app}/Contents/Frameworks/Electron Framework.framework"; do
     if [[ -d "${fw}" ]]; then
-      codesign --force --timestamp --options runtime --sign "${identity}" "${fw}"
+      codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${fw}"
     fi
   done
 
   # 4. Sign Tilde Helper*.app bundles with Chromium/Widevine JIT & library validation entitlements
   for helper_app in "${app}/Contents/Frameworks/${PRODUCT_NAME} Helper"*.app; do
     if [[ -d "${helper_app}" ]]; then
-      codesign --force --timestamp --options runtime \
+      codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime \
         --entitlements "${ENTITLEMENTS_INHERIT}" \
         --sign "${identity}" \
         "${helper_app}"
@@ -676,7 +707,7 @@ sign_apple_bundle() {
   done
 
   # 5. Sign main app bundle with hardened runtime entitlements
-  codesign --force --timestamp --options runtime \
+  codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime \
     --entitlements "${ENTITLEMENTS_MAIN}" \
     --sign "${identity}" \
     "${app}"
@@ -709,10 +740,10 @@ else
 
   if [[ "${UNSIGNED}" -eq 0 ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '[dry-run] codesign --force --timestamp --sign %q %q\n' "${SIGNING_IDENTITY_DISPLAY}" "${DMG_PATH}"
+      printf '[dry-run] codesign %s--force --timestamp --sign %q %q\n' "${CODESIGN_KEYCHAIN_DISPLAY}" "${SIGNING_IDENTITY_DISPLAY}" "${DMG_PATH}"
       printf '[dry-run] codesign --verify --verbose=2 %q\n' "${DMG_PATH}"
     else
-      codesign --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
+      codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --sign "${SIGNING_IDENTITY}" "${DMG_PATH}"
       codesign --verify --verbose=2 "${DMG_PATH}"
     fi
   fi

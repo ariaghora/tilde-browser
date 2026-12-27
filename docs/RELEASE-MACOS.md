@@ -99,6 +99,8 @@ Optional environment variables:
 | `CASTLABS_EVS_PYTHON` | Python 3 binary with `castlabs_evs` installed (default: `python3`, falling back to `uv run --with castlabs-evs python`). |
 | `EVS_ACCOUNT_NAME` | Optional EVS account name if not stored via `castlabs_evs.account signup`. |
 | `EVS_PASSWD` | Optional EVS account password (passed only when `EVS_ACCOUNT_NAME` / `EVS_PASSWD` are set). |
+| `EVS_CONFIG_FILE` | Optional path to a castLabs EVS `config.json` file (default: `~/.config/evs/config.json`; used by CI when restoring `EVS_CONFIG_B64`). |
+| `EVS_NO_ASK` | When set, disables interactive EVS authentication prompts (enabled automatically in CI). |
 
 ### Apple Developer ID Codesigning & Notarization
 
@@ -124,6 +126,7 @@ Supported variables (in environment or `--credentials` file):
 | Variable | Required For | Description |
 | --- | --- | --- |
 | `APPLE_SIGNING_IDENTITY` | Codesign | Developer ID Application certificate name or SHA-1 (validated against Keychain via `security find-identity -v -p codesigning`; auto-detected when unambiguous). Alias: `CODESIGN_IDENTITY`. |
+| `APPLE_KEYCHAIN_PATH` | Codesign (Optional / CI) | Explicit macOS keychain path passed to `codesign --keychain` and `security find-identity` (also passable via `--keychain <path>`). |
 | `APPLE_TEAM_ID` | Codesign / Notarization | 10-character Apple Developer Team ID (verified against `APPLE_SIGNING_IDENTITY` when set). |
 | `APPLE_NOTARY_PROFILE` / `NOTARY_KEYCHAIN_PROFILE` | Notarization (Option 1) | Keychain profile stored via `xcrun notarytool store-credentials <profile>` (also passable via `--keychain-profile`). |
 | `APP_STORE_CONNECT_API_KEY_ID`, `APP_STORE_CONNECT_API_ISSUER_ID`, `APP_STORE_CONNECT_API_KEY_PATH` | Notarization (Option 2) | App Store Connect API Key ID, Issuer UUID, and `.p8` key path (defaults to `$HOME/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`, `0600`/`0400` enforced). Aliases: `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`. |
@@ -183,4 +186,71 @@ bash apps/desktop/scripts/verify-drm.sh --app apps/desktop/release/Tilde.app --r
 
 # Verify Widevine CDM + EME directly against the dev build
 pnpm --dir apps/desktop verify:drm:dev
+```
+
+## Automated GitHub Actions Releases
+
+<!-- dowel:claim key=doc-github-actions-workflow kind=derived_fact supports=entity-59869e07506869c4,entity-c051325c3b2badb7 -->
+`.github/workflows/release-mac.yml` automates the full signed, VMP-signed, notarized, stapled, and Widevine-verified macOS release pipeline on `macos-15` runners.
+
+### Triggers & Defaults
+
+- **Tag push (`v*`)**: Pushing any tag matching `v*` (for example `v0.1.0` or `v0.2.0-rc.1`) builds `arm64` (Apple Silicon) by default, derives `--version` by stripping the leading `v`, runs `pnpm typecheck`, `pnpm test`, `pnpm --dir apps/desktop test`, and `bash apps/desktop/scripts/release-mac.sh --arch arm64 --version <version> --no-sandbox`, generates `SHA256SUMS.txt`, uploads build artifacts, and publishes a GitHub Release with auto-generated release notes (tags containing `-` are automatically marked as prereleases).
+- **Manual dispatch (`workflow_dispatch`)**: Triggerable from the GitHub Actions UI or `gh workflow run release-mac.yml` with selectable inputs:
+  - `arch`: `arm64` (default), `x64`, or `universal`
+  - `version`: optional semver override (defaults to `apps/desktop/package.json` version)
+  - `create_release`: `false` by default (set to `true` to publish or attach an additional architecture `.dmg` + merged `SHA256SUMS.txt` to an existing release)
+  - `prerelease`: `false` by default
+
+### Cutting a Release
+
+```bash
+# 1. Bump version in package.json files and commit
+# 2. Tag and push to trigger the automated arm64 release build + GitHub Release
+git tag v0.1.0
+git push origin v0.1.0
+
+# Optional: manually dispatch an x64 or universal build and attach it to the same release
+gh workflow run release-mac.yml -f arch=universal -f version=0.1.0 -f create_release=true
+```
+
+### Required GitHub Actions Secrets
+
+All signing keys, API keys, and EVS credentials are decoded into `$RUNNER_TEMP` with `0600` permissions (and imported into a temporary keychain destroyed in an `if: always()` cleanup step):
+
+| Secret | Required | Description |
+| --- | --- | --- |
+| `APPLE_CERTIFICATE_P12_B64` | Yes | Single-line base64-encoded Developer ID Application `.p12` certificate + private key archive. |
+| `APPLE_CERTIFICATE_PASSWORD` | Yes | Password protecting the `.p12` archive. |
+| `APPLE_SIGNING_IDENTITY` | Yes | Developer ID Application certificate name (`Developer ID Application: <Name> (<TEAMID>)`). |
+| `APPLE_TEAM_ID` | Yes | 10-character Apple Developer Team ID. |
+| `APP_STORE_CONNECT_API_KEY_ID` | Yes | App Store Connect API Key ID used by `xcrun notarytool`. |
+| `APP_STORE_CONNECT_API_ISSUER_ID` | Yes | App Store Connect API Issuer UUID used by `xcrun notarytool`. |
+| `APP_STORE_CONNECT_API_KEY_P8_B64` | Yes | Single-line base64-encoded `AuthKey_<KEY_ID>.p8` private key (written to `$RUNNER_TEMP/AuthKey.p8` with `chmod 600`). |
+| `EVS_CONFIG_B64` | Yes (or account/password below) | Single-line base64-encoded `~/.config/evs/config.json` containing the castLabs EVS account and Cognito refresh token (`EVS_CONFIG_FILE`). |
+| `EVS_ACCOUNT_NAME` | Optional fallback | castLabs EVS account name used if `EVS_CONFIG_B64` is absent or its refresh token expires. |
+| `EVS_PASSWD` | Optional fallback | castLabs EVS account password paired with `EVS_ACCOUNT_NAME`. |
+
+### Rotating Secrets
+
+Never echo or commit secret values. Pipe values directly into `gh secret set` against the repository:
+
+```bash
+# 1. Rotate Developer ID .p12 certificate (export from login keychain to a temp file and clean up immediately)
+P12_PASS="$(openssl rand -base64 32)"
+P12_TMP="$(mktemp /tmp/tilde-devid.XXXXXX.p12)"
+trap 'rm -f "${P12_TMP}"' EXIT
+security export -k ~/Library/Keychains/login.keychain-db -t identities -f pkcs12 -P "${P12_PASS}" -o "${P12_TMP}"
+base64 -i "${P12_TMP}" | tr -d '\n' | gh secret set APPLE_CERTIFICATE_P12_B64
+printf '%s' "${P12_PASS}" | gh secret set APPLE_CERTIFICATE_PASSWORD
+rm -f "${P12_TMP}"
+
+# 2. Rotate App Store Connect API key (.p8)
+base64 -i ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 | tr -d '\n' | gh secret set APP_STORE_CONNECT_API_KEY_P8_B64
+printf '%s' "<KEY_ID>" | gh secret set APP_STORE_CONNECT_API_KEY_ID
+printf '%s' "<ISSUER_UUID>" | gh secret set APP_STORE_CONNECT_API_ISSUER_ID
+
+# 3. Refresh castLabs EVS config token (or configure username/password fallback)
+uv run --with castlabs-evs python -m castlabs_evs.account login
+base64 -i ~/.config/evs/config.json | tr -d '\n' | gh secret set EVS_CONFIG_B64
 ```

@@ -711,3 +711,110 @@ test('release-mac.sh --credentials enforces 0600 permissions, supports shared cr
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('MIT LICENSE and workspace package.json license metadata are declared consistently', () => {
+  const licensePath = path.join(repoRoot, 'LICENSE');
+  assert.equal(existsSync(licensePath), true, 'root LICENSE file must exist');
+  const licenseText = readFileSync(licensePath, 'utf8');
+  assert.ok(licenseText.includes('MIT License'), 'LICENSE must be the MIT License');
+  assert.ok(
+    licenseText.includes('Copyright (c) 2026 Aria Ghora Prabono'),
+    'LICENSE must include the copyright holder notice',
+  );
+  assert.ok(
+    licenseText.includes('Permission is hereby granted, free of charge'),
+    'LICENSE must include standard MIT license text',
+  );
+
+  const packageJsonPaths = [
+    'package.json',
+    'apps/desktop/package.json',
+    'packages/tiling-core/package.json',
+    'packages/ui/package.json',
+  ];
+  for (const relPath of packageJsonPaths) {
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, relPath), 'utf8')) as {
+      license?: string;
+    };
+    assert.equal(pkg.license, 'MIT', `${relPath} must declare "license": "MIT"`);
+  }
+
+  const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  assert.ok(readme.includes('[MIT License](LICENSE)'), 'README.md must link to the MIT LICENSE');
+});
+
+test('GitHub Actions macOS release workflow triggers, cleans up, and uses only documented secrets', () => {
+  const workflowPath = path.join(repoRoot, '.github/workflows/release-mac.yml');
+  assert.equal(existsSync(workflowPath), true, '.github/workflows/release-mac.yml must exist');
+  const workflow = readFileSync(workflowPath, 'utf8');
+
+  assert.match(workflow, /tags:\s*\n\s*-\s*['"]?v\*['"]?/, 'workflow must trigger on v* tag pushes');
+  assert.ok(workflow.includes('workflow_dispatch:'), 'workflow must support manual workflow_dispatch');
+  assert.match(workflow, /default:\s*['"]?arm64['"]?/, 'workflow_dispatch arch default must be arm64');
+  assert.ok(workflow.includes('- arm64') && workflow.includes('- x64') && workflow.includes('- universal'), 'workflow must expose arm64, x64, and universal arch options');
+  assert.ok(workflow.includes('runs-on: macos-15'), 'workflow must run on macos-15');
+  assert.ok(workflow.includes('contents: write'), 'workflow must request contents: write permission');
+  assert.ok(
+    workflow.includes('bash apps/desktop/scripts/release-mac.sh') && workflow.includes('--no-sandbox'),
+    'workflow must run release-mac.sh with --no-sandbox',
+  );
+  assert.ok(workflow.includes('SHA256SUMS.txt'), 'workflow must generate SHA256SUMS.txt');
+  assert.ok(
+    workflow.includes('if: always()') && workflow.includes('security delete-keychain'),
+    'workflow must clean up temporary keychain and secret files with if: always()',
+  );
+
+  const allowedSecrets = new Set([
+    'GITHUB_TOKEN',
+    'APPLE_CERTIFICATE_P12_B64',
+    'APPLE_CERTIFICATE_PASSWORD',
+    'APPLE_SIGNING_IDENTITY',
+    'APPLE_TEAM_ID',
+    'APP_STORE_CONNECT_API_KEY_ID',
+    'APP_STORE_CONNECT_API_ISSUER_ID',
+    'APP_STORE_CONNECT_API_KEY_P8_B64',
+    'EVS_CONFIG_B64',
+    'EVS_ACCOUNT_NAME',
+    'EVS_PASSWD',
+  ]);
+
+  const referencedSecrets = new Set<string>();
+  for (const match of workflow.matchAll(/secrets\.([A-Z0-9_]+)/g)) {
+    referencedSecrets.add(match[1]);
+  }
+
+  assert.ok(referencedSecrets.size > 0, 'workflow must reference release secrets');
+  for (const secretName of referencedSecrets) {
+    assert.ok(
+      allowedSecrets.has(secretName),
+      `workflow references undocumented secret "${secretName}"`,
+    );
+  }
+
+  const releaseDoc = readFileSync(path.join(repoRoot, 'docs/RELEASE-MACOS.md'), 'utf8');
+  for (const secretName of referencedSecrets) {
+    if (secretName === 'GITHUB_TOKEN') continue;
+    assert.ok(
+      releaseDoc.includes(`\`${secretName}\``),
+      `docs/RELEASE-MACOS.md must document secret "${secretName}"`,
+    );
+  }
+});
+
+test('release-mac.sh --dry-run supports --keychain without leaking the keychain path', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const fakeKeychain = '/tmp/secret-ci-runner/tilde-signing.keychain-db';
+  const output = execFileSync(
+    'bash',
+    [releaseScript, '--dry-run', '--keychain', fakeKeychain],
+    { encoding: 'utf8', env: { ...process.env } },
+  );
+
+  assert.ok(
+    output.includes('codesign --keychain "<APPLE_KEYCHAIN_PATH>" --force --timestamp --options runtime'),
+    'dry-run should show redacted --keychain flag on codesign commands',
+  );
+  assert.equal(output.includes(fakeKeychain), false, 'dry-run must not echo raw keychain path');
+});
