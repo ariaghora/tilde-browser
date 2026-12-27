@@ -6,6 +6,7 @@ Authoritative native macOS system-adaptive Dark & Light design specification for
 
 ## 1. Surface Hierarchy & Flat Material Policy
 
+<!-- rabbet:claim key=flat-macos-material-policy kind=rationale supports=entity-c99d556d64eeb2dd,entity-c99d526d64eeadc4,entity-2cd879fc9dd3436d -->
 <!-- dowel:claim key=flat-macos-material-policy kind=rationale supports=entity-c99d556d64eeb2dd,entity-c99d526d64eeadc4,entity-2cd879fc9dd3436d -->
 Tilde uses **one flat native macOS material everywhere** across window chrome, popovers, menus, HUDs, tabs, and sheets.
 
@@ -20,6 +21,7 @@ Tilde uses **one flat native macOS material everywhere** across window chrome, p
 
 ### System-Adaptive Appearance (`data-theme`)
 
+<!-- rabbet:claim key=system-adaptive-theme-tokens kind=derived_fact supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19,entity-dff9806cbfd99444 -->
 <!-- dowel:claim key=system-adaptive-theme-tokens kind=derived_fact supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19,entity-dff9806cbfd99444 -->
 Tilde adapts cleanly to macOS appearance using a single semantic token layer in `packages/ui/src/tokens.css`:
 
@@ -29,6 +31,7 @@ Tilde adapts cleanly to macOS appearance using a single semantic token layer in 
 
 ### Web-Page Canvas Invariant
 
+<!-- rabbet:claim key=web-page-canvas-invariant kind=rationale supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19 -->
 <!-- dowel:claim key=web-page-canvas-invariant kind=rationale supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19 -->
 Real web pages **always** render on a standard `#ffffff` base canvas background (never the dark shell `--color-island` color), regardless of whether Tilde is in Dark or Light mode. Many websites (such as Hacker News or unstyled HTML documents) omit an explicit root `html`/`body` background and rely on the browser's default white canvas; using a dark `WebContentsView` background bleeds dark strips around narrow or unstyled pages. Only `about:blank` panes match `--color-island` (`#16171a` in Dark, `#f7f7f9` in Light) so empty panes integrate cleanly with shell chrome.
 
@@ -52,6 +55,7 @@ Prefer `box-shadow: inset 0 0 0 1px var(--hairline-*)` on elevated surfaces so s
 
 ### Single Canonical Accent: macOS System Blue (`#0A84FF` Dark / `#007AFF` Light)
 
+<!-- rabbet:claim key=canonical-macos-blue-accent kind=rationale supports=entity-2cd879fc9dd3436d,entity-a8333f3d3f6b851c,entity-35c1d7c008f1f67f,entity-172a25cb012d8b19,entity-ace03e40cf0820d9,entity-ace3cb40cf0b4647,entity-ace3cd40cf0b49ad,entity-ace3cc40cf0b47fa -->
 <!-- dowel:claim key=canonical-macos-blue-accent kind=rationale supports=entity-2cd879fc9dd3436d,entity-a8333f3d3f6b851c,entity-35c1d7c008f1f67f -->
 Tilde uses **macOS system blue** (`--color-accent: #0a84ff` in Dark, `#007aff` in Light) with white foreground (`--color-on-accent: #ffffff`) on default primary buttons, and `--color-accent-text` (`#0a84ff` in Dark, `#0066d6` in Light) for WCAG AA contrast on small accent text over light surfaces. Never use legacy periwinkle (`#7AA2FF`) or ad-hoc blue opacities.
 
