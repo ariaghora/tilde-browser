@@ -11,6 +11,14 @@ import type * as UrlModule from '../src/main/url';
 import type * as TopPopoverModule from '../src/main/top-popover-window';
 import type * as PathsModule from '../src/main/paths';
 
+import {
+  AUTOCOMPLETE_ANCHOR_GAP,
+  AUTOCOMPLETE_EDGE_MARGIN,
+  AUTOCOMPLETE_PANE_INSET,
+  computeAutocompleteStyle,
+  resolveReliableAutocompleteViewport,
+} from '../../../packages/ui/src/shell/autocomplete-layout.ts';
+
 const DESKTOP_DIR = path.resolve(import.meta.dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
 const SHELL_UI_DIR = path.join(REPO_ROOT, 'packages', 'ui', 'src', 'shell');
@@ -813,4 +821,169 @@ test('checkDevWorkspaceBundleFreshness detects stale or missing UI/core dist art
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('computeAutocompleteStyle spans wide panes without 680px cap and aligns symmetrically inside pane rim', () => {
+  const widePane = {
+    id: 'pane-wide',
+    rect: { x: 232, y: 52, width: 1200, height: 840 },
+    headerRect: { x: 232, y: 52, width: 1200, height: 28 },
+  };
+  const style = computeAutocompleteStyle({
+    targetPane: widePane,
+    floatingHeader: null,
+    // Stale mid-animation anchorRect must be ignored when targetPane is present.
+    anchorRect: { x: 1180, y: 860, width: 120, height: 22 },
+    workspaceRect: { x: 224, y: 44, width: 1216, height: 856 },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 900 },
+  });
+
+  assert.equal(style.left, widePane.rect.x + AUTOCOMPLETE_PANE_INSET);
+  assert.equal(style.width, widePane.rect.width - AUTOCOMPLETE_PANE_INSET * 2);
+  assert.ok(style.width > 680, `expected wide pane dropdown > 680px, got ${style.width}`);
+  assert.equal(
+    style.top,
+    widePane.headerRect.y + widePane.headerRect.height + AUTOCOMPLETE_ANCHOR_GAP,
+  );
+  assert.equal(style.bottom, undefined);
+});
+
+test('computeAutocompleteStyle keeps narrow split panes usable and clamped within viewport', () => {
+  const narrowRightPane = {
+    id: 'pane-narrow',
+    rect: { x: 1212, y: 52, width: 220, height: 840 },
+    headerRect: { x: 1212, y: 52, width: 220, height: 28 },
+  };
+  const style = computeAutocompleteStyle({
+    targetPane: narrowRightPane,
+    floatingHeader: null,
+    workspaceRect: { x: 0, y: 44, width: 1440, height: 856 },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 900 },
+  });
+
+  assert.equal(style.width, 280);
+  assert.ok(style.left >= AUTOCOMPLETE_EDGE_MARGIN);
+  assert.ok(
+    style.left + style.width <= 1440 - AUTOCOMPLETE_EDGE_MARGIN,
+    `expected dropdown right edge <= ${1440 - AUTOCOMPLETE_EDGE_MARGIN}, got ${style.left + style.width}`,
+  );
+  assert.equal(style.top, 84);
+  assert.equal(style.bottom, undefined);
+});
+
+test('computeAutocompleteStyle anchors cleanly under pinned, auto-hide floatingHeader, and floating pane headers', () => {
+  const tiledPane = {
+    id: 'pane-1',
+    rect: { x: 8, y: 52, width: 1424, height: 840 },
+    headerRect: { x: 8, y: 52, width: 1424, height: 28 },
+  };
+
+  // Auto-hide header active for this pane -> anchors beneath floatingHeader bottom.
+  const autoHideStyle = computeAutocompleteStyle({
+    targetPane: tiledPane,
+    floatingHeader: {
+      paneId: 'pane-1',
+      rect: { x: 9, y: 53, width: 1422, height: 28 },
+      visible: true,
+    },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 900 },
+  });
+  assert.equal(autoHideStyle.top, 53 + 28 + AUTOCOMPLETE_ANCHOR_GAP);
+  assert.equal(autoHideStyle.left, 8 + AUTOCOMPLETE_PANE_INSET);
+  assert.equal(autoHideStyle.width, 1424 - AUTOCOMPLETE_PANE_INSET * 2);
+  assert.equal(autoHideStyle.bottom, undefined);
+
+  // Floating pane -> ignores floatingHeader belonging to a different tiled pane.
+  const floatingPane = {
+    id: 'pane-float',
+    rect: { x: 260, y: 140, width: 780, height: 420 },
+    headerRect: { x: 260, y: 140, width: 780, height: 28 },
+  };
+  const floatingStyle = computeAutocompleteStyle({
+    targetPane: floatingPane,
+    floatingHeader: {
+      paneId: 'pane-1',
+      rect: { x: 9, y: 53, width: 1422, height: 28 },
+      visible: true,
+    },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 900 },
+  });
+  assert.equal(floatingStyle.top, 140 + 28 + AUTOCOMPLETE_ANCHOR_GAP);
+  assert.equal(floatingStyle.left, 260 + AUTOCOMPLETE_PANE_INSET);
+  assert.equal(floatingStyle.width, 780 - AUTOCOMPLETE_PANE_INSET * 2);
+  assert.equal(floatingStyle.bottom, undefined);
+});
+
+test('computeAutocompleteStyle never falsely flips to bottom on detached 0x0 or stale compact viewports', () => {
+  const topPane = {
+    id: 'pane-top',
+    rect: { x: 8, y: 52, width: 1424, height: 840 },
+    headerRect: { x: 8, y: 52, width: 1424, height: 28 },
+  };
+
+  // Detached 0x0 viewport with workspaceRect / windowSize known.
+  const detachedStyle = computeAutocompleteStyle({
+    targetPane: topPane,
+    workspaceRect: { x: 0, y: 44, width: 1440, height: 856 },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 0, height: 0 },
+  });
+  assert.equal(detachedStyle.top, 84);
+  assert.equal(detachedStyle.bottom, undefined);
+  assert.equal(detachedStyle.width, 1412);
+
+  // Detached 0x0 viewport even with no workspaceRect / windowSize falls back safely to 1200x800.
+  const resolvedFallback = resolveReliableAutocompleteViewport({ width: 0, height: 0 }, null, null);
+  assert.deepEqual(resolvedFallback, { width: 1200, height: 800 });
+
+  // Stale compact permission pill viewport (580x96) must not flip top pane dropdown to bottom.
+  const staleCompactStyle = computeAutocompleteStyle({
+    targetPane: topPane,
+    workspaceRect: { x: 0, y: 44, width: 1440, height: 856 },
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 580, height: 96 },
+  });
+  assert.equal(staleCompactStyle.top, 84);
+  assert.equal(staleCompactStyle.bottom, undefined);
+  assert.equal(staleCompactStyle.width, 1412);
+});
+
+test('computeAutocompleteStyle flips above header for genuinely bottom-positioned floating pane', () => {
+  const bottomFloatingPane = {
+    id: 'pane-bottom-float',
+    rect: { x: 300, y: 760, width: 720, height: 130 },
+    headerRect: { x: 300, y: 760, width: 720, height: 28 },
+  };
+  const style = computeAutocompleteStyle({
+    targetPane: bottomFloatingPane,
+    windowSize: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 900 },
+  });
+
+  assert.equal(style.top, undefined);
+  assert.equal(style.bottom, 900 - 760 + AUTOCOMPLETE_ANCHOR_GAP);
+  assert.equal(style.left, 300 + AUTOCOMPLETE_PANE_INSET);
+  assert.equal(style.width, 720 - AUTOCOMPLETE_PANE_INSET * 2);
+});
+
+test('TopPopoverController initializes non-zero host window bounds synchronously on construction', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  const ctrl = new topPopoverMod.TopPopoverController({
+    window: hostWin as unknown as import('electron').BaseWindow,
+    log: () => {},
+  });
+
+  assert.deepEqual(ctrl.getAppliedBounds(), {
+    x: 0,
+    y: 0,
+    width: 1440,
+    height: 900,
+  });
+  assert.equal(ctrl.isMounted(), false, 'view stays detached until an interactive surface activates');
+
+  ctrl.dispose();
 });

@@ -908,6 +908,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let omniboxRecommendationFirstReport: Record<string, unknown> = {};
   let newPaneTabAddressBarFocusE2eOk = false;
   let newPaneTabAddressBarFocusReport: Record<string, unknown> = {};
+  let autocompletePaneAnchoredPositioningE2eOk = false;
+  let autocompletePaneAnchoredPositioningReport: Record<string, unknown> = {};
   let pointerFocusAndHoverZeroOcclusion = false;
   let pointerFocusAndHoverReport: Record<string, unknown> | null = null;
   let unfocusedHoverNoFocusSteal = false;
@@ -8163,6 +8165,215 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           } catch (error) {
             notes.push(`new pane/tab address-bar auto-focus E2E threw: ${String(error)}`);
           }
+
+          // -----------------------------------------------------------------
+          // Live castLabs Electron E2E: Authoritative pane-anchored URL
+          // autocomplete positioning & pane-width sizing under real 130ms
+          // layout animations (`animateLayout: true`) across new tab,
+          // horizontal right split, vertical bottom split (both pinned and
+          // auto-hide header modes), and floating pane.
+          // -----------------------------------------------------------------
+          try {
+            const acPosController = createTilingCoreWorkspaceController({
+              initialUrl: 'about:blank',
+            });
+            for (const p of acPosController.getSnapshot().panes) {
+              acPosController.navigatePane(p.id, 'about:blank');
+            }
+            const acPosWindow = new MainWindow({
+              controller: acPosController,
+              preloadPath: options.preloadPath,
+              overlayPreloadPath: options.overlayPreloadPath,
+              commandPreloadPath: options.commandPreloadPath,
+              panePreloadPath: options.panePreloadPath,
+              userAgent: drm.userAgent,
+              browsingStore,
+              settingsStore,
+              show: false,
+              animateLayout: true,
+              log,
+            });
+            setActiveMainWindow(acPosWindow);
+            const posScenarios: Record<string, Record<string, unknown>> = {};
+            try {
+              await withTimeout(acPosWindow.chromeReady, 8000, undefined);
+              const posChromeWc = acPosWindow.chromeView.webContents;
+              await waitForAsync(
+                async () =>
+                  evaluate<boolean>(
+                    posChromeWc,
+                    "Boolean(window.tilde && document.querySelector('.pane-island'))",
+                  ),
+                4000,
+                40,
+              );
+              await delay(160);
+
+              const measurePosScenario = async (
+                label: string,
+                expectWideAbove680: boolean,
+              ): Promise<boolean> => {
+                const posAcWc = acPosWindow.topPopoverOverlay.getWebContents();
+                const rendered = posAcWc
+                  ? await waitForAsync(
+                      async () =>
+                        evaluate<boolean>(
+                          posAcWc,
+                          "Boolean(document.querySelector('.tilde-top-popover-ac'))",
+                        ),
+                      4000,
+                      30,
+                    )
+                  : false;
+                // Wait past the 130ms split layout animation to verify settled geometry.
+                await delay(240);
+                const snap = await evaluate<WorkspaceSnapshot>(posChromeWc, 'window.tilde.getState()');
+                const targetPane =
+                  snap.panes.find((p) => p.id === snap.activePaneId) ??
+                  (snap.floatingPanes ?? []).find((p) => p.id === snap.activePaneId) ??
+                  null;
+                const acRect = posAcWc
+                  ? await evaluate<{
+                      left: number;
+                      top: number;
+                      width: number;
+                      height: number;
+                      bottom: number;
+                    } | null>(
+                      posAcWc,
+                      `(() => {
+                        const el = document.querySelector('.tilde-top-popover-ac');
+                        if (!el) return null;
+                        const r = el.getBoundingClientRect();
+                        return {
+                          left: Math.round(r.left),
+                          top: Math.round(r.top),
+                          width: Math.round(r.width),
+                          height: Math.round(r.height),
+                          bottom: Math.round(r.bottom),
+                        };
+                      })()`,
+                    )
+                  : null;
+
+                const activeFloatingHeader =
+                  targetPane &&
+                  snap.floatingHeader?.visible &&
+                  snap.floatingHeader.paneId === targetPane.id
+                    ? snap.floatingHeader.rect
+                    : null;
+                const expectedHeaderBottom = activeFloatingHeader
+                  ? activeFloatingHeader.y + activeFloatingHeader.height
+                  : targetPane
+                    ? targetPane.headerRect.y + targetPane.headerRect.height
+                    : 0;
+                const expectedTop = expectedHeaderBottom + 4;
+                const expectedLeft = targetPane ? targetPane.rect.x + 6 : 0;
+                const expectedWidth = targetPane ? targetPane.rect.width - 12 : 0;
+
+                const acViewPos = acPosWindow.topPopoverOverlay.getView();
+                const posChildren = acPosWindow.window.contentView.children;
+                const acZIdx = acViewPos ? posChildren.indexOf(acViewPos) : -1;
+                const paneZIndices: number[] = [];
+                for (const p of snap.panes) {
+                  const v = acPosWindow.paneViews.getHostView(p.id);
+                  if (v) paneZIndices.push(posChildren.indexOf(v));
+                }
+                for (const fp of snap.floatingPanes ?? []) {
+                  const webV = acPosWindow.paneViews.getHostView(fp.id);
+                  const chromeV = acPosWindow.floatingChrome.getView(fp.id);
+                  if (webV) paneZIndices.push(posChildren.indexOf(webV));
+                  if (chromeV) paneZIndices.push(posChildren.indexOf(chromeV));
+                }
+                const maxPaneZIdx = paneZIndices.length > 0 ? Math.max(...paneZIndices) : -1;
+                const abovePanes = acZIdx > maxPaneZIdx && maxPaneZIdx >= 0;
+
+                const topOk = Boolean(acRect && Math.abs(acRect.top - expectedTop) <= 3);
+                const leftOk = Boolean(acRect && Math.abs(acRect.left - expectedLeft) <= 2);
+                const widthOk = Boolean(acRect && Math.abs(acRect.width - expectedWidth) <= 2);
+                const wideOk = !expectWideAbove680 || Boolean(acRect && acRect.width > 680);
+                const ok = Boolean(rendered && targetPane && acRect && abovePanes && topOk && leftOk && widthOk && wideOk);
+
+                posScenarios[label] = {
+                  ok,
+                  rendered,
+                  abovePanes,
+                  topOk,
+                  leftOk,
+                  widthOk,
+                  wideOk,
+                  paneRect: targetPane?.rect ?? null,
+                  expectedTop,
+                  expectedLeft,
+                  expectedWidth,
+                  actualRect: acRect,
+                };
+                acPosWindow.closeTopPopover();
+                await waitForAsync(
+                  async () => !acPosWindow.topPopoverOverlay.isMounted(),
+                  2000,
+                  30,
+                );
+                await delay(80);
+                return ok;
+              };
+
+              for (const autoHideMode of [false, true] as const) {
+                const modeTag = autoHideMode ? 'autoHide' : 'pinned';
+                if (acPosWindow.isPaneHeaderAutoHide() !== autoHideMode) {
+                  await evaluate<void>(posChromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+                  await waitForAsync(
+                    async () => acPosWindow.isPaneHeaderAutoHide() === autoHideMode,
+                    3000,
+                    30,
+                  );
+                }
+
+                acPosWindow.createTab();
+                await measurePosScenario(`${modeTag}:new-tab`, true);
+
+                const rightTarget = (await evaluate<WorkspaceSnapshot>(posChromeWc, 'window.tilde.getState()')).activePaneId;
+                acPosWindow.splitPane(rightTarget, 'right');
+                await measurePosScenario(`${modeTag}:split-right`, true);
+
+                const bottomTarget = (await evaluate<WorkspaceSnapshot>(posChromeWc, 'window.tilde.getState()')).activePaneId;
+                acPosWindow.splitPane(bottomTarget, 'bottom');
+                await measurePosScenario(`${modeTag}:split-bottom`, true);
+              }
+
+              const beforeFloatSnap = await evaluate<WorkspaceSnapshot>(posChromeWc, 'window.tilde.getState()');
+              const floatPaneId = beforeFloatSnap.panes[0]?.id;
+              if (floatPaneId) {
+                acPosWindow.controller.floatPane(floatPaneId, { x: 260, y: 140, width: 780, height: 420 });
+                await delay(220);
+                acPosWindow.controller.focusFloatingPane(floatPaneId);
+                await delay(60);
+                acPosWindow.focusActiveUrlBar();
+                await measurePosScenario('floating-pane', true);
+              }
+
+              const scenarioEntries = Object.values(posScenarios);
+              autocompletePaneAnchoredPositioningE2eOk =
+                scenarioEntries.length === 7 && scenarioEntries.every((entry) => entry.ok === true);
+              autocompletePaneAnchoredPositioningReport = posScenarios;
+              if (!autocompletePaneAnchoredPositioningE2eOk) {
+                notes.push(
+                  `autocomplete pane-anchored positioning E2E failed: ${JSON.stringify(posScenarios)}`,
+                );
+              }
+            } finally {
+              try {
+                if (!acPosWindow.window.isDestroyed()) {
+                  acPosWindow.window.destroy();
+                }
+              } catch {
+                // ignore
+              }
+              setActiveMainWindow(mainWindow);
+            }
+          } catch (error) {
+            notes.push(`autocomplete pane-anchored positioning E2E threw: ${String(error)}`);
+          }
             endSuite('autocomplete', acT0);
           } // end autocomplete
 
@@ -12311,10 +12522,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       topUrlAutocompleteOk,
       omniboxRecommendationFirstE2eOk,
       newPaneTabAddressBarFocusE2eOk,
+      autocompletePaneAnchoredPositioningE2eOk,
     });
     details.autocomplete = {
       omniboxRecommendationFirst: omniboxRecommendationFirstReport,
       newPaneTabAddressBarFocus: newPaneTabAddressBarFocusReport,
+      autocompletePaneAnchoredPositioning: autocompletePaneAnchoredPositioningReport,
     };
   }
 
