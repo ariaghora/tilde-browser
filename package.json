@@ -16,6 +16,7 @@
     "install:mac": "pnpm --dir apps/desktop install:mac",
     "release:mac": "pnpm --dir apps/desktop release:mac",
     "release:mac:unsigned": "pnpm --dir apps/desktop release:mac:unsigned",
+    "release:tag": "bash scripts/release-tag.sh",
     "verify:drm": "pnpm --dir apps/desktop verify:drm"
   },
   "devDependencies": {
