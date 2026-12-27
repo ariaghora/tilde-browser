@@ -190,6 +190,7 @@ pnpm --dir apps/desktop verify:drm:dev
 
 ## Automated GitHub Actions Releases
 
+<!-- rabbet:claim key=doc-github-actions-workflow kind=derived_fact supports=entity-59869e07506869c4,entity-c051325c3b2badb7 -->
 <!-- dowel:claim key=doc-github-actions-workflow kind=derived_fact supports=entity-59869e07506869c4,entity-c051325c3b2badb7 -->
 `.github/workflows/release-mac.yml` automates the full signed, VMP-signed, notarized, stapled, and Widevine-verified macOS release pipeline on `macos-15` runners.
 
