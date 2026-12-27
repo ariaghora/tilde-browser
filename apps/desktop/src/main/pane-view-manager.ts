@@ -11,17 +11,24 @@
  * view's 1 px rim is never covered.
  *
  * Electron's `WebContentsView.setBorderRadius(r)` rounds all four corners
- * equally. Corner radius is therefore governed by a single canonical policy
- * (`resolvePaneViewBorderRadius`):
+ * equally. Corner clipping is therefore governed by a single canonical policy
+ * (`resolvePaneCornerClipPlan` / `resolvePaneViewBorderRadius`):
  * - Auto-hide tiled/zoomed panes whose `contentRect` fills the full island
- *   receive `PANE_VIEW_RADIUS` (11 pt), concentric with the 12 pt island rim.
- * - Floating panes (which always have a visible titlebar), pinned-header tiled
- *   panes (`paneHeaderAutoHide === false`), and full-bleed HTML5 fullscreen
- *   panes receive `0` so rounded upper corners or mismatched corner wedges can
- *   never appear directly below a pane titlebar.
+ *   mount directly with `WebContentsView.setBorderRadius(PANE_VIEW_RADIUS)`
+ *   (11 pt on all four corners, concentric with the 12 pt island rim).
+ * - Floating panes (which always have a visible titlebar) and pinned-header
+ *   tiled/zoomed panes (`paneHeaderAutoHide === false`) mount their
+ *   `WebContentsView` (`borderRadius = 0`) inside a two-level native `View`
+ *   bottom-clip container: an outer `View` locked to `contentRect` (zero
+ *   overlap with the titlebar) containing an inner layer-backed `View` shifted
+ *   up by `R = 11` with `setBorderRadius(11)`. This keeps the webpage's top
+ *   corners razor-sharp 90° squares directly beneath the titlebar while
+ *   clipping the bottom-left and bottom-right corners concentrically at 11 pt
+ *   so the 1 px island rim is never occluded.
+ * - Full-bleed HTML5 fullscreen panes mount directly with `borderRadius = 0`.
  */
 
-import { clipboard, Menu, WebContentsView } from 'electron';
+import { clipboard, Menu, View, WebContentsView } from 'electron';
 import type {
   BaseWindow,
   Certificate,
@@ -521,6 +528,18 @@ interface PaneViewRecord {
   paneId: string;
   view: WebContentsView;
   /**
+   * Two-level native `View` container used in `bottom-only` corner-clip mode:
+   *   contentView -> bottomClipOuter (bounds = contentRect, never overlaps titlebar)
+   *               -> bottomClipInner (bounds = {0, -R, w, h+R}, layer-backed, mask radius R)
+   *               -> view (bounds = {0, R, w, h}, borderRadius = 0 -> sharp top, rounded bottom)
+   */
+  bottomClipOuter: View | null;
+  bottomClipInner: View | null;
+  bottomClipInnerAppliedSize: { width: number; height: number } | null;
+  bottomClipInnerAppliedRadius: number | null;
+  appliedCornerClipMode: PaneCornerClipMode;
+  appliedBottomBorderRadius: number | null;
+  /**
    * Last `pane.url` value consumed from a controller snapshot (`ensureRecord` /
    * `sync`) or pushed back to the controller via `emitPaneMetadataWithUrl`.
    * `sync()` compares `pane.url` ONLY against `lastSnapshotUrl` so in-flight
@@ -571,6 +590,7 @@ const CSS_COLOR_PATTERN =
 interface GuardedView {
   setBorderRadius?: (radius: number) => void;
   setBackgroundColor?: (color: string) => void;
+  setBackgroundBlur?: (blurRadius: number) => void;
   setVisible?: (visible: boolean) => void;
 }
 
@@ -642,39 +662,127 @@ export interface PaneBorderRadiusContext {
   islandRadius?: number;
 }
 
-/**
- * Single canonical border-radius rule for every pane `WebContentsView`.
- *
- * Electron's `WebContentsView.setBorderRadius(r)` applies the same radius to
- * all four corners. Any view sitting flush below a visible titlebar (all
- * floating panes, and tiled/zoomed panes with pinned titlebars) or in HTML5
- * fullscreen MUST use `0` so upper corners are never rounded below the titlebar.
- */
-export function resolvePaneViewBorderRadius(context: PaneBorderRadiusContext): number {
-  if (context.isHtmlFullScreen) {
-    return 0;
-  }
-  if (context.isFloating) {
-    return 0;
-  }
-  if (!context.paneHeaderAutoHide) {
-    return 0;
-  }
-  if (
-    context.pane &&
-    Math.round(context.pane.contentRect.y) > Math.round(context.pane.rect.y)
-  ) {
-    return 0;
-  }
-  return Math.max(0, Math.round(context.islandRadius ?? PANE_VIEW_RADIUS));
+/** Corner clipping mode applied to a pane's native view hierarchy. */
+export type PaneCornerClipMode = 'all-corners' | 'bottom-only' | 'none';
+
+/** Canonical corner clipping plan for a pane view. */
+export interface PaneCornerClipPlan {
+  mode: PaneCornerClipMode;
+  /** Concentric corner radius in DIP (`0` when `mode === 'none'`, otherwise `11`). */
+  radius: number;
 }
 
 /**
- * Single unified helper for invoking Electron's `WebContentsView.setBorderRadius`.
+ * Minimum width/height required by Chromium's `RoundedRectCutoutPathBuilder`
+ * inside Electron's `View::ApplyBorderRadius()`. Shrinking a layer-backed
+ * masked `View` below 32 px would clear its clip path to an empty `SkPath`,
+ * masking the subtree out; below this threshold we fall back to direct mount.
+ */
+export const BOTTOM_CLIP_MIN_DIMENSION = 32;
+
+export interface BottomClipGeometry {
+  /** Outer container bounds in window content coordinates (exact `contentRect`). */
+  outerBounds: Rect;
+  /** Inner layer-backed mask view bounds relative to `outerBounds`. */
+  innerBounds: Rect;
+  /** Child `WebContentsView` bounds relative to `innerBounds`. */
+  webViewBounds: Rect;
+  /** Applied bottom corner radius in DIP. */
+  radius: number;
+}
+
+/**
+ * True when `bounds` and `radius` satisfy Chromium's `View::ApplyBorderRadius`
+ * constraints (`width >= 32`, `height + radius >= 32`, and at least `2 * radius`
+ * on both axes).
+ */
+export function canUseBottomClipForBounds(bounds: Rect, radius: number): boolean {
+  const r = Math.max(0, Math.round(radius));
+  const width = Math.round(bounds.width);
+  const height = Math.round(bounds.height);
+  const innerHeight = height + r;
+  return (
+    r > 0 &&
+    height > 0 &&
+    width >= BOTTOM_CLIP_MIN_DIMENSION &&
+    innerHeight >= BOTTOM_CLIP_MIN_DIMENSION &&
+    width >= r * 2 &&
+    innerHeight >= r * 2
+  );
+}
+
+/**
+ * Computes the exact two-level native `View` geometry for bottom-only corner
+ * clipping:
+ * - `outerBounds` equals the pane's inset `contentRect` so titlebar hit-testing
+ *   above `contentRect.y` is never touched.
+ * - `innerBounds` shifts up by `radius` (`y = -radius`, `height = h + radius`)
+ *   so its top rounded arcs sit above the webpage while its bottom arcs align
+ *   flush with the bottom of the webpage.
+ * - `webViewBounds` sits at `{ x: 0, y: radius, width, height }` so the webpage
+ *   occupies exact `contentRect` window coordinates with sharp 90° top corners
+ *   and 11 px concentrically clipped bottom corners.
+ */
+export function computeBottomClipGeometry(bounds: Rect, radius: number): BottomClipGeometry {
+  const r = Math.max(0, Math.round(radius));
+  const width = Math.max(0, Math.round(bounds.width));
+  const height = Math.max(0, Math.round(bounds.height));
+  return {
+    outerBounds: { x: Math.round(bounds.x), y: Math.round(bounds.y), width, height },
+    innerBounds: { x: 0, y: -r, width, height: height + r },
+    webViewBounds: { x: 0, y: r, width, height },
+    radius: r,
+  };
+}
+
+/**
+ * Canonical corner-clipping policy for every pane view:
+ * - HTML5 fullscreen panes: `'none'` (0 px full-bleed).
+ * - Floating panes or pinned-header tiled/zoomed panes (any pane with a visible
+ *   titlebar above `contentRect`): `'bottom-only'` (sharp 90° top corners below
+ *   the titlebar, concentric 11 px rounded bottom corners inside the 1 px rim).
+ * - Auto-hide tiled/zoomed panes filling the entire island: `'all-corners'`
+ *   (concentric 11 px radius on all four corners).
+ */
+export function resolvePaneCornerClipPlan(context: PaneBorderRadiusContext): PaneCornerClipPlan {
+  if (context.isHtmlFullScreen) {
+    return { mode: 'none', radius: 0 };
+  }
+  const radius = Math.max(0, Math.round(context.islandRadius ?? PANE_VIEW_RADIUS));
+  if (radius <= 0) {
+    return { mode: 'none', radius: 0 };
+  }
+  const hasVisibleTitlebar =
+    context.isFloating ||
+    !context.paneHeaderAutoHide ||
+    (context.pane !== undefined &&
+      Math.round(context.pane.contentRect.y) > Math.round(context.pane.rect.y));
+  if (hasVisibleTitlebar) {
+    return { mode: 'bottom-only', radius };
+  }
+  return { mode: 'all-corners', radius };
+}
+
+/**
+ * Single canonical direct `WebContentsView.setBorderRadius()` value for a pane.
+ *
+ * Electron's `WebContentsView.setBorderRadius(r)` applies the same radius to
+ * all four corners, so the child `WebContentsView` itself MUST use `0` whenever
+ * a visible titlebar sits above it (bottom corners are rounded by the parent
+ * clip container instead) or in HTML5 fullscreen.
+ */
+export function resolvePaneViewBorderRadius(context: PaneBorderRadiusContext): number {
+  const plan = resolvePaneCornerClipPlan(context);
+  return plan.mode === 'all-corners' ? plan.radius : 0;
+}
+
+/**
+ * Single unified helper for invoking Electron's `View.setBorderRadius` /
+ * `WebContentsView.setBorderRadius`.
  * No other production module should call `.setBorderRadius(` directly.
  */
 export function applyWebContentsViewBorderRadius(
-  view: WebContentsView,
+  view: View | WebContentsView,
   radius: number,
 ): { supported: boolean; applied: boolean; error?: unknown } {
   const guarded = view as unknown as GuardedView;
@@ -897,6 +1005,26 @@ export class PaneViewManager {
     return this.records.get(paneId)?.appliedBorderRadius ?? null;
   }
 
+  /** Corner clipping mode currently applied to a pane (`all-corners`, `bottom-only`, or `none`). */
+  getAppliedCornerClipMode(paneId: string): PaneCornerClipMode | null {
+    return this.records.get(paneId)?.appliedCornerClipMode ?? null;
+  }
+
+  /** Effective bottom-corner clip radius in DIP (`11` for tiled/floating islands, `0` for fullscreen). */
+  getAppliedBottomBorderRadius(paneId: string): number | null {
+    return this.records.get(paneId)?.appliedBottomBorderRadius ?? null;
+  }
+
+  /**
+   * Returns the active bottom-clip `{ outer, inner }` native `View` wrappers
+   * for a pane when in `bottom-only` mode, or null when mounted directly.
+   */
+  getBottomClipViews(paneId: string): { outer: View; inner: View } | null {
+    const record = this.records.get(paneId);
+    if (!record || !record.bottomClipOuter || !record.bottomClipInner) return null;
+    return { outer: record.bottomClipOuter, inner: record.bottomClipInner };
+  }
+
   /** Returns the current resolved theme used for blank and DevTools pane views. */
   getTheme(): ResolvedTheme {
     return this.resolvedTheme;
@@ -953,6 +1081,18 @@ export class PaneViewManager {
     const record = this.records.get(paneId);
     if (!record || !record.mounted) return null;
     return record.view;
+  }
+
+  /**
+   * Returns the top-level native `View` directly mounted inside `contentView`
+   * for a pane (the bottom-clip outer `View` when in `bottom-only` mode, or
+   * the `WebContentsView` itself when mounted directly). Used by
+   * `MainWindow.reconcileViewStack` to maintain exact z-order.
+   */
+  getHostView(paneId: string): View | null {
+    const record = this.records.get(paneId);
+    if (!record || !record.mounted) return null;
+    return record.bottomClipOuter ?? record.view;
   }
 
   getWebContents(paneId: string): WebContents | null {
@@ -2126,23 +2266,20 @@ export class PaneViewManager {
         this.wakePaneViewInternal(pane.id, pane.url || undefined, false);
       }
 
-      const normalBorderRadius = resolvePaneViewBorderRadius({
+      const normalClipPlan = resolvePaneCornerClipPlan({
         isFloating,
         paneHeaderAutoHide,
         isHtmlFullScreen: false,
         pane,
         islandRadius: this.borderRadiusRadius,
       });
-      const targetBorderRadius =
+      const normalBorderRadius = normalClipPlan.mode === 'all-corners' ? normalClipPlan.radius : 0;
+      const targetClipPlan: PaneCornerClipPlan =
         activeHtmlFsPaneId === pane.id
-          ? resolvePaneViewBorderRadius({
-              isFloating,
-              paneHeaderAutoHide,
-              isHtmlFullScreen: true,
-              pane,
-              islandRadius: this.borderRadiusRadius,
-            })
-          : normalBorderRadius;
+          ? { mode: 'none', radius: 0 }
+          : normalClipPlan;
+      const targetBorderRadius =
+        targetClipPlan.mode === 'all-corners' ? targetClipPlan.radius : 0;
 
       const record = this.ensureRecord(pane.id, pane.url, pane.isMuted, targetBorderRadius);
       if (pane.title) record.lastTitle = pane.title;
@@ -2173,38 +2310,40 @@ export class PaneViewManager {
           windowContentSize,
           defaultBorderRadius: normalBorderRadius,
         });
-        this.applyBorderRadius(record, presentation.borderRadius);
         if (presentation.mounted) {
-          this.applyRawBounds(record, presentation.bounds);
-          if (this.mount(record)) attached = true;
+          if (this.applyPresentation(record, presentation.bounds, { mode: 'none', radius: 0 }, true)) {
+            attached = true;
+          }
         } else {
-          this.unmount(record);
+          this.applyPresentation(record, presentation.bounds, normalClipPlan, false);
         }
       } else if (isZoomedTarget) {
         // Zoomed pane fills the full workspace content area while siblings stay alive & unmounted.
-        this.applyBorderRadius(record, normalBorderRadius);
-        this.applyRawBounds(record, zoomedPaneBoundsFor(pane, snapshot));
-        if (this.mount(record)) attached = true;
+        if (this.applyPresentation(record, zoomedPaneBoundsFor(pane, snapshot), normalClipPlan, true)) {
+          attached = true;
+        }
       } else if (isHiddenByZoom) {
-        this.applyBorderRadius(record, normalBorderRadius);
-        this.unmount(record);
+        this.applyPresentation(record, paneViewBoundsFor(pane), normalClipPlan, false);
         this.resilience.clearHoverUrl(pane.id);
       } else {
-        this.applyBorderRadius(record, normalBorderRadius);
-        this.applyRawBounds(record, paneViewBoundsFor(pane));
-        if (this.mount(record)) attached = true;
+        if (this.applyPresentation(record, paneViewBoundsFor(pane), normalClipPlan, true)) {
+          attached = true;
+        }
       }
     }
 
     for (const record of this.records.values()) {
       if (!activeIds.has(record.paneId)) {
-        const bgBorderRadius = resolvePaneViewBorderRadius({
+        const bgClipPlan = resolvePaneCornerClipPlan({
           isFloating: this.paneActivity.get(record.paneId)?.isFloating === true,
           paneHeaderAutoHide,
           isHtmlFullScreen: false,
           islandRadius: this.borderRadiusRadius,
         });
-        this.applyBorderRadius(record, bgBorderRadius);
+        this.teardownBottomClip(record);
+        this.applyBorderRadius(record, bgClipPlan.mode === 'all-corners' ? bgClipPlan.radius : 0);
+        record.appliedCornerClipMode = bgClipPlan.mode;
+        record.appliedBottomBorderRadius = bgClipPlan.radius;
         this.unmount(record);
         this.resilience.clearHoverUrl(record.paneId);
         this.syncBackgroundPaneActivity(record, options.paneTabMap?.get(record.paneId));
@@ -2369,6 +2508,12 @@ export class PaneViewManager {
     const record: PaneViewRecord = {
       paneId,
       view,
+      bottomClipOuter: null,
+      bottomClipInner: null,
+      bottomClipInnerAppliedSize: null,
+      bottomClipInnerAppliedRadius: null,
+      appliedCornerClipMode: 'none',
+      appliedBottomBorderRadius: null,
       lastSnapshotUrl: !isDevToolsHost && initialUrl ? initialUrl : null,
       requestedUrl: null,
       appliedBounds: null,
@@ -3282,11 +3427,17 @@ export class PaneViewManager {
     } catch (error) {
       this.log(`setBounds failed for pane ${record.paneId}: ${String(error)}`);
     }
+    this.flushPendingFocusIfReady(record);
+  }
+
+  private flushPendingFocusIfReady(record: PaneViewRecord): void {
+    const bounds = record.appliedBounds;
     if (
       this.pendingFocusPaneId === record.paneId &&
       record.mounted &&
-      width > 0 &&
-      height > 0
+      bounds &&
+      bounds.width > 0 &&
+      bounds.height > 0
     ) {
       this.pendingFocusPaneId = null;
       if (this.isHostWindowFocused()) {
@@ -3300,6 +3451,203 @@ export class PaneViewManager {
         }
       }
     }
+  }
+
+  private canUseBottomClipView(): boolean {
+    return typeof View === 'function';
+  }
+
+  /**
+   * Applies bounds, corner clipping mode (`all-corners`, `bottom-only`, or
+   * `none`), and mount state for a pane. Returns `true` when the pane's host
+   * view in `contentView` was newly attached or replaced (signaling the caller
+   * to reconcile z-order).
+   */
+  private applyPresentation(
+    record: PaneViewRecord,
+    bounds: Rect,
+    clipPlan: PaneCornerClipPlan,
+    shouldMount: boolean,
+  ): boolean {
+    if (!shouldMount) {
+      this.teardownBottomClip(record);
+      const directRadius = clipPlan.mode === 'all-corners' ? clipPlan.radius : 0;
+      this.applyBorderRadius(record, directRadius);
+      record.appliedCornerClipMode = clipPlan.mode;
+      record.appliedBottomBorderRadius = clipPlan.radius;
+      this.unmount(record);
+      return false;
+    }
+
+    const wantsBottomClip =
+      clipPlan.mode === 'bottom-only' &&
+      canUseBottomClipForBounds(bounds, clipPlan.radius) &&
+      this.canUseBottomClipView();
+
+    if (wantsBottomClip) {
+      return this.applyBottomClipPresentation(record, bounds, clipPlan.radius);
+    }
+
+    this.teardownBottomClip(record);
+    const directRadius = clipPlan.mode === 'all-corners' ? clipPlan.radius : 0;
+    this.applyBorderRadius(record, directRadius);
+    record.appliedCornerClipMode = clipPlan.mode === 'all-corners' ? 'all-corners' : 'none';
+    record.appliedBottomBorderRadius = directRadius;
+    this.applyRawBounds(record, bounds);
+    return this.mount(record);
+  }
+
+  private applyBottomClipPresentation(
+    record: PaneViewRecord,
+    bounds: Rect,
+    radius: number,
+  ): boolean {
+    const geom = computeBottomClipGeometry(bounds, radius);
+    // Child WebContentsView itself MUST stay at borderRadius = 0 so its top
+    // corners directly beneath the straight titlebar remain crisp 90° squares.
+    this.applyBorderRadius(record, 0);
+
+    if (record.bottomClipOuter && record.bottomClipInner) {
+      const prev = record.appliedBounds;
+      const prevInnerSize = record.bottomClipInnerAppliedSize;
+      const prevInnerRadius = record.bottomClipInnerAppliedRadius;
+      const outerChanged =
+        !prev ||
+        prev.x !== geom.outerBounds.x ||
+        prev.y !== geom.outerBounds.y ||
+        prev.width !== geom.outerBounds.width ||
+        prev.height !== geom.outerBounds.height;
+      const innerChanged =
+        !prevInnerSize ||
+        prevInnerSize.width !== geom.innerBounds.width ||
+        prevInnerSize.height !== geom.innerBounds.height ||
+        prevInnerRadius !== geom.radius;
+
+      if (outerChanged) {
+        record.appliedBounds = { ...geom.outerBounds };
+        try {
+          record.bottomClipOuter.setBounds(geom.outerBounds);
+        } catch (error) {
+          this.log(`bottom-clip outer setBounds failed for pane ${record.paneId}: ${String(error)}`);
+        }
+      }
+      if (innerChanged) {
+        record.bottomClipInnerAppliedSize = {
+          width: geom.innerBounds.width,
+          height: geom.innerBounds.height,
+        };
+        try {
+          record.bottomClipInner.setBounds(geom.innerBounds);
+          if (prevInnerRadius !== geom.radius) {
+            const res = applyWebContentsViewBorderRadius(record.bottomClipInner, geom.radius);
+            if (res.supported && res.applied) {
+              this.borderRadiusSupported = true;
+              this.borderRadiusApplied = true;
+            }
+          }
+          record.bottomClipInnerAppliedRadius = geom.radius;
+          record.view.setBounds(geom.webViewBounds);
+        } catch (error) {
+          this.log(`bottom-clip inner setBounds failed for pane ${record.paneId}: ${String(error)}`);
+        }
+      }
+      record.appliedCornerClipMode = 'bottom-only';
+      record.appliedBottomBorderRadius = geom.radius;
+      if (outerChanged || innerChanged) {
+        this.flushPendingFocusIfReady(record);
+      }
+      return this.mount(record);
+    }
+
+    // Transitioning from unmounted or direct WebContentsView mount -> bottom-clip container.
+    if (record.mounted) {
+      this.unmount(record);
+    }
+
+    const outer = new View();
+    const inner = new View();
+    const guardedInner = inner as unknown as GuardedView;
+    try {
+      outer.setBounds(geom.outerBounds);
+      inner.setBounds(geom.innerBounds);
+      // Allocate a ui::Layer on `inner` with 0 blur so Electron's
+      // View::SetBorderRadius() -> views::View::SetClipPath() installs a
+      // real GPU ViewMaskLayer that masks the child WebContentsView's
+      // bottom-left and bottom-right corners at `geom.radius` (11 px).
+      guardedInner.setBackgroundBlur?.(0);
+      const radiusResult = applyWebContentsViewBorderRadius(inner, geom.radius);
+      if (radiusResult.supported) {
+        this.borderRadiusSupported = true;
+        if (radiusResult.applied) {
+          this.borderRadiusApplied = true;
+        }
+      }
+      this.borderRadiusChecked = true;
+      outer.addChildView(inner);
+      inner.addChildView(record.view);
+      record.view.setBounds(geom.webViewBounds);
+    } catch (error) {
+      this.log(`bottom-clip setup failed for pane ${record.paneId}: ${String(error)}`);
+      // Safe fallback to direct mount with 0 radius so the pane never vanishes.
+      record.appliedCornerClipMode = 'none';
+      record.appliedBottomBorderRadius = 0;
+      record.appliedBounds = null;
+      this.applyRawBounds(record, bounds);
+      return this.mount(record);
+    }
+
+    record.bottomClipOuter = outer;
+    record.bottomClipInner = inner;
+    record.bottomClipInnerAppliedSize = {
+      width: geom.innerBounds.width,
+      height: geom.innerBounds.height,
+    };
+    record.bottomClipInnerAppliedRadius = geom.radius;
+    record.appliedBounds = { ...geom.outerBounds };
+    record.appliedCornerClipMode = 'bottom-only';
+    record.appliedBottomBorderRadius = geom.radius;
+    return this.mount(record);
+  }
+
+  private teardownBottomClip(record: PaneViewRecord): void {
+    const outer = record.bottomClipOuter;
+    const inner = record.bottomClipInner;
+    if (!outer && !inner) return;
+    if (record.mounted) {
+      if (outer) this.setVisible(outer, false);
+      this.setVisible(record.view, false);
+      if (outer) {
+        try {
+          this.contentView.removeChildView(outer);
+        } catch (error) {
+          this.log(`bottom-clip unmount failed for pane ${record.paneId}: ${String(error)}`);
+        }
+      }
+      if (this.lastExplicitFocus?.paneId === record.paneId) {
+        this.lastExplicitFocus = null;
+      }
+      record.mounted = false;
+    }
+    if (inner) {
+      try {
+        inner.removeChildView(record.view);
+      } catch {
+        // ignore
+      }
+    }
+    if (outer && inner) {
+      try {
+        outer.removeChildView(inner);
+      } catch {
+        // ignore
+      }
+    }
+    record.bottomClipOuter = null;
+    record.bottomClipInner = null;
+    record.bottomClipInnerAppliedSize = null;
+    record.bottomClipInnerAppliedRadius = null;
+    // Reset appliedBounds so the next direct setBounds applies window-space coords.
+    record.appliedBounds = null;
   }
 
   private resolveInitialBorderRadiusForPane(paneId: string): number {
@@ -3397,28 +3745,14 @@ export class PaneViewManager {
     // Mark mounted synchronously before addChildView so any synchronous focus
     // event emitted during attach is never dropped.
     record.mounted = true;
+    const hostView: View = record.bottomClipOuter ?? record.view;
     try {
-      this.contentView.addChildView(record.view);
-      this.setVisible(record.view, true);
-      const bounds = record.appliedBounds;
-      if (
-        this.pendingFocusPaneId === record.paneId &&
-        bounds &&
-        bounds.width > 0 &&
-        bounds.height > 0
-      ) {
-        this.pendingFocusPaneId = null;
-        if (this.isHostWindowFocused()) {
-          const wc = record.view.webContents;
-          if (!wc.isDestroyed()) {
-            try {
-              wc.focus();
-            } catch {
-              // ignore
-            }
-          }
-        }
+      this.contentView.addChildView(hostView);
+      this.setVisible(hostView, true);
+      if (record.bottomClipOuter) {
+        this.setVisible(record.view, true);
       }
+      this.flushPendingFocusIfReady(record);
       return true;
     } catch (error) {
       record.mounted = false;
@@ -3429,9 +3763,13 @@ export class PaneViewManager {
 
   private unmount(record: PaneViewRecord): void {
     if (!record.mounted) return;
+    const hostView: View = record.bottomClipOuter ?? record.view;
+    if (record.bottomClipOuter) {
+      this.setVisible(record.bottomClipOuter, false);
+    }
     this.setVisible(record.view, false);
     try {
-      this.contentView.removeChildView(record.view);
+      this.contentView.removeChildView(hostView);
     } catch (error) {
       this.log(`unmount failed for pane ${record.paneId}: ${String(error)}`);
     }
@@ -3441,7 +3779,7 @@ export class PaneViewManager {
     record.mounted = false;
   }
 
-  private setVisible(view: WebContentsView, visible: boolean): void {
+  private setVisible(view: View | WebContentsView, visible: boolean): void {
     const guarded = view as unknown as GuardedView;
     if (typeof guarded.setVisible === 'function') {
       try {
@@ -3453,6 +3791,7 @@ export class PaneViewManager {
   }
 
   private disposeRecord(record: PaneViewRecord): void {
+    this.teardownBottomClip(record);
     this.unmount(record);
     this.lastUserInteractionAt.delete(record.paneId);
     const wc = record.view.webContents;
@@ -3656,13 +3995,14 @@ export class PaneViewManager {
     if (snapshot.zoomedPaneId && snapshot.zoomedPaneId !== paneId && !activeHtmlFsPaneId) return;
 
     const isHtmlFullScreen = activeHtmlFsPaneId === paneId;
-    const normalBorderRadius = resolvePaneViewBorderRadius({
+    const normalClipPlan = resolvePaneCornerClipPlan({
       isFloating,
       paneHeaderAutoHide: snapshot.paneHeaderAutoHide === true,
       isHtmlFullScreen: false,
       pane,
       islandRadius: this.borderRadiusRadius,
     });
+    const normalBorderRadius = normalClipPlan.mode === 'all-corners' ? normalClipPlan.radius : 0;
     if (isHtmlFullScreen) {
       const presentation = resolvePanePresentation({
         paneId,
@@ -3671,17 +4011,13 @@ export class PaneViewManager {
         windowContentSize: this.lastSyncedOptions?.windowContentSize ?? snapshot.windowSize,
         defaultBorderRadius: normalBorderRadius,
       });
-      this.applyBorderRadius(record, presentation.borderRadius);
-      this.applyRawBounds(record, presentation.bounds);
-      this.mount(record);
+      this.applyPresentation(record, presentation.bounds, { mode: 'none', radius: 0 }, true);
       return;
     }
     const bounds =
       snapshot.zoomedPaneId === paneId
         ? zoomedPaneBoundsFor(pane, snapshot)
         : paneViewBoundsFor(pane);
-    this.applyBorderRadius(record, normalBorderRadius);
-    this.applyRawBounds(record, bounds);
-    this.mount(record);
+    this.applyPresentation(record, bounds, normalClipPlan, true);
   }
 }

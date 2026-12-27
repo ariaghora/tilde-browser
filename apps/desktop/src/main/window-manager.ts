@@ -20,7 +20,7 @@
  * `setWindowButtonPosition` when the tab bar is in `top` / `side` mode.
  */
 
-import { app, BaseWindow, clipboard, dialog, ipcMain, nativeTheme, screen, WebContentsView } from 'electron';
+import { app, BaseWindow, clipboard, dialog, ipcMain, nativeTheme, screen, View, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
 import {
   linkTitleFallback,
@@ -5481,9 +5481,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.disposed || this.window.isDestroyed()) return;
 
     if (this.htmlFullScreenPaneId) {
-      const fsView = this.paneViews.getView(this.htmlFullScreenPaneId);
+      const fsView = this.paneViews.getHostView(this.htmlFullScreenPaneId);
       if (fsView) {
-        const desiredFs: WebContentsView[] = [this.chromeView, fsView];
+        const desiredFs: View[] = [this.chromeView, fsView];
         const contentView = this.window.contentView;
         const current = contentView.children;
         let mismatch = -1;
@@ -5512,9 +5512,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       }
     }
 
-    const desired: WebContentsView[] = [this.chromeView];
+    const desired: View[] = [this.chromeView];
     for (const pane of snapshot.panes) {
-      const view = this.paneViews.getView(pane.id);
+      const view = this.paneViews.getHostView(pane.id);
       if (view) desired.push(view);
     }
     const headerView = this.header.getView();
@@ -5524,7 +5524,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     for (const fp of sortedFloating) {
       const chrome = this.floatingChrome.getView(fp.id);
       if (chrome) desired.push(chrome);
-      const web = this.paneViews.getView(fp.id);
+      const web = this.paneViews.getHostView(fp.id);
       if (web) desired.push(web);
     }
 
