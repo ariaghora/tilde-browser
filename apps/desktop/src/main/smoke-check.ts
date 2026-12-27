@@ -876,6 +876,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let track3ExtensionLoadAndMetadata = false;
   let track3ContentScriptAndIsolation = false;
   let track3ExtensionPopupLifecycle = false;
+  let track3ExtensionRuntimeBridge = false;
   let track3ExtensionsManagerAbovePanes = false;
   let track3ExtensionUnload = false;
   let track3CompanionDevToolsToggle = false;
@@ -4307,6 +4308,65 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 return false;
               }
             }, 6000, 100);
+
+            // 3.3b Verify full MV3 service worker <-> popup <-> content script Chrome API bridge:
+            //      exits "Loading, please wait", resolves active browsing pane via chrome.tabs.query,
+            //      reads chrome.extension.isAllowedFileSchemeAccess / chrome.commands / chrome.fontSettings /
+            //      chrome.windows, and toggles live pane DOM via chrome.tabs.sendMessage.
+            const bridgeReady = await waitForAsync(async () => {
+              const popupWc = mainWindow?.extensionPopup.getWebContents();
+              if (!popupWc || popupWc.isDestroyed()) return false;
+              try {
+                const state = await evaluate<{
+                  bridgeReady: string | null;
+                  activeTabUrl: string | null;
+                  fileAccess: string | null;
+                  cmdCount: number;
+                  fontCount: number;
+                  winCount: number;
+                }>(
+                  popupWc,
+                  `({
+                    bridgeReady: document.documentElement.dataset.tildeExtBridgeReady || null,
+                    activeTabUrl: document.documentElement.dataset.tildeExtActiveTabUrl || null,
+                    fileAccess: document.documentElement.dataset.tildeExtFileAccess || null,
+                    cmdCount: Number(document.documentElement.dataset.tildeExtCommandCount || 0),
+                    fontCount: Number(document.documentElement.dataset.tildeExtFontCount || 0),
+                    winCount: Number(document.documentElement.dataset.tildeExtWindowCount || 0),
+                  })`,
+                );
+                return Boolean(
+                  state.bridgeReady === '1' &&
+                    state.activeTabUrl === extTestUrl &&
+                    state.fileAccess === 'true' &&
+                    state.cmdCount >= 1 &&
+                    state.fontCount > 0 &&
+                    state.winCount >= 1,
+                );
+              } catch {
+                return false;
+              }
+            }, 6000, 100);
+
+            let liveDomMutated = false;
+            if (bridgeReady && extPaneWc && !extPaneWc.isDestroyed()) {
+              const popupWc = mainWindow?.extensionPopup.getWebContents();
+              if (popupWc && !popupWc.isDestroyed()) {
+                await evaluate<void>(popupWc, "document.getElementById('ext-toggle-theme')?.click()");
+                liveDomMutated = await waitForAsync(async () => {
+                  try {
+                    const theme = await evaluate<string | null>(
+                      extPaneWc,
+                      'document.documentElement.dataset.tildeExtTheme || null',
+                    );
+                    return theme === 'dark';
+                  } catch {
+                    return false;
+                  }
+                }, 5000, 80);
+              }
+            }
+            track3ExtensionRuntimeBridge = Boolean(bridgeReady && liveDomMutated);
             await delay(120);
             const popupState = mainWindow.extensionPopup.getState();
             popupMeasuredBounds = popupState
@@ -5300,6 +5360,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             bounds: popupMeasuredBounds,
             targetPaneId: popupTargetPaneId,
           },
+          extensionRuntimeBridge: track3ExtensionRuntimeBridge,
           extensionUnload: track3ExtensionUnload,
           companionDevToolsToggle: track3CompanionDevToolsToggle,
           companionDevToolsCleanup: {
@@ -12197,6 +12258,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       track3ExtensionLoadAndMetadata,
       track3ContentScriptAndIsolation,
       track3ExtensionPopupLifecycle,
+      track3ExtensionRuntimeBridge,
       track3ExtensionsManagerAbovePanes,
       track3ExtensionUnload,
       track3CompanionDevToolsToggle,

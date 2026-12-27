@@ -3,7 +3,17 @@
   "name": "Tilde Sample MV3 Extension",
   "version": "1.2.3",
   "description": "Minimal Manifest V3 verification fixture for Tilde desktop extension runtime.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "commands": {
+    "toggle-theme": {
+      "suggested_key": { "default": "Alt+Shift+T" },
+      "description": "Toggle sample extension theme"
+    }
+  },
   "action": {
     "default_title": "Tilde Sample Action",
     "default_popup": "popup.html"
