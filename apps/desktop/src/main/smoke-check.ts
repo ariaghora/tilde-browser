@@ -5586,6 +5586,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             await delay(60);
           }
         }
+        // macOS exiting native HTML5 fullscreen can leave a previously hidden BaseWindow visible;
+        // re-hide immediately in silent mode so downstream suites observe a strictly hidden host.
+        if (!allowVisibleWindows && !win.isDestroyed()) {
+          win.hide();
+        }
       }
         endSuite('fullscreen', fsT0);
       }
