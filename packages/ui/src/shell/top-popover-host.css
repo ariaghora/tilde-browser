@@ -35,7 +35,8 @@
 .tilde-top-popover-host .tilde-top-popover-menu,
 .tilde-top-popover-host .tilde-site-info-card,
 .tilde-top-popover-host .tilde-permission-pill,
-.tilde-top-popover-host .tilde-http-auth-backdrop {
+.tilde-top-popover-host .tilde-http-auth-backdrop,
+.tilde-top-popover-host .tilde-ext-install-backdrop {
   pointer-events: auto;
 }
 
@@ -509,6 +510,40 @@
   text-overflow: ellipsis;
 }
 
+/* Install from Chrome Web Store inline form inside Extensions Manager */
+.tilde-ext-cws {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline-divider);
+  background: var(--color-surface-group);
+}
+
+.tilde-ext-cws__label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-secondary);
+}
+
+.tilde-ext-cws__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tilde-ext-cws__input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-ext-cws__error {
+  font-size: var(--font-size-xs);
+  line-height: 1.35;
+  color: var(--color-danger);
+}
+
 .tilde-ext-list {
   display: flex;
   flex-direction: column;
@@ -829,6 +864,306 @@
   text-align: center;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Top-Layer Chrome Web Store Install Confirmation Sheet (.tilde-ext-install) */
+/* -------------------------------------------------------------------------- */
+
+.tilde-ext-install-backdrop {
+  z-index: 125;
+  padding: 20px;
+}
+
+.tilde-ext-install-sheet {
+  position: relative;
+  isolation: isolate;
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tilde-ext-install-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.tilde-ext-install-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  color: var(--color-text-secondary);
+  overflow: hidden;
+}
+
+.tilde-ext-install-icon__img {
+  display: block;
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+}
+
+.tilde-ext-install-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-ext-install-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tilde-ext-install-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-ext-install-version {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: var(--radius-keycap);
+  background: var(--color-badge-bg);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.tilde-ext-install-subtitle {
+  margin: 3px 0 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
+  color: var(--color-text-secondary);
+}
+
+.tilde-ext-install-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tilde-ext-install-desc {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.tilde-ext-install-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+}
+
+.tilde-ext-install-card__title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+}
+
+.tilde-ext-install-empty {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+  line-height: 1.4;
+}
+
+.tilde-ext-install-perms {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.tilde-ext-install-perm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+  color: var(--color-text);
+}
+
+.tilde-ext-install-perm__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--color-text-secondary);
+}
+
+.tilde-ext-install-perm.is-high-impact .tilde-ext-install-perm__icon,
+.tilde-ext-install-perm.is-high-impact .tilde-ext-install-perm__label {
+  color: var(--color-warning);
+}
+
+.tilde-ext-install-perm__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tilde-ext-install-perm__label {
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.tilde-ext-install-perm__detail {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tilde-ext-install-hosts.has-divider {
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline-divider);
+}
+
+.tilde-ext-install-hosts-toggle {
+  margin-top: 6px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--color-accent-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  cursor: default;
+}
+
+.tilde-ext-install-hosts-toggle:hover {
+  text-decoration: underline;
+}
+
+.tilde-ext-install-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+  color: var(--color-text-muted);
+}
+
+.tilde-ext-install-status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tilde-ext-install-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--hairline-pane);
+  border-top-color: var(--color-accent);
+  flex: 0 0 auto;
+  animation: tilde-ext-reload-spin 0.8s linear infinite;
+}
+
+.tilde-ext-install-status-text {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+}
+
+.tilde-ext-install-progress {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-pressed);
+  overflow: hidden;
+}
+
+.tilde-ext-install-progress__fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  transition: width var(--dur-layout) var(--ease-fast-out);
+}
+
+.tilde-ext-install-progress.is-indeterminate .tilde-ext-install-progress__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 36%;
+  animation: tilde-dl-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.tilde-ext-install-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.tilde-ext-install-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-group);
+  background: var(--color-danger-fill);
+  box-shadow: inset 0 0 0 1px var(--color-danger-border);
+  color: var(--color-danger);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+}
+
+.tilde-ext-install-error__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.tilde-ext-install-error__text {
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.tilde-ext-install-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 @keyframes tilde-dl-indeterminate {
   0% {
     left: -36%;
@@ -863,7 +1198,9 @@
   .tilde-ext-popover,
   .tilde-ext-spin svg,
   .tilde-downloads-ring-svg.is-indeterminate,
-  .tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill {
+  .tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill,
+  .tilde-ext-install-spinner,
+  .tilde-ext-install-progress.is-indeterminate .tilde-ext-install-progress__fill {
     animation: none;
   }
 }

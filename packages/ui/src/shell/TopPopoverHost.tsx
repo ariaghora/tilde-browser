@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 import type {
   DevToolsMode,
@@ -18,6 +18,7 @@ import type {
   ToastSnapshot,
   TopPopoverState,
   UrlSuggestion,
+  WebStoreInstallPromptSnapshot,
   WorkspaceSnapshot,
 } from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
@@ -30,11 +31,13 @@ import {
   MenuSectionLabel,
   MenuSeparator,
   PopoverSurface,
+  SheetSurface,
   TextField,
 } from '../primitives';
 import { Favicon } from '../shared/Favicon';
 import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '../shared/format';
 import {
+  AlertTriangleIcon,
   ArrowUpRightIcon,
   CheckIcon,
   Code2Icon,
@@ -62,6 +65,7 @@ import {
   PlusIcon,
   PrinterIcon,
   ProfileGlyph,
+  PuzzleIcon,
   RefreshCwIcon,
   RotateCwIcon,
   Rows2Icon,
@@ -1888,6 +1892,364 @@ function TopProfileSwitcherMenu({
   );
 }
 
+function formatHostPermissionLabel(pattern: string): string {
+  const trimmed = pattern.trim();
+  if (trimmed === '<all_urls>' || trimmed === '*://*/*') {
+    return 'Read and change data on all websites';
+  }
+  if (trimmed === 'https://*/*') {
+    return 'Read and change data on all HTTPS websites';
+  }
+  if (trimmed === 'http://*/*') {
+    return 'Read and change data on all HTTP websites';
+  }
+  const cleaned = trimmed
+    .replace(/^(?:\*|https?):\/\//i, '')
+    .replace(/\/\*+$/, '')
+    .replace(/\/$/, '');
+  return cleaned || trimmed;
+}
+
+interface TopExtensionInstallSheetProps {
+  prompt: WebStoreInstallPromptSnapshot;
+  activeProfileName?: string;
+  onConfirm: (requestId: string) => void;
+  onCancel: (requestId: string) => void;
+}
+
+const COLLAPSED_HOST_PERMISSION_LIMIT = 3;
+
+function TopExtensionInstallSheet({
+  prompt,
+  activeProfileName,
+  onConfirm,
+  onCancel,
+}: TopExtensionInstallSheetProps) {
+  const titleId = useId();
+  const descId = useId();
+  const [failedIconUrl, setFailedIconUrl] = useState<string | null>(null);
+  const [hostsExpanded, setHostsExpanded] = useState(false);
+  const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setHostsExpanded(false);
+  }, [prompt.requestId]);
+
+  const hasInstallDownloadProgress =
+    prompt.stage === 'installing' &&
+    ((typeof prompt.percent === 'number' && Number.isFinite(prompt.percent)) ||
+      (typeof prompt.totalBytes === 'number' && prompt.totalBytes > 0) ||
+      (typeof prompt.downloadedBytes === 'number' && prompt.downloadedBytes > 0));
+
+  const canCancel = prompt.stage !== 'installing' || hasInstallDownloadProgress;
+
+  useEffect(() => {
+    if (prompt.stage !== 'confirm') {
+      return undefined;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      confirmBtnRef.current?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+    };
+  }, [prompt.requestId, prompt.stage]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && canCancel) {
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel(prompt.requestId);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [canCancel, onCancel, prompt.requestId]);
+
+  const profileLabel = prompt.profileName?.trim() || activeProfileName?.trim() || 'Personal';
+  const extensionName = prompt.name?.trim() || 'Chrome Extension';
+  const versionLabel = prompt.version?.trim()
+    ? prompt.version.trim().startsWith('v')
+      ? prompt.version.trim()
+      : `v${prompt.version.trim()}`
+    : null;
+  const showIconImage = Boolean(prompt.iconDataUrl && failedIconUrl !== prompt.iconDataUrl);
+
+  const rawPercent =
+    typeof prompt.percent === 'number' && Number.isFinite(prompt.percent)
+      ? prompt.percent
+      : typeof prompt.totalBytes === 'number' &&
+          prompt.totalBytes > 0 &&
+          typeof prompt.downloadedBytes === 'number'
+        ? (prompt.downloadedBytes / prompt.totalBytes) * 100
+        : null;
+  const clampedPercent = rawPercent !== null ? clamp(Math.round(rawPercent), 0, 100) : null;
+
+  const byteProgressLabel =
+    typeof prompt.downloadedBytes === 'number' &&
+    typeof prompt.totalBytes === 'number' &&
+    prompt.totalBytes > 0
+      ? `${formatBytes(prompt.downloadedBytes)} of ${formatBytes(prompt.totalBytes)}`
+      : typeof prompt.downloadedBytes === 'number' && prompt.downloadedBytes > 0
+        ? `${formatBytes(prompt.downloadedBytes)} downloaded`
+        : null;
+
+  const permissions = prompt.permissions ?? [];
+  const hostPermissions = prompt.hostPermissions ?? [];
+  const hasAnyPermissions = permissions.length > 0 || hostPermissions.length > 0;
+  const visibleHosts = hostsExpanded
+    ? hostPermissions
+    : hostPermissions.slice(0, COLLAPSED_HOST_PERMISSION_LIMIT);
+  const hiddenHostCount = Math.max(0, hostPermissions.length - visibleHosts.length);
+
+  return (
+    <div
+      className="tilde-scrim tilde-ext-install-backdrop"
+      data-no-drag
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && canCancel) {
+          onCancel(prompt.requestId);
+        }
+      }}
+    >
+      <SheetSurface
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        className="tilde-ext-install-sheet"
+      >
+        <div className="tilde-ext-install-header">
+          <div className="tilde-ext-install-icon" aria-hidden="true">
+            {showIconImage && prompt.iconDataUrl ? (
+              <img
+                className="tilde-ext-install-icon__img"
+                src={prompt.iconDataUrl}
+                alt=""
+                width={40}
+                height={40}
+                draggable={false}
+                onError={() => setFailedIconUrl(prompt.iconDataUrl ?? null)}
+              />
+            ) : (
+              <PuzzleIcon size={20} />
+            )}
+          </div>
+          <div className="tilde-ext-install-heading">
+            <div className="tilde-ext-install-title-row">
+              <h2 id={titleId} className="tilde-ext-install-title" title={extensionName}>
+                {extensionName}
+              </h2>
+              {versionLabel ? (
+                <span className="tilde-ext-install-version">{versionLabel}</span>
+              ) : null}
+            </div>
+            <p className="tilde-ext-install-subtitle">Install into {profileLabel}</p>
+          </div>
+          <IconButton
+            label={prompt.stage === 'error' ? 'Close' : 'Cancel'}
+            title={canCancel ? 'Close (Esc)' : 'Installing…'}
+            disabled={!canCancel}
+            onClick={() => onCancel(prompt.requestId)}
+          >
+            <XIcon size={14} />
+          </IconButton>
+        </div>
+
+        {prompt.stage === 'fetching' ? (
+          <div id={descId} className="tilde-ext-install-body">
+            <div className="tilde-ext-install-status-row">
+              <span className="tilde-ext-install-spinner" aria-hidden="true" />
+              <span className="tilde-ext-install-status-text">
+                Downloading extension from Chrome Web Store…
+              </span>
+            </div>
+            <div
+              className={`tilde-ext-install-progress${clampedPercent === null ? ' is-indeterminate' : ''}`}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={clampedPercent !== null ? clampedPercent : undefined}
+            >
+              <div
+                className="tilde-ext-install-progress__fill"
+                style={clampedPercent !== null ? { width: `${clampedPercent}%` } : undefined}
+              />
+            </div>
+            <div className="tilde-ext-install-progress-meta">
+              <span>{byteProgressLabel ?? 'Connecting to Chrome Web Store…'}</span>
+              {clampedPercent !== null ? <span>{clampedPercent}%</span> : null}
+            </div>
+            <div className="tilde-ext-install-actions">
+              <Button variant="secondary" onClick={() => onCancel(prompt.requestId)}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'confirm' ? (
+          <div id={descId} className="tilde-ext-install-body">
+            {prompt.description?.trim() ? (
+              <p className="tilde-ext-install-desc">{prompt.description.trim()}</p>
+            ) : null}
+            <div className="tilde-ext-install-card">
+              <div className="tilde-ext-install-card__title">This extension can:</div>
+              {!hasAnyPermissions ? (
+                <div className="tilde-ext-install-empty">No special permissions required.</div>
+              ) : (
+                <>
+                  {permissions.length > 0 ? (
+                    <ul className="tilde-ext-install-perms">
+                      {permissions.map((perm) => (
+                        <li
+                          key={perm.id}
+                          className={`tilde-ext-install-perm${perm.highImpact ? ' is-high-impact' : ''}`}
+                        >
+                          <span className="tilde-ext-install-perm__icon" aria-hidden="true">
+                            {perm.highImpact ? (
+                              <AlertTriangleIcon size={14} />
+                            ) : (
+                              <CheckIcon size={13} />
+                            )}
+                          </span>
+                          <span className="tilde-ext-install-perm__copy">
+                            <span className="tilde-ext-install-perm__label">{perm.label}</span>
+                            {perm.detail ? (
+                              <span className="tilde-ext-install-perm__detail">{perm.detail}</span>
+                            ) : null}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+
+                  {hostPermissions.length > 0 ? (
+                    <div
+                      className={`tilde-ext-install-hosts${permissions.length > 0 ? ' has-divider' : ''}`}
+                    >
+                      <ul className="tilde-ext-install-perms">
+                        {visibleHosts.map((host) => (
+                          <li key={host} className="tilde-ext-install-perm">
+                            <span className="tilde-ext-install-perm__icon" aria-hidden="true">
+                              <GlobeIcon size={13} />
+                            </span>
+                            <span className="tilde-ext-install-perm__copy">
+                              <span className="tilde-ext-install-perm__label">
+                                {formatHostPermissionLabel(host)}
+                              </span>
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      {hostPermissions.length > COLLAPSED_HOST_PERMISSION_LIMIT ? (
+                        <button
+                          type="button"
+                          className="tilde-ext-install-hosts-toggle"
+                          onClick={() => setHostsExpanded((prev) => !prev)}
+                        >
+                          {hostsExpanded
+                            ? 'Show fewer sites'
+                            : `Show ${hiddenHostCount} more ${hiddenHostCount === 1 ? 'site' : 'sites'}`}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+
+            <p className="tilde-ext-install-note">
+              Extensions from the Chrome Web Store run in your {profileLabel} profile.
+            </p>
+
+            <div className="tilde-ext-install-actions">
+              <Button variant="secondary" onClick={() => onCancel(prompt.requestId)}>
+                Cancel
+              </Button>
+              <Button
+                ref={confirmBtnRef}
+                variant="default"
+                onClick={() => onConfirm(prompt.requestId)}
+              >
+                Add Extension
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'installing' ? (
+          <div id={descId} className="tilde-ext-install-body">
+            <div className="tilde-ext-install-status-row">
+              <span className="tilde-ext-install-spinner" aria-hidden="true" />
+              <span className="tilde-ext-install-status-text">
+                Installing {extensionName}…
+              </span>
+            </div>
+            {hasInstallDownloadProgress ? (
+              <>
+                <div
+                  className={`tilde-ext-install-progress${clampedPercent === null ? ' is-indeterminate' : ''}`}
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={clampedPercent !== null ? clampedPercent : undefined}
+                >
+                  <div
+                    className="tilde-ext-install-progress__fill"
+                    style={clampedPercent !== null ? { width: `${clampedPercent}%` } : undefined}
+                  />
+                </div>
+                {byteProgressLabel || clampedPercent !== null ? (
+                  <div className="tilde-ext-install-progress-meta">
+                    <span>{byteProgressLabel ?? 'Downloading package…'}</span>
+                    {clampedPercent !== null ? <span>{clampedPercent}%</span> : null}
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+            <div className="tilde-ext-install-actions">
+              <Button
+                variant="secondary"
+                disabled={!canCancel}
+                onClick={() => onCancel(prompt.requestId)}
+              >
+                Cancel
+              </Button>
+              <Button variant="default" disabled>
+                Installing…
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'error' ? (
+          <div id={descId} className="tilde-ext-install-body">
+            <div className="tilde-ext-install-error" role="alert">
+              <span className="tilde-ext-install-error__icon" aria-hidden="true">
+                <AlertTriangleIcon size={16} />
+              </span>
+              <span className="tilde-ext-install-error__text">
+                {prompt.errorMessage?.trim() ||
+                  'Could not install this extension from the Chrome Web Store.'}
+              </span>
+            </div>
+            <div className="tilde-ext-install-actions">
+              <Button variant="secondary" onClick={() => onCancel(prompt.requestId)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </SheetSurface>
+    </div>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -2056,7 +2418,7 @@ export function TopPopoverHost({
       popoverKind === 'pane-overflow-menu' ||
       popoverKind === 'tabbar-overflow-menu' ||
       popoverKind === 'profile-switcher';
-    if (!handlesGlobalEsc || state?.pendingHttpAuth) {
+    if (!handlesGlobalEsc || state?.pendingHttpAuth || state?.pendingExtensionInstall) {
       return undefined;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -2070,7 +2432,7 @@ export function TopPopoverHost({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [popoverKind, state?.pendingHttpAuth, handleCloseTopPopover]);
+  }, [popoverKind, state?.pendingHttpAuth, state?.pendingExtensionInstall, handleCloseTopPopover]);
 
   const resolvedSiteInfo: UiSiteInfoSnapshot | null = useMemo(() => {
     if (popoverKind !== 'site-info') {
@@ -2182,6 +2544,24 @@ export function TopPopoverHost({
     invoke(bridge.respondHttpAuth?.(promptId, '', '', true));
   }, [bridge, state?.pendingHttpAuth?.id]);
 
+  const handleConfirmWebStoreInstall = useCallback(
+    (requestId: string): void => {
+      void bridge.confirmWebStoreInstall?.(requestId)?.catch((error) => {
+        console.error('[tilde] confirmWebStoreInstall failed', error);
+      });
+    },
+    [bridge],
+  );
+
+  const handleCancelWebStoreInstall = useCallback(
+    (requestId: string): void => {
+      void bridge.cancelWebStoreInstall?.(requestId)?.catch((error) => {
+        console.error('[tilde] cancelWebStoreInstall failed', error);
+      });
+    },
+    [bridge],
+  );
+
   const toastItems: ToastItem[] = useMemo(
     () =>
       (state?.toasts ?? []).map((toast) => ({
@@ -2245,7 +2625,9 @@ export function TopPopoverHost({
           topPopover={topPopover}
           viewport={effectiveViewport}
           bridge={bridge}
-          keyboardDisabled={Boolean(state.pendingHttpAuth) || !standalone}
+          keyboardDisabled={
+            Boolean(state.pendingHttpAuth || state.pendingExtensionInstall) || !standalone
+          }
           onClose={handleCloseTopPopover}
         />
       ) : null}
@@ -2328,6 +2710,15 @@ export function TopPopoverHost({
         onSubmit={handleHttpAuthSubmit}
         onCancel={handleHttpAuthCancel}
       />
+
+      {state?.pendingExtensionInstall ? (
+        <TopExtensionInstallSheet
+          prompt={state.pendingExtensionInstall}
+          activeProfileName={state.activeProfile?.name}
+          onConfirm={handleConfirmWebStoreInstall}
+          onCancel={handleCancelWebStoreInstall}
+        />
+      ) : null}
 
       <LinkHoverPill url={state?.hoveredLinkUrl ?? null} style={hoverPillStyle} />
 

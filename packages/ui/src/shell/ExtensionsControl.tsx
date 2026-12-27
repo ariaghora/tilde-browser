@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, FormEvent, MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { ExtensionItemSnapshot, TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
+import type {
+  ExtensionItemSnapshot,
+  TildeShellBridge,
+  WebStoreInstallPromptSnapshot,
+  WorkspaceSnapshot,
+} from '../bridge-types';
 import { getShellBridge, invoke, tagDocumentRuntime } from '../bridge';
 import { syncDocumentTheme } from '../shared/theme';
-import { Button, IconButton, PopoverSurface, Switch } from '../primitives';
+import { Button, IconButton, PopoverSurface, Switch, TextField } from '../primitives';
 import {
   FolderPlusIcon,
   PinIcon,
@@ -14,6 +19,7 @@ import {
   SlidersHorizontalIcon,
   Trash2Icon,
 } from '../shared/icons';
+import { extractChromeWebStoreIdFromInput } from './PaneHeader';
 import './top-popover-host.css';
 
 export interface ExtensionsControlProps {
@@ -106,6 +112,7 @@ interface ExtensionsManagerPopoverProps {
   popoverRef?: (node: HTMLDivElement | null) => void;
   onAfterRefresh?: () => Promise<void>;
   onDismiss: () => void;
+  pendingExtensionInstall?: WebStoreInstallPromptSnapshot | null;
 }
 
 function ExtensionsManagerPopover({
@@ -115,20 +122,38 @@ function ExtensionsManagerPopover({
   popoverRef,
   onAfterRefresh,
   onDismiss,
+  pendingExtensionInstall,
 }: ExtensionsManagerPopoverProps) {
   const [installing, setInstalling] = useState(false);
   const [reloadingId, setReloadingId] = useState<string | null>(null);
+  const [cwsInput, setCwsInput] = useState('');
+  const [cwsError, setCwsError] = useState<string | null>(null);
+  const [cwsSubmitting, setCwsSubmitting] = useState(false);
+  const cwsInputId = useId();
   const reloadTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const hadPendingInstallRef = useRef(Boolean(pendingExtensionInstall));
   const popoverRefLatest = useRef(popoverRef);
   popoverRefLatest.current = popoverRef;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (reloadTimerRef.current !== null) {
         window.clearTimeout(reloadTimerRef.current);
       }
     };
   }, []);
+
+  // Yield to the top-layer install confirmation sheet when a Web Store install begins.
+  useEffect(() => {
+    const hasPending = Boolean(pendingExtensionInstall);
+    if (hasPending && !hadPendingInstallRef.current) {
+      onDismiss();
+    }
+    hadPendingInstallRef.current = hasPending;
+  }, [pendingExtensionInstall, onDismiss]);
 
   const enabledCount = items.reduce((count, ext) => count + (ext.enabled ? 1 : 0), 0);
 
@@ -160,6 +185,55 @@ function ExtensionsManagerPopover({
       console.error('[tilde] installUnpackedExtension failed', error);
     } finally {
       setInstalling(false);
+    }
+  };
+
+  const handleWebStoreSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    const trimmed = cwsInput.trim();
+    if (!trimmed || cwsSubmitting || !bridge.installExtensionFromWebStore) {
+      return;
+    }
+    const parsedId = extractChromeWebStoreIdFromInput(trimmed);
+    if (!parsedId) {
+      setCwsError('Enter a Chrome Web Store URL or 32-character extension ID.');
+      return;
+    }
+    if (items.some((ext) => ext.id.toLowerCase() === parsedId)) {
+      setCwsError('This extension is already installed.');
+      return;
+    }
+    setCwsError(null);
+    setCwsSubmitting(true);
+    try {
+      const result = await bridge.installExtensionFromWebStore(trimmed, {
+        source: 'extensions-manager',
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (result && !result.ok) {
+        if (!result.cancelled) {
+          setCwsError(result.error || 'Could not install extension from Chrome Web Store.');
+        }
+        return;
+      }
+      setCwsInput('');
+      setCwsError(null);
+      if (onAfterRefresh) {
+        await onAfterRefresh();
+      }
+      onDismiss();
+    } catch (error) {
+      if (mountedRef.current) {
+        setCwsError(
+          error instanceof Error ? error.message : 'Could not install extension from Chrome Web Store.',
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCwsSubmitting(false);
+      }
     }
   };
 
@@ -211,6 +285,49 @@ function ExtensionsManagerPopover({
         </Button>
       </div>
 
+      <form
+        className="tilde-ext-cws"
+        onSubmit={(event) => void handleWebStoreSubmit(event)}
+      >
+        <label htmlFor={cwsInputId} className="tilde-ext-cws__label">
+          Install from Chrome Web Store
+        </label>
+        <div className="tilde-ext-cws__row">
+          <TextField
+            id={cwsInputId}
+            className="tilde-ext-cws__input"
+            value={cwsInput}
+            placeholder="Paste Chrome Web Store URL or extension ID…"
+            aria-label="Chrome Web Store URL or extension ID"
+            invalid={Boolean(cwsError)}
+            disabled={cwsSubmitting || !bridge.installExtensionFromWebStore}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            onValueChange={(value) => {
+              setCwsInput(value);
+              if (cwsError) {
+                setCwsError(null);
+              }
+            }}
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            type="submit"
+            disabled={!cwsInput.trim() || cwsSubmitting || !bridge.installExtensionFromWebStore}
+          >
+            {cwsSubmitting ? 'Installing…' : 'Install'}
+          </Button>
+        </div>
+        {cwsError ? (
+          <div className="tilde-ext-cws__error" role="alert">
+            {cwsError}
+          </div>
+        ) : null}
+      </form>
+
       <div className="tilde-ext-list">
         {items.length === 0 ? (
           <div className="tilde-ext-empty">
@@ -219,7 +336,7 @@ function ExtensionsManagerPopover({
             </div>
             <div className="tilde-ext-empty__title">No extensions installed</div>
             <div className="tilde-ext-empty__hint">
-              Load an unpacked Chrome extension folder to pin actions to your toolbar.
+              Load an unpacked folder or paste a Chrome Web Store link above.
             </div>
           </div>
         ) : (
@@ -645,6 +762,7 @@ export function ExtensionsManagerHostApp() {
         bridge={bridge}
         popoverStyle={popoverStyle}
         onDismiss={() => invoke(bridge.closeExtensionsManager?.())}
+        pendingExtensionInstall={state?.pendingExtensionInstall ?? null}
       />
     </div>
   );
