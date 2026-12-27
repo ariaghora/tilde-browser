@@ -783,6 +783,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     pageCrashes: [],
     loadFailures: [],
   };
+  let appearanceSettingsTabBarLiveOk = false;
+  let appearanceSettingsTabBarDivergenceOk = false;
+  let appearanceSettingsSiblingsLiveOk = false;
+  let appearanceSettingsReport: Record<string, unknown> = {};
+  let appearanceE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
   let trafficLightPositions: Array<{
     mode: string;
     visible: boolean | null;
@@ -9573,6 +9582,462 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       }
     }
 
+    // -------------------------------------------------------------------------
+    // Live Electron E2E: Settings -> Appearance -> Tab bar (`Top` | `Side` | `Hidden`)
+    // Immediate Effect, Traffic-Light Sync, Multi-Window Sync, Divergence Edge Case,
+    // and Sibling Appearance Settings (Auto-hide pane titlebars, Default zoom, Reduced motion)
+    // -------------------------------------------------------------------------
+    const appearanceDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-appearance-'));
+    let appearanceSettingsStore: SettingsStore | null = null;
+    let appearanceWindow1: MainWindow | null = null;
+    let appearanceWindow2: MainWindow | null = null;
+    try {
+      log('e2e: Settings -> Appearance -> Tab bar live clicks, divergence edge case, and sibling settings');
+      appearanceSettingsStore = createSettingsStore({ dataDir: appearanceDataDir, log });
+
+      const appearanceController1 = createTilingCoreWorkspaceController({
+        initialUrl: 'about:blank',
+      });
+      for (const pane of appearanceController1.getSnapshot().panes) {
+        appearanceController1.navigatePane(pane.id, 'about:blank');
+      }
+      const appearanceController2 = createTilingCoreWorkspaceController({
+        initialUrl: 'about:blank',
+      });
+      for (const pane of appearanceController2.getSnapshot().panes) {
+        appearanceController2.navigatePane(pane.id, 'about:blank');
+      }
+
+      appearanceWindow1 = new MainWindow({
+        controller: appearanceController1,
+        preloadPath: options.preloadPath,
+        overlayPreloadPath: options.overlayPreloadPath,
+        commandPreloadPath: options.commandPreloadPath,
+        panePreloadPath: options.panePreloadPath,
+        userAgent: drm.userAgent,
+        settingsStore: appearanceSettingsStore,
+        show: false,
+        animateLayout: false,
+        log,
+      });
+      appearanceWindow2 = new MainWindow({
+        controller: appearanceController2,
+        preloadPath: options.preloadPath,
+        overlayPreloadPath: options.overlayPreloadPath,
+        commandPreloadPath: options.commandPreloadPath,
+        panePreloadPath: options.panePreloadPath,
+        userAgent: drm.userAgent,
+        settingsStore: appearanceSettingsStore,
+        show: false,
+        animateLayout: false,
+        log,
+      });
+      setActiveMainWindow(appearanceWindow1);
+      await withTimeout(appearanceWindow1.chromeReady, 8000, undefined);
+      await withTimeout(appearanceWindow2.chromeReady, 8000, undefined);
+
+      const appChromeWc1 = appearanceWindow1.chromeView.webContents;
+      const appChromeWc2 = appearanceWindow2.chromeView.webContents;
+      await waitForAsync(
+        async () =>
+          (await evaluate<string>(appChromeWc1, 'typeof window.tilde')) === 'object' &&
+          (await evaluate<number>(appChromeWc1, "document.querySelectorAll('.pane-island').length")) > 0 &&
+          (await evaluate<string>(appChromeWc2, 'typeof window.tilde')) === 'object',
+        6000,
+        50,
+      );
+
+      const getAppState1 = async (): Promise<WorkspaceSnapshot> =>
+        evaluate<WorkspaceSnapshot>(appChromeWc1, 'window.tilde.getState()');
+      const getAppState2 = async (): Promise<WorkspaceSnapshot> =>
+        evaluate<WorkspaceSnapshot>(appChromeWc2, 'window.tilde.getState()');
+      const readPersistedAppearance = (): Record<string, unknown> | null => {
+        if (!existsSync(appearanceSettingsStore!.filePath)) return null;
+        try {
+          const parsed = JSON.parse(readFileSync(appearanceSettingsStore!.filePath, 'utf8'));
+          return parsed && typeof parsed.appearance === 'object'
+            ? (parsed.appearance as Record<string, unknown>)
+            : null;
+        } catch {
+          return null;
+        }
+      };
+
+      // Open Settings -> Appearance and verify #settings mounts strictly above live panes.
+      await evaluate<void>(appChromeWc1, "window.tilde.openSettings('appearance')");
+      const appSettingsView = appearanceWindow1.settingsOverlay.getView();
+      const appSettingsWc = appearanceWindow1.settingsOverlay.getWebContents();
+      const appSettingsReady = Boolean(
+        appSettingsView &&
+          appSettingsWc &&
+          !appSettingsWc.isDestroyed() &&
+          (await waitForAsync(
+            async () =>
+              evaluate<boolean>(
+                appSettingsWc,
+                `Boolean(document.querySelector('[aria-label="Default tab bar mode"] [data-segment-value="side"]'))`,
+              ),
+            5000,
+            50,
+          )),
+      );
+      const appSettingsChildren = appearanceWindow1.window.contentView.children;
+      const appSettingsAbovePanes = Boolean(
+        appSettingsView &&
+          appSettingsChildren[appSettingsChildren.length - 1] === appSettingsView,
+      );
+
+      const clickSettingsControlReal = async (selector: string): Promise<boolean> => {
+        if (!appSettingsWc || appSettingsWc.isDestroyed()) return false;
+        const point = await evaluate<{ x: number; y: number } | null>(
+          appSettingsWc,
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return null;
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return null;
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`,
+        );
+        if (!point) return false;
+        appSettingsWc.focus();
+        appSettingsWc.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y });
+        await delay(16);
+        appSettingsWc.sendInputEvent({
+          type: 'mouseDown',
+          x: point.x,
+          y: point.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        await delay(16);
+        appSettingsWc.sendInputEvent({
+          type: 'mouseUp',
+          x: point.x,
+          y: point.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        return true;
+      };
+
+      // 1. Click Side -> Hidden -> Top via real sendInputEvent mouse clicks in #settings.
+      const clickedSide = await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="side"]',
+      );
+      const sideApplied =
+        clickedSide &&
+        (await waitForAsync(
+          async () =>
+            (await getAppState1()).tabBarMode === 'side' &&
+            (await getAppState2()).tabBarMode === 'side',
+          4000,
+          30,
+        ));
+      const sideSnap1 = await getAppState1();
+      const sideSnap2 = await getAppState2();
+      const sideDisk = readPersistedAppearance();
+      const sideTrafficOk =
+        !windowButtonVisibilityAvailable || appearanceWindow1.trafficLightVisible === true;
+      const sideGeometryOk =
+        sideSnap1.sidebarRect.width > 0 && sideSnap1.workspaceRect.x >= sideSnap1.sidebarRect.width;
+
+      const clickedHidden = await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="hidden"]',
+      );
+      const hiddenApplied =
+        clickedHidden &&
+        (await waitForAsync(
+          async () =>
+            (await getAppState1()).tabBarMode === 'hidden' &&
+            (await getAppState2()).tabBarMode === 'hidden',
+          4000,
+          30,
+        ));
+      const hiddenSnap1 = await getAppState1();
+      const hiddenSnap2 = await getAppState2();
+      const hiddenDisk = readPersistedAppearance();
+      const hiddenTrafficOk =
+        !windowButtonVisibilityAvailable || appearanceWindow1.trafficLightVisible === false;
+      const hiddenGeometryOk =
+        hiddenSnap1.topBarRect.height === 0 && hiddenSnap1.sidebarRect.width === 0;
+
+      const clickedTop = await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="top"]',
+      );
+      const topApplied =
+        clickedTop &&
+        (await waitForAsync(
+          async () =>
+            (await getAppState1()).tabBarMode === 'top' &&
+            (await getAppState2()).tabBarMode === 'top',
+          4000,
+          30,
+        ));
+      const topSnap1 = await getAppState1();
+      const topSnap2 = await getAppState2();
+      const topDisk = readPersistedAppearance();
+      const topTrafficOk =
+        !windowButtonVisibilityAvailable || appearanceWindow1.trafficLightVisible === true;
+      const topGeometryOk =
+        topSnap1.topBarRect.height > 0 && topSnap1.sidebarRect.width === 0;
+
+      appearanceSettingsTabBarLiveOk = Boolean(
+        appSettingsReady &&
+          appSettingsAbovePanes &&
+          sideApplied &&
+          sideSnap1.tabBarMode === 'side' &&
+          sideSnap2.tabBarMode === 'side' &&
+          sideTrafficOk &&
+          sideGeometryOk &&
+          sideDisk?.defaultTabBarMode === 'side' &&
+          hiddenApplied &&
+          hiddenSnap1.tabBarMode === 'hidden' &&
+          hiddenSnap2.tabBarMode === 'hidden' &&
+          hiddenTrafficOk &&
+          hiddenGeometryOk &&
+          hiddenDisk?.defaultTabBarMode === 'hidden' &&
+          topApplied &&
+          topSnap1.tabBarMode === 'top' &&
+          topSnap2.tabBarMode === 'top' &&
+          topTrafficOk &&
+          topGeometryOk &&
+          topDisk?.defaultTabBarMode === 'top',
+      );
+
+      // 2. Divergence edge case: settings.json already stores 'top', while live window
+      //    diverged via setTabBarMode('side') and via toggleTabBar() ('hidden').
+      //    Clicking 'Top' in Settings must still immediately apply 'top' to the live window.
+      await evaluate<void>(appChromeWc1, "window.tilde.setTabBarMode('side')");
+      const divergedToSide = await waitForAsync(
+        async () => (await getAppState1()).tabBarMode === 'side',
+        2000,
+        30,
+      );
+      const storedStillTopBeforeSideClick = readPersistedAppearance()?.defaultTabBarMode === 'top';
+      const clickedTopFromDivergedSide = await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="top"]',
+      );
+      const recoveredFromDivergedSide =
+        clickedTopFromDivergedSide &&
+        (await waitForAsync(async () => (await getAppState1()).tabBarMode === 'top', 4000, 30));
+
+      await evaluate<void>(appChromeWc1, 'window.tilde.toggleTabBar()');
+      const divergedToHidden = await waitForAsync(
+        async () => (await getAppState1()).tabBarMode === 'hidden',
+        2000,
+        30,
+      );
+      const hiddenTrafficDuringDiverge =
+        !windowButtonVisibilityAvailable || appearanceWindow1.trafficLightVisible === false;
+      const clickedTopFromDivergedHidden = await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="top"]',
+      );
+      const recoveredFromDivergedHidden =
+        clickedTopFromDivergedHidden &&
+        (await waitForAsync(async () => (await getAppState1()).tabBarMode === 'top', 4000, 30));
+      const topTrafficAfterDivergeRecover =
+        !windowButtonVisibilityAvailable || appearanceWindow1.trafficLightVisible === true;
+
+      appearanceSettingsTabBarDivergenceOk = Boolean(
+        divergedToSide &&
+          storedStillTopBeforeSideClick &&
+          recoveredFromDivergedSide &&
+          divergedToHidden &&
+          hiddenTrafficDuringDiverge &&
+          recoveredFromDivergedHidden &&
+          topTrafficAfterDivergeRecover,
+      );
+
+      // 3. Sibling Appearance settings: Auto-hide pane titlebars (live + divergence),
+      //    Default page zoom (live pane zoom + reset), Reduced motion (live dataset),
+      //    and resetSettings() restoring every Appearance setting immediately.
+      const clickedAutoHideOff = await clickSettingsControlReal(
+        '[aria-label="Auto-hide pane titlebars"]',
+      );
+      const autoHideOffOk =
+        clickedAutoHideOff &&
+        (await waitForAsync(
+          async () =>
+            (await getAppState1()).paneHeaderAutoHide === false &&
+            (await getAppState2()).paneHeaderAutoHide === false,
+          4000,
+          30,
+        ));
+      // Diverge win1 via shortcut toggle back to true while settings.json stores false,
+      // then click the switch in Settings and confirm it immediately pins again.
+      await evaluate<void>(appChromeWc1, 'window.tilde.togglePaneHeaderAutoHide()');
+      const autoHideDivergedOk = await waitForAsync(
+        async () => (await getAppState1()).paneHeaderAutoHide === true,
+        2000,
+        30,
+      );
+      const clickedAutoHideDiverged = await clickSettingsControlReal(
+        '[aria-label="Auto-hide pane titlebars"]',
+      );
+      const autoHideDivergedRecoveredOk =
+        clickedAutoHideDiverged &&
+        (await waitForAsync(
+          async () => (await getAppState1()).paneHeaderAutoHide === false,
+          4000,
+          30,
+        ));
+
+      // Default page zoom: update to 1.25 and verify live pane zoom updates immediately.
+      const zoomPaneId = (await getAppState1()).activePaneId;
+      await evaluate<TildeSettings>(
+        appChromeWc1,
+        'window.tilde.updateSettings({ defaultZoomLevel: 1.25 })',
+      );
+      const zoomAppliedOk = await waitForAsync(async () => {
+        const snap = await getAppState1();
+        const pane = snap.panes.find((p) => p.id === zoomPaneId);
+        const wc = appearanceWindow1!.paneViews.getWebContents(zoomPaneId);
+        return Boolean(
+          pane &&
+            Math.abs((pane.zoomLevel ?? 1) - 1.25) < 0.02 &&
+            wc &&
+            Math.abs(wc.getZoomFactor() - 1.25) < 0.05,
+        );
+      }, 4000, 40);
+
+      // Reduced motion: click switch via sendInputEvent and verify both chromeView & #settings.
+      const clickedReducedMotion = await clickSettingsControlReal('[aria-label="Reduced motion"]');
+      const reducedMotionAppliedOk =
+        clickedReducedMotion &&
+        (await waitForAsync(
+          async () =>
+            (await evaluate<string>(
+              appChromeWc1,
+              "document.documentElement.dataset.reducedMotion || ''",
+            )) === 'true' &&
+            Boolean(
+              appSettingsWc &&
+                (await evaluate<string>(
+                  appSettingsWc,
+                  "document.documentElement.dataset.reducedMotion || ''",
+                )) === 'true',
+            ),
+          4000,
+          40,
+        ));
+
+      // Also switch tab bar to 'side' before resetSettings() so reset verifies all 4 at once.
+      await clickSettingsControlReal(
+        '[aria-label="Default tab bar mode"] [data-segment-value="side"]',
+      );
+      await waitForAsync(async () => (await getAppState1()).tabBarMode === 'side', 3000, 30);
+      await evaluate<TildeSettings>(appChromeWc1, 'window.tilde.resetSettings()');
+      const resetAllAppearanceOk = await waitForAsync(async () => {
+        const s1 = await getAppState1();
+        const s2 = await getAppState2();
+        const pane = s1.panes.find((p) => p.id === zoomPaneId);
+        const wc = appearanceWindow1!.paneViews.getWebContents(zoomPaneId);
+        const rmChrome = await evaluate<string>(
+          appChromeWc1,
+          "document.documentElement.dataset.reducedMotion || ''",
+        );
+        return Boolean(
+          s1.tabBarMode === 'top' &&
+            s2.tabBarMode === 'top' &&
+            s1.paneHeaderAutoHide === true &&
+            s2.paneHeaderAutoHide === true &&
+            pane &&
+            Math.abs((pane.zoomLevel ?? 1) - 1.0) < 0.02 &&
+            wc &&
+            Math.abs(wc.getZoomFactor() - 1.0) < 0.05 &&
+            rmChrome === '',
+        );
+      }, 4000, 40);
+
+      await evaluate<void>(appChromeWc1, 'window.tilde.closeSettings()');
+      await delay(50);
+
+      appearanceSettingsSiblingsLiveOk = Boolean(
+        autoHideOffOk &&
+          autoHideDivergedOk &&
+          autoHideDivergedRecoveredOk &&
+          zoomAppliedOk &&
+          reducedMotionAppliedOk &&
+          resetAllAppearanceOk,
+      );
+
+      appearanceSettingsReport = {
+        tabBarLiveOk: appearanceSettingsTabBarLiveOk,
+        tabBarDivergenceOk: appearanceSettingsTabBarDivergenceOk,
+        siblingsLiveOk: appearanceSettingsSiblingsLiveOk,
+        appSettingsReady,
+        appSettingsAbovePanes,
+        sideApplied,
+        sideTrafficOk,
+        sideGeometryOk,
+        hiddenApplied,
+        hiddenTrafficOk,
+        hiddenGeometryOk,
+        topApplied,
+        topTrafficOk,
+        topGeometryOk,
+        divergedToSide,
+        storedStillTopBeforeSideClick,
+        recoveredFromDivergedSide,
+        divergedToHidden,
+        hiddenTrafficDuringDiverge,
+        recoveredFromDivergedHidden,
+        topTrafficAfterDivergeRecover,
+        autoHideOffOk,
+        autoHideDivergedOk,
+        autoHideDivergedRecoveredOk,
+        zoomAppliedOk,
+        reducedMotionAppliedOk,
+        resetAllAppearanceOk,
+      };
+    } catch (error) {
+      notes.push(`appearance settings E2E failed: ${String(error)}`);
+    } finally {
+      const collectAppearanceDiag = (target: MainWindow | null): void => {
+        if (!target) return;
+        appearanceE2eDiagnostics.consoleErrors.push(
+          ...target.diagnostics.consoleErrors,
+          ...target.settingsOverlay.diagnostics.consoleErrors,
+        );
+        appearanceE2eDiagnostics.pageCrashes.push(
+          ...target.diagnostics.pageCrashes,
+          ...target.settingsOverlay.diagnostics.pageCrashes,
+        );
+        appearanceE2eDiagnostics.loadFailures.push(
+          ...target.diagnostics.loadFailures,
+          ...target.settingsOverlay.diagnostics.loadFailures,
+        );
+      };
+      collectAppearanceDiag(appearanceWindow1);
+      collectAppearanceDiag(appearanceWindow2);
+      try {
+        if (appearanceWindow2 && !appearanceWindow2.window.isDestroyed()) {
+          appearanceWindow2.window.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        if (appearanceWindow1 && !appearanceWindow1.window.isDestroyed()) {
+          appearanceWindow1.window.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        appearanceSettingsStore?.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(appearanceDataDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
     try {
       gpuFeatureStatus = app.getGPUFeatureStatus() as unknown as Record<string, unknown>;
     } catch {
@@ -9711,6 +10176,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     multiProfileConsoleClean: multiProfileDiagnostics.consoleErrors.length === 0,
     themeE2eConsoleClean: themeE2eDiagnostics.consoleErrors.length === 0,
     autoUpdateE2eConsoleClean: autoUpdateE2eDiagnostics.consoleErrors.length === 0,
+    appearanceE2eConsoleClean: appearanceE2eDiagnostics.consoleErrors.length === 0,
     chromeNoPageCrash: shellDiagnostics.pageCrashes.length === 0,
     overlayNoPageCrash: overlayDiagnostics.pageCrashes.length === 0,
     commandNoPageCrash: commandDiagnostics.pageCrashes.length === 0,
@@ -9722,6 +10188,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     multiProfileNoPageCrash: multiProfileDiagnostics.pageCrashes.length === 0,
     themeE2eNoPageCrash: themeE2eDiagnostics.pageCrashes.length === 0,
     autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
+    appearanceE2eNoPageCrash: appearanceE2eDiagnostics.pageCrashes.length === 0,
     rendererLoadFailuresClean:
       shellDiagnostics.loadFailures.length === 0 &&
       overlayDiagnostics.loadFailures.length === 0 &&
@@ -9733,7 +10200,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       reloadedShellDiagnostics.loadFailures.length === 0 &&
       multiProfileDiagnostics.loadFailures.length === 0 &&
       themeE2eDiagnostics.loadFailures.length === 0 &&
-      autoUpdateE2eDiagnostics.loadFailures.length === 0,
+      autoUpdateE2eDiagnostics.loadFailures.length === 0 &&
+      appearanceE2eDiagnostics.loadFailures.length === 0,
     chromeBridgeExposed,
     overlayBridgeExposed,
     commandBridgeExposed,
@@ -9824,6 +10292,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     autoUpdatePreloadIpcOk,
     autoUpdateAboutSettingsDarkAndLightOk,
     autoUpdateAutoCheckTogglePersistsOk,
+    appearanceSettingsTabBarLiveOk,
+    appearanceSettingsTabBarDivergenceOk,
+    appearanceSettingsSiblingsLiveOk,
     dockIconResolves: dockIconLoaded,
     baseWindowCreated,
     webContentsViewCreated,
@@ -9907,6 +10378,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       multiProfile: multiProfileDiagnostics,
       themeE2e: themeE2eDiagnostics,
       autoUpdateE2e: autoUpdateE2eDiagnostics,
+      appearanceE2e: appearanceE2eDiagnostics,
     },
     shellIpc: {
       getState: ipcGetState,
@@ -9933,6 +10405,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     multiProfile: multiProfileReport,
     webCanvasAndTheme: webCanvasAndThemeReport,
     autoUpdate: autoUpdateReport,
+    appearanceSettings: appearanceSettingsReport,
     paneCornerRadius: (paneCornerRadiusReport = {
       ok: paneCornerRadiusPolicyVerified,
       paneHeaderAutoHideDefault,
