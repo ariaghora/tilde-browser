@@ -8657,15 +8657,28 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         wc: WebContents,
         points: Array<{ xFrac: number; yPx?: number; yFrac?: number }>,
       ): Promise<SampledPixel[]> => {
-        await waitForPaint(wc, 140);
-        const img = await withTimeout(wc.capturePage(), 6000, nativeImage.createEmpty());
-        const size = img.getSize();
-        if (size.width <= 0 || size.height <= 0) {
-          return [];
+        let img = nativeImage.createEmpty();
+        let size = { width: 0, height: 0 };
+        let bitmap: Uint8Array = Buffer.alloc(0);
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await waitForPaint(wc, attempt === 0 ? 140 : 180);
+          img = await withTimeout(wc.capturePage(), 4000, nativeImage.createEmpty());
+          size = img.getSize();
+          if (size.width > 0 && size.height > 0) {
+            bitmap = img.toBitmap({ scaleFactor: 1 });
+            if (bitmap.length >= size.width * size.height * 4) {
+              break;
+            }
+          }
+          // Nudge Chromium compositor to produce a fresh frame for static about:blank panes.
+          try {
+            wc.invalidate();
+          } catch {
+            // ignore
+          }
         }
-        const bitmap = img.toBitmap({ scaleFactor: 1 });
         const expectedBytes = size.width * size.height * 4;
-        if (bitmap.length < expectedBytes) {
+        if (size.width <= 0 || size.height <= 0 || bitmap.length < expectedBytes) {
           return [];
         }
         const isLittleEndianBgra = process.platform === 'darwin' || process.platform === 'win32';
@@ -8826,6 +8839,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           (pane) => !beforeBlankSplit.panes.some((prev) => prev.id === pane.id),
         )?.id ?? afterBlankSplit.activePaneId;
       const blankWc = await waitForPaneWebContents(themeWindow, blankPaneId, 5000);
+      await waitFor(() => {
+        const b = themeWindow?.paneViews.getAppliedBounds(blankPaneId);
+        return Boolean(
+          b &&
+            b.width > 50 &&
+            b.height > 50 &&
+            blankWc &&
+            !blankWc.isDestroyed() &&
+            !blankWc.isLoadingMainFrame(),
+        );
+      }, 4000, 40);
       await delay(180);
       const blankDarkPixels = blankWc
         ? await capturePixels(blankWc, [
@@ -8837,6 +8861,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         blankDarkPixels.length === 2 && blankDarkPixels.every((px) => isDarkIslandPixel(px));
 
       await setThemePref('light');
+      try {
+        blankWc?.invalidate();
+      } catch {
+        // ignore
+      }
       await delay(180);
       const blankLightPixels = blankWc
         ? await capturePixels(blankWc, [
@@ -8937,7 +8966,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         // (d) #top-popover
         await evaluate<void>(
           themeChromeWc,
-          "window.tilde.openTopPopover({ kind: 'tab-bar-overflow', anchorRect: { x: 1200, y: 8, width: 28, height: 28 }, placement: 'bottom-end' })",
+          "window.tilde.openTopPopover({ kind: 'tabbar-overflow-menu', anchorRect: { x: 1200, y: 8, width: 28, height: 28 }, placement: 'bottom-end' })",
         );
         const topPopWc = themeWindow!.topPopoverOverlay.getWebContents();
         let topPopoverCheck = { dataTheme: '', bg: '', exists: false };
