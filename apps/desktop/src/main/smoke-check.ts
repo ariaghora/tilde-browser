@@ -9355,7 +9355,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               settingsWc,
               `(() => {
                 const dialog = document.querySelector('.tilde-settings-dialog');
-                const title = document.querySelector('.tilde-settings-panel-title');
+                const title = document.querySelector('.tilde-settings-section-title');
                 const version = document.querySelector('.tilde-settings-about-version');
                 const statusRow = document.querySelector('.tilde-settings-about-status-row');
                 const statusLabel = statusRow ? statusRow.querySelector('.tilde-settings-row-label') : null;
