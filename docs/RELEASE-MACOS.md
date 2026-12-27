@@ -171,6 +171,7 @@ Optional packaging overrides:
 
 ## Squirrel.Mac Auto-Update Artifacts & Static JSON Feeds
 
+<!-- rabbet:claim key=doc-squirrel-update-feeds kind=derived_fact supports=entity-59869e07506869c4,entity-29e9ab9e9e234851 -->
 Electron's built-in macOS `autoUpdater` (`serverType: 'json'`) polls a static JSON feed hosted directly on GitHub Releases—no custom update server is required:
 
 - **Feed URL**: `https://github.com/<owner>/<repo>/releases/latest/download/releases-<arch>.json`
