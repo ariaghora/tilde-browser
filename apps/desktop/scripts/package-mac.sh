@@ -413,6 +413,14 @@ plist_set "${INFO_PLIST}" "NSBluetoothAlwaysUsageDescription" "string" "Tilde al
 plist_set "${INFO_PLIST}" "TildeElectronVersion" "string" "${ECS_VERSION}"
 plist_set "${INFO_PLIST}" "TildeTargetArch" "string" "${ARCH}"
 
+# Allow Squirrel.Mac (NSURLSession) to read the local 127.0.0.1 loopback handoff
+# while keeping App Transport Security strict (HTTPS-only) for all external hosts.
+if ! /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "${INFO_PLIST}" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "${INFO_PLIST}"
+fi
+plist_set "${INFO_PLIST}" "NSAppTransportSecurity:NSAllowsLocalNetworking" "bool" "true"
+plist_del "${INFO_PLIST}" "NSAppTransportSecurity:NSAllowsArbitraryLoads"
+
 # Register http & https URL schemes so macOS treats Tilde as a web browser.
 plist_del "${INFO_PLIST}" "CFBundleURLTypes"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "${INFO_PLIST}"
