@@ -7525,12 +7525,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 await setDraftValue('n');
                 await waitForAsync(async () => (await readAcRows()).length >= 3, 3000, 40);
                 const rowsN = await readAcRows();
-                if (rowsN[0]) {
-                  acWc.sendInputEvent({ type: 'mouseEnter', x: rowsN[0].cx, y: rowsN[0].cy });
-                }
+                const hoverAcPoint = async (cx: number, cy: number): Promise<void> => {
+                  acWc.sendInputEvent({ type: 'mouseMove', x: cx, y: cy });
+                  await evaluate<void>(
+                    acWc,
+                    `(() => {
+                      const hit = document.elementFromPoint(${cx}, ${cy});
+                      hit?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: ${cx}, clientY: ${cy} }));
+                    })()`,
+                  );
+                };
                 for (let pass = 0; pass < 2; pass += 1) {
                   for (const row of rowsN) {
-                    acWc.sendInputEvent({ type: 'mouseMove', x: row.cx, y: row.cy });
+                    await hoverAcPoint(row.cx, row.cy);
                     await delay(15);
                   }
                 }
@@ -7560,9 +7567,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 const seenSelectedIndices = new Set<number>();
 
                 try {
-                  if (rowsNeBefore[0]) {
-                    acWc.sendInputEvent({ type: 'mouseEnter', x: rowsNeBefore[0].cx, y: rowsNeBefore[0].cy });
-                  }
                   for (let pass = 0; pass < 6; pass += 1) {
                     const order =
                       pass % 2 === 0
@@ -7570,7 +7574,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                         : rowsNeBefore.map((_, idx) => rowsNeBefore.length - 1 - idx);
                     for (const idx of order) {
                       const target = rowsNeBefore[idx]!;
-                      acWc.sendInputEvent({ type: 'mouseMove', x: target.cx, y: target.cy });
+                      await hoverAcPoint(target.cx, target.cy);
                       totalMoves += 1;
                       await delay(18);
                       const snap = await readAcRows();
