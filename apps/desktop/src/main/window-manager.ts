@@ -133,6 +133,7 @@ import {
   type SearchUrlOptions,
 } from './url';
 import {
+  applyPaneVisualZoomLimits,
   isDevToolsPaneUrl,
   makeDevToolsPaneUrl,
   mapHttpAuthPromptToContract,
@@ -835,6 +836,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     } catch {
       // optional
     }
+    applyPaneVisualZoomLimits(this.chromeView.webContents, true);
+    this.chromeView.webContents.on('dom-ready', () => {
+      applyPaneVisualZoomLimits(this.chromeView.webContents, true);
+    });
     try {
       this.chromeView.webContents.setUserAgent(options.userAgent);
     } catch (error) {

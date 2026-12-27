@@ -75,16 +75,25 @@ import {
   type SiteSecurityState as ResilienceSiteSecurityState,
 } from './pane-resilience';
 import {
+  applyPaneVisualZoomLimits,
   buildPaneContextMenuTemplate,
   clampZoomFactor,
   classifyWindowOpenAction,
+  LOCKED_VISUAL_ZOOM_MAX,
+  LOCKED_VISUAL_ZOOM_MIN,
   MAX_ZOOM_FACTOR,
   MIN_ZOOM_FACTOR,
+  resetPaneVisualZoom,
+  resolveVisualZoomLevelLimits,
   stepZoomFactor,
+  WEB_PANE_VISUAL_ZOOM_MAX,
+  WEB_PANE_VISUAL_ZOOM_MIN,
   ZOOM_FACTORS,
   zoomFactorToLevel,
   type LinkOpenDefaultMode,
   type PaneContextMenuActions,
+  type VisualZoomLevelLimits,
+  type VisualZoomWebContentsLike,
   type WindowOpenDecision,
 } from './browsing-helpers';
 import {
@@ -96,16 +105,25 @@ import { resolvePanePresentation } from './html-fullscreen';
 import { hostnameOf } from './url';
 
 export {
+  applyPaneVisualZoomLimits,
   buildPaneContextMenuTemplate,
   clampZoomFactor,
   classifyWindowOpenAction,
+  LOCKED_VISUAL_ZOOM_MAX,
+  LOCKED_VISUAL_ZOOM_MIN,
   MAX_ZOOM_FACTOR,
   MIN_ZOOM_FACTOR,
+  resetPaneVisualZoom,
+  resolveVisualZoomLevelLimits,
   stepZoomFactor,
+  WEB_PANE_VISUAL_ZOOM_MAX,
+  WEB_PANE_VISUAL_ZOOM_MIN,
   ZOOM_FACTORS,
   zoomFactorToLevel,
   type LinkOpenDefaultMode,
   type PaneContextMenuActions,
+  type VisualZoomLevelLimits,
+  type VisualZoomWebContentsLike,
   type WindowOpenDecision,
 };
 
@@ -1646,6 +1664,10 @@ export class PaneViewManager {
   }
 
   resetZoom(paneId: string): number {
+    const record = this.records.get(paneId);
+    if (record && !record.isDevToolsHost) {
+      resetPaneVisualZoom(record.view.webContents, false);
+    }
     return this.setZoomFactor(paneId, this.defaultZoomFactor);
   }
 
@@ -1721,6 +1743,7 @@ export class PaneViewManager {
     this.targetByCompanion.set(companionPaneId, targetPaneId);
 
     try {
+      applyPaneVisualZoomLimits(devToolsWc, true);
       targetWc.setDevToolsWebContents(devToolsWc);
       // In Electron, `setDevToolsWebContents` requires `mode: 'detach'` so
       // DevTools renders into the custom `devToolsWc` instead of trying to
@@ -2488,6 +2511,7 @@ export class PaneViewManager {
     }
 
     const wc = view.webContents;
+    applyPaneVisualZoomLimits(wc, isDevToolsHost);
     if (!isDevToolsHost && initialMuted) {
       try {
         wc.setAudioMuted(true);
@@ -2537,6 +2561,12 @@ export class PaneViewManager {
     this.applyBorderRadius(record, resolvedInitialRadius);
     if (isDevToolsHost) {
       this.attachPointerInputListener(record);
+      wc.on('did-navigate', () => {
+        applyPaneVisualZoomLimits(wc, true);
+      });
+      wc.on('dom-ready', () => {
+        applyPaneVisualZoomLimits(wc, true);
+      });
       wc.on('focus', () => {
         if (!record.mounted || record.disposing) return;
         if (this.shouldSuppressBackgroundFocus(paneId)) return;
@@ -2726,6 +2756,18 @@ export class PaneViewManager {
       return { action: 'deny' };
     });
 
+    wc.on('did-create-window', (childWindow) => {
+      const popupWc = childWindow?.webContents;
+      if (!popupWc || popupWc.isDestroyed()) return;
+      applyPaneVisualZoomLimits(popupWc, false);
+      popupWc.on('did-navigate', () => {
+        applyPaneVisualZoomLimits(popupWc, false);
+      });
+      popupWc.on('dom-ready', () => {
+        applyPaneVisualZoomLimits(popupWc, false);
+      });
+    });
+
     wc.on('context-menu', (_event, params) => {
       this.showContextMenu(record, params);
     });
@@ -2834,6 +2876,7 @@ export class PaneViewManager {
     });
 
     wc.on('did-navigate', (_event, url) => {
+      applyPaneVisualZoomLimits(wc, false);
       if (
         url.toLowerCase() === 'about:blank' &&
         record.requestedUrl &&
@@ -2998,6 +3041,7 @@ export class PaneViewManager {
     });
 
     wc.on('dom-ready', () => {
+      applyPaneVisualZoomLimits(wc, false);
       this.resilience.setLoadProgress(paneId, 0.8);
       this.pushNavState(record);
       if (
@@ -3139,6 +3183,9 @@ export class PaneViewManager {
     });
 
     wc.on('devtools-opened', () => {
+      if (wc.devToolsWebContents) {
+        applyPaneVisualZoomLimits(wc.devToolsWebContents, true);
+      }
       const existing = this.devToolsByTarget.get(paneId);
       const mode: DevToolsMode = existing?.mode ?? 'detached';
       if (!existing) {

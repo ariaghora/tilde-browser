@@ -49,6 +49,100 @@ export function zoomFactorToLevel(factor: number): number {
   return Math.log(clamped) / Math.log(1.2);
 }
 
+/** Smooth macOS trackpad pinch-to-zoom visual viewport limits for live web panes. */
+export const WEB_PANE_VISUAL_ZOOM_MIN = 1;
+export const WEB_PANE_VISUAL_ZOOM_MAX = 5;
+
+/** Locked visual zoom limits for Tilde shell chrome, overlays, and DevTools views. */
+export const LOCKED_VISUAL_ZOOM_MIN = 1;
+export const LOCKED_VISUAL_ZOOM_MAX = 1;
+
+export interface VisualZoomLevelLimits {
+  readonly min: number;
+  readonly max: number;
+}
+
+export interface VisualZoomWebContentsLike {
+  isDestroyed?(): boolean;
+  setVisualZoomLevelLimits?(minimumLevel: number, maximumLevel: number): Promise<void> | void;
+}
+
+/**
+ * Resolves visual pinch-to-zoom limits:
+ * - Live web panes (and web popups): `(1, 5)` for smooth compositor pinch-to-zoom.
+ * - DevTools panes and Tilde shell/overlay views: `(1, 1)` strictly unzoomable.
+ */
+export function resolveVisualZoomLevelLimits(isDevToolsOrShell = false): VisualZoomLevelLimits {
+  return isDevToolsOrShell
+    ? { min: LOCKED_VISUAL_ZOOM_MIN, max: LOCKED_VISUAL_ZOOM_MAX }
+    : { min: WEB_PANE_VISUAL_ZOOM_MIN, max: WEB_PANE_VISUAL_ZOOM_MAX };
+}
+
+/**
+ * Safely applies Chromium's `setVisualZoomLevelLimits(min, max)` to `wc`.
+ * Swallows pre-navigation / disposed-frame Promise rejections so callers can
+ * apply limits eagerly on creation as well as on every `did-navigate` / `dom-ready`.
+ */
+export function applyPaneVisualZoomLimits(
+  wc: VisualZoomWebContentsLike | null | undefined,
+  isDevToolsHost = false,
+): VisualZoomLevelLimits {
+  const limits = resolveVisualZoomLevelLimits(isDevToolsHost);
+  if (!wc || wc.isDestroyed?.() || typeof wc.setVisualZoomLevelLimits !== 'function') {
+    return limits;
+  }
+  try {
+    const result = wc.setVisualZoomLevelLimits(limits.min, limits.max);
+    if (result && typeof (result as Promise<void>).catch === 'function') {
+      (result as Promise<void>).catch(() => undefined);
+    }
+  } catch {
+    // ignore if RenderFrameHost is transitioning or disposed
+  }
+  return limits;
+}
+
+/**
+ * Resets any active compositor pinch-to-zoom (`visualViewport.scale`) back to `1.0`
+ * without leaving pinch-to-zoom disabled: clamps limits to `(1, 1)` and restores
+ * `(1, 5)` for live web panes once settled.
+ */
+export function resetPaneVisualZoom(
+  wc: VisualZoomWebContentsLike | null | undefined,
+  isDevToolsHost = false,
+): void {
+  if (!wc || wc.isDestroyed?.() || typeof wc.setVisualZoomLevelLimits !== 'function') {
+    return;
+  }
+  if (isDevToolsHost) {
+    applyPaneVisualZoomLimits(wc, true);
+    return;
+  }
+  try {
+    const clampResult = wc.setVisualZoomLevelLimits(
+      LOCKED_VISUAL_ZOOM_MIN,
+      LOCKED_VISUAL_ZOOM_MAX,
+    );
+    if (clampResult && typeof (clampResult as Promise<void>).then === 'function') {
+      (clampResult as Promise<void>)
+        .then(() => {
+          if (!wc.isDestroyed?.()) {
+            applyPaneVisualZoomLimits(wc, false);
+          }
+        })
+        .catch(() => {
+          if (!wc.isDestroyed?.()) {
+            applyPaneVisualZoomLimits(wc, false);
+          }
+        });
+    } else {
+      applyPaneVisualZoomLimits(wc, false);
+    }
+  } catch {
+    applyPaneVisualZoomLimits(wc, false);
+  }
+}
+
 export type LinkOpenDefaultMode = 'split' | 'tab';
 
 export type WindowOpenDecision =

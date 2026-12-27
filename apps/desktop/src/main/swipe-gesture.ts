@@ -13,6 +13,13 @@ export const SWIPE_MAX_PROGRESS = 1.25;
 export const SWIPE_IDLE_TIMEOUT_MS = 140;
 export const SWIPE_COOLDOWN_MS = 420;
 export const SWIPE_HORIZONTAL_DOMINANCE_RATIO = 1.35;
+/** Visual viewport scale above which horizontal panning suppresses back/forward swipe navigation. */
+export const VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE = 1.01;
+
+/** Returns true when the page is visually pinched in (`visualViewport.scale > 1.01`). */
+export function isVisualViewportZoomed(scale: number | undefined): boolean {
+  return typeof scale === 'number' && Number.isFinite(scale) && scale > VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE;
+}
 
 export interface WheelOverscrollInput {
   deltaX: number;
@@ -26,6 +33,10 @@ export interface WheelOverscrollInput {
   /** Pinch-to-zoom on macOS sets ctrlKey=true; always ignored. */
   ctrlKey?: boolean;
   metaKey?: boolean;
+  /** Current `window.visualViewport.scale`; values > 1.01 suppress back/forward swipes. */
+  visualViewportScale?: number;
+  /** Current `window.visualViewport.offsetLeft` in CSS px; > 1 means viewport can still pan left. */
+  visualViewportOffsetLeft?: number;
   now: number;
 }
 
@@ -118,7 +129,7 @@ export class SwipeGestureRecognizer {
   }
 
   onWheel(input: WheelOverscrollInput): SwipeTransition {
-    if (input.ctrlKey || input.metaKey) {
+    if (input.ctrlKey || input.metaKey || isVisualViewportZoomed(input.visualViewportScale)) {
       return this.cancel();
     }
     if (input.now < this.cooldownUntil) {
@@ -145,10 +156,16 @@ export class SwipeGestureRecognizer {
       return { action: 'none' };
     }
 
+    const canScrollLeft =
+      input.canScrollLeft ||
+      (typeof input.visualViewportOffsetLeft === 'number' &&
+        Number.isFinite(input.visualViewportOffsetLeft) &&
+        input.visualViewportOffsetLeft > 1);
+
     // Determine direction when starting a new gesture.
     if (!this.direction) {
       const candidate: SwipeGestureDirection = dx < 0 ? 'back' : 'forward';
-      if (candidate === 'back' && (!input.canGoBack || input.canScrollLeft)) {
+      if (candidate === 'back' && (!input.canGoBack || canScrollLeft)) {
         return { action: 'none' };
       }
       if (candidate === 'forward' && (!input.canGoForward || input.canScrollRight)) {
@@ -158,7 +175,7 @@ export class SwipeGestureRecognizer {
       this.accumulatedPx = 0;
     } else {
       // If the page actually started scrolling horizontally mid-gesture, abort cleanly.
-      if (this.direction === 'back' && input.canScrollLeft) {
+      if (this.direction === 'back' && canScrollLeft) {
         return this.cancel();
       }
       if (this.direction === 'forward' && input.canScrollRight) {

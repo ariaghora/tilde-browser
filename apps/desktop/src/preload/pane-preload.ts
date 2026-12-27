@@ -57,6 +57,9 @@ const SWIPE_MAX_PROGRESS = 1.25;
 const SWIPE_IDLE_TIMEOUT_MS = 140;
 const SWIPE_COOLDOWN_MS = 420;
 const SWIPE_HORIZONTAL_DOMINANCE_RATIO = 1.35;
+const VISUAL_ZOOM_MIN = 1;
+const VISUAL_ZOOM_MAX = 5;
+const VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE = 1.01;
 
 function sanitizeHttpHref(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -160,13 +163,36 @@ function isInEdgeMargin(clientX: number, clientY: number): boolean {
   );
 }
 
+function isVisualViewportZoomed(): boolean {
+  const vv = window.visualViewport;
+  return Boolean(vv && Number.isFinite(vv.scale) && vv.scale > VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE);
+}
+
 /**
  * Inspects `target` and its ancestors up to `document.documentElement` to see
  * whether any horizontal scroll container still has room to scroll in the
  * requested direction. Prevents two-finger back/forward swipe from hijacking
- * wide tables, code blocks, carousels, or canvases.
+ * wide tables, code blocks, carousels, canvases, or visually pinched viewports.
  */
 function canAncestorsScrollHorizontally(target: EventTarget | null, dir: 'left' | 'right'): boolean {
+  const vv = window.visualViewport;
+  if (vv) {
+    if (Number.isFinite(vv.scale) && vv.scale > VISUAL_ZOOM_SWIPE_SUPPRESS_SCALE) {
+      return true;
+    }
+    if (dir === 'left' && Number.isFinite(vv.offsetLeft) && vv.offsetLeft > 1) {
+      return true;
+    }
+    if (
+      dir === 'right' &&
+      Number.isFinite(vv.offsetLeft) &&
+      Number.isFinite(vv.width) &&
+      window.innerWidth - (vv.offsetLeft + vv.width) > 1
+    ) {
+      return true;
+    }
+  }
+
   let node: Element | null =
     target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
 
@@ -693,6 +719,16 @@ window.addEventListener('pointerdown', notifyPanePointerDown, true);
 window.addEventListener('mousedown', notifyPanePointerDown, true);
 
 if (window === window.top) {
+  const applyTopFrameVisualZoomLimits = (): void => {
+    try {
+      webFrame.setVisualZoomLevelLimits(VISUAL_ZOOM_MIN, VISUAL_ZOOM_MAX);
+    } catch {
+      // ignore
+    }
+  };
+  applyTopFrameVisualZoomLimits();
+  window.addEventListener('DOMContentLoaded', applyTopFrameVisualZoomLimits, { once: true });
+
   let activeLocalLinkDrag = false;
   let canceledByEscape = false;
   let lastMoveSentAt = 0;
@@ -966,7 +1002,7 @@ ipcRenderer.on(CH_SCROLL_TOUCH_PHASE, (_event, phase: unknown) => {
 window.addEventListener(
   'wheel',
   (event: WheelEvent) => {
-    if (event.ctrlKey || event.metaKey) {
+    if (event.ctrlKey || event.metaKey || isVisualViewportZoomed()) {
       cancelSwipe();
       return;
     }
