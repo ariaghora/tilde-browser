@@ -3,8 +3,13 @@
  *
  * Security invariants:
  * - Runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`.
- * - Exposes ZERO globals, Node APIs, or privileged methods to web pages
- *   (does NOT call `contextBridge.exposeInMainWorld`).
+ * - Exposes ZERO globals, Node APIs, or privileged methods to web pages on any
+ *   site or subframe other than top-level `https://chromewebstore.google.com`.
+ * - Strictly on top-level `https://chromewebstore.google.com` (`window === window.top`
+ *   and exact origin `https://chromewebstore.google.com`), safely merges
+ *   `window.chrome.webstorePrivate` and `window.chrome.management` into the main
+ *   world without clobbering existing `window.chrome` properties or exposing custom
+ *   globals, backed by a private `MessageChannel` to the isolated preload.
  * - Only emits tightly scoped one-way `ipcRenderer.send` telemetry for:
  *   1. `<a>` link drags (`dragstart` / `drag` / `dragend`), staying quiet inside
  *      the page interior while letting main evaluate progressive activation.
@@ -18,7 +23,7 @@
  * sanitizes all URLs and coordinates before mutating workspace state.
  */
 
-import { ipcRenderer } from 'electron';
+import { ipcRenderer, webFrame } from 'electron';
 
 const CH_LINK_DRAG_START = 'tilde:pane-link-drag-start';
 const CH_LINK_DRAG_MOVE = 'tilde:pane-link-drag-move';
@@ -31,6 +36,17 @@ const CH_NAV_STATE = 'tilde:pane-nav-state';
 const CH_SCROLL_TOUCH_PHASE = 'tilde:pane-scroll-touch-phase';
 const CH_SWIPE_GESTURE = 'tilde:pane-swipe-gesture';
 const CH_PANE_POINTER_DOWN = 'tilde:pane-pointer-down';
+
+// Chrome Web Store origin-locked IPC channels (verbatim from src/shared/contract.ts).
+const CH_WS_GET_EXTENSION_STATUS = 'tilde:webstore:get-extension-status';
+const CH_WS_BEGIN_INSTALL = 'tilde:webstore:begin-install';
+const CH_WS_COMPLETE_INSTALL = 'tilde:webstore:complete-install';
+const CH_WS_MANAGEMENT_GET_ALL = 'tilde:webstore:management-get-all';
+const CH_WS_MANAGEMENT_GET = 'tilde:webstore:management-get';
+const CH_WS_MANAGEMENT_SET_ENABLED = 'tilde:webstore:management-set-enabled';
+const CH_WS_MANAGEMENT_UNINSTALL = 'tilde:webstore:management-uninstall';
+const CH_WS_MANAGEMENT_EVENT = 'tilde:webstore:management-event';
+const CHROME_WEBSTORE_ORIGIN = 'https://chromewebstore.google.com';
 
 const EXTERNAL_EDGE_MARGIN = 44;
 const MOVE_THROTTLE_MS = 16;
@@ -182,6 +198,469 @@ function canAncestorsScrollHorizontally(target: EventTarget | null, dir: 'left' 
 
   return false;
 }
+
+function isTrustedChromeWebStoreTopFrame(): boolean {
+  try {
+    if (window !== window.top) return false;
+    const loc = window.location;
+    if (!loc) return false;
+    return (
+      loc.protocol === 'https:' &&
+      loc.hostname === 'chromewebstore.google.com' &&
+      (loc.port === '' || loc.port === '443') &&
+      loc.origin === CHROME_WEBSTORE_ORIGIN
+    );
+  } catch {
+    return false;
+  }
+}
+
+function createWebStoreHandshakeNonce(): string {
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+/**
+ * Builds the self-contained main-world script injected ONLY on top-level
+ * `https://chromewebstore.google.com`. Merges `chrome.webstorePrivate` and
+ * `chrome.management` onto `window.chrome` without clobbering existing
+ * properties or exposing any custom global on `window`.
+ */
+function buildChromeWebStoreMainWorldScript(handshakeNonce: string): string {
+  const serializedNonce = JSON.stringify(handshakeNonce);
+  return `(() => {
+    'use strict';
+    const NONCE = ${serializedNonce};
+    if (window !== window.top) return;
+    try {
+      const loc = window.location;
+      if (
+        !loc ||
+        loc.protocol !== 'https:' ||
+        loc.hostname !== 'chromewebstore.google.com' ||
+        (loc.port !== '' && loc.port !== '443') ||
+        loc.origin !== 'https://chromewebstore.google.com'
+      ) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    const rootChrome =
+      typeof window.chrome === 'object' && window.chrome !== null ? window.chrome : {};
+    if (window.chrome !== rootChrome) {
+      try {
+        Object.defineProperty(window, 'chrome', {
+          value: rootChrome,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {
+        try {
+          window.chrome = rootChrome;
+        } catch {
+          return;
+        }
+      }
+    }
+
+    let port = null;
+    let nextReqId = 1;
+    const pending = new Map();
+    const outboundQueue = [];
+
+    const createEvent = () => {
+      const listeners = new Set();
+      return {
+        addListener(fn) {
+          if (typeof fn === 'function') listeners.add(fn);
+        },
+        removeListener(fn) {
+          listeners.delete(fn);
+        },
+        hasListener(fn) {
+          return listeners.has(fn);
+        },
+        hasListeners() {
+          return listeners.size > 0;
+        },
+        _dispatch(...args) {
+          for (const listener of Array.from(listeners)) {
+            try {
+              listener(...args);
+            } catch (err) {
+              try {
+                console.error(err);
+              } catch {}
+            }
+          }
+        },
+      };
+    };
+
+    const onInstalled = createEvent();
+    const onUninstalled = createEvent();
+    const onEnabled = createEvent();
+    const onDisabled = createEvent();
+
+    const exposeEvent = (ev) => ({
+      addListener: ev.addListener,
+      removeListener: ev.removeListener,
+      hasListener: ev.hasListener,
+      hasListeners: ev.hasListeners,
+    });
+
+    const handlePortMessage = (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'management-event') {
+        const payload = msg.payload;
+        if (!payload || typeof payload !== 'object') return;
+        if (payload.kind === 'installed' || payload.kind === 'updated') {
+          if (payload.info) onInstalled._dispatch(payload.info);
+        } else if (payload.kind === 'uninstalled') {
+          if (typeof payload.extensionId === 'string') onUninstalled._dispatch(payload.extensionId);
+        } else if (payload.kind === 'enabled') {
+          if (payload.info) onEnabled._dispatch(payload.info);
+        } else if (payload.kind === 'disabled') {
+          if (payload.info) onDisabled._dispatch(payload.info);
+        }
+        return;
+      }
+      if (msg.type === 'response' && typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new Error(typeof msg.error === 'string' && msg.error ? msg.error : 'Web Store request failed'));
+        }
+      }
+    };
+
+    const onHandshake = (event) => {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object' || data.__tildeWsInit !== NONCE) return;
+      if (!event.ports || event.ports.length === 0) return;
+      event.stopImmediatePropagation();
+      window.removeEventListener('message', onHandshake, true);
+      port = event.ports[0];
+      port.onmessage = handlePortMessage;
+      if (typeof port.start === 'function') port.start();
+      while (outboundQueue.length > 0) {
+        const item = outboundQueue.shift();
+        port.postMessage(item);
+      }
+    };
+    window.addEventListener('message', onHandshake, true);
+
+    const sendRpc = (method, args) =>
+      new Promise((resolve, reject) => {
+        const id = nextReqId++;
+        pending.set(id, { resolve, reject });
+        const message = { type: 'request', id, method, args };
+        if (port) {
+          port.postMessage(message);
+        } else {
+          outboundQueue.push(message);
+        }
+      });
+
+    const invokeWithLastError = (callback, errorMessage, args) => {
+      let runtimeObj = rootChrome.runtime;
+      let createdRuntime = false;
+      if (!runtimeObj || typeof runtimeObj !== 'object') {
+        runtimeObj = {};
+        try {
+          rootChrome.runtime = runtimeObj;
+          createdRuntime = true;
+        } catch {
+          runtimeObj = null;
+        }
+      }
+      const hadPrev = runtimeObj ? Object.prototype.hasOwnProperty.call(runtimeObj, 'lastError') : false;
+      const prevVal = runtimeObj && hadPrev ? runtimeObj.lastError : undefined;
+      if (runtimeObj) {
+        try {
+          runtimeObj.lastError = { message: errorMessage };
+        } catch {}
+      }
+      try {
+        callback(...args);
+      } finally {
+        if (runtimeObj) {
+          try {
+            if (hadPrev) {
+              runtimeObj.lastError = prevVal;
+            } else {
+              delete runtimeObj.lastError;
+            }
+          } catch {}
+        }
+        if (createdRuntime && Object.keys(runtimeObj || {}).length === 0) {
+          try {
+            delete rootChrome.runtime;
+          } catch {}
+        }
+      }
+    };
+
+    const wrapAsync = (promiseFactory, callback, voidResult) => {
+      const p = promiseFactory();
+      if (typeof callback === 'function') {
+        p.then(
+          (value) => {
+            if (voidResult) {
+              callback();
+            } else {
+              callback(value);
+            }
+          },
+          (err) => {
+            const message = err && typeof err.message === 'string' ? err.message : String(err);
+            invokeWithLastError(callback, message, voidResult ? [] : [undefined]);
+          },
+        );
+        return undefined;
+      }
+      return p;
+    };
+
+    const resolveStatic = (value, callback, voidResult) =>
+      wrapAsync(() => Promise.resolve(value), callback, voidResult);
+
+    const webstorePrivate = {
+      Result: Object.freeze({
+        EMPTY_STRING: '',
+        SUCCESS: 'success',
+        USER_GESTURE_REQUIRED: 'user_gesture_required',
+        UNKNOWN_ERROR: 'unknown_error',
+        FEATURE_DISABLED: 'feature_disabled',
+        UNSUPPORTED_EXTENSION_TYPE: 'unsupported_extension_type',
+        MISSING_DEPENDENCIES: 'missing_dependencies',
+        INSTALL_ERROR: 'install_error',
+        USER_CANCELLED: 'user_cancelled',
+        INVALID_ID: 'invalid_id',
+        BLACKLISTED: 'blacklisted',
+        BLOCKED_BY_POLICY: 'blocked_by_policy',
+        INSTALL_IN_PROGRESS: 'install_in_progress',
+        LAUNCH_IN_PROGRESS: 'launch_in_progress',
+        MANIFEST_ERROR: 'manifest_error',
+        ICON_ERROR: 'icon_error',
+        INVALID_ICON_URL: 'invalid_icon_url',
+        ALREADY_INSTALLED: 'already_installed',
+        BLOCKED_FOR_CHILD_ACCOUNT: 'blocked_for_child_account',
+      }),
+      ExtensionInstallStatus: Object.freeze({
+        CAN_REQUEST: 'can_request',
+        REQUEST_PENDING: 'request_pending',
+        BLOCKED_BY_POLICY: 'blocked_by_policy',
+        INSTALLABLE: 'installable',
+        ENABLED: 'enabled',
+        DISABLED: 'disabled',
+        TERMINATED: 'terminated',
+        BLACKLISTED: 'blacklisted',
+        CUSTODIAN_APPROVAL_REQUIRED: 'custodian_approval_required',
+        FORCE_INSTALLED: 'force_installed',
+        DEPRECATED_MANIFEST_VERSION: 'deprecated_manifest_version',
+        CORRUPTED: 'corrupted',
+      }),
+      getExtensionStatus(id, manifestOrCallback, maybeCallback) {
+        let manifest;
+        let callback;
+        if (typeof manifestOrCallback === 'function') {
+          callback = manifestOrCallback;
+        } else {
+          manifest = manifestOrCallback;
+          callback = maybeCallback;
+        }
+        return wrapAsync(() => sendRpc('getExtensionStatus', [id, manifest]), callback, false);
+      },
+      beginInstallWithManifest3(details, callback) {
+        return wrapAsync(() => sendRpc('beginInstall', [details]), callback, false);
+      },
+      completeInstall(expectedId, callback) {
+        return wrapAsync(() => sendRpc('completeInstall', [expectedId]), callback, true);
+      },
+      getIsLauncherEnabled(callback) {
+        return resolveStatic(false, callback, false);
+      },
+      isInIncognitoMode(callback) {
+        return resolveStatic(false, callback, false);
+      },
+      getBrowserLogin(callback) {
+        return resolveStatic({ login: '' }, callback, false);
+      },
+      getStoreLogin(callback) {
+        return resolveStatic('', callback, false);
+      },
+      setStoreLogin(_login, callback) {
+        return resolveStatic(undefined, callback, true);
+      },
+      getReferrerChain(callback) {
+        return resolveStatic('', callback, false);
+      },
+      getWebGLStatus(callback) {
+        return resolveStatic('webgl_allowed', callback, false);
+      },
+    };
+
+    const management = {
+      getAll(callback) {
+        return wrapAsync(() => sendRpc('managementGetAll', []), callback, false);
+      },
+      get(id, callback) {
+        return wrapAsync(() => sendRpc('managementGet', [id]), callback, false);
+      },
+      setEnabled(id, enabled, callback) {
+        return wrapAsync(() => sendRpc('managementSetEnabled', [id, Boolean(enabled)]), callback, true);
+      },
+      uninstall(id, optionsOrCallback, maybeCallback) {
+        let options;
+        let callback;
+        if (typeof optionsOrCallback === 'function') {
+          callback = optionsOrCallback;
+        } else {
+          options = optionsOrCallback;
+          callback = maybeCallback;
+        }
+        return wrapAsync(() => sendRpc('managementUninstall', [id, options]), callback, true);
+      },
+      onInstalled: exposeEvent(onInstalled),
+      onUninstalled: exposeEvent(onUninstalled),
+      onEnabled: exposeEvent(onEnabled),
+      onDisabled: exposeEvent(onDisabled),
+    };
+
+    try {
+      Object.defineProperty(rootChrome, 'webstorePrivate', {
+        value: webstorePrivate,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(rootChrome, 'management', {
+        value: management,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {
+      rootChrome.webstorePrivate = webstorePrivate;
+      rootChrome.management = management;
+    }
+  })();`;
+}
+
+function installChromeWebStoreShimIfAllowed(): void {
+  if (!isTrustedChromeWebStoreTopFrame()) return;
+
+  const postMessageToSelf = window.postMessage.bind(window);
+  const handshakeNonce = createWebStoreHandshakeNonce();
+  const channel = new MessageChannel();
+  const port = channel.port1;
+
+  const handleRpc = async (method: string, args: unknown[]): Promise<unknown> => {
+    switch (method) {
+      case 'getExtensionStatus':
+        return ipcRenderer.invoke(CH_WS_GET_EXTENSION_STATUS, args[0], args[1]);
+      case 'beginInstall':
+        return ipcRenderer.invoke(CH_WS_BEGIN_INSTALL, args[0]);
+      case 'completeInstall': {
+        const res = (await ipcRenderer.invoke(CH_WS_COMPLETE_INSTALL, args[0])) as
+          | { ok?: boolean; error?: string }
+          | undefined;
+        if (res && res.ok === false) {
+          throw new Error(res.error || 'Extension installation failed.');
+        }
+        return undefined;
+      }
+      case 'managementGetAll':
+        return ipcRenderer.invoke(CH_WS_MANAGEMENT_GET_ALL);
+      case 'managementGet': {
+        const res = (await ipcRenderer.invoke(CH_WS_MANAGEMENT_GET, args[0])) as
+          | { ok?: boolean; info?: unknown; error?: string }
+          | undefined;
+        if (!res || res.ok !== true) {
+          throw new Error(res?.error || 'Failed to find extension.');
+        }
+        return res.info;
+      }
+      case 'managementSetEnabled': {
+        const res = (await ipcRenderer.invoke(CH_WS_MANAGEMENT_SET_ENABLED, {
+          id: args[0],
+          enabled: args[1] === true,
+        })) as { ok?: boolean; error?: string } | undefined;
+        if (res && res.ok === false) {
+          throw new Error(res.error || 'Failed to update extension enabled state.');
+        }
+        return undefined;
+      }
+      case 'managementUninstall': {
+        const rawOpts =
+          args[1] && typeof args[1] === 'object' ? (args[1] as Record<string, unknown>) : {};
+        const res = (await ipcRenderer.invoke(CH_WS_MANAGEMENT_UNINSTALL, {
+          id: args[0],
+          showConfirmDialog: rawOpts.showConfirmDialog === true,
+        })) as { ok?: boolean; error?: string } | undefined;
+        if (res && res.ok === false) {
+          throw new Error(res.error || 'Failed to uninstall extension.');
+        }
+        return undefined;
+      }
+      default:
+        throw new Error(`Unsupported Web Store method: ${method}`);
+    }
+  };
+
+  port.onmessage = (event: MessageEvent) => {
+    const data = event.data as
+      | { type?: unknown; id?: unknown; method?: unknown; args?: unknown }
+      | null;
+    if (!data || data.type !== 'request' || typeof data.id !== 'number' || typeof data.method !== 'string') {
+      return;
+    }
+    const id = data.id;
+    const method = data.method;
+    const args = Array.isArray(data.args) ? data.args : [];
+    void handleRpc(method, args).then(
+      (result) => {
+        port.postMessage({ type: 'response', id, ok: true, result });
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        port.postMessage({ type: 'response', id, ok: false, error: message });
+      },
+    );
+  };
+  port.start();
+
+  ipcRenderer.on(CH_WS_MANAGEMENT_EVENT, (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return;
+    port.postMessage({ type: 'management-event', payload });
+  });
+
+  void webFrame
+    .executeJavaScript(buildChromeWebStoreMainWorldScript(handshakeNonce), false)
+    .then(() => {
+      if (!isTrustedChromeWebStoreTopFrame()) return;
+      postMessageToSelf({ __tildeWsInit: handshakeNonce }, CHROME_WEBSTORE_ORIGIN, [channel.port2]);
+    })
+    .catch(() => {
+      // Frame navigated or destroyed before shim injection completed.
+    });
+}
+
+installChromeWebStoreShimIfAllowed();
 
 // Keep Tilde's link-drag and option-click listeners strictly scoped to the
 // top-level frame so iframe coordinates never collide.
