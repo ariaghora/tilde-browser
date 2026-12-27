@@ -42,6 +42,12 @@ From bottom to top inside `window.contentView`:
 - **Static guardrail test:** `apps/desktop/test/overlay-layering-guardrail.test.mts` runs automatically with `pnpm --dir apps/desktop test`. It scans all `.ts`/`.tsx` files under `packages/ui/src/shell/` on a default-deny basis and fails if any non-allowlisted base shell file uses `createPortal`, `role="menu"`, `role="listbox"`, `role="dialog"`, or `aria-modal`.
 - **Live z-order smoke check:** Whenever adding a new `TopPopoverKind` or overlay view, add a live assertion in `apps/desktop/src/main/smoke-check.ts` proving the overlay's `WebContentsView` mounts strictly above all tiled and floating pane views in `window.contentView.children` and detaches cleanly on close.
 
+## Targeted, Silent Live E2E Standard
+
+<!-- dowel:claim key=targeted-silent-e2e-standard kind=derived_fact supports=entity-c0aa2d9894c97fce,entity-2c639a3f1d1b037c,entity-7f08480aa4f98f5e,entity-90ba05fc141574f3,entity-c96738c227bf55c1 -->
+- **Targeted suites first:** During feature or bugfix work, run ONLY the targeted suite(s) relevant to your change via `pnpm --dir apps/desktop smoke -- --suite=<suite1,suite2>` (list available suites with `pnpm --dir apps/desktop smoke -- --list-suites` or `pnpm --dir apps/desktop smoke:list`). Reserve full `--smoke-check` (all silent suites) for milestone/release gates.
+- **Strictly silent & hidden by default:** Default `--smoke-check` runs MUST remain 100% invisible on macOS (Dock hidden via `app.dock?.hide()`, zero visible windows, zero `app.focus({ steal: true })`, zero focus theft). Never pass `--allow-visible-windows` (or `TILDE_SMOKE_ALLOW_VISIBLE=1`) unless explicitly testing OS-level window z-order (`window-focus-os`), and keep `apps/desktop/test/silent-e2e-guardrail.test.mts` green.
+
 ## Core Repository Rules
 
 <!-- dowel:claim key=macos-castlabs-runtime kind=derived_fact supports=entity-c96738c227bf55c1 -->
