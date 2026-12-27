@@ -205,6 +205,7 @@ pnpm --dir apps/desktop verify:drm:dev
 
 ### Cutting a Release
 
+<!-- rabbet:claim key=doc-release-tag-workflow kind=derived_fact supports=entity-77ddbb3e9b9aec97,entity-7804142eb604e3e7,entity-29e9ab9e9e234851 -->
 Use `pnpm release:tag` (`scripts/release-tag.sh`) to cut and push an incremental release tag. The script checks git hygiene (clean working tree, named branch, up-to-date with remote), enforces strict SemVer 2.0.0 monotonicity against all local and remote `v*` tags, syncs all four workspace `package.json` manifests, commits the bump when versions change, creates an annotated `v<semver>` tag, and atomically pushes both the branch and tag to trigger `.github/workflows/release-mac.yml`.
 
 ```bash
@@ -229,6 +230,7 @@ pnpm release:tag -- 0.2.1                 # promote to stable
 gh workflow run release-mac.yml -f arch=universal -f version=0.1.0 -f create_release=true
 ```
 
+<!-- rabbet:claim key=doc-release-tag-separation-rationale kind=rationale supports=entity-77ddbb3e9b9aec97,entity-59869e07506869c4,entity-29e9ab9e9e234851 -->
 `scripts/release-tag.sh` is intentionally kept separate from `apps/desktop/scripts/release-mac.sh`: `release-mac.sh` is the artifact build, castLabs EVS VMP signing, Apple codesigning, notarization, and Widevine DRM verification pipeline invoked both locally (including by `install-mac.sh`) and inside `.github/workflows/release-mac.yml`, whereas `scripts/release-tag.sh` is the upstream git release-trigger script that bumps manifests, creates an annotated `v<semver>` tag, and pushes to trigger GitHub Actions.
 
 ### Required GitHub Actions Secrets
