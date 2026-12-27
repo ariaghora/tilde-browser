@@ -28,6 +28,12 @@ import {
 } from '../storage/atomic-fs';
 import { extractCrxBuffer, extractCrxFile, isCrxBuffer } from './crx';
 import { parseExtensionManifest, type ParsedExtensionManifest } from './manifest';
+import {
+  chromeExtensionBridgeRegistry,
+  extractManifestCommands,
+  manifestHasServiceWorker,
+  type ChromeCommandInfo,
+} from './chrome-api-bridge';
 import { extractManifestPermissionLists, normalizeChromeExtensionId } from './webstore';
 
 /**
@@ -229,6 +235,8 @@ interface ExtensionEntry {
   optionsPage?: string;
   permissions?: string[];
   hostPermissions?: string[];
+  commands?: ChromeCommandInfo[];
+  hasServiceWorker?: boolean;
   url?: string;
   error?: string;
 }
@@ -341,6 +349,7 @@ export class ExtensionManager {
   private readonly lifecycleListeners = new Set<(event: ExtensionLifecycleEvent) => void>();
   private runtimeSession: ExtensionSessionLike | null = null;
   private sessionHooksBound = false;
+  private detachChromeApiBridge: (() => void) | null = null;
   private initialized = false;
   private disposed = false;
 
@@ -500,6 +509,13 @@ export class ExtensionManager {
   getExtensionById(id: string): ExtensionSnapshot | null {
     const entry = this.findEntryById(id);
     return entry ? this.toSnapshot(entry) : null;
+  }
+
+  /** Returns manifest-declared `chrome.commands` for `extensionId` (used by the Chrome extension API bridge). */
+  getExtensionCommands(extensionId: string): ChromeCommandInfo[] {
+    const entry = this.findEntryById(extensionId);
+    if (!entry?.commands || entry.commands.length === 0) return [];
+    return entry.commands.map((cmd) => ({ ...cmd }));
   }
 
   /** Returns Chrome Web Store installation state for a given extension ID. */
@@ -923,6 +939,12 @@ export class ExtensionManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    try {
+      this.detachChromeApiBridge?.();
+    } catch {
+      // ignore
+    }
+    this.detachChromeApiBridge = null;
     const extApi = this.runtimeSession?.extensions;
     if (this.sessionHooksBound && extApi) {
       if (typeof extApi.off === 'function') {
@@ -969,10 +991,17 @@ export class ExtensionManager {
 
   private bindSessionHooks(): void {
     if (this.sessionHooksBound || this.disposed) return;
-    const extApi = this.resolveSession()?.extensions;
+    const sess = this.resolveSession();
+    const extApi = sess?.extensions;
     if (!extApi || typeof extApi.on !== 'function') return;
     extApi.on('extension-loaded', this.handleSessionExtensionLoaded);
     extApi.on('extension-unloaded', this.handleSessionExtensionUnloaded);
+    if (sess && !this.detachChromeApiBridge) {
+      this.detachChromeApiBridge = chromeExtensionBridgeRegistry.attachSession(sess, {
+        getExtensionCommands: (extensionId) => this.getExtensionCommands(extensionId),
+        log: this.log,
+      });
+    }
     this.sessionHooksBound = true;
   }
 
@@ -992,6 +1021,16 @@ export class ExtensionManager {
     entry.loaded = true;
     entry.error = undefined;
     this.log(`loaded extension "${entry.name}" (${entry.id}) from ${entry.path}`);
+
+    if (entry.hasServiceWorker && this.runtimeSession) {
+      // Ensure MV3 service workers spawn inside a sandboxed extension process so
+      // Electron executes `extension-api-preload.js` even under `--no-sandbox`.
+      await chromeExtensionBridgeRegistry.bootstrapServiceWorkerSandbox(
+        this.runtimeSession,
+        entry.id,
+        this.log,
+      );
+    }
   }
 
   private unloadFromSession(extensionId: string): void {
@@ -1110,6 +1149,8 @@ export class ExtensionManager {
     | 'optionsPage'
     | 'permissions'
     | 'hostPermissions'
+    | 'commands'
+    | 'hasServiceWorker'
   > {
     const permLists = extractManifestPermissionLists(parsed.raw);
     const rawShortName =
@@ -1128,6 +1169,8 @@ export class ExtensionManager {
       optionsPage: parsed.optionsPage,
       permissions: permLists.permissions,
       hostPermissions: permLists.hostPermissions,
+      commands: extractManifestCommands(parsed.raw),
+      hasServiceWorker: manifestHasServiceWorker(parsed.raw),
     };
   }
 

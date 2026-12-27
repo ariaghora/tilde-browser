@@ -20,7 +20,7 @@
  * `setWindowButtonPosition` when the tab bar is in `top` / `side` mode.
  */
 
-import { app, BaseWindow, clipboard, dialog, ipcMain, nativeTheme, screen, View, WebContentsView } from 'electron';
+import { app, BaseWindow, clipboard, dialog, ipcMain, nativeTheme, screen, session, View, WebContentsView } from 'electron';
 import type { IpcMainInvokeEvent, Session, WebContents } from 'electron';
 import {
   linkTitleFallback,
@@ -103,6 +103,7 @@ import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from
 import {
   assertChromeWebStoreIpcEvent,
   CHROME_WEBSTORE_ORIGIN,
+  chromeExtensionBridgeRegistry,
   ExtensionPopupHost,
   isChromeWebStoreOrigin,
   normalizeChromeExtensionId,
@@ -112,6 +113,11 @@ import {
   WebStoreInstallCoordinator,
   type ActiveTabTarget,
   type BeginWebStoreApiInstallInput,
+  type ChromeTabInfo,
+  type ChromeTabsCreateProperties,
+  type ChromeTabsUpdateProperties,
+  type ChromeWindowInfo,
+  type ChromeWindowsUpdateInfo,
   type ExtensionLifecycleEvent,
   type ExtensionManager,
   type StartShellWebStoreInstallOptions,
@@ -665,10 +671,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private showFallbackTimer: NodeJS.Timeout | null = null;
   private trafficLightWarned = false;
   private history: CommandHistoryEntry[] = [];
+  private readonly browsingSession?: Session;
   private readonly browsingStore?: BrowsingStore;
   private readonly extensionManager?: ExtensionManager;
   private readonly webStoreCoordinator: WebStoreInstallCoordinator;
   private readonly settingsStore?: SettingsStore;
+  private unregisterExtensionHost: () => void = () => undefined;
   private readonly siteDataManager?: SiteDataManager;
   private readonly permissionManager?: PermissionManager;
   private readonly memorySaver?: MemorySaverScheduler;
@@ -709,6 +717,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly syncingSleepPaneIds = new Set<string>();
   private siteInfoRequestSeq = 0;
   private lastFocusedBrowsingPaneId: string | null = null;
+  private lastChromeActiveTabId: number | null = null;
+  private readonly knownChromeTabIds = new Set<number>();
   private knownPaneIds = new Set<string>();
   private lastUrlFocusRequestId: string | number | undefined;
   private suppressAutoFocusNewPane = false;
@@ -733,6 +743,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.log = options.log ?? ((message) => console.log(`[tilde:window] ${message}`));
     this.shouldShow = options.show !== false;
     this.animateLayout = options.animateLayout !== false;
+    this.browsingSession = options.browsingSession;
     this.browsingStore = options.browsingStore;
     this.extensionManager = options.extensionManager;
     this.settingsStore = options.settingsStore;
@@ -858,6 +869,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         onMetadata: (paneId: string, patch: PaneMetadataPatch) => {
           this.controller.updatePaneMetadata(paneId, patch);
           this.recordPaneHistory(paneId);
+          this.notifyChromeTabUpdated(paneId, patch);
         },
         onRequestNewTab: (url: string) => {
           this.controller.createTab({ url });
@@ -885,8 +897,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         onPointerDown: (paneId: string) => {
           this.handlePanePointerDown(paneId);
         },
-        onWebContentsCreated: (_paneId: string, webContents: WebContents) => {
+        onWebContentsCreated: (paneId: string, webContents: WebContents) => {
           this.attachGlobalKeyboardHandler(webContents);
+          this.notifyChromeTabCreatedOrDestroyed(paneId, webContents);
         },
         onPageBackground: () => {
           this.refresh(false);
@@ -1209,6 +1222,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.controller.setWindowFocused(true);
       this.header.setWindowActive(true);
       mainWindowRegistry.setFocused(this);
+      chromeExtensionBridgeRegistry.setWindowFocused(this.windowId);
       this.onWindowFocused?.(this);
     });
     this.window.on('blur', () => {
@@ -1271,6 +1285,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     });
 
     mainWindowRegistry.register(this);
+    this.unregisterExtensionHost = chromeExtensionBridgeRegistry.registerWindowHost({
+      windowId: this.windowId,
+      profileId: this.profileId,
+      isDestroyed: () => this.isDestroyed(),
+      getBrowsingSession: () => this.getBrowsingSession(),
+      getHostBaseWindow: () => (this.window.isDestroyed() ? null : this.window),
+      getChromeTabs: () => this.getChromeTabs(),
+      getChromeWindowInfo: (populate, focused) => this.getChromeWindowInfo(populate, focused),
+      createChromeTab: (props) => this.createChromeTab(props),
+      updateChromeTab: (tabId, props) => this.updateChromeTab(tabId, props),
+      removeChromeTab: (tabId) => this.removeChromeTab(tabId),
+      reloadChromeTab: (tabId, bypassCache) => this.reloadChromeTab(tabId, bypassCache),
+      focusChromeWindow: () => this.focusChromeWindow(),
+      updateChromeWindow: (updateInfo) => this.updateChromeWindow(updateInfo),
+      closeChromeWindow: () => this.closeWindow(),
+    });
     if (this.isFullScreen) {
       this.overlay.syncSpaceBehavior(true);
       this.passiveHud.syncSpaceBehavior(true);
@@ -4950,6 +4980,295 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     };
   }
 
+  /** Returns the Electron browsing session backing this window's web panes. */
+  getBrowsingSession(): Session | null {
+    return this.browsingSession ?? session.defaultSession ?? null;
+  }
+
+  /**
+   * Returns Chrome-compatible `Tab` objects for every live browsing pane in
+   * this window (strictly excluding shell views and DevTools companion panes).
+   */
+  getChromeTabs(): ChromeTabInfo[] {
+    if (this.disposed || this.window.isDestroyed()) return [];
+    const snapshot = this.controller.getSnapshot();
+    const activeBrowsingPaneId = this.resolveActiveBrowsingPaneId(snapshot);
+    const tabIndexById = new Map<string, number>();
+    const tabPinnedById = new Map<string, boolean>();
+    snapshot.tabs.forEach((tab, idx) => {
+      tabIndexById.set(tab.id, idx);
+      tabPinnedById.set(tab.id, Boolean(tab.pinned));
+    });
+
+    const paneMetaById = new Map<
+      string,
+      { url: string; title: string; tabId?: string; width?: number; height?: number }
+    >();
+    for (const target of this.controller.getAllOpenTargets?.() ?? []) {
+      if (target.paneId) {
+        paneMetaById.set(target.paneId, {
+          url: target.url,
+          title: target.title,
+          tabId: target.tabId,
+        });
+      }
+    }
+    for (const pane of [...snapshot.panes, ...(snapshot.floatingPanes ?? [])]) {
+      const prev = paneMetaById.get(pane.id);
+      paneMetaById.set(pane.id, {
+        url: pane.url || prev?.url || 'about:blank',
+        title: pane.title || prev?.title || '',
+        tabId: prev?.tabId ?? snapshot.activeTabId,
+        width: Math.round(pane.contentRect.width),
+        height: Math.round(pane.contentRect.height),
+      });
+    }
+
+    const allPaneIds = this.controller.getAllPaneIds();
+    const tabs: ChromeTabInfo[] = [];
+    let fallbackIndex = 0;
+    for (const paneId of allPaneIds) {
+      if (this.paneViews.isDevToolsCompanionPane(paneId)) continue;
+      const meta = paneMetaById.get(paneId);
+      if (meta && isDevToolsPaneUrl(meta.url)) continue;
+      const wc = this.paneViews.getWebContents(paneId);
+      if (!wc || wc.isDestroyed()) continue;
+
+      let liveUrl = meta?.url ?? 'about:blank';
+      let liveTitle = meta?.title ?? '';
+      let isLoading = false;
+      let audible = false;
+      let muted = false;
+      try {
+        const wcUrl = wc.getURL();
+        if (wcUrl) liveUrl = wcUrl;
+      } catch {
+        // keep metadata fallback
+      }
+      if (isDevToolsPaneUrl(liveUrl)) continue;
+      try {
+        const wcTitle = wc.getTitle();
+        if (wcTitle) liveTitle = wcTitle;
+      } catch {
+        // keep metadata fallback
+      }
+      try {
+        isLoading = wc.isLoading();
+        audible = wc.isCurrentlyAudible();
+        muted = wc.isAudioMuted();
+      } catch {
+        // keep defaults
+      }
+
+      const tabId = meta?.tabId ?? this.controller.getTabIdForPane?.(paneId) ?? undefined;
+      const index =
+        tabId !== undefined && tabIndexById.has(tabId)
+          ? tabIndexById.get(tabId)!
+          : fallbackIndex;
+      fallbackIndex += 1;
+      const active = paneId === activeBrowsingPaneId;
+      const pinned = tabId !== undefined ? (tabPinnedById.get(tabId) ?? false) : false;
+      tabs.push({
+        id: wc.id,
+        index,
+        windowId: this.windowId,
+        active,
+        highlighted: active,
+        selected: active,
+        pinned,
+        audible,
+        discarded: false,
+        autoDiscardable: true,
+        mutedInfo: { muted, reason: 'user' },
+        incognito: false,
+        status: isLoading ? 'loading' : 'complete',
+        url: liveUrl,
+        title: liveTitle,
+        ...(meta?.width !== undefined ? { width: meta.width } : {}),
+        ...(meta?.height !== undefined ? { height: meta.height } : {}),
+        groupId: -1,
+      });
+    }
+    return tabs;
+  }
+
+  getChromeWindowInfo(populate: boolean, focused: boolean): ChromeWindowInfo {
+    const bounds = this.getWindowBounds();
+    const state: ChromeWindowInfo['state'] = this.isFullScreenActive()
+      ? 'fullscreen'
+      : this.window.isMinimized()
+        ? 'minimized'
+        : this.window.isMaximized()
+          ? 'maximized'
+          : 'normal';
+    return {
+      id: this.windowId,
+      focused,
+      left: bounds.x,
+      top: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      ...(populate ? { tabs: this.getChromeTabs() } : {}),
+      incognito: false,
+      type: 'normal',
+      state,
+      alwaysOnTop: false,
+    };
+  }
+
+  private findPaneIdByWebContentsId(webContentsId: number): string | null {
+    for (const paneId of this.controller.getAllPaneIds()) {
+      if (this.paneViews.isDevToolsCompanionPane(paneId)) continue;
+      const wc = this.paneViews.getWebContents(paneId);
+      if (wc && !wc.isDestroyed() && wc.id === webContentsId) {
+        return paneId;
+      }
+    }
+    return null;
+  }
+
+  createChromeTab(props: ChromeTabsCreateProperties): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const rawUrl = typeof props.url === 'string' ? props.url.trim() : '';
+    const url = rawUrl ? normalizeAddressInput(rawUrl) : undefined;
+    this.controller.createTab(url ? { url } : undefined);
+    const snap = this.controller.getSnapshot();
+    const newPaneId = snap.activePaneId;
+    if (newPaneId && props.active !== false) {
+      this.paneViews.focusPaneView(newPaneId);
+    }
+    if (!newPaneId) return null;
+    const wc = this.paneViews.getWebContents(newPaneId);
+    if (!wc || wc.isDestroyed()) return null;
+    return this.getChromeTabs().find((t) => t.id === wc.id) ?? null;
+  }
+
+  updateChromeTab(tabId: number, props: ChromeTabsUpdateProperties): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    if (typeof props.url === 'string' && props.url.trim()) {
+      this.navigatePane(paneId, props.url.trim());
+    }
+    if (props.active === true || props.highlighted === true || props.selected === true) {
+      const ownerTabId = this.controller.getTabIdForPane?.(paneId);
+      if (ownerTabId && ownerTabId !== this.controller.getSnapshot().activeTabId) {
+        this.selectTab(ownerTabId);
+      }
+      this.controller.focusPane(paneId);
+      this.paneViews.focusPaneView(paneId);
+    }
+    if (typeof props.muted === 'boolean') {
+      this.paneViews.setAudioMuted(paneId, props.muted);
+    }
+    return this.getChromeTabs().find((t) => t.id === tabId) ?? null;
+  }
+
+  removeChromeTab(tabId: number): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return false;
+    this.controller.closePane(paneId);
+    return true;
+  }
+
+  reloadChromeTab(tabId: number, bypassCache = false): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return false;
+    const wc = this.paneViews.getWebContents(paneId);
+    if (bypassCache && wc && !wc.isDestroyed()) {
+      wc.reloadIgnoringCache();
+    } else {
+      this.paneViews.reload(paneId);
+    }
+    return true;
+  }
+
+  focusChromeWindow(): void {
+    if (this.disposed || this.window.isDestroyed()) return;
+    try {
+      if (this.shouldShow) {
+        this.window.focus();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  updateChromeWindow(updateInfo: ChromeWindowsUpdateInfo): ChromeWindowInfo {
+    if (!this.disposed && !this.window.isDestroyed()) {
+      if (updateInfo.focused === true) {
+        this.focusChromeWindow();
+      }
+      if (
+        typeof updateInfo.left === 'number' ||
+        typeof updateInfo.top === 'number' ||
+        typeof updateInfo.width === 'number' ||
+        typeof updateInfo.height === 'number'
+      ) {
+        const current = this.getWindowBounds();
+        try {
+          this.window.setBounds({
+            x: typeof updateInfo.left === 'number' ? Math.round(updateInfo.left) : current.x,
+            y: typeof updateInfo.top === 'number' ? Math.round(updateInfo.top) : current.y,
+            width: typeof updateInfo.width === 'number' ? Math.round(updateInfo.width) : current.width,
+            height: typeof updateInfo.height === 'number' ? Math.round(updateInfo.height) : current.height,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const focused = mainWindowRegistry.getFocusedWindowForProfile(this.profileId) === this;
+    return this.getChromeWindowInfo(false, focused);
+  }
+
+  private notifyChromeTabCreatedOrDestroyed(paneId: string, webContents: WebContents): void {
+    if (this.paneViews.isDevToolsCompanionPane(paneId)) return;
+    const ses = this.getBrowsingSession();
+    if (!ses) return;
+    const tabId = webContents.id;
+    if (!this.knownChromeTabIds.has(tabId)) {
+      this.knownChromeTabIds.add(tabId);
+      const tabInfo = this.getChromeTabs().find((t) => t.id === tabId);
+      if (tabInfo) {
+        chromeExtensionBridgeRegistry.broadcastEvent(ses, 'tabs.onCreated', [tabInfo]);
+      }
+    }
+    webContents.once('destroyed', () => {
+      if (this.knownChromeTabIds.delete(tabId)) {
+        chromeExtensionBridgeRegistry.broadcastEvent(ses, 'tabs.onRemoved', [
+          tabId,
+          { windowId: this.windowId, isWindowClosing: this.disposed },
+        ]);
+      }
+    });
+  }
+
+  private notifyChromeTabUpdated(paneId: string, patch: PaneMetadataPatch): void {
+    if (this.disposed || this.paneViews.isDevToolsCompanionPane(paneId)) return;
+    const ses = this.getBrowsingSession();
+    if (!ses) return;
+    const wc = this.paneViews.getWebContents(paneId);
+    if (!wc || wc.isDestroyed()) return;
+    const tabInfo = this.getChromeTabs().find((t) => t.id === wc.id);
+    if (!tabInfo) return;
+    const changeInfo: Record<string, unknown> = {};
+    if (typeof patch.url === 'string') changeInfo.url = tabInfo.url;
+    if (typeof patch.title === 'string') changeInfo.title = tabInfo.title;
+    if (typeof patch.isLoading === 'boolean') {
+      changeInfo.status = patch.isLoading ? 'loading' : 'complete';
+    }
+    if (Object.keys(changeInfo).length > 0) {
+      chromeExtensionBridgeRegistry.broadcastEvent(ses, 'tabs.onUpdated', [
+        tabInfo.id,
+        changeInfo,
+        tabInfo,
+      ]);
+    }
+  }
+
   /** The snapshot the renderers and the native views currently show. */
   getPresentedSnapshot(): WorkspaceSnapshot {
     if (!this.presented) this.refresh(false);
@@ -5403,7 +5722,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (activeBrowsingId) {
       this.lastFocusedBrowsingPaneId = activeBrowsingId;
     }
-    this.extensionPopup.syncActiveTabTarget(this.resolveActiveBrowsingTarget());
+    const activeBrowsingTarget = this.resolveActiveBrowsingTarget();
+    this.extensionPopup.syncActiveTabTarget(activeBrowsingTarget);
+    const nextChromeActiveTabId = activeBrowsingTarget?.webContents.id ?? null;
+    if (nextChromeActiveTabId !== null && nextChromeActiveTabId !== this.lastChromeActiveTabId) {
+      this.lastChromeActiveTabId = nextChromeActiveTabId;
+      const ses = this.getBrowsingSession();
+      if (ses) {
+        chromeExtensionBridgeRegistry.broadcastEvent(ses, 'tabs.onActivated', [
+          { tabId: nextChromeActiveTabId, windowId: this.windowId },
+        ]);
+      }
+    }
     this.presented = snapshot;
     this.sendState(snapshot);
   }
@@ -6225,6 +6555,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.disposed = true;
     this.clearCrossWindowPaneDragPreview();
     mainWindowRegistry.unregister(this);
+    try {
+      this.unregisterExtensionHost();
+    } catch {
+      // ignore
+    }
     this.clearArmedLinkDrag();
     this.clearPendingLinkDragEnd();
     if (this.showFallbackTimer) {

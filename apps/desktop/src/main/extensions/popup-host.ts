@@ -29,6 +29,7 @@ import {
   type RendererDiagnostics,
 } from '../renderer-diagnostics';
 import { applyMacSpacesBehavior } from '../swipe-gesture';
+import { chromeExtensionBridgeRegistry } from './chrome-api-bridge';
 
 export const POPUP_MIN_WIDTH = 180;
 export const POPUP_MIN_HEIGHT = 80;
@@ -57,6 +58,7 @@ const POPUP_MEASURE_SCRIPT = `(() => {
   const docEl = document.documentElement;
   const body = document.body;
   if (!docEl) return null;
+  const docRect = docEl.getBoundingClientRect();
   const bodyRect = body ? body.getBoundingClientRect() : null;
   let maxRight = 0;
   let maxBottom = 0;
@@ -70,11 +72,13 @@ const POPUP_MEASURE_SCRIPT = `(() => {
     }
   }
   const width = Math.ceil(Math.max(
+    docRect && docRect.width > 0 ? docRect.width : 0,
     bodyRect && bodyRect.width > 0 ? bodyRect.width : 0,
     body ? body.scrollWidth : 0,
     maxRight
   ));
   const height = Math.ceil(Math.max(
+    docRect && docRect.height > 0 ? docRect.height : 0,
     bodyRect && bodyRect.height > 0 ? bodyRect.height : 0,
     body ? body.scrollHeight : 0,
     maxBottom
@@ -295,6 +299,8 @@ export class ExtensionPopupHost {
   private activeTabSummary: ActiveTabSummary | null = null;
   private targetWebContents: WebContents | null = null;
   private showTimer: NodeJS.Timeout | null = null;
+  private postLoadResizeTimers: NodeJS.Timeout[] = [];
+  private detachExtensionFrame: (() => void) | null = null;
   private lastClosedExtensionId: string | null = null;
   private lastClosedAt = 0;
   private disposed = false;
@@ -502,6 +508,11 @@ export class ExtensionPopupHost {
 
     const wc = popupWin.webContents;
     attachRendererDiagnostics(wc, `ext-popup:${ext.id}`, this.diagnostics);
+    this.detachExtensionFrame = chromeExtensionBridgeRegistry.registerExtensionFrame(
+      this.browsingSession ?? wc.session,
+      wc,
+      this.hostWindow.id,
+    );
 
     let revealed = false;
     const reveal = (): void => {
@@ -573,6 +584,13 @@ export class ExtensionPopupHost {
 
     wc.on('did-finish-load', () => {
       void measureAndResize().finally(reveal);
+      // Follow-up measurements catch async popup UIs (e.g. Dark Reader replacing
+      // its initial loader with full controls) if Chromium coalesces preferred-size.
+      for (const delayMs of [120, 350, 800]) {
+        const timer = setTimeout(() => void measureAndResize(), delayMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        this.postLoadResizeTimers.push(timer);
+      }
     });
 
     wc.on('before-input-event', (event, input) => {
@@ -630,6 +648,12 @@ export class ExtensionPopupHost {
       return;
     }
     this.clearShowTimer();
+    try {
+      this.detachExtensionFrame?.();
+    } catch {
+      // ignore
+    }
+    this.detachExtensionFrame = null;
     const closedExtId = this.state?.extensionId ?? null;
     this.popupWindow = null;
     this.state = null;
@@ -686,10 +710,20 @@ export class ExtensionPopupHost {
       clearTimeout(this.showTimer);
       this.showTimer = null;
     }
+    for (const timer of this.postLoadResizeTimers) {
+      clearTimeout(timer);
+    }
+    this.postLoadResizeTimers = [];
   }
 
   private finishClose(restoreFocus: boolean): void {
     this.clearShowTimer();
+    try {
+      this.detachExtensionFrame?.();
+    } catch {
+      // ignore
+    }
+    this.detachExtensionFrame = null;
     const closedExtId = this.state?.extensionId ?? null;
     const hadState = this.state !== null;
     this.popupWindow = null;

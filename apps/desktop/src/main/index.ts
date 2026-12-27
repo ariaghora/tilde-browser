@@ -127,6 +127,13 @@ if (SMOKE_CHECK) {
   app.setPath('userData', isolatedSmokeUserDataDir);
 }
 
+// Enable Chromium renderer sandboxing app-wide when not explicitly suppressed via
+// `--no-sandbox` (or headless smoke/DRM runners) so MV3 Chrome extension service
+// workers always spawn inside sandboxed renderer processes and execute session preloads.
+if (!process.argv.includes('--no-sandbox') && !SMOKE_CHECK && !VERIFY_DRM) {
+  app.enableSandbox();
+}
+
 app.setName('Tilde');
 // Apply reduced Chrome User-Agent fallback and Chromium flags before app.whenReady()
 // so every subsequent WebContentsView and OAuth popup inherits a consistent identity.
