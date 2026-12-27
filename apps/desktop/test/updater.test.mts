@@ -343,13 +343,14 @@ test('AppUpdaterManager executes full Squirrel.Mac lifecycle (idle -> checking -
   assert.equal(manager.getStatus().state, 'idle');
   assert.equal(manager.quitAndInstall(), false);
 
-  const seenStates: UpdateStatusSnapshot[] = [];
+  const seenStates: UpdateStatusSnapshot['state'][] = [];
   const unsubscribeBroken = manager.onChange(() => {
     throw new Error('boom from subscriber');
   });
   const unsubscribe = manager.onChange((snapshot) => {
-    seenStates.push(snapshot);
+    seenStates.push(snapshot.state);
     // Mutating delivered snapshot must not corrupt manager state.
+    // eslint-disable-next-line no-param-reassign
     snapshot.state = 'error';
   });
 
@@ -392,10 +393,7 @@ test('AppUpdaterManager executes full Squirrel.Mac lifecycle (idle -> checking -
   });
 
   // Error isolation: healthy subscriber still observed every distinct transition.
-  assert.deepEqual(
-    seenStates.map((s) => s.state),
-    ['error', 'error', 'error'], // mutated by subscriber above; confirm count = 3
-  );
+  assert.deepEqual(seenStates, ['checking', 'available', 'downloaded']);
   assert.equal(seenStates.length, 3);
 
   // Unsubscribe is idempotent and stops further notifications.
@@ -406,6 +404,15 @@ test('AppUpdaterManager executes full Squirrel.Mac lifecycle (idle -> checking -
   assert.equal(manager.quitAndInstall(), true);
   assert.equal(mock.quitAndInstallCalls, 1);
 
+  manager.dispose();
+});
+
+test('createAppUpdaterManager defaults safely to disabled mode in pure Node without Electron', async () => {
+  const manager = createAppUpdaterManager();
+  assert.equal(manager.supported, false);
+  assert.equal(manager.getStatus().state, 'disabled');
+  assert.equal((await manager.checkForUpdates()).state, 'disabled');
+  assert.equal(manager.quitAndInstall(), false);
   manager.dispose();
 });
 
