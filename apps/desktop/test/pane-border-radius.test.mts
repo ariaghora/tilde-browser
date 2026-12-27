@@ -145,8 +145,10 @@ moduleInternals._load = originalModuleLoad;
 const {
   PANE_VIEW_RADIUS,
   PANE_VIEW_BACKGROUND_COLOR,
+  WEB_PAGE_BASE_BACKGROUND_COLOR,
   PaneViewManager,
   makeDevToolsPaneUrl,
+  resolveBlankPaneBackgroundColor,
   resolvePaneViewBorderRadius,
 } = paneViewMod;
 
@@ -404,10 +406,10 @@ test('resolvePaneViewBorderRadius enforces 0 below any visible titlebar or in fu
 // 2. Full `PaneViewManager` lifecycle matrix
 // ---------------------------------------------------------------------------
 
-test('PaneViewManager applies dark #16171a backdrop and enforces corner radius across auto-hide, pinned, floating, float->dock->float, HTML5 fullscreen, sleep->wake, zoomed, and DevTools panes', () => {
+test('PaneViewManager applies standard #ffffff web canvas + theme blank backdrop and enforces corner radius across auto-hide, pinned, floating, float->dock->float, HTML5 fullscreen, sleep->wake, zoomed, and DevTools panes', () => {
   const { manager } = createTestManager();
   try {
-    // A. Auto-hide tiled panes -> 11pt radius + dark island background
+    // A. Auto-hide tiled panes -> 11pt radius + standard white web canvas (real web URLs)
     const tiledA = makePane('pane-a', { autoHide: true, isActive: true });
     const tiledB = makePane('pane-b', {
       autoHide: true,
@@ -427,8 +429,11 @@ test('PaneViewManager applies dark #16171a backdrop and enforces corner radius a
     assert.equal(manager.getAppliedBorderRadius('pane-b'), PANE_VIEW_RADIUS);
     const viewA = manager.getView('pane-a') as unknown as FakeWebContentsView;
     assert.equal(viewA.borderRadius, PANE_VIEW_RADIUS);
-    assert.equal(viewA.backgroundColor, PANE_VIEW_BACKGROUND_COLOR);
+    assert.equal(viewA.backgroundColor, WEB_PAGE_BASE_BACKGROUND_COLOR);
+    assert.equal(WEB_PAGE_BASE_BACKGROUND_COLOR, '#ffffff');
     assert.equal(PANE_VIEW_BACKGROUND_COLOR, '#16171a');
+    assert.equal(resolveBlankPaneBackgroundColor('dark'), '#16171a');
+    assert.equal(resolveBlankPaneBackgroundColor('light'), '#f7f7f9');
 
     // B. Toggle pinned titlebars (paneHeaderAutoHide = false) -> 0
     manager.sync(

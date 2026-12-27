@@ -622,6 +622,18 @@ test('PASSIVE_HUD_HTML renders flat native macOS material, distinct error vs war
     /t\.tone\s*===\s*'warning'\s*\|\|\s*t\.tone\s*===\s*'error'/,
     'error toasts must not be collapsed into warning tone',
   );
+
+  // Light-theme overrides matching DESIGN.md light tokens and live data-theme switching
+  assert.match(html, /html\[data-theme="light"\]\s+#hover-pill/);
+  assert.match(html, /html\[data-theme="light"\]\s+\.toast-pill/);
+  assert.match(html, /background:\s*rgba\(249,\s*249,\s*251,\s*0\.96\)/);
+  assert.match(html, /inset\s+0\s+0\s+0\s+1px\s+rgba\(0,\s*0,\s*0,\s*0\.12\)/);
+  assert.match(html, /0\s+8px\s+24px\s+rgba\(0,\s*0,\s*0,\s*0\.12\)/);
+  assert.match(html, /color:\s*#1d1d1f/i);
+  assert.match(html, /html\[data-theme="light"\]\s+\.toast-pill--error\s+\.toast-icon\s*\{[\s\S]*?#d70015/i);
+  assert.match(html, /html\[data-theme="light"\]\s+\.toast-pill--warning\s+\.toast-icon\s*\{[\s\S]*?#b25000/i);
+  assert.match(html, /html\[data-theme="light"\]\s+\.toast-pill--success\s+\.toast-icon\s*\{[\s\S]*?#248a3d/i);
+  assert.match(html, /document\.documentElement\.dataset\.theme\s*=\s*state\.resolvedTheme/);
 });
 
 test('OVERLAY_HTML uses canonical #0A84FF accent, flat native macOS material, zero glow/speculars/keycap hints, and clean drop labels', () => {
@@ -643,6 +655,12 @@ test('OVERLAY_HTML uses canonical #0A84FF accent, flat native macOS material, ze
   assert.match(html, /inset\s+0\s+0\s+0\s+1px\s+rgba\(255,\s*255,\s*255,\s*0\.12\)/);
   assert.match(html, /blur\(24px\)\s+saturate\(1\.3\)/);
   assert.match(html, /function\s+cleanDropLabel/);
+
+  // Light-theme overrides matching DESIGN.md light tokens (#007aff accent, light pill surface)
+  assert.match(html, /html\[data-theme="light"\]/);
+  assert.match(html, /#007aff/i);
+  assert.match(html, /background:\s*rgba\(249,\s*249,\s*251,\s*0\.96\)/);
+  assert.match(html, /document\.documentElement\.dataset\.theme\s*=\s*state\.resolvedTheme/);
 });
 
 test('FALLBACK_SWIPE_HTML uses canonical #0A84FF accent and flat native macOS material without speculars or glow', () => {
@@ -656,6 +674,12 @@ test('FALLBACK_SWIPE_HTML uses canonical #0A84FF accent and flat native macOS ma
   assert.match(html, /blur\(24px\)\s+saturate\(1\.3\)/);
   assert.match(html, /#pill\.is-ready\s*\{[\s\S]*?background:\s*#0a84ff/i);
   assert.match(html, /#pill\.is-ready\s*\{[\s\S]*?color:\s*#ffffff/i);
+
+  // Light-theme overrides matching DESIGN.md light tokens
+  assert.match(html, /html\[data-theme="light"\]\s+#pill/);
+  assert.match(html, /html\[data-theme="light"\]\s+#pill\.is-ready\s*\{[\s\S]*?background:\s*#007aff/i);
+  assert.match(html, /background:\s*rgba\(249,\s*249,\s*251,\s*0\.96\)/);
+  assert.match(html, /document\.documentElement\.dataset\.theme\s*=\s*state\.resolvedTheme/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1003,4 +1027,75 @@ test('PaneViewManager ignores link hover update-target-url and blocks non-click 
   assert.equal(wc.focusCalls, focusedCallsBefore + 1);
 
   paneViews.disposeAll();
+});
+
+test('PassiveHudController.setTheme updates resolvedTheme and pushes light/dark transitions cleanly', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  const createdWindows: FakeBrowserWindow[] = [];
+
+  const hud = new passiveHudMod.PassiveHudController({
+    window: hostWin,
+    fadeOutHideDelayMs: 0,
+    resolvedTheme: 'dark',
+    log: () => {},
+    createWindow: (opts) => {
+      const fake = new FakeBrowserWindow(opts as unknown as Record<string, unknown>);
+      createdWindows.push(fake);
+      return fake as unknown as PassiveHudModule.PassiveHudWindowLike;
+    },
+  });
+
+  assert.equal(hud.getState().resolvedTheme, 'dark');
+  hud.setHoveredLinkUrl('https://news.ycombinator.com', 0);
+  assert.equal(createdWindows.length, 1);
+  const child = createdWindows[0]!;
+  child.webContents.emit('did-finish-load');
+  assert.equal(child.webContents.executedScripts.length, 1);
+  assert.match(child.webContents.executedScripts[0]!, /"resolvedTheme":"dark"/);
+
+  // Switch to light mode -> immediately pushes updated resolvedTheme to loaded HUD
+  hud.setTheme('light');
+  assert.equal(hud.getState().resolvedTheme, 'light');
+  assert.equal(child.webContents.executedScripts.length, 2);
+  assert.match(child.webContents.executedScripts[1]!, /"resolvedTheme":"light"/);
+
+  // Subsequent syncState without explicit resolvedTheme preserves light mode
+  hud.syncState({
+    toasts: [{ id: 't-light', message: 'Saved', tone: 'success', createdAt: 100 }],
+  });
+  assert.equal(hud.getState().resolvedTheme, 'light');
+  assert.match(child.webContents.executedScripts.at(-1)!, /"resolvedTheme":"light"/);
+
+  hud.dispose();
+});
+
+test('SwipeIndicatorController.setTheme propagates resolvedTheme into swipe snapshots', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  const swipe = new swipeIndicatorMod.SwipeIndicatorController({
+    window: hostWin as unknown as import('electron').BaseWindow,
+    preloadPath: '/tmp/shell-preload.js',
+    userAgent: 'TestChrome/130',
+    resolvedTheme: 'dark',
+    log: () => {},
+  });
+
+  const view = (swipe as unknown as { view: FakeWebContentsView }).view;
+  view.webContents.emit('did-finish-load');
+
+  swipe.show(
+    { paneId: 'pane-1', direction: 'back', progress: 0.5, ready: false, phase: 'active' },
+    { x: 0, y: 40, width: 1200, height: 800 },
+  );
+  assert.equal(swipe.getState()?.resolvedTheme, 'dark');
+
+  swipe.setTheme('light');
+  assert.equal(swipe.getState()?.resolvedTheme, 'light');
+  const lastMsg = view.webContents.sentMessages.at(-1);
+  assert.equal(lastMsg?.channel, contractMod.IPC_CHANNELS.shell.swipeGestureChanged);
+  assert.equal((lastMsg?.args[0] as ContractModule.SwipeGestureSnapshot)?.resolvedTheme, 'light');
+
+  swipe.finish('committing');
+  assert.equal(swipe.getState()?.resolvedTheme, 'light');
+
+  swipe.dispose();
 });
