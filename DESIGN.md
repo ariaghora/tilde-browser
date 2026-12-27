@@ -1,6 +1,6 @@
 # Tilde Design System
 
-Authoritative native macOS dark-mode design specification for humans and coding agents working on Tilde (`packages/ui`). Every token lives in `packages/ui/src/tokens.css`, every reusable control lives in `packages/ui/src/primitives/`, and every invariant below is enforced by the visual guardrail suite.
+Authoritative native macOS system-adaptive Dark & Light design specification for humans and coding agents working on Tilde (`packages/ui`). Every token lives in `packages/ui/src/tokens.css` (aligned with `design/browser-visuals.design.json`'s `theme=dark` / `theme=light` modes), every reusable control lives in `packages/ui/src/primitives/`, and every invariant below is enforced by the visual guardrail suite.
 
 ---
 
@@ -12,23 +12,37 @@ Tilde uses **one flat native macOS material everywhere** across window chrome, p
 - **Banned material effects:** Never use SVG displacement lens filters (`feDisplacementMap`, `LiquidGlassLensFilter`), multi-layer specular rims, gradient surface fills, or pointer-tracking glare (`trackGlassPointer`).
 - **Exactly three elevation levels:**
 
-| Level | Surface | Tokens / Class | Usage |
-| --- | --- | --- | --- |
-| **1. Window & Chrome** | Backdrop / island / group | `--color-backdrop: #08090b`, `--color-island: #16171a`, `--color-surface-group: rgba(255, 255, 255, 0.04)` | Window frame backdrop, tab bar, sidebar, pane headers, pane canvas fallback. Use `--color-surface-group` **exclusively** for Settings grouped lists. |
-| **2. Popover / Menu / HUD** | Floating panel | `--color-surface-popover: rgba(28, 29, 33, 0.96)` via `.tilde-popover-surface` | Context menus, dropdowns, Site Info, Downloads, Extensions Manager, Command Bar, Find Bar, Link Hover pill, Toasts, Permission prompts. Radius `10px`, `inset 0 0 0 1px var(--hairline-surface)`, `var(--shadow-hud)`, `backdrop-filter: blur(24px) saturate(1.3)`. |
-| **3. Sheet** | Modal dialog over scrim | `--color-surface-sheet: rgba(28, 29, 33, 0.96)` over `--color-scrim: rgba(8, 9, 11, 0.50)` via `.tilde-sheet-surface` | Settings modal, HTTP Auth sheet, Clear Browsing Data sheet. Radius `12px`, `inset 0 0 0 1px var(--hairline-surface)`, `var(--shadow-sheet)`, `backdrop-filter: blur(24px) saturate(1.3)`. |
+| Level | Surface | Dark Value | Light Value | Usage |
+| --- | --- | --- | --- | --- |
+| **1. Window & Chrome** | `--color-backdrop` / `--color-island` / `--color-surface-group` / `--color-window-tint` | `#08090b` / `#16171a` / `rgba(255, 255, 255, 0.04)` / `rgba(8, 9, 11, 0.50)` | `#e3e4e8` / `#f7f7f9` / `rgba(0, 0, 0, 0.035)` / `rgba(227, 228, 232, 0.72)` | Window frame backdrop, vibrancy tint, tab bar, sidebar, pane headers, `about:blank` pane surface. Use `--color-surface-group` **exclusively** for Settings grouped lists. |
+| **2. Popover / Menu / HUD** | `--color-surface-popover` via `.tilde-popover-surface` | `rgba(28, 29, 33, 0.96)` | `rgba(249, 249, 251, 0.96)` | Context menus, dropdowns, Site Info, Downloads, Extensions Manager, Command Bar, Find Bar, Link Hover pill, Toasts, Permission prompts. Radius `10px`, `inset 0 0 0 1px var(--hairline-surface)`, `var(--shadow-hud)` / `var(--shadow-popover)`, `backdrop-filter: blur(24px) saturate(1.3)`. |
+| **3. Sheet** | `--color-surface-sheet` over `--color-scrim` via `.tilde-sheet-surface` | `rgba(28, 29, 33, 0.96)` over `rgba(8, 9, 11, 0.50)` | `rgba(249, 249, 251, 0.96)` over `rgba(0, 0, 0, 0.28)` | Settings modal, HTTP Auth sheet, Clear Browsing Data sheet. Radius `12px`, `inset 0 0 0 1px var(--hairline-surface)`, `var(--shadow-sheet)`, `backdrop-filter: blur(24px) saturate(1.3)`. |
+
+### System-Adaptive Appearance (`data-theme`)
+
+<!-- dowel:claim key=system-adaptive-theme-tokens kind=derived_fact supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19,entity-dff9806cbfd99444 -->
+Tilde adapts cleanly to macOS appearance using a single semantic token layer in `packages/ui/src/tokens.css`:
+
+- **Dark default (`:root`):** Sets `color-scheme: dark` and defines all Dark mode surface, hairline, accent, text, control, and shadow tokens.
+- **Explicit Light mode (`:root[data-theme='light']`):** Sets `color-scheme: light` and overrides every color and shadow token with macOS HIG Light values. In Electron, the resolved `data-theme="dark" | "light"` attribute is driven by `nativeTheme` (System) or the user's explicit Appearance setting in Settings.
+- **Automatic fallback (`@media (prefers-color-scheme: light) { :root:not([data-theme='dark']) }`):** Mirrors the Light token overrides automatically for standalone browser preview and initial paint before JS applies `data-theme`.
+
+### Web-Page Canvas Invariant
+
+<!-- dowel:claim key=web-page-canvas-invariant kind=rationale supports=entity-2cd879fc9dd3436d,entity-172a25cb012d8b19 -->
+Real web pages **always** render on a standard `#ffffff` base canvas background (never the dark shell `--color-island` color), regardless of whether Tilde is in Dark or Light mode. Many websites (such as Hacker News or unstyled HTML documents) omit an explicit root `html`/`body` background and rely on the browser's default white canvas; using a dark `WebContentsView` background bleeds dark strips around narrow or unstyled pages. Only `about:blank` panes match `--color-island` (`#16171a` in Dark, `#f7f7f9` in Light) so empty panes integrate cleanly with shell chrome.
 
 ---
 
 ## 2. Hairline Rules
 
-Use **only** the three canonical hairlines—never invent ad-hoc white alpha border values or stack double borders:
+Use **only** the three canonical hairlines—never invent ad-hoc white or black alpha border values or stack double borders:
 
-| Token | Value | Use |
-| --- | --- | --- |
-| `--hairline-divider` | `rgba(255, 255, 255, 0.08)` | Internal separators between menu sections, list items, settings rows, and split sections. |
-| `--hairline-surface` | `rgba(255, 255, 255, 0.12)` | Outer `1px` inset rim on `.tilde-popover-surface`, `.tilde-sheet-surface`, inputs, buttons, and active chrome pills. |
-| `--hairline-pane` | `rgba(255, 255, 255, 0.14)` | Outer `1px` border framing tiled and floating web panes. |
+| Token | Dark | Light | Use |
+| --- | --- | --- | --- |
+| `--hairline-divider` | `rgba(255, 255, 255, 0.08)` | `rgba(0, 0, 0, 0.08)` | Internal separators between menu sections, list items, settings rows, and split sections. |
+| `--hairline-surface` | `rgba(255, 255, 255, 0.12)` | `rgba(0, 0, 0, 0.12)` | Outer `1px` inset rim on `.tilde-popover-surface`, `.tilde-sheet-surface`, inputs, buttons, and active chrome pills. |
+| `--hairline-pane` | `rgba(255, 255, 255, 0.14)` | `rgba(0, 0, 0, 0.14)` | Outer `1px` border framing tiled and floating web panes. |
 
 Prefer `box-shadow: inset 0 0 0 1px var(--hairline-*)` on elevated surfaces so strokes stay crisp without shifting box dimensions.
 
@@ -36,32 +50,57 @@ Prefer `box-shadow: inset 0 0 0 1px var(--hairline-*)` on elevated surfaces so s
 
 ## 3. Accent & Semantic Color Policy
 
-### Single Canonical Accent: macOS System Blue `#0A84FF`
+### Single Canonical Accent: macOS System Blue (`#0A84FF` Dark / `#007AFF` Light)
 
 <!-- dowel:claim key=canonical-macos-blue-accent kind=rationale supports=entity-2cd879fc9dd3436d,entity-a8333f3d3f6b851c,entity-35c1d7c008f1f67f -->
-Tilde uses **macOS dark-mode system blue** (`--color-accent: #0a84ff`) with white foreground (`--color-on-accent: #ffffff`) on default primary buttons. Never use legacy periwinkle (`#7AA2FF`) or ad-hoc blue opacities.
+Tilde uses **macOS system blue** (`--color-accent: #0a84ff` in Dark, `#007aff` in Light) with white foreground (`--color-on-accent: #ffffff`) on default primary buttons, and `--color-accent-text` (`#0a84ff` in Dark, `#0066d6` in Light) for WCAG AA contrast on small accent text over light surfaces. Never use legacy periwinkle (`#7AA2FF`) or ad-hoc blue opacities.
 
 Strictly **three strengths only**:
 
-| Strength | Token | Value | Allowed Uses |
-| --- | --- | --- | --- |
-| **Solid** | `--color-accent` | `#0a84ff` | Default/primary button fill (with `--color-on-accent: #ffffff`), active switches/checkboxes/radios, active indicator bars, links, active toggle icons. |
-| **Selection wash** | `--color-accent-fill` | `rgba(10, 132, 255, 0.18)` | Selected sidebar/list/menu rows, highlighted Command Bar results, active segmented/filter pills. |
-| **Focus ring** | `--color-accent-ring` | `rgba(10, 132, 255, 0.40)` | Keyboard `:focus-visible` outlines and active drag-and-drop insertion/target rings. |
+| Strength | Token | Dark | Light | Allowed Uses |
+| --- | --- | --- | --- | --- |
+| **Solid** | `--color-accent` | `#0a84ff` | `#007aff` | Default/primary button fill (with `--color-on-accent: #ffffff`), active switches/checkboxes/radios, active indicator bars, active toggle icons. |
+| **Text accent** | `--color-accent-text` | `#0a84ff` | `#0066d6` | Inline links and small accent labels on light/white surfaces (passes WCAG AA `>= 4.5:1` where `#007aff` is ~4.0:1). |
+| **Selection wash** | `--color-accent-fill` | `rgba(10, 132, 255, 0.18)` | `rgba(0, 122, 255, 0.14)` | Selected sidebar/list/menu rows, highlighted Command Bar results, active segmented/filter pills. |
+| **Focus ring** | `--color-accent-ring` | `rgba(10, 132, 255, 0.40)` | `rgba(0, 122, 255, 0.40)` | Keyboard `:focus-visible` outlines and active drag-and-drop insertion/target rings. |
 
 ### Neutral & Semantic Colors (Single Token Per Meaning)
 
-| Role | Token | Value | Guidance |
+| Role | Token | Dark | Light | Guidance |
+| --- | --- | --- | --- | --- |
+| Hover fill | `--color-hover` | `rgba(255, 255, 255, 0.06)` | `rgba(0, 0, 0, 0.05)` | Neutral pointer hover background on interactive items. |
+| Pressed fill | `--color-pressed` | `rgba(255, 255, 255, 0.10)` | `rgba(0, 0, 0, 0.09)` | Active/mousedown state on neutral controls. |
+| Primary text | `--color-text` | `#ededf0` | `#1d1d1f` | Titles, commands, primary labels, active tabs. |
+| Secondary text | `--color-text-secondary` | `#a0a2ab` | `rgba(29, 29, 31, 0.68)` | Descriptions, inactive tab titles, secondary icons, section headers. |
+| Muted text | `--color-text-muted` | `#858790` | `#63656e` | Placeholders, keycaps, metadata counts, fallback icons (WCAG AA compliant). |
+| Tertiary text | `--color-text-tertiary` | `rgba(237, 237, 240, 0.46)` | `rgba(29, 29, 31, 0.46)` | Low-emphasis hints, disabled affordances, and subtle chrome captions. |
+| Warning | `--color-warning` | `#f5b951` | `#b25000` | Single warning color across the entire app (insecure HTTP, caution states). |
+| Warning fill | `--color-warning-fill` | `rgba(245, 185, 81, 0.14)` | `rgba(178, 80, 0, 0.12)` | Subtle fill behind warning badges and caution callouts. |
+| Danger | `--color-danger` | `#ff453a` | `#d70015` | macOS system red for destructive actions, blocked indicators, critical errors. |
+| Danger fill | `--color-danger-fill` | `rgba(255, 69, 58, 0.14)` | `rgba(215, 0, 21, 0.12)` | Subtle fill behind destructive buttons, danger badges, and error banners. |
+| Success | `--color-success` | `#30d158` | `#248a3d` | Restrained, muted use only (completed download checkmark, verified status). Never decorative neon fills. |
+| Success fill | `--color-success-fill` | `rgba(48, 209, 88, 0.14)` | `rgba(36, 138, 61, 0.12)` | Subtle fill behind verified status pills and positive diff lines. |
+
+### Semantic Chrome, Control & Shadow Tokens
+
+Use these semantic helper tokens instead of ad-hoc white/black alpha overlays or raw `box-shadow` literals:
+
+| Role | Token | Dark | Light |
 | --- | --- | --- | --- |
-| Hover fill | `--color-hover` | `rgba(255, 255, 255, 0.06)` | Neutral pointer hover background on interactive items. |
-| Pressed fill | `--color-pressed` | `rgba(255, 255, 255, 0.10)` | Active/mousedown state on neutral controls. |
-| Primary text | `--color-text` | `#ededf0` | Titles, commands, primary labels, active tabs. |
-| Secondary text | `--color-text-secondary` | `#a0a2ab` | Descriptions, inactive tab titles, secondary icons, section headers. |
-| Muted text | `--color-text-muted` | `#858790` | Placeholders, keycaps, metadata counts, disabled labels. |
-| Warning | `--color-warning` | `#f5b951` | Single warning yellow across the entire app (insecure HTTP, caution states). |
-| Danger | `--color-danger` | `#ff453a` | macOS dark-mode system red for destructive actions, blocked indicators, critical errors. |
-| Danger fill | `--color-danger-fill` | `rgba(255, 69, 58, 0.14)` | Subtle fill behind destructive buttons, danger badges, and error banners. |
-| Success | `--color-success` | `#30d158` | Restrained, muted use only (completed download checkmark, verified status). Never decorative neon fills. |
+| Control surface (rest) | `--color-surface-control` | `rgba(255, 255, 255, 0.06)` | `rgba(0, 0, 0, 0.045)` |
+| Control surface (hover) | `--color-surface-control-hover` | `rgba(255, 255, 255, 0.10)` | `rgba(0, 0, 0, 0.08)` |
+| Control surface (active) | `--color-surface-control-active` | `rgba(255, 255, 255, 0.14)` | `rgba(0, 0, 0, 0.12)` |
+| Text input field | `--color-surface-input` | `rgba(8, 9, 11, 0.55)` | `#ffffff` |
+| Scrollbar thumb | `--color-scrollbar-thumb` | `rgba(255, 255, 255, 0.16)` | `rgba(0, 0, 0, 0.18)` |
+| Scrollbar thumb (hover) | `--color-scrollbar-thumb-hover` | `rgba(255, 255, 255, 0.28)` | `rgba(0, 0, 0, 0.32)` |
+| Neutral badge fill | `--color-badge-bg` | `rgba(255, 255, 255, 0.07)` | `rgba(0, 0, 0, 0.06)` |
+| Active tab background | `--color-tab-active-bg` | `rgba(255, 255, 255, 0.10)` | `rgba(255, 255, 255, 0.85)` |
+| Hover tab background | `--color-tab-hover-bg` | `rgba(255, 255, 255, 0.06)` | `rgba(0, 0, 0, 0.05)` |
+| Pane rim (rest / active) | `--color-pane-rim` / `--color-pane-rim-active` | `var(--hairline-pane)` / `var(--color-accent)` | `var(--hairline-pane)` / `var(--color-accent)` |
+| Split gutter hover | `--color-gutter-hover` | `rgba(255, 255, 255, 0.14)` | `rgba(0, 0, 0, 0.14)` |
+| Popover / HUD shadow | `--shadow-popover` / `--shadow-hud` | `0 10px 28px rgba(0, 0, 0, 0.46), 0 1px 3px rgba(0, 0, 0, 0.34)` | `0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.08)` |
+| Sheet shadow | `--shadow-sheet` | `0 22px 60px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.40)` | `0 20px 50px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.10)` |
+| Floating pane shadow | `--shadow-floating-pane` | `0 18px 48px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.36)` | `0 16px 40px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.09)` |
 
 ---
 
@@ -188,7 +227,7 @@ All shared UI building blocks live in `packages/ui/src/primitives/` and consume 
 Run via `pnpm --dir apps/desktop test` alongside `apps/desktop/test/overlay-layering-guardrail.test.mts`. Changes that violate any rule below fail CI and must not ship:
 
 1. **Zero-occlusion layering:** Base shell chrome under `packages/ui/src/shell/` never renders `createPortal`, `role="menu"`, `role="listbox"`, `role="dialog"`, or `aria-modal` (`apps/desktop/test/overlay-layering-guardrail.test.mts`).
-2. **No legacy periwinkle or off-scale accent:** No `#7aa2ff` / `rgba(122, 162, 255, ...)` or blue accent opacities outside `--color-accent`, `--color-accent-fill`, and `--color-accent-ring`.
+2. **No legacy periwinkle or off-scale accent:** No `#7aa2ff` / `rgba(122, 162, 255, ...)` or blue accent opacities outside `--color-accent`, `--color-accent-text`, `--color-accent-fill`, and `--color-accent-ring`.
 3. **Flat material only:** No SVG displacement lenses (`feDisplacementMap`, `LiquidGlassLensFilter`), no multi-layer specular rim shadows, no gradient surface fills, and no pointer-tracking glare (`trackGlassPointer`).
 4. **Native macOS cursors:** No `cursor: pointer` on desktop UI chrome controls.
 5. **No uppercase tracked headers:** No `text-transform: uppercase` combined with wide `letter-spacing` on headings or section labels.
