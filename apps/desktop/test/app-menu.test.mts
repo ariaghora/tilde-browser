@@ -61,6 +61,8 @@ function createRecordingCallbacks(): {
   const calls: string[] = [];
   const callbacks: AppMenuModule.AppMenuCallbacks = {
     openSettings: (section) => calls.push(section ? `openSettings:${section}` : 'openSettings'),
+    checkForUpdates: () => calls.push('checkForUpdates'),
+    quitAndInstallUpdate: () => calls.push('quitAndInstallUpdate'),
     newWindow: () => calls.push('newWindow'),
     newTab: () => calls.push('newTab'),
     duplicateTab: () => calls.push('duplicateTab'),
@@ -121,6 +123,10 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
   // Tilde (App) menu
   const appSubmenu = getSubmenu(template, 'Tilde');
   const settingsItem = findMenuItem(appSubmenu, 'Settings…');
+  const aboutIndex = appSubmenu.findIndex((item) => item.role === 'about');
+  assert.ok(aboutIndex >= 0, 'expected About role in Tilde menu');
+  assert.equal(appSubmenu[aboutIndex + 1]?.label, 'Check for Updates…');
+  assert.equal(appSubmenu[aboutIndex + 2]?.type, 'separator');
   assert.equal(settingsItem.accelerator, 'CmdOrCtrl+,');
   const quitIndex = appSubmenu.findIndex((item) => item.role === 'quit');
   assert.ok(quitIndex > 0, 'expected Quit role in Tilde menu');
@@ -178,6 +184,7 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
     expectedCall: string;
   }> = [
     // Tilde
+    { menu: 'Tilde', label: 'Check for Updates…', expectedCall: 'checkForUpdates' },
     { menu: 'Tilde', label: 'Settings…', accelerator: 'CmdOrCtrl+,', expectedCall: 'openSettings' },
 
     // File
@@ -401,4 +408,82 @@ test('buildAppMenuTemplate renders Profiles menu entries with active checkmark a
     'newProfileWindow',
     'manageProfiles',
   ]);
+});
+
+test('buildAppMenuTemplate switches between Check for Updates… and Restart to Update (vX.Y.Z)…', () => {
+  // Default / empty updateReadyVersion renders Check for Updates…
+  for (const updateReadyVersion of [undefined, null, '', '   '] as const) {
+    const { callbacks, calls } = createRecordingCallbacks();
+    const template = buildAppMenuTemplate(callbacks, {
+      appName: 'Tilde',
+      platform: 'darwin',
+      updateReadyVersion,
+    });
+    const appSubmenu = getSubmenu(template, 'Tilde');
+    const aboutIndex = appSubmenu.findIndex((item) => item.role === 'about');
+    assert.equal(appSubmenu[aboutIndex + 1]?.label, 'Check for Updates…');
+    assert.equal(appSubmenu[aboutIndex + 2]?.type, 'separator');
+    assert.equal(appSubmenu[aboutIndex + 3]?.label, 'Settings…');
+    triggerClick(findMenuItem(appSubmenu, 'Check for Updates…'));
+    assert.deepEqual(calls, ['checkForUpdates']);
+  }
+
+  // Plain semver renders Restart to Update (vX.Y.Z)…
+  {
+    const { callbacks, calls } = createRecordingCallbacks();
+    const template = buildAppMenuTemplate(callbacks, {
+      appName: 'Tilde',
+      platform: 'darwin',
+      updateReadyVersion: '1.4.2',
+    });
+    const appSubmenu = getSubmenu(template, 'Tilde');
+    const aboutIndex = appSubmenu.findIndex((item) => item.role === 'about');
+    assert.equal(appSubmenu[aboutIndex + 1]?.label, 'Restart to Update (v1.4.2)…');
+    assert.equal(appSubmenu[aboutIndex + 2]?.type, 'separator');
+    assert.equal(appSubmenu.some((item) => item.label === 'Check for Updates…'), false);
+    triggerClick(findMenuItem(appSubmenu, 'Restart to Update (v1.4.2)…'));
+    assert.deepEqual(calls, ['quitAndInstallUpdate']);
+  }
+
+  // Leading "v" does not produce double "vv"
+  {
+    const { callbacks, calls } = createRecordingCallbacks();
+    const template = buildAppMenuTemplate(callbacks, {
+      appName: 'Tilde',
+      platform: 'darwin',
+      updateReadyVersion: 'v2.0.0-beta.1',
+    });
+    const appSubmenu = getSubmenu(template, 'Tilde');
+    const restartItem = findMenuItem(appSubmenu, 'Restart to Update (v2.0.0-beta.1)…');
+    assert.equal(appSubmenu.some((item) => item.label?.includes('vv')), false);
+    triggerClick(restartItem);
+    assert.deepEqual(calls, ['quitAndInstallUpdate']);
+  }
+});
+
+test('installAppMenu forwards updateReadyVersion to the built macOS template', () => {
+  const { callbacks, calls } = createRecordingCallbacks();
+  let capturedTemplate: MenuItemConstructorOptions[] | null = null;
+  const fakeMenu = { id: 'mock-update-menu' } as unknown as Menu;
+
+  installAppMenu(callbacks, {
+    appName: 'Tilde',
+    platform: 'darwin',
+    updateReadyVersion: '0.9.5',
+    menu: {
+      buildFromTemplate(template) {
+        capturedTemplate = template;
+        return fakeMenu;
+      },
+      setApplicationMenu() {
+        // noop
+      },
+    },
+  });
+
+  assert.ok(capturedTemplate, 'expected buildFromTemplate to receive template');
+  const appSubmenu = getSubmenu(capturedTemplate, 'Tilde');
+  const restartItem = findMenuItem(appSubmenu, 'Restart to Update (v0.9.5)…');
+  triggerClick(restartItem);
+  assert.deepEqual(calls, ['quitAndInstallUpdate']);
 });

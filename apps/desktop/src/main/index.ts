@@ -43,6 +43,7 @@ import {
   type ProfileRuntimeManager,
 } from './profile-runtime';
 import { runSmokeCheck } from './smoke-check';
+import { createAppUpdaterManager, type AppUpdaterManager } from './updater';
 import type {
   CreateProfileInput,
   ProfileSummary,
@@ -50,6 +51,7 @@ import type {
   ResolvedTheme,
   ThemePreference,
   UpdateProfileInput,
+  UpdateStatusSnapshot,
 } from '../shared/contract';
 import {
   createProfileStore,
@@ -73,6 +75,7 @@ import {
   normalizeProfileAvatarIcon,
   registerShellIpcHandlers,
   setProfileIpcHandlers,
+  setUpdateIpcHandlers,
 } from './window-manager';
 import { computeCascadedWindowBounds } from './window-registry';
 
@@ -107,8 +110,10 @@ let settingsStore: SettingsStore | null = null;
 let profileStore: ProfileStore | null = null;
 let profileRuntimeManager: ProfileRuntimeManager | null = null;
 let memorySaver: MemorySaverScheduler | null = null;
+let updaterManager: AppUpdaterManager | null = null;
 let unsubscribeSettingsSync: (() => void) | null = null;
 let unsubscribeProfileStore: (() => void) | null = null;
+let unsubscribeUpdater: (() => void) | null = null;
 let nativeThemeListener: (() => void) | null = null;
 let lastBroadcastResolvedTheme: ResolvedTheme | null = null;
 const windowExtrasById = new Map<number, PersistedWorkspaceExtras>();
@@ -116,6 +121,8 @@ const lastClosedWindowEntryByProfile = new Map<string, PersistedWindowStateInput
 const profileLastUsedAt = new Map<string, number>();
 const deletingProfileIds = new Set<string>();
 let lastMenuActiveProfileId: string | null = null;
+let lastMenuUpdateReadyVersion: string | null = null;
+let lastToastedUpdateVersion: string | null = null;
 let quitFlushed = false;
 let appQuitting = false;
 const pendingExternalUrls: string[] = [];
@@ -233,6 +240,10 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
     }
   }
 
+  if (updaterManager) {
+    updaterManager.setAutoCheckEnabled(next.general.autoCheckUpdates);
+  }
+
   for (const win of mainWindowRegistry.getAllWindows()) {
     if (win.isDestroyed()) continue;
     win.controller.setSearchSettings({
@@ -256,6 +267,7 @@ interface SharedServices {
   profiles: ProfileStore;
   runtimes: ProfileRuntimeManager;
   memorySaver: MemorySaverScheduler;
+  updater: AppUpdaterManager;
 }
 
 function ensureStores(): SharedServices {
@@ -322,6 +334,21 @@ function ensureStores(): SharedServices {
     });
     memorySaver.start();
   }
+  if (!updaterManager) {
+    updaterManager = createAppUpdaterManager({
+      currentVersion: app.getVersion(),
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      arch: process.arch,
+      autoCheckEnabled: settingsStore.get().general.autoCheckUpdates,
+      log: (message) => console.log(`[tilde:updater] ${message}`),
+    });
+  }
+  if (!unsubscribeUpdater) {
+    unsubscribeUpdater = updaterManager.onChange((status) => {
+      handleUpdateStatusChange(status);
+    });
+  }
   if (!unsubscribeSettingsSync) {
     unsubscribeSettingsSync = settingsStore.onChange((next, previous) => {
       propagateSettingsToServices(next, previous);
@@ -339,7 +366,66 @@ function ensureStores(): SharedServices {
     profiles: profileStore,
     runtimes: profileRuntimeManager,
     memorySaver,
+    updater: updaterManager,
   };
+}
+
+function getUpdateReadyVersion(status?: UpdateStatusSnapshot | null): string | null {
+  if (!status || status.state !== 'downloaded') return null;
+  const candidate = status.availableVersion?.trim() || status.releaseName?.trim() || '';
+  return candidate.length > 0 ? candidate : null;
+}
+
+function broadcastUpdateStatus(): void {
+  for (const win of mainWindowRegistry.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    win.pushUpdateStatus();
+  }
+}
+
+function handleUpdateStatusChange(status: UpdateStatusSnapshot): void {
+  broadcastUpdateStatus();
+
+  const nextReadyVersion = getUpdateReadyVersion(status);
+  if (nextReadyVersion !== lastMenuUpdateReadyVersion) {
+    lastMenuUpdateReadyVersion = nextReadyVersion;
+    installApplicationMenu();
+  }
+
+  if (status.state === 'downloaded') {
+    const versionKey = status.availableVersion?.trim() || status.releaseName?.trim() || 'latest';
+    if (versionKey !== lastToastedUpdateVersion) {
+      lastToastedUpdateVersion = versionKey;
+      const target =
+        mainWindowRegistry.getFocusedWindow() ??
+        mainWindowRegistry.getAllWindows().find((win) => !win.isDestroyed()) ??
+        null;
+      if (target && !target.isDestroyed()) {
+        const cleanVersion = status.availableVersion?.trim().replace(/^v/i, '') ?? '';
+        const title = cleanVersion ? `Update ready: Tilde v${cleanVersion}` : 'Update ready';
+        target.pushToast(
+          `${title} — Restart from Tilde menu or Settings → About`,
+          'neutral',
+          8000,
+        );
+      }
+    }
+  }
+}
+
+function triggerQuitAndInstallUpdate(): boolean {
+  if (!updaterManager) return false;
+  if (updaterManager.getStatus().state !== 'downloaded') {
+    return updaterManager.quitAndInstall();
+  }
+  appQuitting = true;
+  flushPersistenceOnQuit();
+  const started = updaterManager.quitAndInstall();
+  if (!started) {
+    appQuitting = false;
+    quitFlushed = false;
+  }
+  return started;
 }
 
 function buildProfileSummaries(): ProfileSummary[] {
@@ -467,6 +553,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     profiles,
     runtimes,
     memorySaver: sharedMemorySaver,
+    updater,
   } = ensureStores();
   const requestedProfileId = options.profileId?.trim() || DEFAULT_PROFILE_ID;
   const profileId = profiles.get(requestedProfileId) ? requestedProfileId : DEFAULT_PROFILE_ID;
@@ -543,6 +630,11 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     memorySaver: sharedMemorySaver,
     initialWindowBounds: initialBounds,
     getProfilesSnapshot: () => buildProfileSummaries(),
+    updateCallbacks: {
+      getUpdateStatus: () => updater.getStatus(),
+      checkForUpdates: () => updater.checkForUpdates({ manual: true }),
+      quitAndInstallUpdate: () => triggerQuitAndInstallUpdate(),
+    },
     onWindowBoundsChange: (bounds) => {
       const prev = windowExtrasById.get(win.windowId) ?? {};
       windowExtrasById.set(win.windowId, { ...prev, windowBounds: bounds });
@@ -822,6 +914,8 @@ function installApplicationMenu(): void {
     profileStore?.getLastActiveProfileId() ??
     DEFAULT_PROFILE_ID;
   lastMenuActiveProfileId = activeProfileId;
+  const updateReadyVersion = getUpdateReadyVersion(updaterManager?.getStatus());
+  lastMenuUpdateReadyVersion = updateReadyVersion;
   const menuProfiles = (profileStore?.list() ?? []).map((profile) => ({
     id: profile.id,
     name: profile.name,
@@ -832,6 +926,24 @@ function installApplicationMenu(): void {
   installAppMenu(
     {
       openSettings: (section) => withFocusedWindow((win) => win.openSettings(section))(),
+      checkForUpdates: () => {
+        const focused = mainWindowRegistry.getFocusedWindow();
+        if (focused && !focused.isDestroyed()) {
+          focused.openSettings('about');
+        } else {
+          void openProfileWindow(activeProfileId)
+            .then((win) => win.openSettings('about'))
+            .catch((error) => {
+              console.error('[tilde:updater] openSettings("about") failed:', error);
+            });
+        }
+        void updaterManager?.checkForUpdates({ manual: true }).catch((error) => {
+          console.error('[tilde:updater] manual checkForUpdates failed:', error);
+        });
+      },
+      quitAndInstallUpdate: () => {
+        triggerQuitAndInstallUpdate();
+      },
       newWindow: () => {
         const focused = mainWindowRegistry.getFocusedWindow();
         createMainWindow({
@@ -922,7 +1034,7 @@ function installApplicationMenu(): void {
         }
       },
     },
-    { appName: app.name, profiles: menuProfiles, activeProfileId },
+    { appName: app.name, profiles: menuProfiles, activeProfileId, updateReadyVersion },
   );
 }
 
@@ -1039,12 +1151,21 @@ async function bootstrap(): Promise<void> {
       await openProfileWindow(profileId);
     },
   });
+  setUpdateIpcHandlers({
+    getUpdateStatus: () => services.updater.getStatus(),
+    checkForUpdates: () => services.updater.checkForUpdates({ manual: true }),
+    quitAndInstallUpdate: () => triggerQuitAndInstallUpdate(),
+  });
   registerShellIpcHandlers();
 
   const startupProfileId = services.profiles.getLastActiveProfileId();
   await openOrRestoreProfileWindows(startupProfileId);
 
   installApplicationMenu();
+
+  if (!SMOKE_CHECK && !VERIFY_DRM) {
+    services.updater.start();
+  }
 
   const initialWindow = mainWindowRegistry.getFocusedWindow();
   if (staleWorkspaceBundles.length > 0 && initialWindow && !initialWindow.isDestroyed()) {
@@ -1105,7 +1226,12 @@ async function bootstrap(): Promise<void> {
     unsubscribeSettingsSync = null;
     unsubscribeProfileStore?.();
     unsubscribeProfileStore = null;
+    unsubscribeUpdater?.();
+    unsubscribeUpdater = null;
     setProfileIpcHandlers(null);
+    setUpdateIpcHandlers(null);
+    updaterManager?.dispose();
+    updaterManager = null;
     memorySaver?.dispose();
     profileRuntimeManager?.dispose({ flush: false });
     profileStore?.dispose();

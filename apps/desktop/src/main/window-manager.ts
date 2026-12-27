@@ -70,6 +70,7 @@ import {
   type TopPopoverKind,
   type TopPopoverState,
   type UpdateProfileInput,
+  type UpdateStatusSnapshot,
   type UrlSuggestion,
   type WorkspaceSnapshot,
 } from '../shared/contract';
@@ -165,6 +166,12 @@ import {
   type RegistrableWindow,
 } from './window-registry';
 
+export interface MainWindowUpdateCallbacks {
+  getUpdateStatus?: () => UpdateStatusSnapshot;
+  checkForUpdates?: () => Promise<UpdateStatusSnapshot> | UpdateStatusSnapshot;
+  quitAndInstallUpdate?: () => Promise<boolean> | boolean;
+}
+
 export interface MainWindowOptions {
   controller: WorkspaceController;
   preloadPath: string;
@@ -198,6 +205,8 @@ export interface MainWindowOptions {
   initialWindowBounds?: Rect;
   /** Returns live profile summaries (including open window & tab counts) for snapshot broadcast. */
   getProfilesSnapshot?: () => ProfileSummary[];
+  /** Optional auto-update status and action callbacks. */
+  updateCallbacks?: MainWindowUpdateCallbacks;
   /** Called whenever window bounds change (drives debounced workspace persistence). */
   onWindowBoundsChange?: (bounds: Rect) => void;
   /** Called whenever pane header auto-hide toggles. */
@@ -377,6 +386,7 @@ export function storeSettingsToContract(stored: StoreTildeSettings): ContractTil
     blankLinkTarget: stored.general.newLinkBehavior,
     downloadDir: stored.general.downloadDirectory,
     askWhereToSave: stored.general.askWhereToSave,
+    autoCheckUpdates: stored.general.autoCheckUpdates,
     theme: stored.appearance.theme,
     defaultTabBarMode: stored.appearance.defaultTabBarMode,
     paneHeaderAutoHide: stored.appearance.paneHeaderAutoHide,
@@ -403,6 +413,7 @@ export function contractSettingsPatchToStore(
   if (patch.blankLinkTarget !== undefined) general.newLinkBehavior = patch.blankLinkTarget;
   if (patch.downloadDir !== undefined) general.downloadDirectory = patch.downloadDir;
   if (patch.askWhereToSave !== undefined) general.askWhereToSave = patch.askWhereToSave;
+  if (patch.autoCheckUpdates !== undefined) general.autoCheckUpdates = patch.autoCheckUpdates;
   if (Object.keys(general).length > 0) result.general = general;
 
   const appearance: NonNullable<StoreTildeSettingsPatch['appearance']> = {};
@@ -508,6 +519,9 @@ function sanitizeSettingsPatch(raw: unknown): ContractTildeSettingsPatch {
   }
   if (typeof record.downloadDir === 'string') patch.downloadDir = record.downloadDir;
   if (typeof record.askWhereToSave === 'boolean') patch.askWhereToSave = record.askWhereToSave;
+  if (typeof record.autoCheckUpdates === 'boolean') {
+    patch.autoCheckUpdates = record.autoCheckUpdates;
+  }
   if (
     record.theme === 'system' ||
     record.theme === 'light' ||
@@ -632,6 +646,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly permissionManager?: PermissionManager;
   private readonly memorySaver?: MemorySaverScheduler;
   private readonly getProfilesSnapshot?: () => ProfileSummary[];
+  private readonly updateCallbacks?: MainWindowUpdateCallbacks;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
   private readonly onPaneHeaderAutoHideChange?: (enabled: boolean) => void;
   private readonly onTabCountChange?: (window: MainWindow) => void;
@@ -697,6 +712,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.permissionManager = options.permissionManager;
     this.memorySaver = options.memorySaver;
     this.getProfilesSnapshot = options.getProfilesSnapshot;
+    this.updateCallbacks = options.updateCallbacks;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
     this.onPaneHeaderAutoHideChange = options.onPaneHeaderAutoHideChange;
     this.onTabCountChange = options.onTabCountChange;
@@ -3914,6 +3930,27 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         manageProfiles: () => {
           this.openSettings('profiles');
         },
+        checkForUpdates: () => {
+          this.openSettings('about');
+          const check =
+            this.updateCallbacks?.checkForUpdates ??
+            (updateIpcHandlers ? () => updateIpcHandlers!.checkForUpdates() : undefined);
+          if (check) {
+            void Promise.resolve(check()).catch((error) => {
+              this.log(`command check-for-updates failed: ${String(error)}`);
+            });
+          }
+        },
+        installUpdate: () => {
+          const install =
+            this.updateCallbacks?.quitAndInstallUpdate ??
+            (updateIpcHandlers ? () => updateIpcHandlers!.quitAndInstallUpdate() : undefined);
+          if (install) {
+            void Promise.resolve(install()).catch((error) => {
+              this.log(`command install-update failed: ${String(error)}`);
+            });
+          }
+        },
       });
       if (result.restoreFocus) {
         const nextActive = this.controller.getSnapshot().activePaneId;
@@ -4706,8 +4743,27 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.presented ?? this.controller.getSnapshot();
   }
 
+  /** Returns the current auto-update status snapshot for this window, if wired. */
+  getUpdateStatusSnapshot(): UpdateStatusSnapshot | undefined {
+    if (this.updateCallbacks?.getUpdateStatus) {
+      return this.updateCallbacks.getUpdateStatus();
+    }
+    return updateIpcHandlers?.getUpdateStatus();
+  }
+
+  /** Returns this window's optional per-window update callbacks. */
+  getUpdateCallbacks(): MainWindowUpdateCallbacks | undefined {
+    return this.updateCallbacks;
+  }
+
   /** Re-presents the current workspace snapshot so updated profile summaries reach shell renderers. */
   refreshProfileSnapshot(): void {
+    if (this.disposed) return;
+    this.refresh(false);
+  }
+
+  /** Re-presents the current workspace snapshot so updated auto-update status reaches shell & Settings views. */
+  pushUpdateStatus(): void {
     if (this.disposed) return;
     this.refresh(false);
   }
@@ -5019,6 +5075,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
 
     const { activeProfile, profiles } = this.resolveProfilesForSnapshot(target);
+    const updateStatus = this.getUpdateStatusSnapshot();
 
     const snapshot: WorkspaceSnapshot = {
       ...target,
@@ -5055,6 +5112,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       toasts: htmlFsActive ? [] : [...this.toasts],
       activeProfile,
       profiles,
+      ...(updateStatus ? { updateStatus } : {}),
     };
 
     const currentAllPaneIds = this.controller.getAllPaneIds();
@@ -6010,12 +6068,23 @@ export interface ProfileIpcHandlers {
   openProfileWindow(profileId: string): Promise<void> | void;
 }
 
+export interface UpdateIpcHandlers {
+  getUpdateStatus(): UpdateStatusSnapshot;
+  checkForUpdates(): Promise<UpdateStatusSnapshot> | UpdateStatusSnapshot;
+  quitAndInstallUpdate(): Promise<boolean> | boolean;
+}
+
 export const mainWindowRegistry = new WindowRegistry<MainWindow, WebContents>();
 let ipcRegistered = false;
 let profileIpcHandlers: ProfileIpcHandlers | null = null;
+let updateIpcHandlers: UpdateIpcHandlers | null = null;
 
 export function setProfileIpcHandlers(handlers: ProfileIpcHandlers | null): void {
   profileIpcHandlers = handlers;
+}
+
+export function setUpdateIpcHandlers(handlers: UpdateIpcHandlers | null): void {
+  updateIpcHandlers = handlers;
 }
 
 export function setActiveMainWindow(win: MainWindow | null): void {
@@ -7117,6 +7186,55 @@ export function registerShellIpcHandlers(): void {
         win.closeTopPopover();
       }
       await profileIpcHandlers.openProfileWindow(profileId);
+    }),
+  );
+
+  const fallbackDisabledUpdateStatus = (): UpdateStatusSnapshot => ({
+    state: 'disabled',
+    currentVersion: typeof app?.getVersion === 'function' ? app.getVersion() : '0.0.0',
+    availableVersion: null,
+    releaseName: null,
+    releaseNotes: null,
+    releaseDate: null,
+    checkedAt: null,
+    errorMessage: null,
+    feedUrl: null,
+    supported: false,
+  });
+
+  ipcMain.handle(
+    S.getUpdateStatus,
+    shellHandler((win) => {
+      const status = win.getUpdateStatusSnapshot();
+      return status ?? fallbackDisabledUpdateStatus();
+    }),
+  );
+
+  ipcMain.handle(
+    S.checkForUpdates,
+    shellHandler(async (win) => {
+      const callbacks = win.getUpdateCallbacks();
+      if (callbacks?.checkForUpdates) {
+        return await callbacks.checkForUpdates();
+      }
+      if (updateIpcHandlers) {
+        return await updateIpcHandlers.checkForUpdates();
+      }
+      return fallbackDisabledUpdateStatus();
+    }),
+  );
+
+  ipcMain.handle(
+    S.quitAndInstallUpdate,
+    shellHandler(async (win) => {
+      const callbacks = win.getUpdateCallbacks();
+      if (callbacks?.quitAndInstallUpdate) {
+        return await callbacks.quitAndInstallUpdate();
+      }
+      if (updateIpcHandlers) {
+        return await updateIpcHandlers.quitAndInstallUpdate();
+      }
+      return false;
     }),
   );
 

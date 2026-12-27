@@ -21,6 +21,8 @@ export interface AppMenuProfileItem {
 export interface AppMenuCallbacks {
   // Tilde (App) menu
   openSettings?: (section?: string) => void;
+  checkForUpdates?: () => void;
+  quitAndInstallUpdate?: () => void;
 
   // File menu
   newWindow?: () => void;
@@ -88,6 +90,8 @@ export interface BuildAppMenuOptions {
   profiles?: readonly AppMenuProfileItem[];
   /** Active profile ID marked with a checkmark in the Profiles menu. */
   activeProfileId?: string;
+  /** Downloaded update version ready to install; switches app menu item to "Restart to Update…". */
+  updateReadyVersion?: string | null;
 }
 
 export interface ElectronMenuLike {
@@ -122,12 +126,31 @@ export function buildAppMenuTemplate(
     },
   }));
 
+  const normalizedUpdateVersion =
+    typeof options.updateReadyVersion === 'string'
+      ? options.updateReadyVersion.trim().replace(/^v/i, '')
+      : '';
+  const updateMenuItem: MenuItemConstructorOptions = normalizedUpdateVersion
+    ? {
+        label: `Restart to Update (v${normalizedUpdateVersion})…`,
+        click: () => {
+          callbacks.quitAndInstallUpdate?.();
+        },
+      }
+    : {
+        label: 'Check for Updates…',
+        click: () => {
+          callbacks.checkForUpdates?.();
+        },
+      };
+
   const appMenu: MenuItemConstructorOptions[] = isMac
     ? [
         {
           label: appName,
           submenu: [
             { role: 'about' },
+            updateMenuItem,
             { type: 'separator' },
             {
               label: 'Settings…',
@@ -620,6 +643,9 @@ export function installAppMenu(
   const template = buildAppMenuTemplate(callbacks, {
     appName: options.appName ?? defaults.appName,
     platform: options.platform,
+    profiles: options.profiles,
+    activeProfileId: options.activeProfileId,
+    updateReadyVersion: options.updateReadyVersion,
   });
   const built = menuApi.buildFromTemplate(template);
   menuApi.setApplicationMenu(built);

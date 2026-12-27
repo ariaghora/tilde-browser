@@ -75,7 +75,9 @@ export type CommandBarActionId =
   | 'sleep-inactive-panes'
   | 'switch-profile'
   | 'new-profile-window'
-  | 'manage-profiles';
+  | 'manage-profiles'
+  | 'check-for-updates'
+  | 'install-update';
 
 export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.freeze([
   'toggle-tab-bar',
@@ -118,6 +120,8 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'switch-profile',
   'new-profile-window',
   'manage-profiles',
+  'check-for-updates',
+  'install-update',
 ]);
 
 export interface CommandBarActionHandlers {
@@ -158,6 +162,8 @@ export interface CommandBarActionHandlers {
   switchProfile?: () => void;
   newProfileWindow?: () => void;
   manageProfiles?: () => void;
+  checkForUpdates?: () => void;
+  installUpdate?: () => void;
 }
 
 export interface CommandBarActionResult {
@@ -294,6 +300,12 @@ export function executeCommandBarAction(
       return { handled: true, restoreFocus: false };
     case 'manage-profiles':
       handlers.manageProfiles?.();
+      return { handled: true, restoreFocus: false };
+    case 'check-for-updates':
+      handlers.checkForUpdates?.();
+      return { handled: true, restoreFocus: false };
+    case 'install-update':
+      handlers.installUpdate?.();
       return { handled: true, restoreFocus: false };
     default:
       return { handled: false, restoreFocus: true };
