@@ -25,6 +25,13 @@ export interface ParsedCrxArchive {
   formatVersion: 2 | 3;
   extensionId: string;
   zipBuffer: Buffer;
+  /** DER-encoded public key matching `extensionId` when present in the CRX header. */
+  publicKey?: Buffer;
+}
+
+export interface ExtractCrxBufferOptions {
+  /** Optional expected 32-char Chromium extension ID; throws on mismatch before extraction. */
+  expectedId?: string;
 }
 
 export interface CrxExtractResult {
@@ -72,41 +79,60 @@ function readProtobufVarint(buf: Buffer, offset: number): { value: number; nextO
 }
 
 /**
- * Extracts a length-delimited protobuf field (wire type 2) matching `targetField`
+ * Extracts all length-delimited protobuf fields (wire type 2) matching `targetField`
  * from `buf`, scanning sequentially without allocating a full protobuf decoder.
  */
-function readProtobufBytesField(buf: Buffer, targetField: number): Buffer | null {
+function readAllProtobufBytesFields(buf: Buffer, targetField: number): Buffer[] {
+  const matches: Buffer[] = [];
   let offset = 0;
   while (offset < buf.length) {
     const tag = readProtobufVarint(buf, offset);
-    if (!tag) return null;
+    if (!tag) return matches;
     offset = tag.nextOffset;
     const fieldNumber = Math.floor(tag.value / 8);
     const wireType = tag.value & 0x07;
 
     if (wireType === 0) {
       const skipped = readProtobufVarint(buf, offset);
-      if (!skipped) return null;
+      if (!skipped) return matches;
       offset = skipped.nextOffset;
     } else if (wireType === 1) {
       offset += 8;
     } else if (wireType === 2) {
       const len = readProtobufVarint(buf, offset);
-      if (!len) return null;
+      if (!len) return matches;
       offset = len.nextOffset;
       const end = offset + len.value;
-      if (end > buf.length) return null;
+      if (end > buf.length) return matches;
       if (fieldNumber === targetField) {
-        return buf.subarray(offset, end);
+        matches.push(buf.subarray(offset, end));
       }
       offset = end;
     } else if (wireType === 5) {
       offset += 4;
     } else {
-      return null;
+      return matches;
     }
   }
-  return null;
+  return matches;
+}
+
+function readProtobufBytesField(buf: Buffer, targetField: number): Buffer | null {
+  const matches = readAllProtobufBytesFields(buf, targetField);
+  return matches.length > 0 ? matches[0] : null;
+}
+
+/** Returns true when bytes look like a DER-encoded ASN.1 SubjectPublicKeyInfo sequence. */
+function isLikelyDerPublicKey(bytes: Buffer | undefined): bytes is Buffer {
+  return Boolean(bytes && bytes.length >= 64 && bytes[0] === 0x30);
+}
+
+function normalizeExpectedExtensionId(expectedId: string): string {
+  const normalized = expectedId.trim().toLowerCase();
+  if (!/^[a-p]{32}$/.test(normalized)) {
+    throw new Error(`Invalid expected Chrome extension ID: "${expectedId}"`);
+  }
+  return normalized;
 }
 
 /** Checks whether a file buffer begins with the `Cr24` magic bytes. */
@@ -141,6 +167,7 @@ export function parseCrxBuffer(buffer: Buffer): ParsedCrxArchive {
       formatVersion: 2,
       extensionId,
       zipBuffer: buffer.subarray(zipOffset),
+      ...(pubKey.length > 0 ? { publicKey: pubKey } : {}),
     };
   }
 
@@ -161,10 +188,28 @@ export function parseCrxBuffer(buffer: Buffer): ParsedCrxArchive {
       crxIdBytes && crxIdBytes.length === 16
         ? encodeChromiumExtensionId(crxIdBytes)
         : deriveExtensionIdFromBytes(headerBytes.length > 0 ? headerBytes : buffer);
+
+    // Inspect AsymmetricKeyProof entries (field 2 = sha256_with_rsa, field 3 = sha256_with_ecdsa)
+    // to locate the developer's DER public key matching `extensionId`.
+    const proofMessages = [
+      ...readAllProtobufBytesFields(headerBytes, 2),
+      ...readAllProtobufBytesFields(headerBytes, 3),
+    ];
+    const proofKeys = proofMessages
+      .map((proof) => readProtobufBytesField(proof, 1))
+      .filter((pk): pk is Buffer => Boolean(pk && pk.length > 0));
+    const matchingPublicKey = proofKeys.find((pk) => deriveExtensionIdFromBytes(pk) === extensionId);
+    if (proofKeys.length > 0 && !matchingPublicKey) {
+      throw new Error(
+        `Invalid CRX3 archive: signed header extension ID "${extensionId}" does not match any proof public key`,
+      );
+    }
+
     return {
       formatVersion: 3,
       extensionId,
       zipBuffer: buffer.subarray(zipOffset),
+      ...(matchingPublicKey ? { publicKey: matchingPublicKey } : {}),
     };
   }
 
@@ -331,22 +376,82 @@ export function extractZipBufferToDir(zipBuffer: Buffer, destDir: string): numbe
   return fileCount;
 }
 
-/**
- * Extracts a `.crx` file into `<extensionsRootDir>/<extensionId>/` atomically.
- * Validates that `manifest.json` exists in the extracted root before swapping.
- */
-export function extractCrxFile(crxFilePath: string, extensionsRootDir: string): CrxExtractResult {
-  const resolvedCrx = path.resolve(crxFilePath);
-  if (!fs.existsSync(resolvedCrx)) {
-    throw new Error(`CRX file does not exist: ${resolvedCrx}`);
+function ensureManifestHasPublicKey(extractedDir: string, publicKey: Buffer | undefined): void {
+  if (!isLikelyDerPublicKey(publicKey)) return;
+  const manifestPath = path.join(extractedDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) return;
+  try {
+    const rawText = fs.readFileSync(manifestPath, 'utf8');
+    const stripped = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+    const parsed = JSON.parse(stripped) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const manifestObj = parsed as Record<string, unknown>;
+    if (typeof manifestObj.key === 'string' && manifestObj.key.trim().length > 0) {
+      return;
+    }
+    manifestObj.key = publicKey.toString('base64');
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, 'utf8');
+  } catch {
+    // Leave manifest untouched if unreadable; parseExtensionManifest will surface real errors.
   }
-  const stat = fs.statSync(resolvedCrx);
-  if (!stat.isFile()) {
-    throw new Error(`CRX path is not a file: ${resolvedCrx}`);
+}
+
+/**
+ * Parses and extracts a `.crx` buffer directly into `destDir`.
+ * Validates `options.expectedId` (when provided) BEFORE writing any files, verifies
+ * root `manifest.json` presence, and injects the CRX header's DER public key into
+ * `manifest.json` when missing so Chromium derives the exact Chrome Web Store ID.
+ */
+export function extractCrxBufferToDir(
+  buffer: Buffer,
+  destDir: string,
+  options: ExtractCrxBufferOptions = {},
+): CrxExtractResult {
+  const parsed = parseCrxBuffer(buffer);
+  if (options.expectedId !== undefined) {
+    const expected = normalizeExpectedExtensionId(options.expectedId);
+    if (parsed.extensionId !== expected) {
+      throw new Error(
+        `CRX extension ID mismatch: expected "${expected}", but archive is signed for "${parsed.extensionId}"`,
+      );
+    }
   }
 
-  const raw = fs.readFileSync(resolvedCrx);
-  const parsed = parseCrxBuffer(raw);
+  const resolvedDest = path.resolve(destDir);
+  const fileCount = extractZipBufferToDir(parsed.zipBuffer, resolvedDest);
+  if (!fs.existsSync(path.join(resolvedDest, 'manifest.json'))) {
+    throw new Error('Extracted CRX archive does not contain a root manifest.json');
+  }
+
+  ensureManifestHasPublicKey(resolvedDest, parsed.publicKey);
+
+  return {
+    extensionId: parsed.extensionId,
+    extractedDir: resolvedDest,
+    formatVersion: parsed.formatVersion,
+    fileCount,
+  };
+}
+
+/**
+ * Extracts a `.crx` buffer into `<extensionsRootDir>/<extensionId>/` atomically.
+ * Validates `options.expectedId` (when provided) and verifies `manifest.json` exists
+ * in the extracted root before swapping into place.
+ */
+export function extractCrxBuffer(
+  buffer: Buffer,
+  extensionsRootDir: string,
+  options: ExtractCrxBufferOptions = {},
+): CrxExtractResult {
+  const parsed = parseCrxBuffer(buffer);
+  if (options.expectedId !== undefined) {
+    const expected = normalizeExpectedExtensionId(options.expectedId);
+    if (parsed.extensionId !== expected) {
+      throw new Error(
+        `CRX extension ID mismatch: expected "${expected}", but archive is signed for "${parsed.extensionId}"`,
+      );
+    }
+  }
 
   const rootDir = path.resolve(extensionsRootDir);
   fs.mkdirSync(rootDir, { recursive: true });
@@ -362,6 +467,7 @@ export function extractCrxFile(crxFilePath: string, extensionsRootDir: string): 
     if (!fs.existsSync(path.join(stagingDir, 'manifest.json'))) {
       throw new Error('Extracted CRX archive does not contain a root manifest.json');
     }
+    ensureManifestHasPublicKey(stagingDir, parsed.publicKey);
 
     // Swap staging directory into finalDir.
     fs.rmSync(finalDir, { recursive: true, force: true });
@@ -381,4 +487,21 @@ export function extractCrxFile(crxFilePath: string, extensionsRootDir: string): 
     }
     throw error;
   }
+}
+
+/**
+ * Extracts a `.crx` file into `<extensionsRootDir>/<extensionId>/` atomically.
+ * Validates that `manifest.json` exists in the extracted root before swapping.
+ */
+export function extractCrxFile(crxFilePath: string, extensionsRootDir: string): CrxExtractResult {
+  const resolvedCrx = path.resolve(crxFilePath);
+  if (!fs.existsSync(resolvedCrx)) {
+    throw new Error(`CRX file does not exist: ${resolvedCrx}`);
+  }
+  const stat = fs.statSync(resolvedCrx);
+  if (!stat.isFile()) {
+    throw new Error(`CRX path is not a file: ${resolvedCrx}`);
+  }
+  const raw = fs.readFileSync(resolvedCrx);
+  return extractCrxBuffer(raw, extensionsRootDir);
 }

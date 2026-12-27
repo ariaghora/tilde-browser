@@ -211,7 +211,7 @@ export interface ExtensionActionBadge {
   textColor?: string;
 }
 
-export type ExtensionSource = 'unpacked' | 'crx';
+export type ExtensionSource = 'unpacked' | 'crx' | 'webstore';
 
 export interface ExtensionSnapshot {
   /** Chromium extension ID (runtime ID when loaded, or derived/persisted ID when disabled). */

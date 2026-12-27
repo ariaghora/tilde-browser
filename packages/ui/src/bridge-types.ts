@@ -190,7 +190,7 @@ export interface ExtensionActionBadge {
   textColor?: string;
 }
 
-export type ExtensionSource = 'unpacked' | 'crx';
+export type ExtensionSource = 'unpacked' | 'crx' | 'webstore';
 
 export interface ExtensionItemSnapshot {
   id: string;

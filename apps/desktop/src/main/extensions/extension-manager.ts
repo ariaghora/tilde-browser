@@ -15,6 +15,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
+  ExtensionItemSnapshot,
   ExtensionLoadResult,
   ExtensionSnapshot,
   ExtensionSource,
@@ -25,8 +26,9 @@ import {
   writeJsonAtomicSync,
   type DataDirOptions,
 } from '../storage/atomic-fs';
-import { extractCrxFile, isCrxBuffer } from './crx';
+import { extractCrxBuffer, extractCrxFile, isCrxBuffer } from './crx';
 import { parseExtensionManifest, type ParsedExtensionManifest } from './manifest';
+import { extractManifestPermissionLists, normalizeChromeExtensionId } from './webstore';
 
 /**
  * Isolated non-browsing Electron session partition used by Tilde's sandboxed
@@ -104,6 +106,7 @@ export interface PersistedExtensionRecord {
   pinned: boolean;
   source: ExtensionSource;
   addedAt: number;
+  webstoreId?: string;
   name?: string;
   version?: string;
   description?: string;
@@ -114,6 +117,59 @@ export interface PersistedExtensionsFile {
   extensions: PersistedExtensionRecord[];
 }
 
+export type WebStoreExtensionStatus = 'installable' | 'enabled' | 'disabled';
+
+export interface ChromeManagementIconInfo {
+  size: number;
+  url: string;
+}
+
+/** Standard Chromium `chrome.management.ExtensionInfo` shape for Chrome Web Store interop. */
+export interface ChromeManagementExtensionInfo {
+  id: string;
+  name: string;
+  shortName: string;
+  description: string;
+  version: string;
+  enabled: boolean;
+  mayDisable: true;
+  isApp: false;
+  type: 'extension';
+  installType: 'normal';
+  permissions: string[];
+  hostPermissions: string[];
+  icons: ChromeManagementIconInfo[];
+}
+
+export type ExtensionLifecycleEventKind =
+  | 'installed'
+  | 'uninstalled'
+  | 'enabled'
+  | 'disabled'
+  | 'updated';
+
+export interface ExtensionLifecycleEvent {
+  kind: ExtensionLifecycleEventKind;
+  extensionId: string;
+  extension: ExtensionSnapshot;
+  managementInfo: ChromeManagementExtensionInfo;
+}
+
+export interface ExtensionChangeEvent {
+  reason:
+    | 'initialized'
+    | 'installed'
+    | 'uninstalled'
+    | 'enabled'
+    | 'disabled'
+    | 'updated'
+    | 'pinned'
+    | 'session-sync';
+  extensionId?: string;
+  extension?: ExtensionSnapshot;
+  managementInfo?: ChromeManagementExtensionInfo;
+}
+
 export interface ExtensionManagerOptions extends DataDirOptions {
   /** Browsing session whose `.extensions` API loads extensions (`session.defaultSession` in Electron). */
   session?: ExtensionSessionLike | null;
@@ -122,13 +178,33 @@ export interface ExtensionManagerOptions extends DataDirOptions {
   /** Optional parent BaseWindow getter for native open dialog sheets. */
   getParentWindow?: () => unknown;
   /** Optional change listener invoked whenever the extension list updates. */
-  onChange?: (extensions: ExtensionSnapshot[]) => void;
+  onChange?: (extensions: ExtensionSnapshot[], change?: ExtensionChangeEvent) => void;
+  /** Optional lifecycle listener for `chrome.management` onInstalled/onUninstalled/onEnabled/onDisabled events. */
+  onLifecycleEvent?: (event: ExtensionLifecycleEvent) => void;
   /** Clock provider for deterministic testing. */
   now?: () => number;
   log?: (message: string) => void;
 }
 
 export interface LoadExtensionOptions {
+  enabled?: boolean;
+  pinned?: boolean;
+}
+
+export interface InstallFromCrxBufferOptions {
+  /** Optional expected 32-char Chrome Web Store ID; rejects mismatched archives. */
+  expectedId?: string;
+  /** Persisted installation source (defaults to `'webstore'`). */
+  source?: ExtensionSource;
+  enabled?: boolean;
+  pinned?: boolean;
+}
+
+export interface InstallFromStagedCrxOptions {
+  /** Verified 32-char Chrome Web Store extension ID for this staged directory. */
+  extensionId: string;
+  /** Persisted installation source (defaults to `'webstore'`). */
+  source?: ExtensionSource;
   enabled?: boolean;
   pinned?: boolean;
 }
@@ -140,8 +216,10 @@ interface ExtensionEntry {
   pinned: boolean;
   source: ExtensionSource;
   addedAt: number;
+  webstoreId?: string;
   loaded: boolean;
   name: string;
+  shortName?: string;
   version: string;
   description: string;
   manifestVersion?: number;
@@ -149,6 +227,8 @@ interface ExtensionEntry {
   defaultPopup?: string;
   actionTitle?: string;
   optionsPage?: string;
+  permissions?: string[];
+  hostPermissions?: string[];
   url?: string;
   error?: string;
 }
@@ -227,6 +307,13 @@ function looksLikeCrxFile(filePath: string): boolean {
   }
 }
 
+function normalizeExtensionSource(value: unknown): ExtensionSource {
+  if (value === 'webstore' || value === 'crx' || value === 'unpacked') {
+    return value;
+  }
+  return 'unpacked';
+}
+
 function isPersistedRecord(value: unknown): value is PersistedExtensionRecord {
   if (!value || typeof value !== 'object') return false;
   const r = value as Record<string, unknown>;
@@ -250,7 +337,8 @@ export class ExtensionManager {
   private readonly log: (message: string) => void;
 
   private readonly entries = new Map<string, ExtensionEntry>();
-  private readonly listeners = new Set<(extensions: ExtensionSnapshot[]) => void>();
+  private readonly listeners = new Set<(extensions: ExtensionSnapshot[], change?: ExtensionChangeEvent) => void>();
+  private readonly lifecycleListeners = new Set<(event: ExtensionLifecycleEvent) => void>();
   private runtimeSession: ExtensionSessionLike | null = null;
   private sessionHooksBound = false;
   private initialized = false;
@@ -271,7 +359,11 @@ export class ExtensionManager {
     entry.loaded = true;
     entry.error = undefined;
     if (runtimeExt.url) entry.url = normalizeExtensionBaseUrl(entry.id, runtimeExt.url);
-    this.emitChange();
+    this.emitChange({
+      reason: 'session-sync',
+      extensionId: entry.id,
+      extension: this.toSnapshot(entry),
+    });
   };
 
   private readonly handleSessionExtensionUnloaded = (
@@ -285,7 +377,11 @@ export class ExtensionManager {
     if (!entry || !entry.loaded) return;
     entry.loaded = false;
     entry.url = undefined;
-    this.emitChange();
+    this.emitChange({
+      reason: 'session-sync',
+      extensionId: entry.id,
+      extension: this.toSnapshot(entry),
+    });
   };
 
   constructor(options: ExtensionManagerOptions = {}) {
@@ -301,6 +397,9 @@ export class ExtensionManager {
     if (options.onChange) {
       this.listeners.add(options.onChange);
     }
+    if (options.onLifecycleEvent) {
+      this.lifecycleListeners.add(options.onLifecycleEvent);
+    }
   }
 
   getDataDir(): string {
@@ -315,10 +414,20 @@ export class ExtensionManager {
     return this.extractedRootDir;
   }
 
-  subscribe(listener: (extensions: ExtensionSnapshot[]) => void): () => void {
+  subscribe(
+    listener: (extensions: ExtensionSnapshot[], change?: ExtensionChangeEvent) => void,
+  ): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  /** Subscribes to semantic lifecycle events (`installed`, `uninstalled`, `enabled`, `disabled`, `updated`). */
+  subscribeLifecycle(listener: (event: ExtensionLifecycleEvent) => void): () => void {
+    this.lifecycleListeners.add(listener);
+    return () => {
+      this.lifecycleListeners.delete(listener);
     };
   }
 
@@ -372,7 +481,7 @@ export class ExtensionManager {
     }
 
     const snapshots = this.listExtensions();
-    this.emitChange();
+    this.emitChange({ reason: 'initialized' });
     return snapshots;
   }
 
@@ -384,8 +493,52 @@ export class ExtensionManager {
   }
 
   getExtension(extensionId: string): ExtensionSnapshot | null {
-    const entry = this.entries.get(extensionId);
+    return this.getExtensionById(extensionId);
+  }
+
+  /** Looks up an extension snapshot by runtime ID or persisted Chrome Web Store ID. */
+  getExtensionById(id: string): ExtensionSnapshot | null {
+    const entry = this.findEntryById(id);
     return entry ? this.toSnapshot(entry) : null;
+  }
+
+  /** Returns Chrome Web Store installation state for a given extension ID. */
+  getWebStoreStatus(id: string): WebStoreExtensionStatus {
+    const entry = this.findEntryById(id);
+    if (!entry) return 'installable';
+    return entry.enabled ? 'enabled' : 'disabled';
+  }
+
+  /** Converts a Tilde extension snapshot into Chromium's `chrome.management.ExtensionInfo` shape. */
+  toChromeManagementInfo(item: ExtensionSnapshot): ChromeManagementExtensionInfo {
+    const entry = this.findEntryById(item.id) ?? this.findEntryByPath(canonicalizePath(item.path));
+    const iconUrl = item.iconDataUrl ?? item.iconUrl ?? entry?.iconDataUrl;
+    const icons: ChromeManagementIconInfo[] = iconUrl
+      ? [
+          { size: 48, url: iconUrl },
+          { size: 128, url: iconUrl },
+        ]
+      : [];
+    return {
+      id: item.id,
+      name: item.name,
+      shortName: entry?.shortName || item.name,
+      description: item.description ?? '',
+      version: item.version,
+      enabled: item.enabled,
+      mayDisable: true,
+      isApp: false,
+      type: 'extension',
+      installType: 'normal',
+      permissions: entry?.permissions ? [...entry.permissions] : [],
+      hostPermissions: entry?.hostPermissions ? [...entry.hostPermissions] : [],
+      icons,
+    };
+  }
+
+  /** Returns all registered extensions formatted as `chrome.management.ExtensionInfo`. */
+  listChromeManagementInfo(): ChromeManagementExtensionInfo[] {
+    return this.listExtensions().map((item) => this.toChromeManagementInfo(item));
   }
 
   /**
@@ -431,6 +584,8 @@ export class ExtensionManager {
     const parsed = parseExtensionManifest(dirPath);
     const existing =
       this.findEntryByPath(dirPath) ?? this.entries.get(parsed.derivedId) ?? null;
+    const wasExisting = existing !== null;
+    const wasEnabled = existing?.enabled ?? false;
 
     if (existing?.loaded) {
       this.unloadFromSession(existing.id);
@@ -447,6 +602,7 @@ export class ExtensionManager {
       pinned,
       source,
       addedAt,
+      ...(existing?.webstoreId ? { webstoreId: existing.webstoreId } : {}),
       loaded: false,
       ...this.manifestFields(parsed),
     };
@@ -465,8 +621,116 @@ export class ExtensionManager {
     }
     this.entries.set(entry.id, entry);
     this.persistRegistry();
-    this.emitChange();
-    return this.toSnapshot(entry);
+    const snapshot = this.toSnapshot(entry);
+    const managementInfo = this.toChromeManagementInfo(snapshot);
+    const reason = wasExisting ? 'updated' : 'installed';
+    this.emitChange({ reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    this.emitLifecycle({ kind: reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    if (wasExisting && !wasEnabled && entry.enabled) {
+      this.emitLifecycle({ kind: 'enabled', extensionId: entry.id, extension: snapshot, managementInfo });
+    }
+    return snapshot;
+  }
+
+  /**
+   * Validates a `.crx` buffer (enforcing `options.expectedId` when provided), extracts it
+   * atomically into `<profileDataDir>/extensions/<id>/`, persists metadata (`source: 'webstore'`
+   * by default), loads it into the profile's Electron `Session`, and notifies subscribers.
+   */
+  async installFromCrxBuffer(
+    buffer: Buffer,
+    options: InstallFromCrxBufferOptions = {},
+  ): Promise<ExtensionItemSnapshot> {
+    if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+      throw new Error('CRX buffer must be a non-empty Buffer');
+    }
+
+    this.bindSessionHooks();
+
+    const normalizedExpectedId =
+      options.expectedId !== undefined ? normalizeChromeExtensionId(options.expectedId) : null;
+    if (options.expectedId !== undefined && !normalizedExpectedId) {
+      throw new Error(`Invalid expected Chrome extension ID: "${options.expectedId}"`);
+    }
+
+    const extracted = extractCrxBuffer(buffer, this.extractedRootDir, {
+      ...(normalizedExpectedId ? { expectedId: normalizedExpectedId } : {}),
+    });
+    const dirPath = canonicalizePath(extracted.extractedDir);
+    const source = normalizeExtensionSource(options.source ?? 'webstore');
+    const webstoreId = normalizedExpectedId ?? (source === 'webstore' ? extracted.extensionId : undefined);
+
+    return this.registerAndLoadExtractedDir(dirPath, {
+      extractedId: extracted.extensionId,
+      webstoreId,
+      source,
+      enabled: options.enabled,
+      pinned: options.pinned,
+    });
+  }
+
+  /**
+   * Atomically commits a pre-verified staged CRX directory (e.g. from `inspectWebStoreCrx`)
+   * into `<profileDataDir>/extensions/<extensionId>/`, persists metadata, and loads into session.
+   */
+  async installFromStagedCrx(
+    stagedDir: string,
+    options: InstallFromStagedCrxOptions,
+  ): Promise<ExtensionItemSnapshot> {
+    const normalizedId = normalizeChromeExtensionId(options.extensionId);
+    if (!normalizedId) {
+      throw new Error(`Invalid Chrome extension ID: "${options.extensionId}"`);
+    }
+    const resolvedStaged = path.resolve(stagedDir);
+    if (!fs.existsSync(path.join(resolvedStaged, 'manifest.json'))) {
+      throw new Error(`Staged extension directory does not contain manifest.json: ${resolvedStaged}`);
+    }
+
+    this.bindSessionHooks();
+    fs.mkdirSync(this.extractedRootDir, { recursive: true });
+
+    const existing = this.findEntryById(normalizedId);
+    if (existing?.loaded) {
+      this.unloadFromSession(existing.id);
+    }
+
+    const finalDir = path.join(this.extractedRootDir, normalizedId);
+    fs.rmSync(finalDir, { recursive: true, force: true });
+    try {
+      fs.renameSync(resolvedStaged, finalDir);
+    } catch (error) {
+      const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (errCode !== 'EXDEV') {
+        throw error;
+      }
+      // Cross-device fallback (e.g. /tmp -> /Users/...): copy into sibling temp dir then rename atomically.
+      const tempTarget = path.join(
+        this.extractedRootDir,
+        `.stage-${normalizedId}-${process.pid}-${Date.now()}`,
+      );
+      try {
+        fs.cpSync(resolvedStaged, tempTarget, { recursive: true });
+        fs.renameSync(tempTarget, finalDir);
+        fs.rmSync(resolvedStaged, { recursive: true, force: true });
+      } catch (copyError) {
+        try {
+          fs.rmSync(tempTarget, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+        throw copyError;
+      }
+    }
+
+    const dirPath = canonicalizePath(finalDir);
+    const source = normalizeExtensionSource(options.source ?? 'webstore');
+    return this.registerAndLoadExtractedDir(dirPath, {
+      extractedId: normalizedId,
+      webstoreId: source === 'webstore' ? normalizedId : undefined,
+      source,
+      enabled: options.enabled,
+      pinned: options.pinned,
+    });
   }
 
   /**
@@ -510,7 +774,7 @@ export class ExtensionManager {
     extensionId: string,
     enabled?: boolean,
   ): Promise<ExtensionSnapshot | null> {
-    const entry = this.entries.get(extensionId);
+    const entry = this.findEntryById(extensionId);
     if (!entry) return null;
 
     const targetEnabled = typeof enabled === 'boolean' ? enabled : !entry.enabled;
@@ -551,27 +815,35 @@ export class ExtensionManager {
     }
 
     this.persistRegistry();
-    this.emitChange();
-    return this.toSnapshot(entry);
+    const snapshot = this.toSnapshot(entry);
+    const managementInfo = this.toChromeManagementInfo(snapshot);
+    const reason = targetEnabled ? 'enabled' : 'disabled';
+    this.emitChange({ reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    this.emitLifecycle({ kind: reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    return snapshot;
   }
 
   /** Pins, unpins, or toggles an extension's toolbar pin state and persists the change. */
   togglePinned(extensionId: string, pinned?: boolean): ExtensionSnapshot | null {
-    const entry = this.entries.get(extensionId);
+    const entry = this.findEntryById(extensionId);
     if (!entry) return null;
 
     const targetPinned = typeof pinned === 'boolean' ? pinned : !entry.pinned;
     if (targetPinned !== entry.pinned) {
       entry.pinned = targetPinned;
       this.persistRegistry();
-      this.emitChange();
+      this.emitChange({
+        reason: 'pinned',
+        extensionId: entry.id,
+        extension: this.toSnapshot(entry),
+      });
     }
     return this.toSnapshot(entry);
   }
 
   /** Reloads an extension's manifest and (when enabled) its Chromium runtime instance. */
   async reloadExtension(extensionId: string): Promise<ExtensionSnapshot | null> {
-    const entry = this.entries.get(extensionId);
+    const entry = this.findEntryById(extensionId);
     if (!entry) return null;
 
     if (entry.loaded) {
@@ -603,31 +875,48 @@ export class ExtensionManager {
     }
 
     this.persistRegistry();
-    this.emitChange();
-    return this.toSnapshot(entry);
+    const snapshot = this.toSnapshot(entry);
+    const managementInfo = this.toChromeManagementInfo(snapshot);
+    this.emitChange({ reason: 'updated', extensionId: entry.id, extension: snapshot, managementInfo });
+    this.emitLifecycle({ kind: 'updated', extensionId: entry.id, extension: snapshot, managementInfo });
+    return snapshot;
   }
 
   /**
    * Unloads and removes an extension from the registry.
-   * For `.crx`-extracted extensions stored inside `<userData>/extensions/`,
+   * For `.crx` / Chrome Web Store extracted extensions stored inside `<userData>/extensions/`,
    * also cleans up the extracted directory (never touches user unpacked folders).
    */
   removeExtension(extensionId: string): boolean {
-    const entry = this.entries.get(extensionId);
+    const entry = this.findEntryById(extensionId);
     if (!entry) return false;
+
+    const removedSnapshot = this.toSnapshot(entry);
+    const removedManagementInfo = this.toChromeManagementInfo(removedSnapshot);
 
     if (entry.loaded) {
       this.unloadFromSession(entry.id);
     }
 
-    this.entries.delete(extensionId);
+    this.entries.delete(entry.id);
     this.persistRegistry();
 
-    if (entry.source === 'crx') {
+    if (entry.source === 'crx' || entry.source === 'webstore') {
       this.cleanupExtractedDirectory(entry.path);
     }
 
-    this.emitChange();
+    this.emitChange({
+      reason: 'uninstalled',
+      extensionId: entry.id,
+      extension: removedSnapshot,
+      managementInfo: removedManagementInfo,
+    });
+    this.emitLifecycle({
+      kind: 'uninstalled',
+      extensionId: entry.id,
+      extension: removedSnapshot,
+      managementInfo: removedManagementInfo,
+    });
     return true;
   }
 
@@ -646,6 +935,7 @@ export class ExtensionManager {
     }
     this.sessionHooksBound = false;
     this.listeners.clear();
+    this.lifecycleListeners.clear();
   }
 
   // ---------------------------------------------------------------- internals
@@ -714,6 +1004,88 @@ export class ExtensionManager {
     }
   }
 
+  private async registerAndLoadExtractedDir(
+    dirPath: string,
+    params: {
+      extractedId: string;
+      webstoreId?: string;
+      source: ExtensionSource;
+      enabled?: boolean;
+      pinned?: boolean;
+    },
+  ): Promise<ExtensionItemSnapshot> {
+    const parsed = parseExtensionManifest(dirPath);
+    const existing =
+      this.findEntryById(params.extractedId) ??
+      this.findEntryByPath(dirPath) ??
+      this.entries.get(parsed.derivedId) ??
+      null;
+    const wasExisting = existing !== null;
+    const wasEnabled = existing?.enabled ?? false;
+
+    if (existing?.loaded) {
+      this.unloadFromSession(existing.id);
+    }
+
+    const enabled = params.enabled ?? true;
+    const pinned = params.pinned ?? existing?.pinned ?? true;
+    const addedAt = existing?.addedAt ?? this.now();
+
+    const entry: ExtensionEntry = {
+      id: existing?.id ?? params.extractedId ?? parsed.derivedId,
+      path: dirPath,
+      enabled,
+      pinned,
+      source: params.source,
+      addedAt,
+      ...(params.webstoreId || existing?.webstoreId
+        ? { webstoreId: params.webstoreId ?? existing?.webstoreId }
+        : {}),
+      loaded: false,
+      ...this.manifestFields(parsed),
+    };
+
+    if (existing && existing.id !== entry.id) {
+      this.entries.delete(existing.id);
+    }
+
+    if (enabled) {
+      await this.loadIntoSession(entry);
+    }
+
+    if (existing && existing.id !== entry.id) {
+      this.entries.delete(existing.id);
+    }
+    this.entries.set(entry.id, entry);
+    this.persistRegistry();
+
+    const snapshot = this.toSnapshot(entry);
+    const managementInfo = this.toChromeManagementInfo(snapshot);
+    const reason = wasExisting ? 'updated' : 'installed';
+    this.emitChange({ reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    this.emitLifecycle({ kind: reason, extensionId: entry.id, extension: snapshot, managementInfo });
+    if (wasExisting && !wasEnabled && entry.enabled) {
+      this.emitLifecycle({ kind: 'enabled', extensionId: entry.id, extension: snapshot, managementInfo });
+    }
+    return snapshot;
+  }
+
+  private findEntryById(id: string): ExtensionEntry | undefined {
+    if (!id) return undefined;
+    const direct = this.entries.get(id);
+    if (direct) return direct;
+    const normalized = id.trim().toLowerCase();
+    if (!normalized) return undefined;
+    const lower = this.entries.get(normalized);
+    if (lower) return lower;
+    for (const entry of this.entries.values()) {
+      if (entry.webstoreId && entry.webstoreId.toLowerCase() === normalized) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
   private findEntryByPath(normalizedPath: string): ExtensionEntry | undefined {
     for (const entry of this.entries.values()) {
       if (canonicalizePath(entry.path) === normalizedPath) {
@@ -728,6 +1100,7 @@ export class ExtensionManager {
   ): Pick<
     ExtensionEntry,
     | 'name'
+    | 'shortName'
     | 'version'
     | 'description'
     | 'manifestVersion'
@@ -735,9 +1108,17 @@ export class ExtensionManager {
     | 'defaultPopup'
     | 'actionTitle'
     | 'optionsPage'
+    | 'permissions'
+    | 'hostPermissions'
   > {
+    const permLists = extractManifestPermissionLists(parsed.raw);
+    const rawShortName =
+      typeof parsed.raw.short_name === 'string' && parsed.raw.short_name.trim()
+        ? parsed.raw.short_name.trim()
+        : undefined;
     return {
       name: parsed.name,
+      ...(rawShortName && !rawShortName.includes('__MSG_') ? { shortName: rawShortName } : {}),
       version: parsed.version,
       description: parsed.description,
       manifestVersion: parsed.manifestVersion,
@@ -745,6 +1126,8 @@ export class ExtensionManager {
       defaultPopup: parsed.defaultPopup,
       actionTitle: parsed.actionTitle,
       optionsPage: parsed.optionsPage,
+      permissions: permLists.permissions,
+      hostPermissions: permLists.hostPermissions,
     };
   }
 
@@ -759,11 +1142,12 @@ export class ExtensionManager {
         path: normalizedPath,
         enabled: record.enabled,
         pinned: Boolean(record.pinned),
-        source: record.source === 'crx' ? 'crx' : 'unpacked',
+        source: normalizeExtensionSource(record.source),
         addedAt:
           typeof record.addedAt === 'number' && Number.isFinite(record.addedAt)
             ? record.addedAt
             : this.now(),
+        ...(record.webstoreId ? { webstoreId: record.webstoreId } : {}),
         loaded: false,
         ...this.manifestFields(parsed),
       };
@@ -773,11 +1157,12 @@ export class ExtensionManager {
         path: normalizedPath,
         enabled: record.enabled,
         pinned: Boolean(record.pinned),
-        source: record.source === 'crx' ? 'crx' : 'unpacked',
+        source: normalizeExtensionSource(record.source),
         addedAt:
           typeof record.addedAt === 'number' && Number.isFinite(record.addedAt)
             ? record.addedAt
             : this.now(),
+        ...(record.webstoreId ? { webstoreId: record.webstoreId } : {}),
         loaded: false,
         name: record.name || path.basename(normalizedPath) || record.id,
         version: record.version || '0.0.0',
@@ -810,11 +1195,12 @@ export class ExtensionManager {
         path: item.path,
         enabled: item.enabled,
         pinned: Boolean(item.pinned),
-        source: item.source === 'crx' ? 'crx' : 'unpacked',
+        source: normalizeExtensionSource(item.source),
         addedAt:
           typeof item.addedAt === 'number' && Number.isFinite(item.addedAt)
             ? item.addedAt
             : this.now(),
+        ...(typeof item.webstoreId === 'string' && item.webstoreId.trim() ? { webstoreId: item.webstoreId.trim().toLowerCase() } : {}),
         ...(typeof item.name === 'string' ? { name: item.name } : {}),
         ...(typeof item.version === 'string' ? { version: item.version } : {}),
         ...(typeof item.description === 'string' ? { description: item.description } : {}),
@@ -835,6 +1221,7 @@ export class ExtensionManager {
           pinned: entry.pinned,
           source: entry.source,
           addedAt: entry.addedAt,
+          ...(entry.webstoreId ? { webstoreId: entry.webstoreId } : {}),
           name: entry.name,
           version: entry.version,
           description: entry.description,
@@ -897,14 +1284,25 @@ export class ExtensionManager {
     };
   }
 
-  private emitChange(): void {
+  private emitChange(change?: ExtensionChangeEvent): void {
     if (this.disposed || this.listeners.size === 0) return;
     const snapshots = this.listExtensions();
     for (const listener of this.listeners) {
       try {
-        listener(snapshots);
+        listener(snapshots, change);
       } catch (error) {
         this.log(`extension change listener threw: ${String(error)}`);
+      }
+    }
+  }
+
+  private emitLifecycle(event: ExtensionLifecycleEvent): void {
+    if (this.disposed || this.lifecycleListeners.size === 0) return;
+    for (const listener of this.lifecycleListeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.log(`extension lifecycle listener threw: ${String(error)}`);
       }
     }
   }
