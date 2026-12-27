@@ -295,6 +295,8 @@ export interface TildeSettings {
   blankLinkTarget: BlankLinkTarget;
   downloadDir: string;
   askWhereToSave: boolean;
+  /** Automatically check for application updates in the background (defaults to `true`). */
+  autoCheckUpdates?: boolean;
   defaultTabBarMode: TabBarMode;
   paneHeaderAutoHide: boolean;
   defaultZoomLevel: number;
@@ -423,6 +425,28 @@ export interface UpdateProfileInput {
   icon?: ProfileAvatarIcon;
 }
 
+export type UpdateStateKind =
+  | 'disabled'
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloaded'
+  | 'up-to-date'
+  | 'error';
+
+export interface UpdateStatusSnapshot {
+  state: UpdateStateKind;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseDate: string | null;
+  checkedAt: number | null;
+  errorMessage: string | null;
+  feedUrl: string | null;
+  supported: boolean;
+}
+
 export type TopPopoverKind =
   | 'none'
   | 'downloads'
@@ -525,6 +549,8 @@ export interface WorkspaceSnapshot {
   activeProfile?: ProfileSummary;
   /** All registered browser profiles available in the Profile Switcher. */
   profiles?: ProfileSummary[];
+  /** Current application auto-update status snapshot, if available. */
+  updateStatus?: UpdateStatusSnapshot;
 }
 
 /** Where the floating pane titlebar view sits, in window content coordinates. */
@@ -795,6 +821,10 @@ export interface TildeShellBridge {
   deleteProfile?(profileId: string): Promise<boolean>;
   switchProfile?(profileId: string): Promise<void>;
   openProfileWindow?(profileId: string): Promise<void>;
+  /** Application auto-update status queries and actions. */
+  getUpdateStatus?(): Promise<UpdateStatusSnapshot>;
+  checkForUpdates?(): Promise<UpdateStatusSnapshot>;
+  quitAndInstallUpdate?(): Promise<boolean>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -941,6 +971,9 @@ export const IPC_CHANNELS = {
     deleteProfile: 'tilde:delete-profile',
     switchProfile: 'tilde:switch-profile',
     openProfileWindow: 'tilde:open-profile-window',
+    getUpdateStatus: 'tilde:get-update-status',
+    checkForUpdates: 'tilde:check-for-updates',
+    quitAndInstallUpdate: 'tilde:quit-and-install-update',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',

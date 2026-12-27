@@ -47,6 +47,7 @@ export interface GeneralSettings {
   newLinkBehavior: NewLinkBehavior;
   downloadDirectory: string;
   askWhereToSave: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface AppearanceSettings {
@@ -135,6 +136,7 @@ export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
     newLinkBehavior: 'split' as NewLinkBehavior,
     downloadDirectory: '',
     askWhereToSave: false,
+    autoCheckUpdates: true,
   }),
   appearance: Object.freeze({
     theme: 'system' as ThemePreference,
@@ -266,6 +268,10 @@ export function normalizeSettings(raw: unknown): TildeSettings {
         generalRaw.askWhereToSave,
         DEFAULT_TILDE_SETTINGS.general.askWhereToSave,
       ),
+      autoCheckUpdates: normalizeBoolean(
+        generalRaw.autoCheckUpdates,
+        DEFAULT_TILDE_SETTINGS.general.autoCheckUpdates,
+      ),
     },
     appearance: {
       theme: normalizeEnum(
@@ -362,7 +368,8 @@ function settingsEqual(a: TildeSettings, b: TildeSettings): boolean {
     a.general.homepageUrl !== b.general.homepageUrl ||
     a.general.newLinkBehavior !== b.general.newLinkBehavior ||
     a.general.downloadDirectory !== b.general.downloadDirectory ||
-    a.general.askWhereToSave !== b.general.askWhereToSave
+    a.general.askWhereToSave !== b.general.askWhereToSave ||
+    a.general.autoCheckUpdates !== b.general.autoCheckUpdates
   ) {
     return false;
   }

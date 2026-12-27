@@ -32,6 +32,7 @@ import type {
   TildeShellBridge,
   TopPopoverState,
   UpdateProfileInput,
+  UpdateStatusSnapshot,
   UrlSuggestion,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -154,6 +155,9 @@ const CH: typeof IPC_CHANNELS.shell = {
   deleteProfile: 'tilde:delete-profile',
   switchProfile: 'tilde:switch-profile',
   openProfileWindow: 'tilde:open-profile-window',
+  getUpdateStatus: 'tilde:get-update-status',
+  checkForUpdates: 'tilde:check-for-updates',
+  quitAndInstallUpdate: 'tilde:quit-and-install-update',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -708,6 +712,18 @@ const bridge: Required<TildeShellBridge> = {
 
   openProfileWindow(profileId: string): Promise<void> {
     return invokeVoid(CH.openProfileWindow, profileId);
+  },
+
+  getUpdateStatus(): Promise<UpdateStatusSnapshot> {
+    return ipcRenderer.invoke(CH.getUpdateStatus) as Promise<UpdateStatusSnapshot>;
+  },
+
+  checkForUpdates(): Promise<UpdateStatusSnapshot> {
+    return ipcRenderer.invoke(CH.checkForUpdates) as Promise<UpdateStatusSnapshot>;
+  },
+
+  quitAndInstallUpdate(): Promise<boolean> {
+    return ipcRenderer.invoke(CH.quitAndInstallUpdate) as Promise<boolean>;
   },
 };
 

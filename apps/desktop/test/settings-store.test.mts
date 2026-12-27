@@ -84,6 +84,7 @@ test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-ex
       newLinkBehavior: 'split',
       downloadDirectory: '',
       askWhereToSave: false,
+      autoCheckUpdates: true,
     },
     appearance: {
       theme: 'system',
@@ -392,6 +393,89 @@ test('SettingsStore persists valid appearance.theme values and normalizes missin
       'utf8',
     );
     assert.equal(createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().appearance.theme, 'system');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore persists general.autoCheckUpdates and normalizes missing/invalid values to true', () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Fresh store defaults general.autoCheckUpdates to true.
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.equal(store.get().general.autoCheckUpdates, true);
+
+    const events: Array<{ prev: boolean; next: boolean }> = [];
+    store.onChange((next, prev) => {
+      events.push({
+        prev: prev.general.autoCheckUpdates,
+        next: next.general.autoCheckUpdates,
+      });
+    });
+
+    // 2. Toggling false -> true persists to disk and emits onChange without duplicates.
+    const disabled = store.update({ general: { autoCheckUpdates: false } });
+    assert.equal(disabled.general.autoCheckUpdates, false);
+    assert.equal(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().general.autoCheckUpdates,
+      false,
+    );
+
+    store.update({ general: { autoCheckUpdates: false } });
+    assert.equal(events.length, 1);
+
+    // Updating an unrelated general field preserves autoCheckUpdates: false.
+    const afterUnrelated = store.update({ general: { askWhereToSave: true } });
+    assert.equal(afterUnrelated.general.autoCheckUpdates, false);
+    assert.equal(afterUnrelated.general.askWhereToSave, true);
+
+    const reenabled = store.update({ general: { autoCheckUpdates: true } });
+    assert.equal(reenabled.general.autoCheckUpdates, true);
+    assert.equal(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().general.autoCheckUpdates,
+      true,
+    );
+    assert.deepEqual(events, [
+      { prev: true, next: false },
+      { prev: false, next: false },
+      { prev: false, next: true },
+    ]);
+
+    // 3. Legacy settings.json missing general.autoCheckUpdates defaults to true.
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({
+        general: {
+          searchEngine: 'duckduckgo',
+          askWhereToSave: true,
+        },
+      }),
+      'utf8',
+    );
+    const legacyLoaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.equal(legacyLoaded.get().general.autoCheckUpdates, true);
+    assert.equal(legacyLoaded.get().general.searchEngine, 'duckduckgo');
+    assert.equal(legacyLoaded.get().general.askWhereToSave, true);
+
+    // 4. Invalid non-boolean values fall back to true in normalizeSettings, update(), and disk reload.
+    for (const invalid of ['false', 'true', 0, 1, null, {}]) {
+      assert.equal(
+        normalizeSettings({ general: { autoCheckUpdates: invalid } }).general.autoCheckUpdates,
+        true,
+      );
+      const patched = store.update({ general: { autoCheckUpdates: invalid as never } });
+      assert.equal(patched.general.autoCheckUpdates, true);
+    }
+
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({ general: { autoCheckUpdates: 'no' } }),
+      'utf8',
+    );
+    assert.equal(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().general.autoCheckUpdates,
+      true,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
