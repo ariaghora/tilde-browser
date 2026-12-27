@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -48,6 +49,9 @@ const {
   UPDATE_FEED_URL_ENV,
   resolveUpdateFeedUrl,
   parseVersionFromUpdateMetadata,
+  compareSemver,
+  isVersionNewer,
+  parseRemoteFeedMetadata,
   AppUpdaterManager,
   createAppUpdaterManager,
 } = updaterMod;
@@ -716,4 +720,686 @@ test('AppUpdaterManager starting with autoCheckEnabled: false schedules timers o
   assert.equal(mock.checkCalls, 1);
 
   manager.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Streaming prefetch, SemVer comparison, loopback handoff, and Cancel tests
+// ---------------------------------------------------------------------------
+
+function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  intervalMs = 10,
+): Promise<void> {
+  if (predicate()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const timer = setInterval(() => {
+      if (predicate()) {
+        clearInterval(timer);
+        resolve();
+      } else if (Date.now() >= deadline) {
+        clearInterval(timer);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for condition`));
+      }
+    }, intervalMs);
+  });
+}
+
+function createJsonResponse(
+  payload: unknown,
+  status = 200,
+  statusText = 'OK',
+): UpdaterModule.UpdaterFetchResponseLike {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+test('compareSemver, isVersionNewer, and parseRemoteFeedMetadata handle SemVer 2.0.0 and both feed schemas', () => {
+  assert.equal(compareSemver('0.3.0', '0.2.0'), 1);
+  assert.equal(compareSemver('0.2.0', '0.2.0'), 0);
+  assert.equal(compareSemver('0.1.9', '0.2.0'), -1);
+  assert.equal(compareSemver('v1.0.0', '1.0.0'), 0);
+  assert.equal(compareSemver('1.0.0', '1.0.0-beta.1'), 1);
+  assert.equal(compareSemver('1.0.0-beta.1', '1.0.0'), -1);
+  assert.equal(compareSemver('1.0.0-beta.10', '1.0.0-beta.2'), 1);
+  assert.equal(compareSemver('1.0.0-alpha.1', '1.0.0-alpha'), 1);
+  assert.equal(compareSemver('1.0.0-1', '1.0.0-alpha'), -1);
+  assert.equal(compareSemver('not-a-version', '0.2.0'), null);
+
+  assert.equal(isVersionNewer('0.3.0', '0.2.0'), true);
+  assert.equal(isVersionNewer('0.2.0', '0.2.0'), false);
+  assert.equal(isVersionNewer('0.1.5', '0.2.0'), false);
+  assert.equal(isVersionNewer('0.3.0-beta.1', '0.3.0'), false);
+  assert.equal(isVersionNewer('0.3.0', '0.3.0-beta.1'), true);
+
+  // Static JSON feed format (`serverType: 'json'`).
+  const staticParsed = parseRemoteFeedMetadata({
+    currentRelease: '0.3.0',
+    releases: [
+      {
+        version: '0.3.0',
+        updateTo: {
+          version: '0.3.0',
+          pub_date: '2026-04-12T10:00:00Z',
+          notes: 'Faster tiling',
+          name: 'Tilde 0.3.0',
+          url: 'https://github.com/ariaghora/tilde-browser/releases/download/v0.3.0/Tilde-0.3.0-arm64.zip',
+        },
+      },
+    ],
+  });
+  assert.deepEqual(staticParsed, {
+    url: 'https://github.com/ariaghora/tilde-browser/releases/download/v0.3.0/Tilde-0.3.0-arm64.zip',
+    version: '0.3.0',
+    releaseName: 'Tilde 0.3.0',
+    releaseNotes: 'Faster tiling',
+    releaseDate: '2026-04-12T10:00:00Z',
+  });
+
+  // Flat Squirrel.Mac JSON feed format (`{ url, name, notes, pub_date }`).
+  const flatParsed = parseRemoteFeedMetadata({
+    url: 'https://github.com/ariaghora/tilde-browser/releases/download/v0.4.0/Tilde-0.4.0-arm64.zip',
+    name: 'Tilde 0.4.0',
+    notes: 'Flat release notes',
+    pub_date: '2026-05-01T12:00:00Z',
+  });
+  assert.deepEqual(flatParsed, {
+    url: 'https://github.com/ariaghora/tilde-browser/releases/download/v0.4.0/Tilde-0.4.0-arm64.zip',
+    version: '0.4.0',
+    releaseName: 'Tilde 0.4.0',
+    releaseNotes: 'Flat release notes',
+    releaseDate: '2026-05-01T12:00:00Z',
+  });
+
+  // Malformed feeds return null.
+  assert.equal(parseRemoteFeedMetadata(null), null);
+  assert.equal(parseRemoteFeedMetadata({}), null);
+  assert.equal(parseRemoteFeedMetadata({ url: 'file:///etc/passwd', name: 'Tilde 1.0.0' }), null);
+  assert.equal(
+    parseRemoteFeedMetadata({ url: 'https://example.com/latest.zip', name: 'No Version' }),
+    null,
+  );
+});
+
+test('AppUpdaterManager prefetch transitions directly to up-to-date when remote SemVer is equal or older', async () => {
+  for (const remoteVersion of ['0.2.0', '0.1.9']) {
+    const mock = new MockAutoUpdater();
+    let clock = 1_700_000_000_000;
+    const fetchedUrls: string[] = [];
+
+    const manager = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      autoUpdater: mock,
+      now: () => clock,
+      fetchImpl: async (url) => {
+        fetchedUrls.push(url);
+        clock += 150;
+        return createJsonResponse({
+          url: `https://github.com/ariaghora/tilde-browser/releases/download/v${remoteVersion}/Tilde-${remoteVersion}-arm64.zip`,
+          name: `Tilde ${remoteVersion}`,
+          notes: 'Already installed or older',
+          pub_date: '2026-04-01T00:00:00Z',
+        });
+      },
+    });
+
+    const initial = await manager.checkForUpdates();
+    assert.equal(initial.state, 'checking');
+    await waitForCondition(() => manager.getStatus().state === 'up-to-date');
+
+    const finalStatus = manager.getStatus();
+    assert.equal(finalStatus.state, 'up-to-date');
+    assert.equal(finalStatus.checkedAt, 1_700_000_000_150);
+    assert.equal(finalStatus.availableVersion, null);
+    assert.equal(finalStatus.downloadProgress, undefined);
+    // Only the feed JSON was fetched; no zip download and no Squirrel checkForUpdates call.
+    assert.equal(fetchedUrls.length, 1);
+    assert.equal(mock.checkCalls, 0);
+    assert.equal(manager.cancelUpdateDownload(), false);
+
+    manager.dispose();
+  }
+});
+
+test('AppUpdaterManager streams known-length archive with speed/ETA progress, hands off via real 127.0.0.1 loopback server, and cleans up on update-downloaded', async () => {
+  const tempBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-updater-test-known-'));
+  try {
+    const mock = new MockAutoUpdater();
+    let clock = 1_700_000_000_000;
+    const chunkSize = 25_000;
+    const chunks = [
+      Buffer.alloc(chunkSize, 0x41),
+      Buffer.alloc(chunkSize, 0x42),
+      Buffer.alloc(chunkSize, 0x43),
+      Buffer.alloc(chunkSize, 0x44),
+    ];
+    const expectedArchive = Buffer.concat(chunks);
+    const zipRemoteUrl =
+      'https://github.com/ariaghora/tilde-browser/releases/download/v0.3.0/Tilde-0.3.0-arm64.zip';
+
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const zipStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+
+    const manager = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      autoUpdater: mock,
+      tempBaseDir,
+      progressThrottleMs: 100,
+      now: () => clock,
+      fetchImpl: async (url) => {
+        if (url.endsWith('.json')) {
+          return createJsonResponse({
+            currentRelease: '0.3.0',
+            releases: [
+              {
+                version: '0.3.0',
+                updateTo: {
+                  version: '0.3.0',
+                  pub_date: '2026-04-15T12:00:00Z',
+                  notes: 'Live byte progress release',
+                  name: 'Tilde 0.3.0',
+                  url: zipRemoteUrl,
+                },
+              },
+            ],
+          });
+        }
+        assert.equal(url, zipRemoteUrl);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(expectedArchive.byteLength) }),
+          body: zipStream,
+        };
+      },
+    });
+
+    const history: UpdateStatusSnapshot[] = [];
+    manager.onChange((snap) => history.push(snap));
+
+    await manager.checkForUpdates();
+    await waitForCondition(
+      () =>
+        manager.getStatus().state === 'available' &&
+        manager.getStatus().downloadProgress?.totalBytes === expectedArchive.byteLength,
+    );
+
+    const availableSnap = manager.getStatus();
+    assert.equal(availableSnap.availableVersion, '0.3.0');
+    assert.equal(availableSnap.releaseName, 'Tilde 0.3.0');
+    assert.equal(availableSnap.releaseNotes, 'Live byte progress release');
+    assert.equal(availableSnap.downloadProgress?.phase, 'downloading');
+    assert.equal(availableSnap.downloadProgress?.totalBytes, 100_000);
+    assert.equal(availableSnap.downloadProgress?.percent, 0);
+
+    // Push 4 chunks spaced 1 second apart to observe real progress, speed, and ETA.
+    for (let i = 0; i < chunks.length; i += 1) {
+      clock += 1_000;
+      streamController.enqueue(chunks[i]);
+      const expectedBytes = (i + 1) * chunkSize;
+      await waitForCondition(
+        () => (manager.getStatus().downloadProgress?.downloadedBytes ?? 0) >= expectedBytes,
+      );
+      const snap = manager.getStatus();
+      assert.equal(snap.state, 'available');
+      assert.equal(snap.downloadProgress?.downloadedBytes, expectedBytes);
+      assert.equal(snap.downloadProgress?.totalBytes, 100_000);
+      assert.equal(snap.downloadProgress?.percent, (i + 1) * 25);
+      assert.ok((snap.downloadProgress?.bytesPerSecond ?? 0) > 0);
+      if (i < chunks.length - 1) {
+        assert.ok((snap.downloadProgress?.etaSeconds ?? 0) > 0);
+      } else {
+        assert.equal(snap.downloadProgress?.etaSeconds, 0);
+      }
+    }
+
+    // Closing the stream transitions into 'verifying' and starts the real loopback server.
+    streamController.close();
+    await waitForCondition(
+      () => manager.getStatus().state === 'verifying' && mock.checkCalls === 1,
+    );
+
+    const verifyingSnap = manager.getStatus();
+    assert.equal(verifyingSnap.state, 'verifying');
+    assert.deepEqual(verifyingSnap.downloadProgress, {
+      phase: 'verifying',
+      downloadedBytes: 100_000,
+      totalBytes: 100_000,
+      percent: 100,
+      bytesPerSecond: null,
+      etaSeconds: 0,
+      startedAt: 1_700_000_000_000,
+    });
+
+    // Cancel is disallowed once verifying has begun.
+    assert.equal(manager.cancelUpdateDownload(), false);
+    // Overlapping checkForUpdates while verifying is deduplicated.
+    await manager.checkForUpdates();
+    assert.equal(mock.checkCalls, 1);
+
+    // Verify temp directory exists right now.
+    assert.equal(fs.readdirSync(tempBaseDir).length, 1);
+
+    // Verify Squirrel.Mac was handed a real 127.0.0.1 loopback URL with a random token.
+    const handoffFeedCall = mock.feedCalls[mock.feedCalls.length - 1];
+    assert.equal(handoffFeedCall.serverType, 'json');
+    assert.match(
+      handoffFeedCall.url,
+      /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{48}\/feed\.json$/,
+    );
+
+    // Squirrel.Mac events during handoff must not flicker back to checking/available.
+    mock.emit('checking-for-update');
+    mock.emit('update-available');
+    assert.equal(manager.getStatus().state, 'verifying');
+
+    // Fetch the real loopback feed.json and update.zip over 127.0.0.1.
+    const localFeedResp = await globalThis.fetch(handoffFeedCall.url);
+    assert.equal(localFeedResp.status, 200);
+    const localFeedJson = (await localFeedResp.json()) as {
+      currentRelease: string;
+      releases: Array<{ version: string; updateTo: { url: string; name: string; notes: string } }>;
+    };
+    assert.equal(localFeedJson.currentRelease, '0.3.0');
+    assert.equal(localFeedJson.releases[0].updateTo.name, 'Tilde 0.3.0');
+    assert.equal(localFeedJson.releases[0].updateTo.notes, 'Live byte progress release');
+    const localZipUrl = localFeedJson.releases[0].updateTo.url;
+    assert.match(localZipUrl, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{48}\/update\.zip$/);
+
+    // Wrong token path is rejected with 404.
+    const wrongTokenUrl = new URL('/wrong-token/feed.json', handoffFeedCall.url).href;
+    const wrongResp = await globalThis.fetch(wrongTokenUrl);
+    assert.equal(wrongResp.status, 404);
+
+    // Loopback update.zip streams exact Content-Length and exact bytes.
+    const localZipResp = await globalThis.fetch(localZipUrl);
+    assert.equal(localZipResp.status, 200);
+    assert.equal(localZipResp.headers.get('content-length'), String(expectedArchive.byteLength));
+    const servedZip = Buffer.from(await localZipResp.arrayBuffer());
+    assert.equal(servedZip.equals(expectedArchive), true);
+
+    // Simulate Squirrel.Mac finishing native code-signature verification.
+    clock += 200;
+    mock.emit(
+      'update-downloaded',
+      {},
+      'Live byte progress release',
+      'Tilde 0.3.0',
+      '2026-04-15T12:00:00Z',
+      localZipUrl,
+    );
+
+    const downloadedSnap = manager.getStatus();
+    assert.equal(downloadedSnap.state, 'downloaded');
+    assert.equal(downloadedSnap.availableVersion, '0.3.0');
+    assert.equal(downloadedSnap.downloadProgress, undefined);
+    assert.equal(downloadedSnap.checkedAt, clock);
+    assert.equal(manager.cancelUpdateDownload(), false);
+
+    // Temp dir must be deleted and loopback server must refuse further connections.
+    assert.equal(fs.readdirSync(tempBaseDir).length, 0);
+    await assert.rejects(() => globalThis.fetch(handoffFeedCall.url));
+
+    // Verify phase progression observed by listeners included checking -> available -> verifying -> downloaded.
+    const states = history.map((s) => s.state);
+    assert.equal(states[0], 'checking');
+    assert.ok(states.includes('available'));
+    assert.ok(states.includes('verifying'));
+    assert.equal(states[states.length - 1], 'downloaded');
+
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempBaseDir, { recursive: true, force: true });
+  }
+});
+
+test('AppUpdaterManager supports unknown Content-Length indeterminate progress and cleans up loopback + temp dir on Squirrel error', async () => {
+  const tempBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-updater-test-indet-'));
+  try {
+    const mock = new MockAutoUpdater();
+    let clock = 2_000_000_000_000;
+    const zipRemoteUrl = 'https://updates.example.com/Tilde-0.5.0-arm64.zip';
+
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const zipStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+
+    const manager = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      autoUpdater: mock,
+      tempBaseDir,
+      progressThrottleMs: 100,
+      now: () => clock,
+      fetchImpl: async (url) => {
+        if (url.endsWith('.json')) {
+          return createJsonResponse({
+            url: zipRemoteUrl,
+            name: 'Tilde 0.5.0',
+            notes: 'Indeterminate stream test',
+            pub_date: '2026-06-01T00:00:00Z',
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          // No Content-Length header -> indeterminate progress.
+          headers: new Headers(),
+          body: zipStream,
+        };
+      },
+    });
+
+    const progressEvents: UpdateStatusSnapshot[] = [];
+    manager.onChange((snap) => {
+      if (snap.state === 'available' && snap.downloadProgress) {
+        progressEvents.push(snap);
+      }
+    });
+
+    await manager.checkForUpdates();
+    await waitForCondition(() => manager.getStatus().state === 'available');
+
+    // Chunk 1 emits immediately (first chunk).
+    clock += 200;
+    streamController.enqueue(Buffer.alloc(4_096, 1));
+    await waitForCondition(
+      () => (manager.getStatus().downloadProgress?.downloadedBytes ?? 0) === 4_096,
+    );
+    const firstProgress = manager.getStatus().downloadProgress!;
+    assert.equal(firstProgress.totalBytes, null);
+    assert.equal(firstProgress.percent, null);
+    assert.equal(firstProgress.etaSeconds, null);
+    assert.ok((firstProgress.bytesPerSecond ?? 0) > 0);
+
+    // Chunk 2 arrives only 20ms later -> throttled (no percent jump, < 100ms).
+    const countAfterFirst = progressEvents.length;
+    clock += 20;
+    streamController.enqueue(Buffer.alloc(2_048, 2));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(progressEvents.length, countAfterFirst);
+
+    // Chunk 3 arrives 150ms later -> passes 100ms throttle.
+    clock += 150;
+    streamController.enqueue(Buffer.alloc(2_048, 3));
+    await waitForCondition(
+      () => (manager.getStatus().downloadProgress?.downloadedBytes ?? 0) === 8_192,
+    );
+    assert.equal(manager.getStatus().downloadProgress?.totalBytes, null);
+    assert.equal(manager.getStatus().downloadProgress?.percent, null);
+
+    // Finish stream -> transitions to 'verifying' with resolved final totalBytes = 8192 & percent = 100.
+    streamController.close();
+    await waitForCondition(
+      () => manager.getStatus().state === 'verifying' && mock.checkCalls === 1,
+    );
+    assert.equal(manager.getStatus().downloadProgress?.downloadedBytes, 8_192);
+    assert.equal(manager.getStatus().downloadProgress?.totalBytes, 8_192);
+    assert.equal(manager.getStatus().downloadProgress?.percent, 100);
+
+    const handoffUrl = mock.feedCalls[mock.feedCalls.length - 1].url;
+    assert.equal(fs.readdirSync(tempBaseDir).length, 1);
+
+    // Simulate Squirrel.Mac rejecting signature during verification.
+    mock.emit('error', new Error('Code signature at URL failed verification'));
+    assert.equal(manager.getStatus().state, 'error');
+    assert.equal(manager.getStatus().downloadProgress, undefined);
+    assert.match(manager.getStatus().errorMessage ?? '', /Code signature/);
+
+    // Temp dir and loopback server must both be cleaned up cleanly.
+    assert.equal(fs.readdirSync(tempBaseDir).length, 0);
+    await assert.rejects(() => globalThis.fetch(handoffUrl));
+
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempBaseDir, { recursive: true, force: true });
+  }
+});
+
+test('AppUpdaterManager cancelUpdateDownload aborts mid-stream download, cleans up temp files, and returns cleanly to idle', async () => {
+  const tempBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-updater-test-cancel-'));
+  try {
+    const mock = new MockAutoUpdater();
+    let clock = 1_700_100_000_000;
+    let observedSignal: AbortSignal | undefined;
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let checkNumber = 0;
+
+    const manager = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      autoUpdater: mock,
+      tempBaseDir,
+      now: () => clock,
+      fetchImpl: async (url, init) => {
+        observedSignal = init?.signal;
+        if (url.endsWith('.json')) {
+          checkNumber += 1;
+          if (checkNumber === 1) {
+            // First check establishes a prior checkedAt timestamp.
+            return createJsonResponse({
+              url: 'https://updates.example.com/Tilde-0.2.0-arm64.zip',
+              name: 'Tilde 0.2.0',
+            });
+          }
+          return createJsonResponse({
+            url: 'https://updates.example.com/Tilde-0.6.0-arm64.zip',
+            name: 'Tilde 0.6.0',
+            notes: 'Cancellable release',
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': '100000' }),
+          body: stream,
+        };
+      },
+    });
+
+    // 1. Run an initial up-to-date check so checkedAt is populated.
+    await manager.checkForUpdates();
+    await waitForCondition(() => manager.getStatus().state === 'up-to-date');
+    const priorCheckedAt = manager.getStatus().checkedAt;
+    assert.equal(priorCheckedAt, 1_700_100_000_000);
+
+    // 2. Start a second check that begins streaming 0.6.0.
+    clock += 5_000;
+    await manager.checkForUpdates();
+    await waitForCondition(
+      () =>
+        manager.getStatus().state === 'available' &&
+        manager.getStatus().downloadProgress?.totalBytes === 100_000,
+    );
+    clock += 500;
+    streamController.enqueue(Buffer.alloc(10_000, 0x55));
+    await waitForCondition(
+      () => (manager.getStatus().downloadProgress?.downloadedBytes ?? 0) === 10_000,
+    );
+    assert.equal(fs.readdirSync(tempBaseDir).length, 1);
+
+    // 3. Cancel mid-stream!
+    assert.equal(manager.cancelUpdateDownload(), true);
+    assert.equal(observedSignal?.aborted, true);
+
+    // Allow async finally cleanup to settle and verify no error transition happens.
+    await new Promise((r) => setTimeout(r, 30));
+
+    const afterCancel = manager.getStatus();
+    assert.equal(afterCancel.state, 'idle');
+    assert.equal(afterCancel.errorMessage, null);
+    assert.equal(afterCancel.availableVersion, null);
+    assert.equal(afterCancel.downloadProgress, undefined);
+    assert.equal(afterCancel.checkedAt, priorCheckedAt);
+    assert.equal(fs.readdirSync(tempBaseDir).length, 0);
+    assert.equal(mock.checkCalls, 0);
+
+    // Calling cancel again while idle returns false.
+    assert.equal(manager.cancelUpdateDownload(), false);
+
+    manager.dispose();
+  } finally {
+    fs.rmSync(tempBaseDir, { recursive: true, force: true });
+  }
+});
+
+test('AppUpdaterManager falls back safely to direct Squirrel.Mac on malformed remote feed JSON and populates indeterminate progress on update-available', async () => {
+  const mock = new MockAutoUpdater();
+  const clock = 1_700_200_000_000;
+  const manager = createAppUpdaterManager({
+    currentVersion: '0.2.0',
+    isPackaged: true,
+    platform: 'darwin',
+    arch: 'arm64',
+    autoUpdater: mock,
+    now: () => clock,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      },
+    }),
+  });
+
+  await manager.checkForUpdates();
+  await waitForCondition(() => mock.checkCalls === 1);
+
+  // Direct Squirrel.Mac update-available without prefetch surfaces indeterminate progress.
+  mock.emit('update-available');
+  const snap = manager.getStatus();
+  assert.equal(snap.state, 'available');
+  assert.deepEqual(snap.downloadProgress, {
+    phase: 'downloading',
+    downloadedBytes: 0,
+    totalBytes: null,
+    percent: null,
+    bytesPerSecond: null,
+    etaSeconds: null,
+    startedAt: clock,
+  });
+  // Direct Squirrel.Mac download has no AbortController hook, so cancel returns false.
+  assert.equal(manager.cancelUpdateDownload(), false);
+
+  manager.dispose();
+});
+
+test('AppUpdaterManager dispose aborts active download and closes active loopback server + temp files', async () => {
+  // 1. Dispose mid-stream download.
+  const tempDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-updater-test-dispose1-'));
+  const tempDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-updater-test-dispose2-'));
+  try {
+    const mock1 = new MockAutoUpdater();
+    let signal1: AbortSignal | undefined;
+    let ctrl1!: ReadableStreamDefaultController<Uint8Array>;
+    const manager1 = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      autoUpdater: mock1,
+      tempBaseDir: tempDir1,
+      fetchImpl: async (url, init) => {
+        signal1 = init?.signal;
+        if (url.endsWith('.json')) {
+          return createJsonResponse({
+            url: 'https://updates.example.com/Tilde-0.7.0-arm64.zip',
+            name: 'Tilde 0.7.0',
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': '50000' }),
+          body: new ReadableStream<Uint8Array>({
+            start(c) {
+              ctrl1 = c;
+            },
+          }),
+        };
+      },
+    });
+
+    await manager1.checkForUpdates();
+    await waitForCondition(
+      () => manager1.getStatus().downloadProgress?.totalBytes === 50_000,
+    );
+    ctrl1.enqueue(Buffer.alloc(4_096, 7));
+    await waitForCondition(
+      () => (manager1.getStatus().downloadProgress?.downloadedBytes ?? 0) === 4_096,
+    );
+    assert.equal(fs.readdirSync(tempDir1).length, 1);
+
+    manager1.dispose();
+    assert.equal(signal1?.aborted, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fs.readdirSync(tempDir1).length, 0);
+
+    // 2. Dispose during 'verifying' closes real loopback server and cleans up temp dir.
+    const mock2 = new MockAutoUpdater();
+    const manager2 = createAppUpdaterManager({
+      currentVersion: '0.2.0',
+      isPackaged: true,
+      platform: 'darwin',
+      autoUpdater: mock2,
+      tempBaseDir: tempDir2,
+      fetchImpl: async (url) => {
+        if (url.endsWith('.json')) {
+          return createJsonResponse({
+            url: 'https://updates.example.com/Tilde-0.8.0-arm64.zip',
+            name: 'Tilde 0.8.0',
+          });
+        }
+        const payload = Buffer.alloc(1_024, 9);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(payload.byteLength) }),
+          arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+        };
+      },
+    });
+
+    await manager2.checkForUpdates();
+    await waitForCondition(
+      () => manager2.getStatus().state === 'verifying' && mock2.checkCalls === 1,
+    );
+    const loopbackUrl = mock2.feedCalls[mock2.feedCalls.length - 1].url;
+    assert.equal(fs.readdirSync(tempDir2).length, 1);
+
+    manager2.dispose();
+    assert.equal(fs.readdirSync(tempDir2).length, 0);
+    await assert.rejects(() => globalThis.fetch(loopbackUrl));
+  } finally {
+    fs.rmSync(tempDir1, { recursive: true, force: true });
+    fs.rmSync(tempDir2, { recursive: true, force: true });
+  }
 });

@@ -61,6 +61,23 @@ test('macOS packaging, EVS signing, release, and DRM verification scripts pass b
   execFileSync('bash', ['-n', releaseTagScript], { stdio: 'pipe' });
 });
 
+test('package-mac.sh enables ATS NSAllowsLocalNetworking for loopback update handoff without relaxing external HTTPS', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'package-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('NSAppTransportSecurity:NSAllowsLocalNetworking'),
+    'package-mac.sh must configure NSAppTransportSecurity:NSAllowsLocalNetworking',
+  );
+  assert.ok(
+    scriptContent.includes('"NSAppTransportSecurity:NSAllowsLocalNetworking" "bool" "true"'),
+    'package-mac.sh must set NSAllowsLocalNetworking to true',
+  );
+  assert.equal(
+    /NSAllowsArbitraryLoads["']?\s+["']?bool["']?\s+["']?true/.test(scriptContent),
+    false,
+    'package-mac.sh must never set NSAllowsArbitraryLoads to true',
+  );
+});
+
 test('release-mac.sh --dry-run sequences EVS VMP strictly before Apple codesign and notarization', () => {
   if (process.platform !== 'darwin') return;
 
