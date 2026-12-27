@@ -149,6 +149,7 @@ If you encounter a bug or have feedback or a feature request, please open a GitH
 
 ## Project Status and License
 
+<!-- rabbet:claim key=readme-version-and-license kind=derived_fact supports=entity-7804142eb604e3e7,entity-c96738c227bf55c1,entity-64ec98a5c1423a7e -->
 <!-- dowel:claim key=readme-version-and-license kind=derived_fact supports=entity-7804142eb604e3e7,entity-c96738c227bf55c1 -->
 - **Version**: `0.1.0` (`private: true` in `package.json`)
 - **License**: Tilde is licensed under the [MIT License](LICENSE). Third-party runtime components, including [castLabs Electron](https://github.com/castlabs/electron-releases) and the Google Widevine CDM, are subject to their respective licenses and Widevine terms.
