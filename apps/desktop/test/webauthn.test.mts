@@ -6,8 +6,11 @@ import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire, registerHooks } from 'node:module';
+import * as crypto from 'node:crypto';
 import type * as WebAuthnModule from '../src/main/webauthn';
 import type * as ExtensionManagerModule from '../src/main/extensions/extension-manager';
+import type * as WebAuthnMacOsNativeModule from '../src/main/webauthn-macos-native';
+import type * as WebAuthnCborModule from '../src/main/webauthn-cbor';
 
 const require = createRequire(import.meta.url);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +50,14 @@ const webauthn = loadDesktopModule<typeof WebAuthnModule>(
 const { SHELL_SESSION_PARTITION } = loadDesktopModule<typeof ExtensionManagerModule>(
   '../dist/main/extensions/extension-manager.js',
   '../src/main/extensions/extension-manager.ts',
+);
+const macosNative = loadDesktopModule<typeof WebAuthnMacOsNativeModule>(
+  '../dist/main/webauthn-macos-native.js',
+  '../src/main/webauthn-macos-native.ts',
+);
+const webauthnCbor = loadDesktopModule<typeof WebAuthnCborModule>(
+  '../dist/main/webauthn-cbor.js',
+  '../src/main/webauthn-cbor.ts',
 );
 
 const SAMPLE_PROFILE_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1065,5 +1076,796 @@ test('WebAuthnManager orchestrates hybrid method choice, retry, cancel, lifecycl
 
   unsub();
   assert.ok(observedStages.includes('choose-method'));
+  manager.dispose();
+});
+
+function buildSampleMacOsAttestationObject(rpId: string, credentialId: Buffer): Buffer {
+  const rpIdHash = crypto.createHash('sha256').update(rpId).digest();
+  // UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) | AT (0x40) = 0x5d
+  const flags = Buffer.from([0x5d]);
+  const signCount = Buffer.alloc(4);
+  const aaguid = Buffer.alloc(16, 0xaa);
+  const credIdLen = Buffer.alloc(2);
+  credIdLen.writeUInt16BE(credentialId.length, 0);
+
+  const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string };
+  const coseKey = new Map<number, unknown>([
+    [1, 2], // kty: EC2
+    [3, -7], // alg: ES256
+    [-1, 1], // crv: P-256
+    [-2, Buffer.from(jwk.x, 'base64url')],
+    [-3, Buffer.from(jwk.y, 'base64url')],
+  ]);
+  const coseBytes = webauthnCbor.cborEncode(coseKey as never);
+  const authData = Buffer.concat([rpIdHash, flags, signCount, aaguid, credIdLen, credentialId, coseBytes]);
+  return webauthnCbor.cborEncode(
+    new Map<string, unknown>([
+      ['fmt', 'none'],
+      ['attStmt', new Map()],
+      ['authData', authData],
+    ]) as never,
+  );
+}
+
+function createFakeNativeAdapter(
+  rawAddon: WebAuthnMacOsNativeModule.RawMacOsPasskeyAddon,
+): WebAuthnMacOsNativeModule.MacOsPasskeyNativeAdapter {
+  return macosNative.createMacOsPasskeyNativeAdapter({
+    platform: 'darwin',
+    addonPath: '/virtual/tilde-passkey-macos.node',
+    fileExists: () => true,
+    loadAddon: () => rawAddon,
+  });
+}
+
+function loadPanePreloadMainWorldScript(handshakeNonce: string): string {
+  const preloadSource = fs.readFileSync(
+    path.resolve(testDir, '../src/preload/pane-preload.ts'),
+    'utf8',
+  );
+  const startMarker = 'function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {';
+  const endMarker = '\nlet webAuthnHybridInstalled = false;';
+  const startIdx = preloadSource.indexOf(startMarker);
+  const endIdx = preloadSource.indexOf(endMarker, startIdx);
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'buildWebAuthnHybridMainWorldScript should exist');
+  const fnSource = preloadSource
+    .slice(startIdx, endIdx)
+    .replace(startMarker, 'function buildWebAuthnHybridMainWorldScript(handshakeNonce) {');
+  const builder = vm.runInNewContext(`(${fnSource})`) as (nonce: string) => string;
+  return builder(handshakeNonce);
+}
+
+function createPreloadMainWorldHarness(options: {
+  readonly origin?: string;
+  readonly pathname?: string;
+  readonly rpcHandler: (method: string, args: unknown[]) => Promise<unknown>;
+  readonly nativeGetImpl?: (opts: unknown) => Promise<unknown>;
+  readonly nativeCreateImpl?: (opts: unknown) => Promise<unknown>;
+  readonly uvpaaNative?: boolean;
+}) {
+  const origin = options.origin ?? 'https://github.com';
+  const parsed = new URL(origin);
+  const listeners = new Set<(event: unknown) => void>();
+  let nativeGetCalls = 0;
+  let nativeCreateCalls = 0;
+
+  class CredentialsContainer {
+    get(opts: unknown) {
+      nativeGetCalls += 1;
+      if (options.nativeGetImpl) return options.nativeGetImpl(opts);
+      return Promise.reject(new DOMException('native get rejected', 'NotAllowedError'));
+    }
+    create(opts: unknown) {
+      nativeCreateCalls += 1;
+      if (options.nativeCreateImpl) return options.nativeCreateImpl(opts);
+      return Promise.reject(new DOMException('native create rejected', 'NotAllowedError'));
+    }
+  }
+
+  class PublicKeyCredential {
+    static async isUserVerifyingPlatformAuthenticatorAvailable() {
+      return Boolean(options.uvpaaNative);
+    }
+    static async isConditionalMediationAvailable() {
+      return true;
+    }
+    static async getClientCapabilities() {
+      return {
+        conditionalCreate: true,
+        conditionalGet: true,
+        passkeyPlatformAuthenticator: false,
+        userVerifyingPlatformAuthenticator: Boolean(options.uvpaaNative),
+      };
+    }
+  }
+
+  class AuthenticatorAssertionResponse {}
+  class AuthenticatorAttestationResponse {}
+
+  const win: Record<string, unknown> = {
+    location: {
+      origin: parsed.origin,
+      hostname: parsed.hostname,
+      protocol: parsed.protocol,
+      pathname: options.pathname ?? '/login',
+    },
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      if (type === 'message') listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: (event: unknown) => void) {
+      if (type === 'message') listeners.delete(fn);
+    },
+    postMessage() {},
+  };
+  win.top = win;
+  win.window = win;
+
+  const credentials = Object.create(CredentialsContainer.prototype);
+  const sandbox: Record<string, unknown> = {
+    window: win,
+    navigator: { credentials },
+    CredentialsContainer,
+    PublicKeyCredential,
+    AuthenticatorAssertionResponse,
+    AuthenticatorAttestationResponse,
+    DOMException,
+    AbortController,
+    btoa: (str: string) => Buffer.from(str, 'binary').toString('base64'),
+    atob: (b64: string) => Buffer.from(b64, 'base64').toString('binary'),
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Promise,
+    Error,
+    TypeError,
+    Object,
+    Array,
+    JSON,
+    Date,
+  };
+
+  const nonce = 'test-nonce-native-passkeys';
+  const script = loadPanePreloadMainWorldScript(nonce);
+  vm.runInNewContext(script, sandbox);
+
+  // Wire in-memory MessageChannel pair to the injected main-world script.
+  let mainPortOnMessage: ((ev: { data: unknown }) => void) | null = null;
+  const mainPort = {
+    set onmessage(fn: ((ev: { data: unknown }) => void) | null) {
+      mainPortOnMessage = fn;
+    },
+    start() {},
+    postMessage(msg: { type?: string; id?: number; method?: string; args?: unknown[] }) {
+      if (!msg || msg.type !== 'request' || typeof msg.id !== 'number' || typeof msg.method !== 'string') {
+        return;
+      }
+      const id = msg.id;
+      const method = msg.method;
+      const args = Array.isArray(msg.args) ? msg.args : [];
+      void options.rpcHandler(method, args).then(
+        (result) => {
+          mainPortOnMessage?.({ data: { type: 'response', id, ok: true, result } });
+        },
+        (err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          mainPortOnMessage?.({ data: { type: 'response', id, ok: false, error: message } });
+        },
+      );
+    },
+  };
+
+  for (const listener of [...listeners]) {
+    listener({
+      source: win,
+      data: { __tildeWaInit: nonce },
+      ports: [mainPort],
+      stopImmediatePropagation() {},
+    });
+  }
+
+  return {
+    win,
+    sandbox,
+    credentials: credentials as {
+      get(opts: unknown): Promise<unknown>;
+      create(opts: unknown): Promise<unknown>;
+    },
+    PublicKeyCredential,
+    CredentialsContainer,
+    AuthenticatorAssertionResponse,
+    AuthenticatorAttestationResponse,
+    getNativeCounts: () => ({ nativeGetCalls, nativeCreateCalls }),
+  };
+}
+
+test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, authorization, validation, and cancellation', async () => {
+  let authState: WebAuthnMacOsNativeModule.MacOsPasskeyAuthorizationState = 'notDetermined';
+  let authRequestCalls = 0;
+  let assertionCalls = 0;
+  let registrationCalls = 0;
+  const cancelledNativeIds: string[] = [];
+  let lastAssertionHandle: Buffer | null = null;
+  let lastRegistrationHandle: Buffer | null = null;
+
+  const sampleCredId = Buffer.from('icloud-passkey-cred-id-01');
+  const sampleAttestation = buildSampleMacOsAttestationObject('github.com', sampleCredId);
+  const expectedWindowHandle = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+
+  const fakeAddon: WebAuthnMacOsNativeModule.RawMacOsPasskeyAddon = {
+    getCapability: () => ({
+      loaded: true,
+      macosSupported: true,
+      entitled: true,
+      authorizationState: authState,
+    }),
+    requestAuthorization: async () => {
+      authRequestCalls += 1;
+      authState = 'authorized';
+      return 'authorized';
+    },
+    listPlatformCredentials: async () => [],
+    performAssertion: async (opts) => {
+      assertionCalls += 1;
+      lastAssertionHandle = opts.nativeWindowHandle;
+      return {
+        credentialId: sampleCredId,
+        rawClientDataJSON: Buffer.from('{"type":"webauthn.get"}'),
+        rawAuthenticatorData: Buffer.alloc(37, 0x05),
+        signature: Buffer.from('sig-bytes-01'),
+        userID: Buffer.from('user-handle-01'),
+        attachment: 'platform',
+      };
+    },
+    performRegistration: async (opts) => {
+      registrationCalls += 1;
+      lastRegistrationHandle = opts.nativeWindowHandle;
+      return {
+        credentialId: sampleCredId,
+        rawClientDataJSON: Buffer.from('{"type":"webauthn.create"}'),
+        rawAttestationObject: sampleAttestation,
+        attachment: 'platform',
+      };
+    },
+    cancel: (requestId) => {
+      cancelledNativeIds.push(requestId);
+      return true;
+    },
+  };
+
+  const manager = webauthn.createWebAuthnManager({
+    nativePasskeyAdapter: createFakeNativeAdapter(fakeAddon),
+    resolveNativeWindowHandle: (windowId) => (windowId === 7 ? expectedWindowHandle : null),
+    log: () => {},
+  });
+
+  // 1. Capability status reflects native addon loaded + entitled + notDetermined
+  const initStatus = manager.getCapabilityStatus();
+  assert.equal(initStatus.nativeAddonLoaded, true);
+  assert.equal(initStatus.icloudKeychainEntitled, true);
+  assert.equal(initStatus.icloudKeychainAuthorizationState, 'notDetermined');
+  assert.equal(manager.getRendererCapability('pane-1').icloudKeychainEntitled, true);
+  assert.equal(manager.getUnprovisionedGuardScript(), null);
+
+  // 2. Origin / RP ID validation rejects spoofed origins BEFORE requesting authorization
+  const badOrigin = await manager.performNativePlatformGet(
+    { windowId: 7, paneId: 'pane-1', senderUrl: 'https://github.com/login' },
+    {
+      origin: 'http://example.com',
+      publicKey: { rpId: 'example.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(badOrigin.ok, false);
+  if (!badOrigin.ok) {
+    assert.equal(badOrigin.errorName, 'SecurityError');
+  }
+  const badRpId = await manager.performNativePlatformGet(
+    { windowId: 7, paneId: 'pane-1', senderUrl: 'https://github.com/login' },
+    {
+      origin: 'https://github.com',
+      publicKey: { rpId: 'evil.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(badRpId.ok, false);
+  assert.equal(authRequestCalls, 0);
+  assert.equal(assertionCalls, 0);
+
+  // 3. First entitled get(): automatically calls requestAuthorization() (notDetermined -> authorized)
+  const getOutcome = await manager.performNativePlatformGet(
+    { windowId: 7, paneId: 'pane-1', senderUrl: 'https://github.com/login' },
+    {
+      clientRequestId: 'client-get-1',
+      origin: 'https://github.com',
+      publicKey: {
+        rpId: 'github.com',
+        challenge: Buffer.from('challenge-1').toString('base64url'),
+      },
+    },
+  );
+  assert.equal(authRequestCalls, 1);
+  assert.equal(assertionCalls, 1);
+  assert.deepEqual(lastAssertionHandle, expectedWindowHandle);
+  assert.equal(manager.getCapabilityStatus().icloudKeychainAuthorizationState, 'authorized');
+  assert.equal(getOutcome.ok, true);
+  if (getOutcome.ok) {
+    assert.equal(getOutcome.rawId, sampleCredId.toString('base64url'));
+    assert.equal(getOutcome.attachment, 'platform');
+    assert.equal(getOutcome.userHandle, Buffer.from('user-handle-01').toString('base64url'));
+    assert.equal(getOutcome.credential.response.signature, getOutcome.signature);
+  }
+
+  // 4. Entitled create(): skips requestAuthorization() since already authorized and parses attestationObject
+  const createOutcome = await manager.performNativePlatformCreate(
+    { windowId: 7, paneId: 'pane-1', senderUrl: 'https://github.com/settings/security' },
+    {
+      clientRequestId: 'client-create-1',
+      origin: 'https://github.com',
+      publicKey: {
+        rp: { id: 'github.com', name: 'GitHub' },
+        user: { id: Buffer.from('u-1').toString('base64url'), name: 'alice', displayName: 'Alice' },
+        challenge: Buffer.from('challenge-2').toString('base64url'),
+        extensions: { credProps: true },
+      },
+    },
+  );
+  assert.equal(authRequestCalls, 1, 'should not re-prompt authorization once authorized');
+  assert.equal(registrationCalls, 1);
+  assert.deepEqual(lastRegistrationHandle, expectedWindowHandle);
+  assert.equal(createOutcome.ok, true);
+  if (createOutcome.ok) {
+    assert.equal(createOutcome.rawId, sampleCredId.toString('base64url'));
+    assert.equal(createOutcome.publicKeyAlgorithm, -7);
+    assert.ok(createOutcome.publicKeyDer && createOutcome.publicKeyDer.length > 20);
+    assert.deepEqual(createOutcome.transports, ['internal', 'hybrid']);
+    assert.equal(createOutcome.attachment, 'platform');
+    assert.deepEqual(createOutcome.credential.clientExtensionResults, { credProps: { rk: true } });
+  }
+
+  // 5. Denied authorization returns { ok: false, code: 'denied', fallbackToHybrid: true }
+  const deniedManager = webauthn.createWebAuthnManager({
+    nativePasskeyAdapter: createFakeNativeAdapter({
+      ...fakeAddon,
+      getCapability: () => ({
+        loaded: true,
+        macosSupported: true,
+        entitled: true,
+        authorizationState: 'notDetermined',
+      }),
+      requestAuthorization: async () => 'denied',
+      performAssertion: async () => {
+        throw new Error('should not be called when denied');
+      },
+    }),
+    resolveNativeWindowHandle: () => expectedWindowHandle,
+    log: () => {},
+  });
+  const deniedRes = await deniedManager.performNativePlatformGet(
+    { windowId: 7, paneId: 'pane-2', senderUrl: 'https://github.com/login' },
+    { origin: 'https://github.com', publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' } },
+  );
+  assert.equal(deniedRes.ok, false);
+  if (!deniedRes.ok) {
+    assert.equal(deniedRes.code, 'denied');
+    assert.equal(deniedRes.fallbackToHybrid, true);
+  }
+  deniedManager.dispose();
+
+  // 6. Cancellation by clientRequestId, pane close, and window close cleanly cancel ASAuthorizationController
+  let releasePendingAssertion: ((err: unknown) => void) | null = null;
+  const cancelManager = webauthn.createWebAuthnManager({
+    nativePasskeyAdapter: createFakeNativeAdapter({
+      ...fakeAddon,
+      getCapability: () => ({
+        loaded: true,
+        macosSupported: true,
+        entitled: true,
+        authorizationState: 'authorized',
+      }),
+      performAssertion: () =>
+        new Promise((_resolve, reject) => {
+          releasePendingAssertion = reject;
+        }),
+    }),
+    resolveNativeWindowHandle: () => expectedWindowHandle,
+    log: () => {},
+  });
+
+  const p1 = cancelManager.performNativePlatformGet(
+    { windowId: 7, paneId: 'pane-c1', senderUrl: 'https://github.com/login' },
+    {
+      clientRequestId: 'req-cancel-1',
+      origin: 'https://github.com',
+      publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(
+    cancelManager.cancelNativePlatformCeremony('req-cancel-1', { windowId: 7, paneId: 'pane-c1' }),
+    true,
+  );
+  releasePendingAssertion?.(new macosNative.MacOsPasskeyNativeError('Cancelled', { code: 'cancelled' }));
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  if (!r1.ok) {
+    assert.equal(r1.code, 'cancelled');
+    assert.equal(r1.errorName, 'AbortError');
+  }
+
+  const p2 = cancelManager.performNativePlatformGet(
+    { windowId: 9, paneId: 'pane-c2', senderUrl: 'https://github.com/login' },
+    {
+      clientRequestId: 'req-cancel-pane',
+      origin: 'https://github.com',
+      publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(cancelManager.cancelForPane('pane-c2'), 1);
+  releasePendingAssertion?.(new Error('pane closed'));
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+
+  const p3 = cancelManager.performNativePlatformGet(
+    { windowId: 11, paneId: 'pane-c3', senderUrl: 'https://github.com/login' },
+    {
+      clientRequestId: 'req-cancel-win',
+      origin: 'https://github.com',
+      publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(cancelManager.cancelForWindow(11), 1);
+  releasePendingAssertion?.(new Error('window closed'));
+  const r3 = await p3;
+  assert.equal(r3.ok, false);
+  assert.equal(cancelledNativeIds.length, 3);
+
+  cancelManager.dispose();
+  manager.dispose();
+});
+
+test('WebAuthnManager unentitled builds immediately return unsupported with zero impact on hybrid flow', async () => {
+  let authCalled = false;
+  let assertionCalled = false;
+  let registrationCalled = false;
+
+  const unentitledAdapter = createFakeNativeAdapter({
+    getCapability: () => ({
+      loaded: true,
+      macosSupported: true,
+      entitled: false,
+      authorizationState: 'unsupported',
+    }),
+    requestAuthorization: async () => {
+      authCalled = true;
+      return 'denied';
+    },
+    listPlatformCredentials: async () => [],
+    performAssertion: async () => {
+      assertionCalled = true;
+      throw new Error('must not be called');
+    },
+    performRegistration: async () => {
+      registrationCalled = true;
+      throw new Error('must not be called');
+    },
+    cancel: () => false,
+  });
+
+  const manager = webauthn.createWebAuthnManager({
+    nativePasskeyAdapter: unentitledAdapter,
+    log: () => {},
+  });
+
+  const status = manager.getCapabilityStatus();
+  assert.equal(status.nativeAddonLoaded, true);
+  assert.equal(status.icloudKeychainEntitled, false);
+  assert.equal(status.icloudKeychainAuthorizationState, 'unsupported');
+
+  const getRes = await manager.performNativePlatformGet(
+    { windowId: 1, paneId: 'pane-1', senderUrl: 'https://github.com/login' },
+    { origin: 'https://github.com', publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' } },
+  );
+  const createRes = await manager.performNativePlatformCreate(
+    { windowId: 1, paneId: 'pane-1', senderUrl: 'https://github.com/login' },
+    {
+      origin: 'https://github.com',
+      publicKey: {
+        rp: { id: 'github.com' },
+        user: { id: 'dXNlcg', name: 'alice' },
+        challenge: 'Y2hhbGxlbmdl',
+      },
+    },
+  );
+
+  assert.equal(getRes.ok, false);
+  assert.equal(createRes.ok, false);
+  if (!getRes.ok) assert.equal(getRes.code, 'unsupported');
+  if (!createRes.ok) assert.equal(createRes.code, 'unsupported');
+  assert.equal(authCalled, false);
+  assert.equal(assertionCalled, false);
+  assert.equal(registrationCalled, false);
+  manager.dispose();
+});
+
+test('pane-preload main-world bridge routes entitled iCloud Keychain get/create, fallback on no-credentials, no re-prompt on cancel, and preserves BotGuard + unentitled behavior', async () => {
+  const sampleCredId = Buffer.from('preload-icloud-cred');
+  const sampleAttestation = buildSampleMacOsAttestationObject('github.com', sampleCredId);
+  const expectedWindowHandle = Buffer.from([9, 8, 7, 6, 5, 4, 3, 2]);
+
+  let assertionMode: 'success' | 'no-credentials' | 'cancelled' | 'hang' = 'success';
+  let hybridStartedCount = 0;
+  const cancelledNativeClientIds: string[] = [];
+
+  const manager = webauthn.createWebAuthnManager({
+    nativePasskeyAdapter: createFakeNativeAdapter({
+      getCapability: () => ({
+        loaded: true,
+        macosSupported: true,
+        entitled: true,
+        authorizationState: 'authorized',
+      }),
+      requestAuthorization: async () => 'authorized',
+      listPlatformCredentials: async () => [],
+      performAssertion: async () => {
+        if (assertionMode === 'no-credentials') {
+          throw new macosNative.MacOsPasskeyNativeError('No matching passkeys', {
+            code: 'no-credentials',
+          });
+        }
+        if (assertionMode === 'cancelled') {
+          throw new macosNative.MacOsPasskeyNativeError('User cancelled Touch ID', {
+            code: 'cancelled',
+          });
+        }
+        if (assertionMode === 'hang') {
+          return new Promise(() => {});
+        }
+        return {
+          credentialId: sampleCredId,
+          rawClientDataJSON: Buffer.from('{"type":"webauthn.get"}'),
+          rawAuthenticatorData: Buffer.alloc(37, 0x05),
+          signature: Buffer.from('sig-preload-01'),
+          userID: Buffer.from('user-preload-01'),
+          attachment: 'platform',
+        };
+      },
+      performRegistration: async () => ({
+        credentialId: sampleCredId,
+        rawClientDataJSON: Buffer.from('{"type":"webauthn.create"}'),
+        rawAttestationObject: sampleAttestation,
+        attachment: 'platform',
+      }),
+      cancel: () => true,
+    }),
+    resolveNativeWindowHandle: () => expectedWindowHandle,
+    hybridSessionFactory: () => {
+      hybridStartedCount += 1;
+      return {
+        qrUri: 'FIDO:/000000000000000001',
+        async run() {
+          return {
+            id: 'hybrid-fallback-cred',
+            rawId: 'hybrid-fallback-cred',
+            type: 'public-key',
+            authenticatorAttachment: 'cross-platform',
+            response: {
+              clientDataJSON: Buffer.from('{"type":"webauthn.get"}').toString('base64url'),
+              authenticatorData: Buffer.alloc(37, 0x01).toString('base64url'),
+              signature: Buffer.from('hybrid-sig').toString('base64url'),
+              userHandle: null,
+            },
+            clientExtensionResults: {},
+          };
+        },
+        cancel() {},
+      };
+    },
+    log: () => {},
+  });
+
+  const harness = createPreloadMainWorldHarness({
+    origin: 'https://github.com',
+    rpcHandler: async (method, args) => {
+      switch (method) {
+        case 'getCapability':
+          return manager.getRendererCapability('pane-preload-1');
+        case 'performNativePlatformGet':
+          return manager.performNativePlatformGet(
+            { windowId: 1, paneId: 'pane-preload-1', senderUrl: 'https://github.com/login' },
+            args[0],
+          );
+        case 'performNativePlatformCreate':
+          return manager.performNativePlatformCreate(
+            { windowId: 1, paneId: 'pane-preload-1', senderUrl: 'https://github.com/login' },
+            args[0],
+          );
+        case 'cancelNativePlatformCeremony':
+          cancelledNativeClientIds.push(String(args[0]));
+          return manager.cancelNativePlatformCeremony(String(args[0]), {
+            windowId: 1,
+            paneId: 'pane-preload-1',
+          });
+        case 'startHybridCeremony': {
+          const payload = args[0] as {
+            clientRequestId?: string;
+            operation: 'get' | 'create';
+            allowMethodChoice?: boolean;
+            touchIdAllowed?: boolean;
+            origin: string;
+            publicKey: Record<string, unknown>;
+          };
+          return manager.startHybridCeremony({
+            clientRequestId: payload.clientRequestId,
+            windowId: 1,
+            paneId: 'pane-preload-1',
+            operation: payload.operation,
+            allowMethodChoice: payload.allowMethodChoice,
+            touchIdAllowed: payload.touchIdAllowed,
+            origin: payload.origin,
+            request: {
+              ...(payload.publicKey as never),
+              origin: payload.origin,
+            },
+          });
+        }
+        case 'cancelHybridCeremony':
+          return manager.cancelHybridByClientRequestId(String(args[0]), {
+            windowId: 1,
+            paneId: 'pane-preload-1',
+          });
+        default:
+          throw new Error(`Unexpected RPC method: ${method}`);
+      }
+    },
+  });
+
+  // BotGuard invariants: zero custom globals on window and zero custom symbols on prototypes
+  assert.deepEqual(
+    Object.getOwnPropertySymbols(harness.CredentialsContainer.prototype).filter(
+      (s) => s !== Symbol.toStringTag,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    Object.getOwnPropertySymbols(harness.PublicKeyCredential).filter(
+      (s) => s !== Symbol.toStringTag,
+    ),
+    [],
+  );
+  assert.equal('__tildeWebAuthn' in harness.win, false);
+
+  // Entitled build resolves UVPAA = true and conditional mediation = true
+  assert.equal(await harness.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true);
+  assert.equal(await harness.PublicKeyCredential.isConditionalMediationAvailable(), true);
+
+  // 1. Entitled get() returns spec-compliant PublicKeyCredential with writable toJSON()
+  assertionMode = 'success';
+  const getCred = (await harness.credentials.get({
+    publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3, 4]) },
+  })) as Record<string, unknown>;
+  assert.ok(getCred instanceof harness.PublicKeyCredential);
+  assert.ok(getCred.response instanceof harness.AuthenticatorAssertionResponse);
+  assert.equal(getCred.authenticatorAttachment, 'platform');
+  assert.equal(Object.getOwnPropertyDescriptor(getCred, 'toJSON')?.writable, true);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(getCred, 'getClientExtensionResults')?.writable,
+    true,
+  );
+  assert.equal((getCred.toJSON as () => { id: string })().id, sampleCredId.toString('base64url'));
+
+  // 2. Entitled create() invokes native directly and constructs spec-compliant AttestationResponse
+  const createCred = (await harness.credentials.create({
+    publicKey: {
+      rp: { id: 'github.com', name: 'GitHub' },
+      user: { id: new Uint8Array([7, 8, 9]), name: 'alice', displayName: 'Alice' },
+      challenge: new Uint8Array([4, 5, 6]),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+    },
+  })) as Record<string, unknown>;
+  assert.ok(createCred instanceof harness.PublicKeyCredential);
+  assert.ok(createCred.response instanceof harness.AuthenticatorAttestationResponse);
+  const attResp = createCred.response as Record<string, unknown>;
+  assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getTransports')?.writable, true);
+  assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getAuthenticatorData')?.writable, true);
+  assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getPublicKey')?.writable, true);
+  assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getPublicKeyAlgorithm')?.writable, true);
+  assert.deepEqual((attResp.getTransports as () => string[])(), ['internal', 'hybrid']);
+  assert.equal((attResp.getPublicKeyAlgorithm as () => number)(), -7);
+  assert.ok((attResp.getPublicKey as () => ArrayBuffer | null)() instanceof ArrayBuffer);
+
+  // 3. no-credentials on non-conditional get() falls back to Hybrid QR seamlessly
+  assertionMode = 'no-credentials';
+  const fallbackCred = (await harness.credentials.get({
+    publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3, 4]) },
+  })) as Record<string, unknown>;
+  assert.equal(hybridStartedCount, 1);
+  assert.equal(fallbackCred.id, 'hybrid-fallback-cred');
+
+  // 4. no-credentials on conditional get() does NOT open Hybrid QR sheet
+  await assert.rejects(
+    () =>
+      harness.credentials.get({
+        mediation: 'conditional',
+        publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3, 4]) },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === 'NotAllowedError',
+  );
+  assert.equal(hybridStartedCount, 1, 'conditional get must not open hybrid QR sheet');
+
+  // 5. Explicit user cancel rejects with NotAllowedError WITHOUT falling back to Hybrid QR
+  assertionMode = 'cancelled';
+  await assert.rejects(
+    () =>
+      harness.credentials.get({
+        publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3, 4]) },
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === 'NotAllowedError',
+  );
+  assert.equal(hybridStartedCount, 1, 'explicit cancel must not reopen a second hybrid sheet');
+
+  // 6. AbortSignal cancellation routes through cancelNativePlatformCeremony
+  assertionMode = 'hang';
+  const ac = new AbortController();
+  const abortPromise = harness.credentials.get({
+    signal: ac.signal,
+    publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3, 4]) },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  ac.abort();
+  await assert.rejects(
+    () => abortPromise,
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
+  );
+  assert.equal(cancelledNativeClientIds.length, 1);
+
+  // 7. Unentitled regression safety: preload never invokes performNativePlatformGet/Create
+  const unentitledMethods: string[] = [];
+  const unentitledHarness = createPreloadMainWorldHarness({
+    origin: 'https://github.com',
+    uvpaaNative: false,
+    rpcHandler: async (method) => {
+      unentitledMethods.push(method);
+      if (method === 'getCapability') {
+        return {
+          touchIdConfigured: false,
+          hybridSupported: true,
+          reason: 'not-packaged',
+          accountPromptCancelledSeq: 0,
+          nativeAddonLoaded: true,
+          icloudKeychainEntitled: false,
+          icloudKeychainAuthorizationState: 'unsupported',
+        };
+      }
+      if (method === 'startHybridCeremony') {
+        return {
+          ok: true,
+          operation: 'get',
+          credential: {
+            id: 'unentitled-hybrid-cred',
+            rawId: 'unentitled-hybrid-cred',
+            type: 'public-key',
+            authenticatorAttachment: 'cross-platform',
+            response: {
+              clientDataJSON: Buffer.from('{}').toString('base64url'),
+              authenticatorData: Buffer.alloc(37, 0x01).toString('base64url'),
+              signature: Buffer.from('sig').toString('base64url'),
+              userHandle: null,
+            },
+            clientExtensionResults: {},
+          },
+        };
+      }
+      throw new Error(`Unexpected unentitled RPC: ${method}`);
+    },
+  });
+  assert.equal(
+    await unentitledHarness.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+    false,
+  );
+  const unentitledCred = (await unentitledHarness.credentials.get({
+    publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3]) },
+  })) as Record<string, unknown>;
+  assert.equal(unentitledCred.id, 'unentitled-hybrid-cred');
+  assert.equal(unentitledMethods.includes('performNativePlatformGet'), false);
+  assert.equal(unentitledMethods.includes('performNativePlatformCreate'), false);
+
   manager.dispose();
 });
