@@ -269,6 +269,7 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
         downloadDir: next.general.downloadDirectory,
         askWhereToSave: next.general.askWhereToSave,
       });
+      runtime.passwordManager.updateConfig(next.passwords);
     }
   }
 
@@ -311,6 +312,9 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
       previous.appearance.defaultZoomFactor !== next.appearance.defaultZoomFactor
     ) {
       win.paneViews.setDefaultZoomFactor(next.appearance.defaultZoomFactor);
+    }
+    if (!previous || previous.passwords.enabled !== next.passwords.enabled) {
+      win.paneViews.setPasswordManagerEnabled(next.passwords.enabled);
     }
   }
 }
@@ -780,6 +784,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     settingsStore: settings,
     siteDataManager: runtime.siteDataManager,
     permissionManager: runtime.permissionManager,
+    passwordManager: runtime.passwordManager,
     memorySaver: sharedMemorySaver,
     webAuthnManager: sharedWebAuthn,
     initialWindowBounds: initialBounds,

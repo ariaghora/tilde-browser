@@ -46,10 +46,23 @@ import {
   type ExtensionsManagerSnapshot,
   type FindInPageSnapshot,
   type FloatingPaneSnapshot,
+  type GeneratePasswordOptions,
+  type GeneratedPasswordResult,
   type HttpAuthPromptSnapshot,
   type LinkDragStartPayload,
   type LinkDropPayload,
+  type NeverSaveOriginEntry,
   type PaneSnapshot,
+  type PasswordAutofillFieldKind,
+  type PasswordAutofillOption,
+  type PasswordAutofillPopoverData,
+  type PasswordCopyResult,
+  type PasswordEntrySummary,
+  type PasswordExportResult,
+  type PasswordImportResult,
+  type PasswordRevealResult,
+  type PasswordSavePromptDecision,
+  type PasswordSavePromptSnapshot,
   type PendingPermissionPrompt,
   type PermissionDecision,
   type Point,
@@ -57,6 +70,7 @@ import {
   type ResolvedTheme,
   type ProfileAvatarIcon,
   type ProfileSummary,
+  type SavePasswordInput,
   type SiteInfoSnapshot,
   type SitePermissionEntry,
   type SitePermissionKind,
@@ -69,6 +83,7 @@ import {
   type ToastSnapshot,
   type TopPopoverKind,
   type TopPopoverState,
+  type UpdatePasswordInput,
   type UpdateProfileInput,
   type UpdateStatusSnapshot,
   type UrlSuggestion,
@@ -90,6 +105,7 @@ import {
 } from './engine-adapter';
 import { OverlayWindowController } from './overlay-window';
 import { FloatingHeaderController } from './floating-header';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { FloatingPaneChromeManager } from './floating-pane-chrome';
 import { CommandBarController, executeCommandBarAction } from './command-bar-window';
@@ -103,6 +119,7 @@ import { SwipeIndicatorController } from './swipe-indicator-window';
 import { installAppMenu } from './app-menu';
 import type { ClearDataRange, SiteDataManager } from './site-data-manager';
 import type { PermissionManager } from './permission-manager';
+import type { PasswordManager } from './password-manager';
 import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from './memory-saver';
 import {
   assertChromeWebStoreIpcEvent,
@@ -178,6 +195,7 @@ import {
   DEFAULT_PROFILE_ID,
   DEFAULT_PROFILE_NAME,
   DEFAULT_TILDE_SETTINGS,
+  generateStrongPassword,
   normalizeOrigin,
   normalizeUrlKey,
   type BrowsingStore,
@@ -252,6 +270,8 @@ export interface MainWindowOptions {
   siteDataManager?: SiteDataManager;
   /** Optional shared per-origin site permission manager. */
   permissionManager?: PermissionManager;
+  /** Optional per-profile built-in password manager coordinator. */
+  passwordManager?: PasswordManager;
   /** Optional shared Memory Saver scheduler across windows. */
   memorySaver?: MemorySaverScheduler;
   /** Optional shared WebAuthn / Passkey manager across windows. */
@@ -408,7 +428,8 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'pane-devtools-menu' ||
     value === 'pane-overflow-menu' ||
     value === 'tabbar-overflow-menu' ||
-    value === 'profile-switcher'
+    value === 'profile-switcher' ||
+    value === 'password-autofill'
     ? value
     : 'none';
 }
@@ -458,6 +479,9 @@ export function storeSettingsToContract(stored: StoreTildeSettings): ContractTil
     memorySaverEnabled: stored.memorySaver.enabled,
     memorySaverIdleMinutes: stored.memorySaver.idleTimeoutMinutes,
     memorySaverNeverSleepHosts: [...stored.memorySaver.excludedDomains],
+    passwordManagerEnabled: stored.passwords.enabled,
+    passwordManagerAutoOfferSave: stored.passwords.autoOfferSave,
+    passwordManagerRequireTouchId: stored.passwords.requireTouchId,
   };
 }
 
@@ -508,6 +532,18 @@ export function contractSettingsPatchToStore(
     memorySaver.excludedDomains = [...patch.memorySaverNeverSleepHosts];
   }
   if (Object.keys(memorySaver).length > 0) result.memorySaver = memorySaver;
+
+  const passwords: NonNullable<StoreTildeSettingsPatch['passwords']> = {};
+  if (patch.passwordManagerEnabled !== undefined) {
+    passwords.enabled = patch.passwordManagerEnabled;
+  }
+  if (patch.passwordManagerAutoOfferSave !== undefined) {
+    passwords.autoOfferSave = patch.passwordManagerAutoOfferSave;
+  }
+  if (patch.passwordManagerRequireTouchId !== undefined) {
+    passwords.requireTouchId = patch.passwordManagerRequireTouchId;
+  }
+  if (Object.keys(passwords).length > 0) result.passwords = passwords;
 
   return result;
 }
@@ -620,8 +656,157 @@ function sanitizeSettingsPatch(raw: unknown): ContractTildeSettingsPatch {
       (item): item is string => typeof item === 'string',
     );
   }
+  if (typeof record.passwordManagerEnabled === 'boolean') {
+    patch.passwordManagerEnabled = record.passwordManagerEnabled;
+  }
+  if (typeof record.passwordManagerAutoOfferSave === 'boolean') {
+    patch.passwordManagerAutoOfferSave = record.passwordManagerAutoOfferSave;
+  }
+  if (typeof record.passwordManagerRequireTouchId === 'boolean') {
+    patch.passwordManagerRequireTouchId = record.passwordManagerRequireTouchId;
+  }
   return patch;
 }
+
+function sanitizeOptionalRectValue(value: unknown): Rect | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Partial<Rect>;
+  if (
+    typeof record.x !== 'number' || !Number.isFinite(record.x) ||
+    typeof record.y !== 'number' || !Number.isFinite(record.y) ||
+    typeof record.width !== 'number' || !Number.isFinite(record.width) ||
+    typeof record.height !== 'number' || !Number.isFinite(record.height)
+  ) {
+    return undefined;
+  }
+  return { x: record.x, y: record.y, width: Math.max(0, record.width), height: Math.max(0, record.height) };
+}
+
+function sanitizePasswordFieldKind(value: unknown): PasswordAutofillFieldKind | null {
+  return value === 'username' || value === 'current-password' || value === 'new-password'
+    ? value
+    : null;
+}
+
+function sanitizeSavePasswordInput(raw: unknown): SavePasswordInput {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const displayName = asOptionalString(record.displayName);
+  return {
+    origin: asString(record.origin),
+    username: asString(record.username),
+    password: asString(record.password),
+    ...(displayName !== undefined ? { displayName } : {}),
+  };
+}
+
+function sanitizeUpdatePasswordInput(raw: unknown): UpdatePasswordInput {
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const patch: UpdatePasswordInput = {};
+  if (typeof record.origin === 'string') patch.origin = record.origin;
+  if (typeof record.username === 'string') patch.username = record.username;
+  if (typeof record.password === 'string') patch.password = record.password;
+  if (typeof record.displayName === 'string') patch.displayName = record.displayName;
+  return patch;
+}
+
+function sanitizeGeneratePasswordOptions(raw: unknown): GeneratePasswordOptions | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  const options: GeneratePasswordOptions = {};
+  if (typeof record.length === 'number' && Number.isFinite(record.length)) {
+    options.length = Math.trunc(record.length);
+  }
+  if (typeof record.uppercase === 'boolean') options.uppercase = record.uppercase;
+  if (typeof record.lowercase === 'boolean') options.lowercase = record.lowercase;
+  if (typeof record.digits === 'boolean') options.digits = record.digits;
+  if (typeof record.symbols === 'boolean') options.symbols = record.symbols;
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
+function sanitizePasswordSavePromptDecision(raw: unknown): PasswordSavePromptDecision {
+  return raw === 'save' || raw === 'update' || raw === 'never' || raw === 'dismiss'
+    ? raw
+    : 'dismiss';
+}
+
+function sanitizeRespondSavePromptOptions(raw: unknown): { username?: string } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  return typeof record.username === 'string' ? { username: record.username } : undefined;
+}
+
+function sanitizeOptionalPasswordAutofillData(
+  raw: unknown,
+): PasswordAutofillPopoverData | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const paneId = asString(record.paneId).trim();
+  const origin = asString(record.origin).trim();
+  const hostname = asString(record.hostname).trim();
+  const fieldKind = sanitizePasswordFieldKind(record.fieldKind);
+  if (!paneId || !origin || !fieldKind) return null;
+  const rawOptions = Array.isArray(record.options) ? record.options : [];
+  const options: PasswordAutofillOption[] = [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    const id = asString(entry.id).trim();
+    const entryOrigin = asString(entry.origin).trim();
+    if (!id || !entryOrigin) continue;
+    const displayName = asOptionalString(entry.displayName);
+    options.push({
+      id,
+      origin: entryOrigin,
+      hostname: asString(entry.hostname).trim() || hostnameOf(entryOrigin) || entryOrigin,
+      username: asString(entry.username),
+      ...(displayName ? { displayName } : {}),
+    });
+  }
+  return {
+    paneId,
+    origin,
+    hostname: hostname || hostnameOf(origin) || origin,
+    fieldKind,
+    canGeneratePassword: record.canGeneratePassword === true,
+    options,
+  };
+}
+
+function passwordAutofillDataEqual(
+  a: PasswordAutofillPopoverData | null | undefined,
+  b: PasswordAutofillPopoverData | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.paneId !== b.paneId ||
+    a.origin !== b.origin ||
+    a.hostname !== b.hostname ||
+    a.fieldKind !== b.fieldKind ||
+    a.canGeneratePassword !== b.canGeneratePassword ||
+    a.options.length !== b.options.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.options.length; i += 1) {
+    const left = a.options[i]!;
+    const right = b.options[i]!;
+    if (
+      left.id !== right.id ||
+      left.origin !== right.origin ||
+      left.hostname !== right.hostname ||
+      left.username !== right.username ||
+      left.displayName !== right.displayName
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const MAX_PASSWORD_CSV_IMPORT_BYTES = 16 * 1024 * 1024;
+const PASSWORD_AUTOFILL_BLUR_DISMISS_MS = 180;
 
 function sanitizeClearBrowsingDataRequest(raw: unknown): ClearBrowsingDataRequest {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -991,6 +1176,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeDownloads: () => void = () => undefined;
   private unsubscribeSettings: () => void = () => undefined;
   private unsubscribePermissions: () => void = () => undefined;
+  private unsubscribePasswords: () => void = () => undefined;
   private unsubscribeWebAuthn: () => void = () => undefined;
   private unsubscribeWebAuthnHybrid: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
@@ -1012,6 +1198,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unregisterExtensionHost: () => void = () => undefined;
   private readonly siteDataManager?: SiteDataManager;
   private readonly permissionManager?: PermissionManager;
+  private readonly passwordManager?: PasswordManager;
   private readonly memorySaver?: MemorySaverScheduler;
   private readonly webAuthnManager?: WebAuthnManager;
   private activeWebAuthnPromptId: string | null = null;
@@ -1046,6 +1233,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private reducedMotion = false;
   private resolvedTheme: ResolvedTheme = 'dark';
   private topPopoverState: TopPopoverState = { kind: 'none' };
+  private passwordBlurDismissTimer: NodeJS.Timeout | null = null;
+  private passwordAutofillKeyboardFocused = false;
+  private lastActiveTabIdForPasswords: string | null = null;
   private hoveredLinkUrl: string | null = null;
   private toasts: ToastSnapshot[] = [];
   private toastSeq = 0;
@@ -1088,6 +1278,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.settingsStore = options.settingsStore;
     this.siteDataManager = options.siteDataManager;
     this.permissionManager = options.permissionManager;
+    this.passwordManager = options.passwordManager;
     this.memorySaver = options.memorySaver;
     this.webAuthnManager = options.webAuthnManager;
     this.getProfilesSnapshot = options.getProfilesSnapshot;
@@ -1207,6 +1398,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       panePreloadPath,
       memorySaver: this.memorySaver,
       ...(options.webAuthnManager ? { webAuthnManager: options.webAuthnManager } : {}),
+      ...(this.passwordManager ? { passwordManager: this.passwordManager } : {}),
+      passwordManagerEnabled: initialStoredSettings.passwords.enabled,
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
       resolvedTheme: this.resolvedTheme,
       defaultZoomFactor: initialStoredSettings.appearance.defaultZoomFactor,
@@ -1539,6 +1732,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.unsubscribePermissions = this.permissionManager.onPromptsChange(() => {
         if (this.disposed) return;
         this.refresh(false);
+      });
+    }
+
+    if (this.passwordManager) {
+      this.passwordManager.updateConfig(initialStoredSettings.passwords);
+      this.unsubscribePasswords = this.passwordManager.onChange(() => {
+        this.handlePasswordManagerStateChange();
       });
     }
 
@@ -2430,6 +2630,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     ) {
       this.setPaneHeaderAutoHide(next.appearance.paneHeaderAutoHide);
     }
+    if (this.passwordManager) {
+      this.passwordManager.updateConfig(next.passwords);
+    }
+    if (!previous || previous.passwords.enabled !== next.passwords.enabled) {
+      this.paneViews.setPasswordManagerEnabled(next.passwords.enabled);
+      if (!next.passwords.enabled && this.topPopoverState.kind === 'password-autofill') {
+        this.topPopoverState = { kind: 'none' };
+      }
+    }
     this.refresh(false);
   }
 
@@ -2549,6 +2758,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.paneHeaderAutoHide !== this.fallbackSettings.paneHeaderAutoHide
     ) {
       this.setPaneHeaderAutoHide(this.fallbackSettings.paneHeaderAutoHide);
+    }
+    if (
+      patch.passwordManagerEnabled !== undefined ||
+      patch.passwordManagerAutoOfferSave !== undefined ||
+      patch.passwordManagerRequireTouchId !== undefined
+    ) {
+      const pwEnabled = this.fallbackSettings.passwordManagerEnabled !== false;
+      this.passwordManager?.updateConfig({
+        enabled: pwEnabled,
+        autoOfferSave: this.fallbackSettings.passwordManagerAutoOfferSave !== false,
+        requireTouchId: this.fallbackSettings.passwordManagerRequireTouchId !== false,
+      });
+      this.paneViews.setPasswordManagerEnabled(pwEnabled);
+      if (!pwEnabled && this.topPopoverState.kind === 'password-autofill') {
+        this.topPopoverState = { kind: 'none' };
+      }
     }
     this.refresh(false);
     return this.getSettings();
@@ -2682,7 +2907,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       a.query === b.query &&
       a.selectedIndex === b.selectedIndex &&
       a.siteInfo === b.siteInfo &&
-      MainWindow.urlSuggestionsEqual(a.suggestions, b.suggestions)
+      MainWindow.urlSuggestionsEqual(a.suggestions, b.suggestions) &&
+      passwordAutofillDataEqual(a.passwordAutofill, b.passwordAutofill)
     );
   }
 
@@ -2722,6 +2948,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   if (MainWindow.topPopoverStatesEqual(this.topPopoverState, nextState)) {
     return;
   }
+  this.clearPasswordBlurDismissTimer();
+  this.passwordAutofillKeyboardFocused = false;
   this.paneViews.clearPendingFocus();
   this.setHoveredLinkUrl(null);
   if (this.extensionPopup.isOpen()) {
@@ -2775,10 +3003,21 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 }
 
   closeTopPopover(): void {
+    this.clearPasswordBlurDismissTimer();
     if (this.disposed || this.topPopoverState.kind === 'none') return;
+    const closingKind = this.topPopoverState.kind;
+    const closingPaneId = this.topPopoverState.paneId;
+    const wasAutofillKeyboardFocused = this.passwordAutofillKeyboardFocused;
+    this.passwordAutofillKeyboardFocused = false;
     this.siteInfoRequestSeq += 1;
     this.topPopoverState = { kind: 'none' };
     this.refresh(false);
+    if (closingKind === 'password-autofill' && wasAutofillKeyboardFocused && this.isWindowFocused()) {
+      const targetPaneId = closingPaneId || this.controller.getSnapshot().activePaneId;
+      if (targetPaneId) {
+        this.paneViews.focusPaneView(targetPaneId);
+      }
+    }
   }
 
   async openSiteInfoPopover(paneId?: string, anchorRect?: Rect): Promise<void> {
@@ -3257,6 +3496,460 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.disposed || !this.webAuthnManager || !requestId) return false;
     if (!this.hybridPromptBelongsToWindow(requestId)) return false;
     return this.webAuthnManager.retryHybrid(requestId);
+  }
+
+  // ------------------------------------------------ built-in password manager
+
+  listPasswords(query?: string): PasswordEntrySummary[] {
+    if (this.disposed || !this.passwordManager) return [];
+    return this.passwordManager.listPasswords(query);
+  }
+
+  savePassword(input: SavePasswordInput): PasswordEntrySummary {
+    if (this.disposed || !this.passwordManager) {
+      throw new Error('Password manager is unavailable for this window.');
+    }
+    return this.passwordManager.savePassword(input);
+  }
+
+  updatePassword(id: string, patch: UpdatePasswordInput): PasswordEntrySummary | null {
+    if (this.disposed || !this.passwordManager) return null;
+    return this.passwordManager.updatePassword(id, patch);
+  }
+
+  deletePassword(id: string): boolean {
+    if (this.disposed || !this.passwordManager) return false;
+    return this.passwordManager.deletePassword(id);
+  }
+
+  async revealPassword(id: string): Promise<PasswordRevealResult> {
+    if (this.disposed || !this.passwordManager) {
+      return { ok: false, error: 'Password manager is unavailable.' };
+    }
+    return await this.passwordManager.revealPassword(id);
+  }
+
+  async copyPassword(id: string): Promise<PasswordCopyResult> {
+    if (this.disposed || !this.passwordManager) {
+      return { ok: false, error: 'Password manager is unavailable.' };
+    }
+    const result = await this.passwordManager.copyPassword(id);
+    if (result.ok) {
+      this.pushToast('Password copied to clipboard', 'success', 2600);
+    }
+    return result;
+  }
+
+  generatePassword(options?: GeneratePasswordOptions): GeneratedPasswordResult {
+    if (this.passwordManager) {
+      return this.passwordManager.generatePassword(options);
+    }
+    const password = generateStrongPassword(options);
+    return { password, length: password.length };
+  }
+
+  generateAndCopyPassword(options?: GeneratePasswordOptions): GeneratedPasswordResult {
+    const result = this.generatePassword(options);
+    try {
+      clipboard.writeText(result.password);
+      this.pushToast('Strong password copied to clipboard', 'success', 2600);
+    } catch (error) {
+      this.log(`generateAndCopyPassword clipboard failed: ${String(error)}`);
+      this.pushToast('Could not copy generated password', 'error', 3200);
+    }
+    return result;
+  }
+
+  listNeverSavePasswordOrigins(): NeverSaveOriginEntry[] {
+    if (this.disposed || !this.passwordManager) return [];
+    return this.passwordManager.listNeverSaveOrigins();
+  }
+
+  removeNeverSavePasswordOrigin(origin: string): boolean {
+    if (this.disposed || !this.passwordManager) return false;
+    return this.passwordManager.removeNeverSaveOrigin(origin);
+  }
+
+  async importPasswordsCsv(explicitFilePath?: string): Promise<PasswordImportResult> {
+    if (this.disposed || !this.passwordManager) {
+      return {
+        ok: false,
+        importedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        error: 'Password manager is unavailable.',
+      };
+    }
+    let targetPath = explicitFilePath?.trim() || '';
+    if (!targetPath) {
+      try {
+        const picked = await dialog.showOpenDialog(this.window, {
+          title: 'Import Passwords from CSV',
+          buttonLabel: 'Import',
+          properties: ['openFile'],
+          filters: [
+            { name: 'CSV Files', extensions: ['csv'] },
+            { name: 'All Files', extensions: ['*'] },
+          ],
+        });
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return {
+            ok: false,
+            cancelled: true,
+            importedCount: 0,
+            updatedCount: 0,
+            skippedCount: 0,
+          };
+        }
+        targetPath = picked.filePaths[0] ?? '';
+      } catch (error) {
+        return {
+          ok: false,
+          importedCount: 0,
+          updatedCount: 0,
+          skippedCount: 0,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    if (!targetPath) {
+      return {
+        ok: false,
+        cancelled: true,
+        importedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+      };
+    }
+    try {
+      const stat = fs.statSync(targetPath);
+      if (stat.size > MAX_PASSWORD_CSV_IMPORT_BYTES) {
+        return {
+          ok: false,
+          importedCount: 0,
+          updatedCount: 0,
+          skippedCount: 0,
+          error: 'CSV file exceeds maximum supported size (16 MB).',
+        };
+      }
+      const csvText = fs.readFileSync(targetPath, 'utf8');
+      return this.passwordManager.importCsvText(csvText);
+    } catch (error) {
+      return {
+        ok: false,
+        importedCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async exportPasswordsCsv(explicitFilePath?: string): Promise<PasswordExportResult> {
+    if (this.disposed || !this.passwordManager) {
+      return {
+        ok: false,
+        exportedCount: 0,
+        error: 'Password manager is unavailable.',
+      };
+    }
+    let targetPath = explicitFilePath?.trim() || '';
+    if (!targetPath) {
+      try {
+        const picked = await dialog.showSaveDialog(this.window, {
+          title: 'Export Passwords as CSV',
+          buttonLabel: 'Export',
+          defaultPath: `tilde-passwords-${this.profileId}.csv`,
+          filters: [{ name: 'CSV Files', extensions: ['csv'] }],
+        });
+        if (picked.canceled || !picked.filePath) {
+          return { ok: false, cancelled: true, exportedCount: 0 };
+        }
+        targetPath = picked.filePath;
+      } catch (error) {
+        return {
+          ok: false,
+          exportedCount: 0,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    const exported = await this.passwordManager.exportCsvText({ bypassTouchIdCache: true });
+    if (!exported.ok || exported.csvText === undefined) {
+      return {
+        ok: false,
+        ...(exported.cancelled ? { cancelled: true } : {}),
+        exportedCount: 0,
+        ...(exported.error ? { error: exported.error } : {}),
+      };
+    }
+    try {
+      fs.writeFileSync(targetPath, exported.csvText, { encoding: 'utf8', mode: 0o600 });
+      return {
+        ok: true,
+        exportedCount: exported.exportedCount,
+        filePath: targetPath,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        exportedCount: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async selectPasswordAutofill(paneId: string, entryId: string): Promise<boolean> {
+    if (this.disposed || !this.passwordManager || !paneId || !entryId) return false;
+    this.clearPasswordBlurDismissTimer();
+    this.passwordAutofillKeyboardFocused = false;
+    if (this.topPopoverState.kind === 'password-autofill' && this.topPopoverState.paneId === paneId) {
+      this.topPopoverState = { kind: 'none' };
+      this.refresh(false);
+    }
+    const activeAutofill = this.passwordManager.getActiveAutofill();
+    const frameId = activeAutofill?.paneId === paneId ? activeAutofill.frameId : undefined;
+    const currentOrigin = this.paneViews.getPaneCurrentOrigin(paneId, frameId);
+    if (!currentOrigin) return false;
+    const resolution = await this.passwordManager.resolveFillForSelection(
+      paneId,
+      entryId,
+      currentOrigin,
+    );
+    if (!resolution.ok || !resolution.fill) {
+      return false;
+    }
+    if (this.disposed) return false;
+    // Re-verify live frame origin after async Touch ID verification.
+    const postAuthOrigin = this.paneViews.getPaneCurrentOrigin(paneId, resolution.fill.frameId);
+    if (!postAuthOrigin || postAuthOrigin !== resolution.fill.origin) {
+      return false;
+    }
+    const applied = this.paneViews.applyPasswordFill(paneId, resolution.fill);
+    if (applied && this.isWindowFocused()) {
+      this.paneViews.focusPaneView(paneId);
+    }
+    return applied;
+  }
+
+  fillGeneratedPassword(paneId: string, options?: GeneratePasswordOptions): boolean {
+    if (this.disposed || !this.passwordManager || !paneId) return false;
+    this.clearPasswordBlurDismissTimer();
+    this.passwordAutofillKeyboardFocused = false;
+    if (this.topPopoverState.kind === 'password-autofill' && this.topPopoverState.paneId === paneId) {
+      this.topPopoverState = { kind: 'none' };
+      this.refresh(false);
+    }
+    const activeAutofill = this.passwordManager.getActiveAutofill();
+    const frameId = activeAutofill?.paneId === paneId ? activeAutofill.frameId : undefined;
+    const currentOrigin = this.paneViews.getPaneCurrentOrigin(paneId, frameId);
+    if (!currentOrigin) return false;
+    const resolution = this.passwordManager.resolveGeneratedPasswordFill(
+      paneId,
+      currentOrigin,
+      options,
+    );
+    if (!resolution.ok || !resolution.fill) {
+      return false;
+    }
+    const applied = this.paneViews.applyPasswordFill(paneId, resolution.fill);
+    if (applied && this.isWindowFocused()) {
+      this.paneViews.focusPaneView(paneId);
+    }
+    return applied;
+  }
+
+  respondPasswordSavePrompt(
+    promptId: string,
+    decision: PasswordSavePromptDecision,
+    options?: { username?: string },
+  ): boolean {
+    if (this.disposed || !this.passwordManager || !promptId) return false;
+    const activePrompt = this.getActivePasswordSavePrompt();
+    if (!activePrompt || activePrompt.promptId !== promptId) {
+      return false;
+    }
+    const res = this.passwordManager.respondSavePrompt(promptId, decision, options);
+    this.refresh(false);
+    return res.ok;
+  }
+
+  handlePanePasswordFieldFocus(
+    paneId: string,
+    payload: Record<string, unknown>,
+    senderFrame?: { url?: string; frameTreeNodeId?: number; routingId?: number } | null,
+  ): void {
+    if (this.disposed || this.htmlFullScreenPaneId || !this.passwordManager) return;
+    if (!this.passwordManager.isEnabled()) return;
+    if (this.dragActive || this.commandBar.isOpen() || this.settingsOverlay.isOpen()) return;
+    const fieldKind = sanitizePasswordFieldKind(payload.fieldKind);
+    const rawAnchor = sanitizeOptionalRectValue(payload.anchorRect);
+    if (!fieldKind || !rawAnchor) return;
+    const frameId =
+      typeof senderFrame?.frameTreeNodeId === 'number'
+        ? senderFrame.frameTreeNodeId
+        : typeof senderFrame?.routingId === 'number'
+          ? senderFrame.routingId
+          : undefined;
+    const authoritativeOrigin =
+      (senderFrame?.url ? senderFrame.url : '') ||
+      this.paneViews.getPaneCurrentOrigin(paneId, frameId) ||
+      asString(payload.origin);
+    if (!authoritativeOrigin) return;
+
+    this.clearPasswordBlurDismissTimer();
+    this.passwordAutofillKeyboardFocused = false;
+    const fieldToken = asOptionalString(payload.fieldToken);
+    const popover = this.passwordManager.handleFieldFocus({
+      paneId,
+      origin: authoritativeOrigin,
+      url: senderFrame?.url || asOptionalString(payload.url),
+      fieldKind,
+      anchorRect: rawAnchor,
+      canGeneratePassword: payload.canGeneratePassword === true,
+      ...(frameId !== undefined ? { frameId } : {}),
+      ...(fieldToken ? { fieldToken } : {}),
+    });
+    if (!popover) {
+      if (this.topPopoverState.kind === 'password-autofill' && this.topPopoverState.paneId === paneId) {
+        this.closeTopPopover();
+      }
+      return;
+    }
+    const windowAnchorRect = this.paneClientRectToWindowRect(paneId, rawAnchor);
+    this.openTopPopover({
+      kind: 'password-autofill',
+      paneId,
+      anchorRect: windowAnchorRect,
+      placement: 'below',
+      passwordAutofill: popover,
+    });
+  }
+
+  handlePanePasswordFieldAnchorUpdate(
+    paneId: string,
+    payload: Record<string, unknown>,
+    senderFrame?: { url?: string } | null,
+  ): void {
+    if (this.disposed || !this.passwordManager) return;
+    const rawAnchor = sanitizeOptionalRectValue(payload.anchorRect);
+    if (!rawAnchor) return;
+    const fieldToken = asOptionalString(payload.fieldToken);
+    const origin = (senderFrame?.url ? senderFrame.url : '') || asOptionalString(payload.origin);
+    const updated = this.passwordManager.handleFieldAnchorUpdate({
+      paneId,
+      ...(origin ? { origin } : {}),
+      anchorRect: rawAnchor,
+      ...(fieldToken ? { fieldToken } : {}),
+    });
+    if (
+      updated &&
+      this.topPopoverState.kind === 'password-autofill' &&
+      this.topPopoverState.paneId === paneId
+    ) {
+      this.topPopoverState = {
+        ...this.topPopoverState,
+        anchorRect: this.paneClientRectToWindowRect(paneId, rawAnchor),
+      };
+      this.refresh(false);
+    }
+  }
+
+  handlePanePasswordFieldBlur(
+    paneId: string,
+    payload: Record<string, unknown>,
+    senderFrame?: { url?: string } | null,
+  ): void {
+    if (this.disposed || !this.passwordManager) return;
+    const origin = (senderFrame?.url ? senderFrame.url : '') || asOptionalString(payload.origin);
+    const fieldToken = asOptionalString(payload.fieldToken);
+    const usernameCandidate = asOptionalString(payload.usernameCandidate);
+    this.passwordManager.handleFieldBlur({
+      paneId,
+      ...(origin ? { origin } : {}),
+      ...(fieldToken ? { fieldToken } : {}),
+      ...(usernameCandidate ? { usernameCandidate } : {}),
+    });
+    if (
+      this.topPopoverState.kind === 'password-autofill' &&
+      this.topPopoverState.paneId === paneId &&
+      !this.passwordAutofillKeyboardFocused
+    ) {
+      this.clearPasswordBlurDismissTimer();
+      this.passwordBlurDismissTimer = setTimeout(() => {
+        this.passwordBlurDismissTimer = null;
+        if (
+          this.disposed ||
+          this.passwordAutofillKeyboardFocused ||
+          this.topPopoverState.kind !== 'password-autofill' ||
+          this.topPopoverState.paneId !== paneId
+        ) {
+          return;
+        }
+        if (!this.passwordManager?.getActiveAutofill()) {
+          this.closeTopPopover();
+        }
+      }, PASSWORD_AUTOFILL_BLUR_DISMISS_MS);
+      if (typeof this.passwordBlurDismissTimer.unref === 'function') {
+        this.passwordBlurDismissTimer.unref();
+      }
+    }
+  }
+
+  handlePanePasswordFormSubmitted(
+    paneId: string,
+    payload: Record<string, unknown>,
+    senderFrame?: { url?: string } | null,
+  ): void {
+    if (this.disposed || !this.passwordManager || !this.passwordManager.isEnabled()) return;
+    const authoritativeOrigin =
+      (senderFrame?.url ? senderFrame.url : '') ||
+      this.paneViews.getPaneCurrentOrigin(paneId) ||
+      asString(payload.origin);
+    if (!authoritativeOrigin) return;
+    if (this.topPopoverState.kind === 'password-autofill' && this.topPopoverState.paneId === paneId) {
+      this.closeTopPopover();
+    }
+    this.passwordManager.handleFormSubmitted({
+      paneId,
+      origin: authoritativeOrigin,
+      url: senderFrame?.url || asOptionalString(payload.url),
+      title: asOptionalString(payload.title),
+      username: asOptionalString(payload.username),
+      password: asOptionalString(payload.password),
+      usernameOnly: payload.usernameOnly === true,
+    });
+  }
+
+  private clearPasswordBlurDismissTimer(): void {
+    if (this.passwordBlurDismissTimer) {
+      clearTimeout(this.passwordBlurDismissTimer);
+      this.passwordBlurDismissTimer = null;
+    }
+  }
+
+  private getActivePasswordSavePrompt(
+    snapshot?: WorkspaceSnapshot,
+  ): PasswordSavePromptSnapshot | null {
+    if (!this.passwordManager) return null;
+    const pending = this.passwordManager.getPendingSavePrompt();
+    if (!pending) return null;
+    const snap = snapshot ?? this.controller.getSnapshot();
+    const visible =
+      snap.panes.some((pane) => pane.id === pending.paneId) ||
+      (snap.floatingPanes ?? []).some((pane) => pane.id === pending.paneId);
+    return visible ? pending : null;
+  }
+
+  private handlePasswordManagerStateChange(): void {
+    if (this.disposed) return;
+    if (
+      this.topPopoverState.kind === 'password-autofill' &&
+      !this.passwordManager?.isEnabled()
+    ) {
+      this.topPopoverState = { kind: 'none' };
+    }
+    this.refresh(false);
   }
 
   getHoveredLinkUrl(): string | null {
@@ -4120,6 +4813,16 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return { x: Math.round(clientX), y: Math.round(clientY) };
   }
 
+  private paneClientRectToWindowRect(paneId: string, rect: Rect): Rect {
+    const origin = this.paneClientToWindowPoint(paneId, rect.x, rect.y);
+    return {
+      x: origin.x,
+      y: origin.y,
+      width: Math.max(0, Math.round(rect.width)),
+      height: Math.max(0, Math.round(rect.height)),
+    };
+  }
+
   private clearArmedLinkDrag(): void {
     this.armedLinkDrag = null;
     if (this.linkDragPollTimer) {
@@ -4718,6 +5421,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
               this.log(`command install-update failed: ${String(error)}`);
             });
           }
+        },
+        openPasswordsSettings: () => {
+          this.openSettings('passwords');
+        },
+        generatePassword: () => {
+          this.generateAndCopyPassword();
         },
       });
       if (result.restoreFocus) {
@@ -6578,6 +7287,37 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.findState = null;
     }
 
+    // Cancel pending password autofill/save prompts when switching tabs or when their
+    // owning pane is no longer visible in the active tab.
+    const visiblePaneIds = new Set<string>([
+      ...panes.map((pane) => pane.id),
+      ...floatingPanes.map((pane) => pane.id),
+    ]);
+    if (
+      this.lastActiveTabIdForPasswords !== null &&
+      this.lastActiveTabIdForPasswords !== target.activeTabId &&
+      this.passwordManager
+    ) {
+      const activeAutofill = this.passwordManager.getActiveAutofill();
+      if (activeAutofill && !visiblePaneIds.has(activeAutofill.paneId)) {
+        this.passwordManager.cancelForPane(activeAutofill.paneId);
+      }
+      const pendingSave = this.passwordManager.getPendingSavePrompt();
+      if (pendingSave && !visiblePaneIds.has(pendingSave.paneId)) {
+        this.passwordManager.cancelForPane(pendingSave.paneId);
+      }
+    }
+    this.lastActiveTabIdForPasswords = target.activeTabId;
+    if (
+      this.topPopoverState.kind === 'password-autofill' &&
+      this.topPopoverState.paneId &&
+      !visiblePaneIds.has(this.topPopoverState.paneId)
+    ) {
+      this.clearPasswordBlurDismissTimer();
+      this.passwordAutofillKeyboardFocused = false;
+      this.topPopoverState = { kind: 'none' };
+    }
+
     const { activeProfile, profiles } = this.resolveProfilesForSnapshot(target);
     const updateStatus = this.getUpdateStatusSnapshot();
 
@@ -6587,6 +7327,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const pendingWebAuthnHybridPrompt = htmlFsActive
       ? null
       : this.getActiveWebAuthnHybridPrompt(target);
+    const pendingPasswordSavePrompt = htmlFsActive
+      ? null
+      : this.getActivePasswordSavePrompt(target);
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
@@ -6625,6 +7368,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       pendingWebAuthnAccountPrompt,
       pendingWebAuthnHybridPrompt,
       webAuthnStatus: this.getWebAuthnStatus(),
+      pendingPasswordSavePrompt,
       toasts: htmlFsActive ? [] : [...this.toasts],
       activeProfile,
       profiles,
@@ -6650,6 +7394,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     snapshot.pendingWebAuthnHybridPrompt = htmlFsActive
       ? null
       : this.getActiveWebAuthnHybridPrompt(target);
+    snapshot.pendingPasswordSavePrompt = htmlFsActive
+      ? null
+      : this.getActivePasswordSavePrompt(target);
     this.findBar.sync(snapshot);
     this.topPopoverOverlay.syncActiveState(snapshot);
     this.extensionsManagerOverlay.sync(snapshot);
@@ -7014,6 +7761,25 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       // Never swallow Escape while HTML5 fullscreen is active so Chromium exits
       // fullscreen video reliably.
       if (isEscape && !shouldConsumeEscapeInMainWindow(this.htmlFullScreenPaneId)) {
+        return;
+      }
+
+      // When `#top-popover` is showing `password-autofill` without stealing typing
+      // focus from the web page `<input>`, pressing ArrowDown/ArrowUp hands keyboard
+      // control to `#top-popover` so Arrow/Enter/Escape navigate & fill seamlessly.
+      if (
+        input.type === 'keyDown' &&
+        !mod &&
+        !input.alt &&
+        !input.shift &&
+        (input.key === 'ArrowDown' || input.key === 'ArrowUp') &&
+        this.topPopoverState.kind === 'password-autofill' &&
+        !this.isModalOverlayBlockingNavigation() &&
+        !this.topPopoverOverlay.isSender(wc)
+      ) {
+        event.preventDefault();
+        this.passwordAutofillKeyboardFocused = true;
+        this.topPopoverOverlay.focus();
         return;
       }
 
@@ -7455,12 +8221,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           const closingKind = this.topPopoverState.kind;
           const closingPaneId = this.topPopoverState.paneId;
           this.closeTopPopover();
-          if (closingKind === 'url-autocomplete') {
+          if (closingKind === 'url-autocomplete' || closingKind === 'password-autofill') {
             const targetPaneId = closingPaneId || this.controller.getSnapshot().activePaneId;
             if (targetPaneId) {
               this.paneViews.focusPaneView(targetPaneId);
             }
           }
+          return;
+        }
+        const activePasswordSave = this.getActivePasswordSavePrompt();
+        if (activePasswordSave) {
+          event.preventDefault();
+          this.respondPasswordSavePrompt(activePasswordSave.promptId, 'dismiss');
           return;
         }
         if (this.findState?.open) {
@@ -7594,6 +8366,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     this.clearArmedLinkDrag();
     this.clearPendingLinkDragEnd();
+    this.clearPasswordBlurDismissTimer();
     if (this.showFallbackTimer) {
       clearTimeout(this.showFallbackTimer);
       this.showFallbackTimer = null;
@@ -7638,6 +8411,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.unsubscribePermissions();
     } catch {
       // ignore
+    }
+    try {
+      this.unsubscribePasswords();
+    } catch {
+      // ignore
+    }
+    if (this.passwordManager) {
+      for (const paneId of this.controller.getAllPaneIds()) {
+        try {
+          this.passwordManager.cancelForPane(paneId);
+        } catch {
+          // ignore
+        }
+      }
     }
     try {
       this.unsubscribeWebAuthn();
@@ -8747,6 +9534,7 @@ export function registerShellIpcHandlers(): void {
           ? Math.trunc(record.selectedIndex)
           : undefined;
       const suggestions = sanitizeOptionalUrlSuggestions(record.suggestions);
+      const passwordAutofill = sanitizeOptionalPasswordAutofillData(record.passwordAutofill);
       win.openTopPopover({
         kind,
         ...(paneId ? { paneId } : {}),
@@ -8756,6 +9544,7 @@ export function registerShellIpcHandlers(): void {
         ...(query !== undefined ? { query } : {}),
         ...(selectedIndex !== undefined ? { selectedIndex } : {}),
         ...(suggestions !== undefined ? { suggestions } : {}),
+        ...(passwordAutofill !== undefined ? { passwordAutofill } : {}),
       });
     }),
   );
@@ -8964,6 +9753,109 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  // Built-in per-profile password manager IPC handlers (strictly routed to sender window's profile).
+  ipcMain.handle(
+    S.listPasswords,
+    shellHandler((win, query?: unknown) => {
+      return win.listPasswords(asOptionalString(query));
+    }),
+  );
+
+  ipcMain.handle(
+    S.savePassword,
+    shellHandler((win, rawInput: unknown) => {
+      return win.savePassword(sanitizeSavePasswordInput(rawInput));
+    }),
+  );
+
+  ipcMain.handle(
+    S.updatePassword,
+    shellHandler((win, id: unknown, rawPatch: unknown) => {
+      return win.updatePassword(asString(id), sanitizeUpdatePasswordInput(rawPatch));
+    }),
+  );
+
+  ipcMain.handle(
+    S.deletePassword,
+    shellHandler((win, id: unknown) => {
+      return win.deletePassword(asString(id));
+    }),
+  );
+
+  ipcMain.handle(
+    S.revealPassword,
+    shellHandler(async (win, id: unknown) => {
+      return await win.revealPassword(asString(id));
+    }),
+  );
+
+  ipcMain.handle(
+    S.copyPassword,
+    shellHandler(async (win, id: unknown) => {
+      return await win.copyPassword(asString(id));
+    }),
+  );
+
+  ipcMain.handle(
+    S.generatePassword,
+    shellHandler((win, rawOptions?: unknown) => {
+      return win.generatePassword(sanitizeGeneratePasswordOptions(rawOptions));
+    }),
+  );
+
+  ipcMain.handle(
+    S.listNeverSavePasswordOrigins,
+    shellHandler((win) => {
+      return win.listNeverSavePasswordOrigins();
+    }),
+  );
+
+  ipcMain.handle(
+    S.removeNeverSavePasswordOrigin,
+    shellHandler((win, origin: unknown) => {
+      return win.removeNeverSavePasswordOrigin(asString(origin));
+    }),
+  );
+
+  ipcMain.handle(
+    S.importPasswordsCsv,
+    shellHandler(async (win, filePath?: unknown) => {
+      return await win.importPasswordsCsv(asOptionalString(filePath));
+    }),
+  );
+
+  ipcMain.handle(
+    S.exportPasswordsCsv,
+    shellHandler(async (win, filePath?: unknown) => {
+      return await win.exportPasswordsCsv(asOptionalString(filePath));
+    }),
+  );
+
+  ipcMain.handle(
+    S.selectPasswordAutofill,
+    shellHandler(async (win, paneId: unknown, entryId: unknown) => {
+      return await win.selectPasswordAutofill(asString(paneId), asString(entryId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.fillGeneratedPassword,
+    shellHandler((win, paneId: unknown, rawOptions?: unknown) => {
+      return win.fillGeneratedPassword(asString(paneId), sanitizeGeneratePasswordOptions(rawOptions));
+    }),
+  );
+
+  ipcMain.handle(
+    S.respondPasswordSavePrompt,
+    shellHandler((win, promptId: unknown, decision: unknown, rawOptions?: unknown) => {
+      return win.respondPasswordSavePrompt(
+        asString(promptId),
+        sanitizePasswordSavePromptDecision(decision),
+        sanitizeRespondSavePromptOptions(rawOptions),
+      );
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     if (mainWindowRegistry.size === 0) return null;
     const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
@@ -9098,6 +9990,39 @@ export function registerShellIpcHandlers(): void {
   });
   paneListener(P.pointerDown, (win, paneId) => {
     win.handlePanePointerDown(paneId);
+  });
+
+  // Isolated-world built-in password manager pane events (strictly bound to sender pane & frame).
+  const panePasswordListener = (
+    channel: string,
+    handler: (
+      win: MainWindow,
+      paneId: string,
+      payload: Record<string, unknown>,
+      senderFrame: Electron.WebFrameMain | null,
+    ) => void,
+  ): void => {
+    ipcMain.on(channel, (event, rawPayload?: unknown) => {
+      const match = mainWindowRegistry.resolvePaneForSender(event.sender);
+      if (!match) return;
+      const payload =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      handler(match.window, match.paneId, payload, event.senderFrame ?? null);
+    });
+  };
+  panePasswordListener(P.passwordFieldFocus, (win, paneId, payload, senderFrame) => {
+    win.handlePanePasswordFieldFocus(paneId, payload, senderFrame);
+  });
+  panePasswordListener(P.passwordFieldAnchorUpdate, (win, paneId, payload, senderFrame) => {
+    win.handlePanePasswordFieldAnchorUpdate(paneId, payload, senderFrame);
+  });
+  panePasswordListener(P.passwordFieldBlur, (win, paneId, payload, senderFrame) => {
+    win.handlePanePasswordFieldBlur(paneId, payload, senderFrame);
+  });
+  panePasswordListener(P.passwordFormSubmitted, (win, paneId, payload, senderFrame) => {
+    win.handlePanePasswordFormSubmitted(paneId, payload, senderFrame);
   });
 
   // Origin-locked Chrome Web Store (`chrome.webstorePrivate` & `chrome.management`) IPC handlers.
