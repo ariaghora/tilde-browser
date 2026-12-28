@@ -1,4 +1,9 @@
 (async () => {
+  // Expose direct runtime messaging hook for silent Electron E2E tests.
+  window.__tildeExtSendMessage = (message) => chrome.runtime.sendMessage(message);
+  window.__tildeExtOpenOptionsPage = () => chrome.runtime.openOptionsPage();
+  window.__tildeExtQueryTabs = (queryInfo) => chrome.tabs.query(queryInfo || {});
+
   const nameEl = document.getElementById('ext-name');
   const versionEl = document.getElementById('ext-version');
   const statusEl = document.getElementById('ext-status');
