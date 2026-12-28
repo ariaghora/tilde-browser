@@ -16,15 +16,27 @@ import type {
   ExtensionPermissionSummary,
   FindInPageSnapshot,
   FloatingPaneSnapshot,
+  GeneratedPasswordResult,
+  GeneratePasswordOptions,
   GutterSnapshot,
   HttpAuthPromptSnapshot,
+  NeverSaveOriginEntry,
   PaneErrorSnapshot,
   PaneSnapshot,
+  PasswordAutofillPopoverData,
+  PasswordCopyResult,
+  PasswordEntrySummary,
+  PasswordExportResult,
+  PasswordImportResult,
+  PasswordRevealResult,
+  PasswordSavePromptDecision,
+  PasswordSavePromptSnapshot,
   PendingPermissionPrompt,
   PermissionDecision,
   ProfileAvatarIcon,
   ProfileSummary,
   Rect,
+  SavePasswordInput,
   SiteInfoSnapshot,
   SitePermissionEntry,
   SitePermissionKind,
@@ -41,6 +53,7 @@ import type {
   ToastSnapshot,
   TopPopoverState,
   UpdateDownloadProgress,
+  UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
@@ -127,6 +140,10 @@ interface MockTabState {
   paneFocusOrder?: string[];
 }
 
+interface MockPasswordRecord extends PasswordEntrySummary {
+  password: string;
+}
+
 interface MockStore {
   tabBarMode: TabBarMode;
   sidebarWidth: number;
@@ -168,6 +185,10 @@ interface MockStore {
   pendingWebAuthnAccountPrompt: WebAuthnAccountPromptSnapshot | null;
   pendingWebAuthnHybridPrompt: WebAuthnHybridPromptSnapshot | null;
   webAuthnStatus: WebAuthnCapabilityStatus;
+  passwordsByProfile: Record<string, MockPasswordRecord[]>;
+  neverSaveOriginsByProfile: Record<string, NeverSaveOriginEntry[]>;
+  pendingPasswordSavePrompt: PasswordSavePromptSnapshot | null;
+  pendingPasswordSaveSecret: string | null;
   toasts: ToastSnapshot[];
   profiles: ProfileSummary[];
   activeProfileId: string;
@@ -326,6 +347,9 @@ function createDefaultSettings(): TildeSettings {
     memorySaverIdleMinutes: 30,
     memorySaverNeverSleepHosts: ['lofi.example', 'nightharbor.example'],
     autoCheckUpdates: true,
+    passwordManagerEnabled: true,
+    passwordManagerAutoOfferSave: true,
+    passwordManagerRequireTouchId: true,
   };
 }
 
@@ -876,6 +900,81 @@ function createInitialStore(): MockStore {
       keychainAccessGroup: null,
       reason: 'not-packaged',
     },
+    passwordsByProfile: {
+      default: [
+        {
+          id: 'pw-github-personal',
+          origin: 'https://github.com',
+          hostname: 'github.com',
+          username: 'alex@tilde.dev',
+          displayName: 'GitHub',
+          createdAt: now - 86_400_000 * 30,
+          updatedAt: now - 86_400_000 * 4,
+          lastUsedAt: now - 3_600_000 * 2,
+          usedCount: 18,
+          password: 'Tr9!kL2#vQ8@mP4$xW7',
+        },
+        {
+          id: 'pw-linear-personal',
+          origin: 'https://linear.app',
+          hostname: 'linear.app',
+          username: 'alex@tilde.dev',
+          displayName: 'Linear',
+          createdAt: now - 86_400_000 * 18,
+          updatedAt: now - 86_400_000 * 2,
+          lastUsedAt: now - 86_400_000,
+          usedCount: 9,
+          password: 'Zm5$nC8!pR2#tK6@hB9',
+        },
+        {
+          id: 'pw-hn-personal',
+          origin: 'https://news.ycombinator.com',
+          hostname: 'news.ycombinator.com',
+          username: 'alex_dev',
+          displayName: 'Hacker News',
+          createdAt: now - 86_400_000 * 60,
+          updatedAt: now - 86_400_000 * 60,
+          usedCount: 4,
+          password: 'Qp4@jX7!wM3#dL8$vF2',
+        },
+      ],
+      work: [
+        {
+          id: 'pw-okta-work',
+          origin: 'https://okta.acme.example',
+          hostname: 'okta.acme.example',
+          username: 'alex.kim@acme.example',
+          displayName: 'Acme Okta',
+          createdAt: now - 86_400_000 * 14,
+          updatedAt: now - 86_400_000 * 1,
+          lastUsedAt: now - 1_800_000,
+          usedCount: 27,
+          password: 'Wk8#rT3!mV9@qN5$cJ4',
+        },
+        {
+          id: 'pw-github-work',
+          origin: 'https://github.com',
+          hostname: 'github.com',
+          username: 'alex-acme',
+          displayName: 'GitHub Work',
+          createdAt: now - 86_400_000 * 10,
+          updatedAt: now - 86_400_000 * 10,
+          usedCount: 11,
+          password: 'Gy7$pB2@kH6!nD9#zS3',
+        },
+      ],
+    },
+    neverSaveOriginsByProfile: {
+      default: [
+        {
+          origin: 'https://bank.example',
+          hostname: 'bank.example',
+          createdAt: now - 86_400_000 * 12,
+        },
+      ],
+    },
+    pendingPasswordSavePrompt: null,
+    pendingPasswordSaveSecret: null,
     toasts: [],
     profiles: [
       {
@@ -1443,6 +1542,14 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
   let topPopover: TopPopoverState = {
     ...store.topPopover,
     anchorRect: store.topPopover.anchorRect ? { ...store.topPopover.anchorRect } : undefined,
+    ...(store.topPopover.passwordAutofill
+      ? {
+          passwordAutofill: {
+            ...store.topPopover.passwordAutofill,
+            options: store.topPopover.passwordAutofill.options.map((opt) => ({ ...opt })),
+          },
+        }
+      : {}),
   };
   if (topPopover.kind === 'site-info') {
     const targetPaneId = topPopover.paneId ?? store.activePaneId;
@@ -1507,6 +1614,9 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
       ? { ...store.pendingWebAuthnHybridPrompt }
       : null,
     webAuthnStatus: { ...store.webAuthnStatus },
+    pendingPasswordSavePrompt: store.pendingPasswordSavePrompt
+      ? { ...store.pendingPasswordSavePrompt }
+      : null,
     toasts: store.toasts.map((toast) => ({ ...toast })),
     activeProfile: (() => {
       const found =
@@ -4066,6 +4176,15 @@ export function createMockShellBridge(): TildeShellBridge {
       if (patch.autoCheckUpdates !== undefined) {
         next.autoCheckUpdates = Boolean(patch.autoCheckUpdates);
       }
+      if (patch.passwordManagerEnabled !== undefined) {
+        next.passwordManagerEnabled = Boolean(patch.passwordManagerEnabled);
+      }
+      if (patch.passwordManagerAutoOfferSave !== undefined) {
+        next.passwordManagerAutoOfferSave = Boolean(patch.passwordManagerAutoOfferSave);
+      }
+      if (patch.passwordManagerRequireTouchId !== undefined) {
+        next.passwordManagerRequireTouchId = Boolean(patch.passwordManagerRequireTouchId);
+      }
       store.settings = next;
       if (patch.paneHeaderAutoHide !== undefined) {
         store.paneHeaderAutoHide = next.paneHeaderAutoHide;
@@ -4790,6 +4909,40 @@ export function createMockShellBridge(): TildeShellBridge {
           ...(anchorRect ? { anchorRect } : {}),
           placement: state.placement ?? (store.tabBarMode === 'side' ? 'side' : 'top'),
         };
+      } else if (state.kind === 'password-autofill') {
+        const targetPaneId = state.paneId ?? state.passwordAutofill?.paneId ?? store.activePaneId;
+        const loc = targetPaneId ? findPaneLocation(store, targetPaneId) : null;
+        const paneOrigin = state.passwordAutofill?.origin || (loc ? normalizeOrigin(loc.pane.url) : 'https://github.com');
+        const paneHost = state.passwordAutofill?.hostname || safeHostname(paneOrigin) || 'github.com';
+        const profileVault = store.passwordsByProfile[store.activeProfileId] ?? [];
+        const fallbackOptions = profileVault
+          .filter(
+            (entry) =>
+              entry.origin === paneOrigin ||
+              entry.hostname.toLowerCase() === paneHost.toLowerCase(),
+          )
+          .map((entry) => ({
+            id: entry.id,
+            origin: entry.origin,
+            hostname: entry.hostname,
+            username: entry.username,
+            displayName: entry.displayName,
+          }));
+        const autofillData: PasswordAutofillPopoverData = {
+          paneId: targetPaneId || store.activePaneId,
+          origin: paneOrigin,
+          hostname: paneHost,
+          fieldKind: state.passwordAutofill?.fieldKind ?? 'username',
+          canGeneratePassword: state.passwordAutofill?.canGeneratePassword ?? false,
+          options: state.passwordAutofill?.options ?? fallbackOptions,
+        };
+        store.topPopover = {
+          ...state,
+          kind: 'password-autofill',
+          paneId: autofillData.paneId,
+          ...(anchorRect ? { anchorRect } : {}),
+          passwordAutofill: autofillData,
+        };
       } else {
         store.topPopover = {
           ...state,
@@ -5229,6 +5382,316 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
       return true;
     },
+
+    async listPasswords(query?: string): Promise<PasswordEntrySummary[]> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const needle = (query ?? '').trim().toLowerCase();
+      return list
+        .filter((entry) => {
+          if (!needle) return true;
+          return (
+            entry.hostname.toLowerCase().includes(needle) ||
+            entry.origin.toLowerCase().includes(needle) ||
+            entry.username.toLowerCase().includes(needle) ||
+            (entry.displayName?.toLowerCase().includes(needle) ?? false)
+          );
+        })
+        .map(({ password: _secret, ...summary }) => ({ ...summary }));
+    },
+
+    async savePassword(input: SavePasswordInput): Promise<PasswordEntrySummary> {
+      const origin = normalizeOrigin(input.origin);
+      const hostname = safeHostname(origin) || origin;
+      const username = input.username.trim();
+      const now = Date.now();
+      const list = (store.passwordsByProfile[store.activeProfileId] ??= []);
+      const existing = list.find(
+        (entry) => entry.origin === origin && entry.username === username,
+      );
+      if (existing) {
+        existing.password = input.password;
+        existing.displayName = input.displayName ?? existing.displayName;
+        existing.updatedAt = now;
+        const { password: _secret, ...summary } = existing;
+        pushToast(`Updated password for ${hostname}`, 'success');
+        emit();
+        return { ...summary };
+      }
+      const created: MockPasswordRecord = {
+        id: nextId('pw'),
+        origin,
+        hostname,
+        username,
+        displayName: input.displayName,
+        createdAt: now,
+        updatedAt: now,
+        usedCount: 0,
+        password: input.password,
+      };
+      list.push(created);
+      const { password: _secret, ...summary } = created;
+      pushToast(`Saved password for ${hostname}`, 'success');
+      emit();
+      return { ...summary };
+    },
+
+    async updatePassword(
+      id: string,
+      patch: UpdatePasswordInput,
+    ): Promise<PasswordEntrySummary | null> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const entry = list.find((candidate) => candidate.id === id);
+      if (!entry) {
+        return null;
+      }
+      if (patch.origin !== undefined) {
+        const normalized = normalizeOrigin(patch.origin);
+        entry.origin = normalized;
+        entry.hostname = safeHostname(normalized) || normalized;
+      }
+      if (patch.username !== undefined) {
+        entry.username = patch.username.trim();
+      }
+      if (patch.password !== undefined && patch.password.length > 0) {
+        entry.password = patch.password;
+      }
+      if (patch.displayName !== undefined) {
+        entry.displayName = patch.displayName;
+      }
+      entry.updatedAt = Date.now();
+      const { password: _secret, ...summary } = entry;
+      pushToast(`Updated password for ${entry.hostname}`, 'success');
+      emit();
+      return { ...summary };
+    },
+
+    async deletePassword(id: string): Promise<boolean> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const index = list.findIndex((candidate) => candidate.id === id);
+      if (index < 0) {
+        return false;
+      }
+      const [removed] = list.splice(index, 1);
+      pushToast(`Deleted password for ${removed.hostname}`, 'neutral');
+      emit();
+      return true;
+    },
+
+    async revealPassword(id: string): Promise<PasswordRevealResult> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const entry = list.find((candidate) => candidate.id === id);
+      if (!entry) {
+        return { ok: false, error: 'Password entry not found.' };
+      }
+      return { ok: true, password: entry.password };
+    },
+
+    async copyPassword(id: string): Promise<PasswordCopyResult> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const entry = list.find((candidate) => candidate.id === id);
+      if (!entry) {
+        return { ok: false, error: 'Password entry not found.' };
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(entry.password);
+        } catch {
+          // Ignore clipboard permission errors in headless preview
+        }
+      }
+      pushToast(`Copied password for ${entry.hostname}`, 'success');
+      emit();
+      return { ok: true };
+    },
+
+    async generatePassword(options?: GeneratePasswordOptions): Promise<GeneratedPasswordResult> {
+      const length = clamp(Math.round(options?.length ?? 20), 8, 64);
+      const pools: string[] = [];
+      if (options?.uppercase !== false) pools.push('ABCDEFGHJKLMNPQRSTUVWXYZ');
+      if (options?.lowercase !== false) pools.push('abcdefghijkmnopqrstuvwxyz');
+      if (options?.digits !== false) pools.push('23456789');
+      if (options?.symbols !== false) pools.push('!@#$%^&*-_+=');
+      const effectivePools = pools.length > 0 ? pools : ['abcdefghijkmnopqrstuvwxyz23456789'];
+      const combined = effectivePools.join('');
+      const chars: string[] = [];
+      const randomValues = new Uint32Array(length);
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        crypto.getRandomValues(randomValues);
+      } else {
+        for (let i = 0; i < length; i += 1) {
+          randomValues[i] = Math.floor(Math.random() * 0xffffffff);
+        }
+      }
+      for (let i = 0; i < effectivePools.length && chars.length < length; i += 1) {
+        const pool = effectivePools[i];
+        chars.push(pool[randomValues[i] % pool.length]);
+      }
+      for (let i = chars.length; i < length; i += 1) {
+        chars.push(combined[randomValues[i] % combined.length]);
+      }
+      // Deterministic Fisher-Yates shuffle using remaining randomness
+      for (let i = chars.length - 1; i > 0; i -= 1) {
+        const j = randomValues[i] % (i + 1);
+        const tmp = chars[i];
+        chars[i] = chars[j];
+        chars[j] = tmp;
+      }
+      const password = chars.join('');
+      return { password, length: password.length };
+    },
+
+    async listNeverSavePasswordOrigins(): Promise<NeverSaveOriginEntry[]> {
+      const list = store.neverSaveOriginsByProfile[store.activeProfileId] ?? [];
+      return list.map((entry) => ({ ...entry }));
+    },
+
+    async removeNeverSavePasswordOrigin(origin: string): Promise<boolean> {
+      const normalized = normalizeOrigin(origin);
+      const list = store.neverSaveOriginsByProfile[store.activeProfileId] ?? [];
+      const index = list.findIndex(
+        (entry) => entry.origin === origin || entry.origin === normalized,
+      );
+      if (index < 0) {
+        return false;
+      }
+      const [removed] = list.splice(index, 1);
+      pushToast(`Removed ${removed.hostname} from Never Saved sites`, 'neutral');
+      emit();
+      return true;
+    },
+
+    async importPasswordsCsv(_filePath?: string): Promise<PasswordImportResult> {
+      const list = (store.passwordsByProfile[store.activeProfileId] ??= []);
+      const now = Date.now();
+      const demoImports = [
+        {
+          origin: 'https://vercel.com',
+          hostname: 'vercel.com',
+          username: 'alex@tilde.dev',
+          displayName: 'Vercel',
+          password: 'Vc6!pM9@xK3#tL8$nR2',
+        },
+        {
+          origin: 'https://cloudflare.com',
+          hostname: 'cloudflare.com',
+          username: 'alex@tilde.dev',
+          displayName: 'Cloudflare',
+          password: 'Cf4#jW8!qH5@bN2$vP7',
+        },
+      ];
+      let importedCount = 0;
+      let skippedCount = 0;
+      for (const item of demoImports) {
+        if (list.some((entry) => entry.origin === item.origin && entry.username === item.username)) {
+          skippedCount += 1;
+          continue;
+        }
+        list.push({
+          id: nextId('pw'),
+          ...item,
+          createdAt: now,
+          updatedAt: now,
+          usedCount: 0,
+        });
+        importedCount += 1;
+      }
+      pushToast(
+        importedCount > 0
+          ? `Imported ${importedCount} ${importedCount === 1 ? 'password' : 'passwords'} from CSV`
+          : 'All CSV passwords were already saved',
+        importedCount > 0 ? 'success' : 'neutral',
+      );
+      emit();
+      return { ok: true, importedCount, updatedCount: 0, skippedCount };
+    },
+
+    async exportPasswordsCsv(filePath?: string): Promise<PasswordExportResult> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const resolvedPath = filePath || '/Users/demo/Downloads/tilde-passwords.csv';
+      pushToast(
+        `Exported ${list.length} ${list.length === 1 ? 'password' : 'passwords'} to CSV`,
+        'success',
+      );
+      emit();
+      return { ok: true, exportedCount: list.length, filePath: resolvedPath };
+    },
+
+    async selectPasswordAutofill(_paneId: string, entryId: string): Promise<boolean> {
+      const list = store.passwordsByProfile[store.activeProfileId] ?? [];
+      const entry = list.find((candidate) => candidate.id === entryId);
+      store.topPopover = { kind: 'none' };
+      if (!entry) {
+        emit();
+        return false;
+      }
+      entry.lastUsedAt = Date.now();
+      entry.usedCount += 1;
+      pushToast(`Autofilled ${entry.username || entry.hostname}`, 'success');
+      emit();
+      return true;
+    },
+
+    async fillGeneratedPassword(
+      paneId: string,
+      options?: GeneratePasswordOptions,
+    ): Promise<boolean> {
+      const generated = await bridge.generatePassword!(options);
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      const origin = loc ? normalizeOrigin(loc.pane.url) : 'https://example.com';
+      const hostname = safeHostname(origin) || 'example.com';
+      store.topPopover = { kind: 'none' };
+      if (store.settings.passwordManagerAutoOfferSave !== false) {
+        store.pendingPasswordSaveSecret = generated.password;
+        store.pendingPasswordSavePrompt = {
+          promptId: nextId('pw-prompt'),
+          paneId: paneId || store.activePaneId,
+          origin,
+          hostname,
+          username: 'alex@tilde.dev',
+          mode: 'save',
+          passwordLength: generated.length,
+          createdAt: Date.now(),
+        };
+      }
+      pushToast('Filled strong generated password', 'success');
+      emit();
+      return true;
+    },
+
+    async respondPasswordSavePrompt(
+      promptId: string,
+      decision: PasswordSavePromptDecision,
+      options?: { username?: string },
+    ): Promise<boolean> {
+      const prompt = store.pendingPasswordSavePrompt;
+      if (!prompt || prompt.promptId !== promptId) {
+        return false;
+      }
+      const secret = store.pendingPasswordSaveSecret ?? 'Gn8!kR4@mP2#tW9$vL6';
+      store.pendingPasswordSavePrompt = null;
+      store.pendingPasswordSaveSecret = null;
+      if (decision === 'save' || decision === 'update') {
+        await bridge.savePassword!({
+          origin: prompt.origin,
+          username: (options?.username ?? prompt.username).trim(),
+          password: secret,
+        });
+        return true;
+      }
+      if (decision === 'never') {
+        const list = (store.neverSaveOriginsByProfile[store.activeProfileId] ??= []);
+        if (!list.some((entry) => entry.origin === prompt.origin)) {
+          list.push({
+            origin: prompt.origin,
+            hostname: prompt.hostname,
+            createdAt: Date.now(),
+          });
+        }
+        pushToast(`Will never save passwords for ${prompt.hostname}`, 'neutral');
+      }
+      emit();
+      return true;
+    },
   };
 
   runtime.shellBridge = bridge;
@@ -5480,6 +5943,32 @@ export function createMockCommandBridge(): TildeCommandBridge {
         case 'manage-profiles':
           await shell.openSettings?.('profiles');
           break;
+        case 'open-passwords-settings':
+          await shell.openSettings?.('passwords');
+          break;
+        case 'generate-password': {
+          const generated = await shell.generatePassword?.();
+          if (generated?.password) {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+              try {
+                await navigator.clipboard.writeText(generated.password);
+              } catch {
+                // Ignore clipboard errors in mock mode
+              }
+            }
+            store.toasts = [
+              ...store.toasts.slice(-3),
+              {
+                id: nextId('toast'),
+                message: 'Strong password generated and copied',
+                tone: 'success',
+                createdAt: Date.now(),
+              },
+            ];
+            emit();
+          }
+          break;
+        }
         case 'check-for-updates':
           await shell.openSettings?.('about');
           await shell.checkForUpdates?.();
