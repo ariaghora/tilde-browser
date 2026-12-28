@@ -104,6 +104,7 @@ import {
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
 import { resolvePanePresentation } from './html-fullscreen';
 import { hostnameOf } from './url';
+import type { WebAuthnFrameLike, WebAuthnManager } from './webauthn';
 
 export {
   applyPaneVisualZoomLimits,
@@ -203,6 +204,57 @@ function sameOrigin(a: string | null | undefined, b: string | null | undefined):
   const originA = safeOriginOf(a);
   const originB = safeOriginOf(b);
   return Boolean(originA && originB && originA === originB);
+}
+
+/**
+ * Returns true when `frame` (a `WebFrameMain` or frame descriptor from
+ * Electron's `select-webauthn-account` event) belongs to `wc` (either its
+ * main frame or any frame in its subtree).
+ */
+export function matchesWebContentsFrame(
+  wc: WebContents | null | undefined,
+  frame: WebAuthnFrameLike | null | undefined,
+): boolean {
+  if (!wc || !frame) return false;
+  try {
+    if (wc.isDestroyed()) return false;
+    const mainFrame = wc.mainFrame;
+    if (!mainFrame) return false;
+    const topFrame =
+      ((frame as { top?: WebAuthnFrameLike | null }).top ?? frame) as WebAuthnFrameLike;
+    const matchesOne = (candidate: WebAuthnFrameLike | null | undefined, target: WebAuthnFrameLike): boolean => {
+      if (!candidate) return false;
+      if (candidate === target) return true;
+      if (
+        typeof candidate.processId === 'number' &&
+        typeof candidate.routingId === 'number' &&
+        typeof target.processId === 'number' &&
+        typeof target.routingId === 'number' &&
+        candidate.processId === target.processId &&
+        candidate.routingId === target.routingId
+      ) {
+        return true;
+      }
+      if (
+        typeof candidate.frameTreeNodeId === 'number' &&
+        typeof target.frameTreeNodeId === 'number' &&
+        candidate.frameTreeNodeId === target.frameTreeNodeId
+      ) {
+        return true;
+      }
+      return false;
+    };
+    if (matchesOne(mainFrame, frame) || matchesOne(mainFrame, topFrame)) {
+      return true;
+    }
+    const subtree = (mainFrame as { framesInSubtree?: readonly WebAuthnFrameLike[] }).framesInSubtree;
+    if (Array.isArray(subtree)) {
+      return subtree.some((sub) => matchesOne(sub, frame));
+    }
+  } catch {
+    // ignore destroyed WebContents / frame races
+  }
+  return false;
 }
 
 function parseCertificateValidToMs(validTo: string | number | undefined): number | undefined {
@@ -507,6 +559,8 @@ export interface PaneViewManagerOptions {
   resolvedTheme?: ResolvedTheme;
   /** Initial default page zoom factor (`1.0` = 100%) applied to panes without a manual override. */
   defaultZoomFactor?: number;
+  /** Optional shared `WebAuthnManager` for non-hanging fallback guard and lifecycle cancellation. */
+  webAuthnManager?: WebAuthnManager;
 }
 
 export interface PaneViewSyncOptions {
@@ -920,6 +974,8 @@ export class PaneViewManager {
   private readonly hasExternalResilience: boolean;
   private unsubscribeResilience: (() => void) | null = null;
   private readonly memorySaver: MemorySaverScheduler;
+  private readonly webAuthnManager?: WebAuthnManager;
+  private readonly popupOpenerPaneByWebContents = new Map<WebContents, string>();
   private readonly ownsMemorySaver: boolean;
   private readonly sleepingPanes = new Map<string, SleepingPaneSnapshot>();
   private readonly paneActivity = new Map<string, PaneActivityState>();
@@ -950,6 +1006,7 @@ export class PaneViewManager {
     this.now = options.now ?? Date.now;
     this.resolvedTheme = options.resolvedTheme ?? 'dark';
     this.defaultZoomFactor = clampZoomFactor(options.defaultZoomFactor ?? 1.0);
+    this.webAuthnManager = options.webAuthnManager;
 
     this.hasExternalResilience = Boolean(options.resilience);
     this.ownsResilience = !options.resilience;
@@ -1125,6 +1182,27 @@ export class PaneViewManager {
   getPaneIdForWebContents(wc: WebContents): string | null {
     for (const [paneId, record] of this.records.entries()) {
       if (record.view.webContents === wc) return paneId;
+    }
+    return null;
+  }
+
+  /**
+   * Resolves the owning browsing `paneId` for a `WebFrameMain` (including
+   * subframes and OAuth `setWindowOpenHandler` popups), strictly excluding
+   * DevTools panes.
+   */
+  getPaneIdForWebFrame(frame: WebAuthnFrameLike | null | undefined): string | null {
+    if (!frame) return null;
+    for (const [paneId, record] of this.records.entries()) {
+      if (record.isDevToolsHost || this.targetByCompanion.has(paneId)) continue;
+      if (matchesWebContentsFrame(record.view.webContents, frame)) {
+        return paneId;
+      }
+    }
+    for (const [popupWc, openerPaneId] of this.popupOpenerPaneByWebContents.entries()) {
+      if (matchesWebContentsFrame(popupWc, frame)) {
+        return openerPaneId;
+      }
     }
     return null;
   }
@@ -2405,6 +2483,7 @@ export class PaneViewManager {
     this.records.clear();
     this.sleepingPanes.clear();
     this.paneActivity.clear();
+    this.popupOpenerPaneByWebContents.clear();
     this.pinnedTabIds.clear();
     this.lastSyncedSnapshot = null;
     this.lastSyncedOptions = null;
@@ -2582,6 +2661,7 @@ export class PaneViewManager {
     } else {
       this.attachWebContentsEvents(record);
       this.watchPageBackground(record);
+      this.webAuthnManager?.attachToWebContents(wc);
     }
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
@@ -2765,6 +2845,11 @@ export class PaneViewManager {
       const popupWc = childWindow?.webContents;
       if (!popupWc || popupWc.isDestroyed()) return;
       applyPaneVisualZoomLimits(popupWc, false);
+      this.webAuthnManager?.attachToWebContents(popupWc);
+      this.popupOpenerPaneByWebContents.set(popupWc, paneId);
+      popupWc.once('destroyed', () => {
+        this.popupOpenerPaneByWebContents.delete(popupWc);
+      });
       popupWc.on('did-navigate', () => {
         applyPaneVisualZoomLimits(popupWc, false);
       });
@@ -2785,6 +2870,10 @@ export class PaneViewManager {
         record.requestedUrl.toLowerCase() !== 'about:blank'
       ) {
         return;
+      }
+      const prevUrl = safeWebContentsUrl(wc) || record.requestedUrl || record.lastSnapshotUrl;
+      if (prevUrl && url && !sameOrigin(prevUrl, url)) {
+        this.webAuthnManager?.cancelForPane(paneId);
       }
       this.applyBackgroundColor(record, url);
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
@@ -2888,6 +2977,10 @@ export class PaneViewManager {
         record.requestedUrl.toLowerCase() !== 'about:blank'
       ) {
         return;
+      }
+      const prevUrl = record.requestedUrl || record.lastSnapshotUrl;
+      if (prevUrl && url && !sameOrigin(prevUrl, url)) {
+        this.webAuthnManager?.cancelForPane(paneId);
       }
       record.requestedUrl = url;
       this.applyBackgroundColor(record, url);
@@ -3244,12 +3337,14 @@ export class PaneViewManager {
       }
       if (!record.disposing) {
         this.resilience.cancelForPane(paneId);
+        this.webAuthnManager?.cancelForPane(paneId);
         this.resilience.clearHoverUrl(paneId);
       }
     });
 
     wc.on('render-process-gone', (_event, details) => {
       this.log(`pane ${paneId} renderer gone: ${details.reason} (exitCode ${details.exitCode})`);
+      this.webAuthnManager?.cancelForPane(paneId);
       if (record.isHtmlFullScreen) {
         record.isHtmlFullScreen = false;
         this.callbacks.onHtmlFullScreenChange?.(paneId, false);
@@ -3843,6 +3938,7 @@ export class PaneViewManager {
   }
 
   private disposeRecord(record: PaneViewRecord): void {
+    this.webAuthnManager?.cancelForPane(record.paneId);
     this.teardownBottomClip(record);
     this.unmount(record);
     this.lastUserInteractionAt.delete(record.paneId);

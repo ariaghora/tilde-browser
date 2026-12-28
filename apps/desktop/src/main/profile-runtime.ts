@@ -73,6 +73,12 @@ import {
   type SettingsStore,
   type WorkspaceStore,
 } from './storage';
+import type {
+  WebAuthnFrameLike,
+  WebAuthnManager,
+  WebAuthnResolvedTarget,
+  WebAuthnSessionLike,
+} from './webauthn';
 
 /**
  * Injectable Electron `Session` shape covering all per-profile browsing service
@@ -170,6 +176,13 @@ export interface ProfileRuntimeManagerOptions extends DataDirOptions {
   now?: () => number;
   /** Optional diagnostic logger. */
   log?: (message: string) => void;
+  /** Optional shared `WebAuthnManager` attached to every profile browsing session (never `SHELL_SESSION_PARTITION`). */
+  webAuthnManager?: WebAuthnManager | null;
+  /** Optional callback mapping a WebAuthn `WebFrameMain` to its owning `{ windowId, paneId }`. */
+  resolveWebAuthnTarget?: (
+    frame: WebAuthnFrameLike | null | undefined,
+    profileId: string,
+  ) => WebAuthnResolvedTarget | null | undefined;
 }
 
 export interface DeleteProfileRuntimeResult {
@@ -185,6 +198,7 @@ export interface DeleteProfileRuntimeResult {
 interface InternalProfileRuntimeEntry {
   readonly runtime: ProfileRuntime;
   readonly detachPermissions: () => void;
+  readonly detachWebAuthn: (() => void) | null;
   readonly detachBrowserIdentity: () => void;
   extensionsInitPromise: Promise<ExtensionSnapshot[]> | null;
   disposed: boolean;
@@ -289,6 +303,11 @@ export class ProfileRuntimeManager {
   private readonly browserIdentityOptions?: ConfigureBrowserIdentitySessionOptions;
   private readonly now?: () => number;
   private readonly log: (message: string) => void;
+  private readonly webAuthnManager: WebAuthnManager | null;
+  private readonly resolveWebAuthnTarget?: (
+    frame: WebAuthnFrameLike | null | undefined,
+    profileId: string,
+  ) => WebAuthnResolvedTarget | null | undefined;
 
   private readonly runtimes = new Map<string, InternalProfileRuntimeEntry>();
   private cachedShellSession: SiteDataSessionLike | null | undefined;
@@ -320,6 +339,8 @@ export class ProfileRuntimeManager {
     this.browserIdentityOptions = options.browserIdentityOptions;
     this.now = options.now;
     this.log = options.log ?? defaultLog;
+    this.webAuthnManager = options.webAuthnManager ?? null;
+    this.resolveWebAuthnTarget = options.resolveWebAuthnTarget;
   }
 
   /** Returns `true` when `profileId` has an instantiated runtime currently cached. */
@@ -393,6 +414,7 @@ export class ProfileRuntimeManager {
     let permissionsStore: PermissionsStore | null = null;
     let permissionManager: PermissionManager | null = null;
     let detachPermissions: (() => void) | null = null;
+    let detachWebAuthn: (() => void) | null = null;
     let downloadManager: DownloadManager | null = null;
     let extensionManager: ExtensionManager | null = null;
 
@@ -431,6 +453,17 @@ export class ProfileRuntimeManager {
       detachPermissions = permissionManager.attachToSession(profileSession, (webContents) => {
         return this.resolvePaneId?.(webContents, safeId) ?? null;
       });
+
+      if (this.webAuthnManager) {
+        detachWebAuthn = this.webAuthnManager.attachToSession(
+          profileSession as unknown as WebAuthnSessionLike,
+          {
+            ...(partition ? { partition } : {}),
+            resolveTarget: (frame) =>
+              this.resolveWebAuthnTarget?.(frame, safeId) ?? null,
+          },
+        );
+      }
 
       downloadManager = new DownloadManager({
         session: profileSession,
@@ -492,6 +525,7 @@ export class ProfileRuntimeManager {
       const entry: InternalProfileRuntimeEntry = {
         runtime,
         detachPermissions,
+        detachWebAuthn,
         detachBrowserIdentity: () => {
           this.detachBrowserIdentity(profileSession);
         },
@@ -508,6 +542,7 @@ export class ProfileRuntimeManager {
     } catch (error) {
       this.safeRun('rollback extensionManager.dispose', () => extensionManager?.dispose());
       this.safeRun('rollback downloadManager.dispose', () => downloadManager?.dispose());
+      this.safeRun('rollback detachWebAuthn', () => detachWebAuthn?.());
       this.safeRun('rollback detachPermissions', () => detachPermissions?.());
       this.safeRun('rollback permissionManager.dispose', () => permissionManager?.dispose());
       this.safeRun('rollback permissionsStore.dispose', () => permissionsStore?.dispose());
@@ -679,6 +714,7 @@ export class ProfileRuntimeManager {
     const { profileId } = entry.runtime;
 
     // 1. Detach session hooks and dispose service managers.
+    this.safeRun(`detachWebAuthn (${profileId})`, () => entry.detachWebAuthn?.());
     this.safeRun(`detachPermissions (${profileId})`, () => entry.detachPermissions());
     this.safeRun(`permissionManager.dispose (${profileId})`, () =>
       entry.runtime.permissionManager.dispose(),

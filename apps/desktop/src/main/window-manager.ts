@@ -72,6 +72,8 @@ import {
   type UpdateProfileInput,
   type UpdateStatusSnapshot,
   type UrlSuggestion,
+  type WebAuthnAccountPromptSnapshot,
+  type WebAuthnCapabilityStatus,
   type WebStoreInstallPromptSnapshot,
   type WebStoreInstallResult,
   type WebStoreInstallSource,
@@ -137,6 +139,7 @@ import {
   isDevToolsPaneUrl,
   makeDevToolsPaneUrl,
   mapHttpAuthPromptToContract,
+  matchesWebContentsFrame,
   PaneViewManager,
 } from './pane-view-manager';
 import {
@@ -174,6 +177,7 @@ import {
   type TildeSettings as StoreTildeSettings,
   type TildeSettingsPatch as StoreTildeSettingsPatch,
 } from './storage';
+import type { WebAuthnFrameLike, WebAuthnManager } from './webauthn';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -225,6 +229,8 @@ export interface MainWindowOptions {
   permissionManager?: PermissionManager;
   /** Optional shared Memory Saver scheduler across windows. */
   memorySaver?: MemorySaverScheduler;
+  /** Optional shared WebAuthn / Passkey manager across windows. */
+  webAuthnManager?: WebAuthnManager;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
   /** Returns live profile summaries (including open window & tab counts) for snapshot broadcast. */
@@ -664,6 +670,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeDownloads: () => void = () => undefined;
   private unsubscribeSettings: () => void = () => undefined;
   private unsubscribePermissions: () => void = () => undefined;
+  private unsubscribeWebAuthn: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
   private dragActive = false;
   private fullScreenState: HtmlFullScreenState = createHtmlFullScreenState(false);
@@ -681,6 +688,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly siteDataManager?: SiteDataManager;
   private readonly permissionManager?: PermissionManager;
   private readonly memorySaver?: MemorySaverScheduler;
+  private readonly webAuthnManager?: WebAuthnManager;
+  private activeWebAuthnPromptId: string | null = null;
   private readonly getProfilesSnapshot?: () => ProfileSummary[];
   private readonly updateCallbacks?: MainWindowUpdateCallbacks;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
@@ -751,6 +760,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.siteDataManager = options.siteDataManager;
     this.permissionManager = options.permissionManager;
     this.memorySaver = options.memorySaver;
+    this.webAuthnManager = options.webAuthnManager;
     this.getProfilesSnapshot = options.getProfilesSnapshot;
     this.updateCallbacks = options.updateCallbacks;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
@@ -867,6 +877,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ...(options.browsingSession ? { session: options.browsingSession } : {}),
       panePreloadPath,
       memorySaver: this.memorySaver,
+      ...(options.webAuthnManager ? { webAuthnManager: options.webAuthnManager } : {}),
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
       resolvedTheme: this.resolvedTheme,
       defaultZoomFactor: initialStoredSettings.appearance.defaultZoomFactor,
@@ -1186,6 +1197,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.unsubscribePermissions = this.permissionManager.onPromptsChange(() => {
         if (this.disposed) return;
         this.refresh(false);
+      });
+    }
+
+    if (this.webAuthnManager) {
+      this.unsubscribeWebAuthn = this.webAuthnManager.onPromptsChange(() => {
+        this.handleWebAuthnPromptsChange();
       });
     }
 
@@ -1943,6 +1960,32 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   getPaneIdForSender(sender: WebContents): string | null {
     return this.paneViews.getPaneIdForWebContents(sender);
+  }
+
+  /** Returns true when `frame` belongs to any non-browsing shell / overlay view of this window. */
+  isShellFrame(frame: WebAuthnFrameLike | null | undefined): boolean {
+    if (!frame || this.disposed) return false;
+    const candidates: Array<WebContents | null | undefined> = [
+      this.chromeView.webContents,
+      this.header.getWebContents(),
+      this.findBar.getWebContents(),
+      this.extensionsManagerOverlay.getWebContents(),
+      this.topPopoverOverlay.getWebContents(),
+      this.settingsOverlay.getWebContents(),
+      this.commandBar.getWebContents(),
+      this.swipeIndicator.getView()?.webContents,
+      this.overlay.getWindow()?.webContents,
+    ];
+    if (candidates.some((wc) => matchesWebContentsFrame(wc, frame))) {
+      return true;
+    }
+    return false;
+  }
+
+  /** Resolves the owning browsing `paneId` for a WebFrameMain in this window (or null). */
+  getPaneIdForFrame(frame: WebAuthnFrameLike | null | undefined): string | null {
+    if (!frame || this.disposed) return null;
+    return this.paneViews.getPaneIdForWebFrame(frame);
   }
 
   cancelActiveDrag(): void {
@@ -2783,6 +2826,31 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return handled;
   }
 
+  getWebAuthnStatus(): WebAuthnCapabilityStatus {
+    if (this.webAuthnManager) {
+      return this.webAuthnManager.getCapabilityStatus();
+    }
+    return {
+      touchIdConfigured: false,
+      keychainAccessGroup: null,
+      reason: process.platform === 'darwin' ? 'not-packaged' : 'unsupported-platform',
+    };
+  }
+
+  respondWebAuthnAccount(requestId: string, credentialId: string | null): boolean {
+    if (this.disposed || !this.webAuthnManager || !requestId) {
+      return false;
+    }
+    const activePrompt = this.getActiveWebAuthnAccountPrompt();
+    const belongsToWindow =
+      this.webAuthnManager
+        .getPendingPrompts({ windowId: this.windowId })
+        .some((prompt) => prompt.requestId === requestId) ||
+      activePrompt?.requestId === requestId;
+    if (!belongsToWindow) return false;
+    return this.webAuthnManager.respondAccountSelection(requestId, credentialId);
+  }
+
   getHoveredLinkUrl(): string | null {
     return this.hoveredLinkUrl;
   }
@@ -3037,6 +3105,75 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       ...mapped,
       paneId: mapped.paneId || snap.activePaneId,
     };
+  }
+
+  private getActiveWebAuthnAccountPrompt(
+    snapshot?: WorkspaceSnapshot,
+  ): WebAuthnAccountPromptSnapshot | null {
+    if (!this.webAuthnManager) return null;
+    const windowPrompt = this.webAuthnManager.getPendingPrompt({
+      windowId: this.windowId,
+    });
+    if (windowPrompt) {
+      return windowPrompt;
+    }
+    const unattributed = this.webAuthnManager.getPendingPrompts({ windowId: null });
+    if (unattributed.length === 0) return null;
+    const openIds = new Set(this.controller.getAllPaneIds());
+    const isFocusedWin = mainWindowRegistry.getFocusedWindow() === this;
+    const match = unattributed.find((prompt) =>
+      prompt.paneId ? openIds.has(prompt.paneId) : isFocusedWin,
+    );
+    if (!match) return null;
+    const snap = snapshot ?? this.controller.getSnapshot();
+    return {
+      ...match,
+      paneId: match.paneId ?? snap.activePaneId ?? null,
+    };
+  }
+
+  private handleWebAuthnPromptsChange(): void {
+    if (this.disposed) return;
+    const prevRequestId = this.activeWebAuthnPromptId;
+    const nextPrompt = this.getActiveWebAuthnAccountPrompt();
+    const nextRequestId = nextPrompt?.requestId ?? null;
+    this.activeWebAuthnPromptId = nextRequestId;
+
+    const openedNewPrompt = nextRequestId !== null && nextRequestId !== prevRequestId;
+    const closedPrompt = prevRequestId !== null && nextRequestId === null;
+
+    if (openedNewPrompt) {
+      if (this.commandBar.isOpen()) {
+        this.commandBar.close({ immediate: true, restoreFocus: false });
+      }
+      if (this.extensionsManagerState?.open) {
+        this.extensionsManagerState = null;
+      }
+      if (this.extensionPopup.isOpen()) {
+        this.extensionPopup.close({ restoreFocus: false });
+      }
+      if (this.topPopoverState.kind !== 'none') {
+        this.topPopoverState = { kind: 'none' };
+      }
+      this.paneViews.clearPendingFocus();
+      this.setHoveredLinkUrl(null);
+    }
+
+    this.refresh(false);
+
+    if (openedNewPrompt) {
+      this.topPopoverOverlay.focus();
+    } else if (
+      closedPrompt &&
+      this.isWindowFocused() &&
+      !this.isModalOverlayBlockingNavigation() &&
+      this.topPopoverState.kind === 'none'
+    ) {
+      const targetPaneId = this.controller.getSnapshot().activePaneId;
+      if (targetPaneId) {
+        this.paneViews.focusPaneView(targetPaneId);
+      }
+    }
   }
 
   // ----------------------------------------- cross-window pane & tab drag flow
@@ -5639,6 +5776,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const { activeProfile, profiles } = this.resolveProfilesForSnapshot(target);
     const updateStatus = this.getUpdateStatusSnapshot();
 
+    const pendingWebAuthnAccountPrompt = htmlFsActive
+      ? null
+      : this.getActiveWebAuthnAccountPrompt(target);
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
@@ -5672,6 +5812,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       hoveredLinkUrl: htmlFsActive ? null : this.hoveredLinkUrl,
       pendingPermission: htmlFsActive ? null : this.getActivePermissionPrompt(target),
       pendingHttpAuth: htmlFsActive ? null : this.getActiveHttpAuthPrompt(target),
+      pendingWebAuthnAccountPrompt,
+      webAuthnStatus: this.getWebAuthnStatus(),
       toasts: htmlFsActive ? [] : [...this.toasts],
       activeProfile,
       profiles,
@@ -5725,6 +5867,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       !this.extensionsManagerState?.open &&
       this.topPopoverState.kind === 'none' &&
       !this.pendingExtensionInstall &&
+      !pendingWebAuthnAccountPrompt &&
       !urlFocusJustRequested
     ) {
       this.paneViews.focusPaneView(activePaneId);
@@ -5769,6 +5912,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.extensionsManagerState?.open ||
         this.topPopoverState.kind !== 'none' ||
         Boolean(this.pendingExtensionInstall) ||
+        Boolean(this.getActiveWebAuthnAccountPrompt()) ||
         this.topPopoverOverlay.isMounted(),
     );
   }
@@ -5939,6 +6083,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       !this.settingsOverlay.isOpen() &&
       !this.extensionsManagerState?.open &&
       !this.pendingExtensionInstall &&
+      !snapshot.pendingWebAuthnAccountPrompt &&
       !this.isPaneHeaderFocused() &&
       !this.isFloatingChromeFocused()
     ) {
@@ -6003,12 +6148,6 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.trafficLightPosition = next.position;
   }
 
-  /**
-   * Intercepts global shell shortcuts (`⌘K` Command Bar, `⌘⇧F` float/dock,
-   * `Esc` dismiss) and live drag modifier keys (`Shift` swap, `Alt`/`⌥` float
-   * detach, `Esc` cancel) across every WebContents in the window, including
-   * focused third-party web pages.
-   */
   private isModalOverlayBlockingNavigation(): boolean {
     return Boolean(
       this.dragActive ||
@@ -6017,7 +6156,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.extensionsManagerState?.open ||
         this.extensionPopup.isOpen() ||
         Boolean(this.pendingExtensionInstall) ||
-        this.getActiveHttpAuthPrompt(),
+        this.getActiveHttpAuthPrompt() ||
+        this.getActiveWebAuthnAccountPrompt(),
     );
   }
 
@@ -6462,6 +6602,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           }
           return;
         }
+        const activeWebAuthnPrompt = this.getActiveWebAuthnAccountPrompt();
+        if (activeWebAuthnPrompt) {
+          event.preventDefault();
+          this.respondWebAuthnAccount(activeWebAuthnPrompt.requestId, null);
+          return;
+        }
         const activeHttpAuth = this.getActiveHttpAuthPrompt();
         if (activeHttpAuth) {
           event.preventDefault();
@@ -6616,6 +6762,16 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     try {
       this.unsubscribePermissions();
+    } catch {
+      // ignore
+    }
+    try {
+      this.unsubscribeWebAuthn();
+    } catch {
+      // ignore
+    }
+    try {
+      this.webAuthnManager?.cancelForWindow(this.windowId);
     } catch {
       // ignore
     }
@@ -7884,6 +8040,24 @@ export function registerShellIpcHandlers(): void {
         return await updateIpcHandlers.cancelUpdateDownload();
       }
       return false;
+    }),
+  );
+
+  ipcMain.handle(
+    S.respondWebAuthnAccount,
+    shellHandler((win, requestId: unknown, credentialId?: unknown) => {
+      const normalizedCredentialId =
+        typeof credentialId === 'string' && credentialId.trim().length > 0
+          ? credentialId.trim()
+          : null;
+      return win.respondWebAuthnAccount(asString(requestId), normalizedCredentialId);
+    }),
+  );
+
+  ipcMain.handle(
+    S.getWebAuthnStatus,
+    shellHandler((win) => {
+      return win.getWebAuthnStatus();
     }),
   );
 

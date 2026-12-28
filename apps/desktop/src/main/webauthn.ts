@@ -150,6 +150,7 @@ export interface WebAuthnWebContentsLike {
 export interface WebAuthnResolvedTarget {
   readonly windowId: number | null;
   readonly paneId: string | null;
+  readonly reject?: boolean;
 }
 
 export type ResolveWebAuthnFrameTargetFn = (
@@ -1344,6 +1345,11 @@ export class WebAuthnManager {
       } catch (error) {
         this.log(`resolveTarget failed for select-webauthn-account: ${String(error)}`);
         resolvedTarget = null;
+      }
+
+      if (resolvedTarget?.reject) {
+        invokeOnce(null);
+        return;
       }
 
       const requestId = `webauthn-${++this.seq}`;

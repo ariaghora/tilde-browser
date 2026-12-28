@@ -45,6 +45,13 @@ import {
 import { runSmokeCheck } from './smoke-check';
 import { formatSuiteList, parseSmokeCliArgs } from './smoke/suites';
 import { createAppUpdaterManager, type AppUpdaterManager } from './updater';
+import {
+  configureMacTouchIdWebAuthn,
+  createWebAuthnManager,
+  type WebAuthnFrameLike,
+  type WebAuthnManager,
+  type WebAuthnResolvedTarget,
+} from './webauthn';
 import type {
   CreateProfileInput,
   ProfileSummary,
@@ -144,6 +151,7 @@ let profileStore: ProfileStore | null = null;
 let profileRuntimeManager: ProfileRuntimeManager | null = null;
 let memorySaver: MemorySaverScheduler | null = null;
 let updaterManager: AppUpdaterManager | null = null;
+let webAuthnManager: WebAuthnManager | null = null;
 let unsubscribeSettingsSync: (() => void) | null = null;
 let unsubscribeProfileStore: (() => void) | null = null;
 let unsubscribeUpdater: (() => void) | null = null;
@@ -312,6 +320,66 @@ interface SharedServices {
   runtimes: ProfileRuntimeManager;
   memorySaver: MemorySaverScheduler;
   updater: AppUpdaterManager;
+  webAuthn: WebAuthnManager;
+}
+
+function initializeWebAuthnManager(): WebAuthnManager {
+  if (webAuthnManager) return webAuthnManager;
+  const capabilityStatus = configureMacTouchIdWebAuthn({
+    app,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    log: (message) => console.log(`[tilde:webauthn] ${message}`),
+  });
+  webAuthnManager = createWebAuthnManager({
+    capabilityStatus,
+    log: (message) => console.log(`[tilde:webauthn] ${message}`),
+  });
+  return webAuthnManager;
+}
+
+function resolveWebAuthnTarget(
+  frame: WebAuthnFrameLike | null | undefined,
+  profileId: string,
+): WebAuthnResolvedTarget {
+  const allWindows = mainWindowRegistry.getAllWindows();
+
+  if (frame) {
+    const frameUrl = typeof frame.url === 'string' ? frame.url.trim().toLowerCase() : '';
+    if (frameUrl.startsWith('file:') || frameUrl.startsWith('devtools:')) {
+      return { windowId: null, paneId: null, reject: true };
+    }
+    for (const win of allWindows) {
+      if (win.isDestroyed()) continue;
+      if (win.isShellFrame(frame)) {
+        return { windowId: null, paneId: null, reject: true };
+      }
+    }
+    const profileWindows = mainWindowRegistry.getWindowsByProfile(profileId);
+    for (const win of profileWindows) {
+      if (win.isDestroyed()) continue;
+      const paneId = win.getPaneIdForFrame(frame);
+      if (paneId) {
+        return { windowId: win.windowId, paneId };
+      }
+    }
+    for (const win of allWindows) {
+      if (win.isDestroyed() || win.profileId !== profileId) continue;
+      const paneId = win.getPaneIdForFrame(frame);
+      if (paneId) {
+        return { windowId: win.windowId, paneId };
+      }
+    }
+  }
+
+  const fallbackWin =
+    mainWindowRegistry.getFocusedWindowForProfile(profileId) ??
+    mainWindowRegistry.getFocusedWindow();
+  if (fallbackWin && !fallbackWin.isDestroyed()) {
+    const activePaneId = fallbackWin.controller.getSnapshot().activePaneId || null;
+    return { windowId: fallbackWin.windowId, paneId: activePaneId };
+  }
+  return { windowId: null, paneId: null, reject: true };
 }
 
 function ensureStores(): SharedServices {
@@ -331,12 +399,15 @@ function ensureStores(): SharedServices {
     });
     profileLastUsedAt.set(profileStore.getLastActiveProfileId(), Date.now());
   }
+  const sharedWebAuthn = initializeWebAuthnManager();
   if (!profileRuntimeManager) {
     const shellSession = session.fromPartition(SHELL_SESSION_PARTITION);
     profileRuntimeManager = createProfileRuntimeManager({
       ...dataDirOptions,
       settingsStore,
       shellSession,
+      webAuthnManager: sharedWebAuthn,
+      resolveWebAuthnTarget: (frame, profileId) => resolveWebAuthnTarget(frame, profileId),
       resolvePaneId: (webContents, profileId) => {
         if (!webContents) return null;
         const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
@@ -411,6 +482,7 @@ function ensureStores(): SharedServices {
     runtimes: profileRuntimeManager,
     memorySaver,
     updater: updaterManager,
+    webAuthn: sharedWebAuthn,
   };
 }
 
@@ -608,6 +680,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     runtimes,
     memorySaver: sharedMemorySaver,
     updater,
+    webAuthn: sharedWebAuthn,
   } = ensureStores();
   const requestedProfileId = options.profileId?.trim() || DEFAULT_PROFILE_ID;
   const profileId = profiles.get(requestedProfileId) ? requestedProfileId : DEFAULT_PROFILE_ID;
@@ -682,6 +755,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     siteDataManager: runtime.siteDataManager,
     permissionManager: runtime.permissionManager,
     memorySaver: sharedMemorySaver,
+    webAuthnManager: sharedWebAuthn,
     initialWindowBounds: initialBounds,
     getProfilesSnapshot: () => buildProfileSummaries(),
     updateCallbacks: {
@@ -1111,6 +1185,12 @@ async function bootstrap(): Promise<void> {
     log: (message) => console.log(`[tilde:drm] ${message}`),
   });
 
+  // Configure macOS Touch ID WebAuthn capability and initialize shared WebAuthnManager
+  // early before creating any browsing profile sessions or windows.
+  if (!SMOKE_CHECK && !VERIFY_DRM) {
+    initializeWebAuthnManager();
+  }
+
   if (SMOKE_CHECK) {
     const rawTimeoutMs = Number(process.env.TILDE_SMOKE_TIMEOUT_MS);
     const smokeTimeoutMs =
@@ -1278,6 +1358,15 @@ async function bootstrap(): Promise<void> {
   app.on('before-quit', () => {
     appQuitting = true;
     flushPersistenceOnQuit();
+    if (webAuthnManager) {
+      for (const win of mainWindowRegistry.getAllWindows()) {
+        try {
+          webAuthnManager.cancelForWindow(win.windowId);
+        } catch {
+          // ignore
+        }
+      }
+    }
   });
 
   app.on('will-quit', () => {
@@ -1298,6 +1387,8 @@ async function bootstrap(): Promise<void> {
     updaterManager?.dispose();
     updaterManager = null;
     memorySaver?.dispose();
+    webAuthnManager?.dispose();
+    webAuthnManager = null;
     profileRuntimeManager?.dispose({ flush: false });
     profileStore?.dispose();
     settingsStore?.dispose();
