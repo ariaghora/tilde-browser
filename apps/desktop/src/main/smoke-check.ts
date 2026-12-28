@@ -128,6 +128,12 @@ import {
   type SmokeSuiteName,
 } from './smoke/suites';
 import { runWindowFocusOsSuite } from './smoke/window-focus-os';
+import {
+  createMockP256Credential,
+  runBleScannerSelfTest,
+  startLoopbackCablePhoneServer,
+  type LoopbackCablePhoneServer,
+} from './smoke/webauthn-mock-phone';
 
 export interface SmokeCheckOptions {
   drmStatus: DrmStatus;
@@ -1029,8 +1035,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let webAuthnStatusIpcOk = false;
   let webAuthnProvisionedTouchId = false;
   let webAuthnTouchIdAvailableOk = false;
-  let webAuthnUnprovisionedNoHangOk = false;
+  let webAuthnIpcShellRejectedOk = false;
+  let webAuthnBleScannerSelfTestOk = false;
   let webAuthnGoogleAuthCoexistenceOk = false;
+  let webAuthnHybridGetE2eOk = false;
+  let webAuthnHybridCreateChoiceE2eOk = false;
+  let webAuthnHybridCancelAbortCloseE2eOk = false;
   let webAuthnPickerZOrderAndSelectOk = false;
   let webAuthnPickerCancelAndCloseOk = false;
   let webAuthnReport: Record<string, unknown> = {};
@@ -12038,12 +12048,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     if (hasSuite('webauthn')) {
       const webAuthnT0 = beginSuite('webauthn');
       let webAuthnServer: http.Server | null = null;
+      let mockPhoneServer: LoopbackCablePhoneServer | null = null;
       let webAuthnWindow: MainWindow | null = null;
       let webAuthnMgr: WebAuthnManager | null = null;
       let detachWebAuthnSession: (() => void) | null = null;
       let webAuthnSession: ElectronSession | null = null;
       try {
-        log('e2e: WebAuthn capability IPC, unprovisioned non-hanging guard on localhost, and top-layer Passkey Account Picker');
+        log('e2e: Hybrid Passkey (QR / caBLEv2) + Touch ID E2E, IPC shell isolation, Google BotGuard coexistence, BLE self-test, and Account Picker');
 
         const webAuthnServerRequests: Array<{ path: string; ua: string; hasSecCh: boolean }> = [];
         const startedLocalhost = await new Promise<{ server: http.Server; port: number }>(
@@ -12205,7 +12216,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               : bridgeStatus.touchIdConfigured === false),
         );
 
-        // 2. Real `http://localhost:<port>` pane WebAuthn capability / fallback check.
+        // 2. Real `http://localhost:<port>` pane readiness & Touch ID capability check.
         const tiledPaneWc = await waitForPaneWebContents(webAuthnWindow, tiledPaneId, 6000);
         await waitForAsync(
           async () =>
@@ -12219,143 +12230,105 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           50,
         );
 
-        let ceremonyOutcome: {
+        // 2a. Verify ALL IPC_CHANNELS.webauthn.* handlers strictly reject SHELL_SESSION_PARTITION senders.
+        const topPopoverWc = webAuthnWindow.topPopoverOverlay.getWebContents();
+        const invokeHandlersMap = (
+          ipcMain as unknown as {
+            _invokeHandlers?: Map<string, (event: unknown, ...args: unknown[]) => unknown>;
+          }
+        )._invokeHandlers;
+        const waInvokeChannels = [
+          IPC_CHANNELS.webauthn.getCapability,
+          IPC_CHANNELS.webauthn.startHybridCeremony,
+          IPC_CHANNELS.webauthn.cancelHybridCeremony,
+        ];
+        const waShellRejectedChannels: string[] = [];
+        const waTopPopoverRejectedChannels: string[] = [];
+        for (const channel of waInvokeChannels) {
+          const handler = invokeHandlersMap?.get(channel);
+          if (!handler) continue;
+          try {
+            await Promise.resolve(
+              handler({ sender: webAuthnChromeWc, senderFrame: webAuthnChromeWc.mainFrame }, {}),
+            );
+          } catch (err) {
+            if (/Rejected WebAuthn IPC/i.test(String(err))) {
+              waShellRejectedChannels.push(channel);
+            }
+          }
+          if (topPopoverWc && !topPopoverWc.isDestroyed()) {
+            try {
+              await Promise.resolve(
+                handler({ sender: topPopoverWc, senderFrame: topPopoverWc.mainFrame }, {}),
+              );
+            } catch (err) {
+              if (/Rejected WebAuthn IPC/i.test(String(err))) {
+                waTopPopoverRejectedChannels.push(channel);
+              }
+            }
+          }
+        }
+        webAuthnIpcShellRejectedOk = Boolean(
+          shellAttachRejected &&
+            invokeHandlersMap &&
+            waShellRejectedChannels.length === waInvokeChannels.length &&
+            (!topPopoverWc || waTopPopoverRejectedChannels.length === waInvokeChannels.length),
+        );
+
+        // 2b. Verify compiled Swift BLE scanner binary `--self-test` exits 0 with valid JSON.
+        const bleScannerBinPath = path.resolve(__dirname, '../native/tilde-ble-scanner');
+        const bleSelfTestResult = existsSync(bleScannerBinPath)
+          ? await runBleScannerSelfTest(bleScannerBinPath)
+          : { ok: false, exitCode: null, parsed: null, stdout: '', stderr: `missing: ${bleScannerBinPath}` };
+        webAuthnBleScannerSelfTestOk = bleSelfTestResult.ok;
+
+        // 2c. Verify secure context + zero custom symbols on CredentialsContainer.prototype +
+        //     conditional mediation / platform authenticator capability reporting.
+        await delay(150);
+        const capabilityProbe = await evaluate<{
           secureContext: boolean;
           hasPublicKeyCredential: boolean;
-          guardInstalled: boolean;
+          protoSymbolCount: number;
           uvpaa: boolean;
           conditionalAvailable: boolean;
-          getName?: string;
-          getElapsedMs?: number;
-          createName?: string;
-          createElapsedMs?: number;
-        };
-
-        if (webAuthnProvisionedTouchId) {
-          // Provisioned Touch ID bundle: verify the unprovisioned fallback guard is NOT
-          // injected and `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`
-          // resolves to `true` silently (without invoking get/create, which would show Touch ID).
-          await delay(250);
-          ceremonyOutcome = await evaluate<typeof ceremonyOutcome>(
-            tiledPaneWc!,
-            `(async () => {
-              const secureContext = Boolean(window.isSecureContext);
-              const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
-              const guardInstalled =
-                typeof CredentialsContainer === 'function' &&
-                Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]);
-              const uvpaa =
-                hasPublicKeyCredential &&
-                typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
-                  ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
-                  : false;
-              const conditionalAvailable =
-                hasPublicKeyCredential &&
-                typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
-                  ? await PublicKeyCredential.isConditionalMediationAvailable()
-                  : false;
-              return {
-                secureContext,
-                hasPublicKeyCredential,
-                guardInstalled,
-                uvpaa,
-                conditionalAvailable,
-              };
-            })()`,
-          );
-          webAuthnTouchIdAvailableOk = Boolean(
-            ceremonyOutcome.secureContext === true &&
-              ceremonyOutcome.hasPublicKeyCredential === true &&
-              ceremonyOutcome.guardInstalled === false &&
-              ceremonyOutcome.uvpaa === true,
-          );
-        } else {
-          // Allow guard injection microtask / executeJavaScript to settle on did-commit/dom-ready.
-          await waitForAsync(
-            async () =>
-              Boolean(
-                tiledPaneWc &&
-                  (await evaluate<boolean>(
-                    tiledPaneWc,
-                    "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
-                  )),
-              ),
-            4000,
-            40,
-          );
-
-          ceremonyOutcome = await evaluate<typeof ceremonyOutcome>(
-            tiledPaneWc!,
-            `(async () => {
-              const secureContext = Boolean(window.isSecureContext);
-              const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
-              const guardInstalled =
-                typeof CredentialsContainer === 'function' &&
-                Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]);
-              const uvpaa =
-                hasPublicKeyCredential &&
-                typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
-                  ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
-                  : false;
-              const conditionalAvailable = hasPublicKeyCredential && typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
+        }>(
+          tiledPaneWc!,
+          `(async () => {
+            const secureContext = Boolean(window.isSecureContext);
+            const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
+            const protoSymbolCount =
+              typeof CredentialsContainer === 'function'
+                ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).length
+                : -1;
+            const uvpaa =
+              hasPublicKeyCredential &&
+              typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
+                ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+                : false;
+            const conditionalAvailable =
+              hasPublicKeyCredential &&
+              typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
                 ? await PublicKeyCredential.isConditionalMediationAvailable()
                 : false;
-              const t0 = performance.now();
-              let getName = 'resolved';
-              try {
-                await navigator.credentials.get({
-                  publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
-                });
-              } catch (err) {
-                getName = err && err.name ? String(err.name) : String(err);
-              }
-              const getElapsedMs = Math.round(performance.now() - t0);
-              const t1 = performance.now();
-              let createName = 'resolved';
-              try {
-                await navigator.credentials.create({
-                  publicKey: {
-                    challenge: new Uint8Array(16),
-                    rp: { name: 'Tilde Smoke', id: 'localhost' },
-                    user: {
-                      id: new Uint8Array(8),
-                      name: 'alice@tilde.dev',
-                      displayName: 'Alice',
-                    },
-                    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-                  },
-                });
-              } catch (err) {
-                createName = err && err.name ? String(err.name) : String(err);
-              }
-              const createElapsedMs = Math.round(performance.now() - t1);
-              return {
-                secureContext,
-                hasPublicKeyCredential,
-                guardInstalled,
-                uvpaa,
-                conditionalAvailable,
-                getName,
-                getElapsedMs,
-                createName,
-                createElapsedMs,
-              };
-            })()`,
-          );
-
-          webAuthnUnprovisionedNoHangOk = Boolean(
-            ceremonyOutcome.secureContext === true &&
-              ceremonyOutcome.hasPublicKeyCredential === true &&
-              ceremonyOutcome.guardInstalled === true &&
-              ceremonyOutcome.conditionalAvailable === false &&
-              ceremonyOutcome.getName === 'NotAllowedError' &&
-              (ceremonyOutcome.getElapsedMs ?? Infinity) < 3000 &&
-              ceremonyOutcome.createName === 'NotAllowedError' &&
-              (ceremonyOutcome.createElapsedMs ?? Infinity) < 3000,
+            return {
+              secureContext,
+              hasPublicKeyCredential,
+              protoSymbolCount,
+              uvpaa,
+              conditionalAvailable,
+            };
+          })()`,
+        );
+        if (webAuthnProvisionedTouchId) {
+          webAuthnTouchIdAvailableOk = Boolean(
+            capabilityProbe.secureContext === true &&
+              capabilityProbe.hasPublicKeyCredential === true &&
+              capabilityProbe.protoSymbolCount === 0 &&
+              capabilityProbe.uvpaa === true,
           );
         }
 
-        // 2b. Combined `browser-identity` + `webAuthnManager` live MainWindow/PaneViewManager
+        // 2d. Combined `browser-identity` + `webAuthnManager` live MainWindow/PaneViewManager
         // coexistence check: navigating the real pane to a Google Auth route must apply the
         // generic WebKit/Chromium Google Auth UA with zero Sec-CH-UA* headers AND zero
         // WebAuthn prototype tampering (`[native code]`), then cleanly restore Chrome UA +
@@ -12380,7 +12353,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const googleAuthEnv = googleAuthPaneLoaded
           ? await evaluate<{
               ua: string;
-              guardInstalled: boolean;
+              protoSymbolCount: number;
               getNative: boolean;
               createNative: boolean;
               condNative: boolean;
@@ -12388,9 +12361,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               tiledPaneWc!,
               `({
                 ua: navigator.userAgent,
-                guardInstalled:
+                protoSymbolCount:
                   typeof CredentialsContainer === 'function' &&
-                  Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]),
+                  Object.getOwnPropertySymbols(CredentialsContainer.prototype).length,
                 getNative:
                   typeof CredentialsContainer === 'function' &&
                   Function.prototype.toString.call(CredentialsContainer.prototype.get).includes('[native code]'),
@@ -12416,24 +12389,22 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 !tiledPaneWc.isDestroyed() &&
                 !tiledPaneWc.isLoading() &&
                 tiledPaneWc.getURL().startsWith(webAuthnLabUrl) &&
-                (await evaluate<boolean>(tiledPaneWc, "document.readyState === 'complete'")) &&
-                (webAuthnProvisionedTouchId ||
-                  (await evaluate<boolean>(
-                    tiledPaneWc,
-                    "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
-                  ))),
+                (await evaluate<boolean>(tiledPaneWc, "document.readyState === 'complete'")),
             ),
           6000,
           40,
         );
+        await delay(150);
         const returnedLabEnv = returnedToLabLoaded
-          ? await evaluate<{ ua: string; guardInstalled: boolean }>(
+          ? await evaluate<{ ua: string; protoSymbolCount: number; hasTildeGlobal: boolean }>(
               tiledPaneWc!,
               `({
                 ua: navigator.userAgent,
-                guardInstalled:
-                  typeof CredentialsContainer === 'function' &&
-                  Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]),
+                protoSymbolCount:
+                  typeof CredentialsContainer === 'function'
+                    ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).length
+                    : -1,
+                hasTildeGlobal: 'tilde' in window,
               })`,
             )
           : null;
@@ -12451,14 +12422,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             lastGoogleAuthReq?.ua === GOOGLE_AUTH_USER_AGENT &&
             lastGoogleAuthReq?.hasSecCh === false &&
             googleAuthEnv?.ua === GOOGLE_AUTH_USER_AGENT &&
-            googleAuthEnv?.guardInstalled === false &&
+            googleAuthEnv?.protoSymbolCount === 0 &&
             googleAuthEnv?.getNative === true &&
             googleAuthEnv?.createNative === true &&
             googleAuthEnv?.condNative === true &&
             lastReturnedLabReq?.ua === webAuthnIdentityProfile.userAgent &&
             lastReturnedLabReq?.hasSecCh === true &&
             returnedLabEnv?.ua === webAuthnIdentityProfile.userAgent &&
-            returnedLabEnv?.guardInstalled === !webAuthnProvisionedTouchId,
+            returnedLabEnv?.protoSymbolCount === 0 &&
+            returnedLabEnv?.hasTildeGlobal === false,
         );
 
         // Create a floating pane + an extra tiled pane so we prove `#top-popover` mounts
@@ -12499,6 +12471,612 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           40,
         );
 
+        // Helper asserting `#top-popover` sits strictly above ALL tiled and floating pane views.
+        const inspectTopPopoverZOrder = (): {
+          mounted: boolean;
+          popoverIdx: number;
+          maxPaneIdx: number;
+          strictlyAboveAllPanes: boolean;
+        } => {
+          const children = webAuthnWindow!.window.contentView.children;
+          const popoverView = webAuthnWindow!.topPopoverOverlay.getView();
+          const popoverIdx = popoverView ? children.indexOf(popoverView) : -1;
+          const snap = webAuthnWindow!.controller.getSnapshot();
+          const paneIndices: number[] = [];
+          for (const p of snap.panes) {
+            const v = webAuthnWindow!.paneViews.getHostView(p.id);
+            if (v) paneIndices.push(children.indexOf(v));
+          }
+          for (const fp of snap.floatingPanes ?? []) {
+            const chromeV = webAuthnWindow!.floatingChrome.getView(fp.id);
+            if (chromeV) paneIndices.push(children.indexOf(chromeV));
+            const webV = webAuthnWindow!.paneViews.getHostView(fp.id);
+            if (webV) paneIndices.push(children.indexOf(webV));
+          }
+          const maxPaneIdx = paneIndices.length > 0 ? Math.max(...paneIndices) : -1;
+          return {
+            mounted: webAuthnWindow!.topPopoverOverlay.isMounted(),
+            popoverIdx,
+            maxPaneIdx,
+            strictlyAboveAllPanes:
+              popoverIdx >= 0 && maxPaneIdx >= 0 && popoverIdx > maxPaneIdx,
+          };
+        };
+
+        const clickTopPopoverCenter = async (center: { x: number; y: number }): Promise<void> => {
+          topPopoverWc!.focus();
+          topPopoverWc!.sendInputEvent({ type: 'mouseMove', x: center.x, y: center.y });
+          await delay(16);
+          topPopoverWc!.sendInputEvent({
+            type: 'mouseDown',
+            x: center.x,
+            y: center.y,
+            button: 'left',
+            clickCount: 1,
+          });
+          await delay(16);
+          topPopoverWc!.sendInputEvent({
+            type: 'mouseUp',
+            x: center.x,
+            y: center.y,
+            button: 'left',
+            clickCount: 1,
+          });
+        };
+
+        // 2e. Start real loopback RFC 6455 WebSocket mock caBLEv2 phone server & wire factory.
+        const seedCredential = createMockP256Credential(
+          'localhost',
+          'alice@tilde.dev',
+          'Alice',
+        );
+        mockPhoneServer = await startLoopbackCablePhoneServer({
+          credentials: [seedCredential],
+          encodedDomain: 1, // Apple cable.auth.com
+        });
+        webAuthnMgr.setHybridSessionFactory(mockPhoneServer.sessionFactory);
+
+        // 2f. E2E #1: Full Hybrid Passkey `navigator.credentials.get()` over real loopback
+        //     WebSocket + Noise KNpsk0 + padded AES-GCM + CTAP2 0x02 GetAssertion.
+        await evaluate<boolean>(
+          tiledPaneWc!,
+          `(() => {
+            const challenge = new Uint8Array(32);
+            for (let i = 0; i < challenge.length; i += 1) challenge[i] = (i * 7 + 13) & 0xff;
+            window.__hybridGetState = { status: 'pending' };
+            navigator.credentials
+              .get({
+                publicKey: {
+                  challenge,
+                  rpId: 'localhost',
+                  userVerification: 'preferred',
+                },
+              })
+              .then((cred) => {
+                let toJsonOk = false;
+                let toJsonId = null;
+                let toJsonError = null;
+                try {
+                  const j = cred.toJSON();
+                  toJsonOk = Boolean(j && typeof j === 'object');
+                  toJsonId = j && j.id ? String(j.id) : null;
+                } catch (e) {
+                  toJsonError = String(e);
+                }
+                let clientDataParsed = null;
+                try {
+                  const text = new TextDecoder().decode(new Uint8Array(cred.response.clientDataJSON));
+                  clientDataParsed = JSON.parse(text);
+                } catch {}
+                window.__hybridGetState = {
+                  status: 'resolved',
+                  isPublicKeyCredential: cred instanceof PublicKeyCredential,
+                  isAssertionResponse: cred.response instanceof AuthenticatorAssertionResponse,
+                  type: cred.type,
+                  id: cred.id,
+                  idIsBase64Url: typeof cred.id === 'string' && /^[A-Za-z0-9_-]+$/.test(cred.id) && cred.id.length > 0,
+                  rawIdIsArrayBuffer: cred.rawId instanceof ArrayBuffer,
+                  rawIdLen: cred.rawId instanceof ArrayBuffer ? cred.rawId.byteLength : -1,
+                  clientDataIsArrayBuffer: cred.response.clientDataJSON instanceof ArrayBuffer,
+                  clientDataType: clientDataParsed && clientDataParsed.type,
+                  clientDataOrigin: clientDataParsed && clientDataParsed.origin,
+                  authDataIsArrayBuffer: cred.response.authenticatorData instanceof ArrayBuffer,
+                  authDataLen: cred.response.authenticatorData instanceof ArrayBuffer ? cred.response.authenticatorData.byteLength : -1,
+                  sigIsArrayBuffer: cred.response.signature instanceof ArrayBuffer,
+                  sigLen: cred.response.signature instanceof ArrayBuffer ? cred.response.signature.byteLength : -1,
+                  toJsonIsFn: typeof cred.toJSON === 'function',
+                  toJsonOk,
+                  toJsonMatchesId: toJsonId === cred.id,
+                  toJsonError,
+                };
+              })
+              .catch((err) => {
+                window.__hybridGetState = {
+                  status: 'rejected',
+                  name: err && err.name ? String(err.name) : String(err),
+                  message: err && err.message ? String(err.message) : String(err),
+                };
+              });
+            return true;
+          })()`,
+        );
+
+        const hybridGetQrMounted = await waitForAsync(
+          async () => {
+            if (!webAuthnWindow?.topPopoverOverlay.isMounted() || !topPopoverWc) return false;
+            const info = await evaluate<{ stage: string; hasSvg: boolean; pathLen: number }>(
+              topPopoverWc,
+              `(() => {
+                const sheet = document.querySelector('.tilde-webauthn-hybrid-sheet');
+                const svg = document.querySelector('.tilde-webauthn-qr-svg');
+                const path = svg ? svg.querySelector('path') : null;
+                const d = path ? path.getAttribute('d') || '' : '';
+                return {
+                  stage: sheet ? sheet.getAttribute('data-hybrid-stage') || '' : '',
+                  hasSvg: Boolean(svg),
+                  pathLen: d.length,
+                };
+              })()`,
+            );
+            return info.stage === 'qr-ready' && info.hasSvg && info.pathLen > 40;
+          },
+          6000,
+          40,
+        );
+        const hybridGetZOrder = inspectTopPopoverZOrder();
+        const hybridGetPromptSnap = (
+          await evaluate<WorkspaceSnapshot>(webAuthnChromeWc, 'window.tilde.getState()')
+        ).pendingWebAuthnHybridPrompt;
+        const hybridGetSession = mockPhoneServer.getLatestSession();
+
+        if (hybridGetQrMounted && hybridGetSession) {
+          hybridGetSession.triggerBleAdvert();
+        }
+
+        const hybridGetSettled = await waitForAsync(
+          async () => {
+            const st = await evaluate<{ status: string }>(
+              tiledPaneWc!,
+              'window.__hybridGetState || { status: "missing" }',
+            );
+            return (
+              st.status !== 'pending' &&
+              !webAuthnWindow!.topPopoverOverlay.isMounted() &&
+              (await evaluate<WorkspaceSnapshot>(webAuthnChromeWc, 'window.tilde.getState()'))
+                .pendingWebAuthnHybridPrompt == null
+            );
+          },
+          8000,
+          40,
+        );
+        const hybridGetPageResult = await evaluate<Record<string, unknown>>(
+          tiledPaneWc!,
+          'window.__hybridGetState || null',
+        );
+        const expectedOrigin = `http://localhost:${startedLocalhost.port}`;
+        webAuthnHybridGetE2eOk = Boolean(
+          hybridGetQrMounted &&
+            hybridGetZOrder.mounted &&
+            hybridGetZOrder.strictlyAboveAllPanes &&
+            hybridGetPromptSnap?.qrUri?.startsWith('FIDO:/') &&
+            hybridGetSession &&
+            hybridGetPromptSnap.qrUri === hybridGetSession.qrUri &&
+            hybridGetSettled &&
+            hybridGetSession.wsConnected &&
+            hybridGetSession.receivedSubprotocol === 'fido.cable' &&
+            hybridGetSession.noiseHandshakeCompleted &&
+            hybridGetSession.receivedCtapCommands.includes(0x02) &&
+            hybridGetSession.scanner.stopped &&
+            hybridGetPageResult?.status === 'resolved' &&
+            hybridGetPageResult?.isPublicKeyCredential === true &&
+            hybridGetPageResult?.isAssertionResponse === true &&
+            hybridGetPageResult?.type === 'public-key' &&
+            hybridGetPageResult?.idIsBase64Url === true &&
+            hybridGetPageResult?.rawIdIsArrayBuffer === true &&
+            hybridGetPageResult?.rawIdLen === 32 &&
+            hybridGetPageResult?.clientDataIsArrayBuffer === true &&
+            hybridGetPageResult?.clientDataType === 'webauthn.get' &&
+            hybridGetPageResult?.clientDataOrigin === expectedOrigin &&
+            hybridGetPageResult?.authDataIsArrayBuffer === true &&
+            Number(hybridGetPageResult?.authDataLen) >= 37 &&
+            hybridGetPageResult?.sigIsArrayBuffer === true &&
+            Number(hybridGetPageResult?.sigLen) > 0 &&
+            hybridGetPageResult?.toJsonIsFn === true &&
+            hybridGetPageResult?.toJsonOk === true &&
+            hybridGetPageResult?.toJsonMatchesId === true &&
+            !hybridGetPageResult?.toJsonError &&
+            !webAuthnWindow.topPopoverOverlay.isMounted(),
+        );
+
+        // 2g. E2E #2: Hybrid Passkey `navigator.credentials.create()` with `allowMethodChoice: true`
+        //     method picker -> click `'hybrid-qr'` -> QR code -> real loopback WebSocket +
+        //     Noise KNpsk0 + CTAP2 0x01 MakeCredential -> valid AuthenticatorAttestationResponse.
+        webAuthnMgr.setCapabilityStatus({
+          ...expectedStatus,
+          touchIdConfigured: true,
+          reason: 'configured',
+          keychainAccessGroup: 'SMOKE.dev.tilde.browser.webauthn',
+        });
+        let hybridCreatePickerZOrder: ReturnType<typeof inspectTopPopoverZOrder> | null = null;
+        let hybridCreateQrMounted = false;
+        let hybridCreatePageResult: Record<string, unknown> | null = null;
+        let hybridCreateSessionRef: ReturnType<LoopbackCablePhoneServer['getLatestSession']> = null;
+        try {
+          await evaluate<boolean>(
+            tiledPaneWc!,
+            `(() => {
+              const challenge = new Uint8Array(32);
+              for (let i = 0; i < challenge.length; i += 1) challenge[i] = (i * 11 + 5) & 0xff;
+              const userId = new Uint8Array(16);
+              for (let i = 0; i < userId.length; i += 1) userId[i] = i + 1;
+              window.__hybridCreateState = { status: 'pending' };
+              navigator.credentials
+                .create({
+                  publicKey: {
+                    challenge,
+                    rp: { name: 'Tilde Smoke', id: 'localhost' },
+                    user: { id: userId, name: 'bob@tilde.dev', displayName: 'Bob' },
+                    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                    authenticatorSelection: {
+                      residentKey: 'preferred',
+                      userVerification: 'preferred',
+                    },
+                  },
+                })
+                .then((cred) => {
+                  let toJsonOk = false;
+                  let toJsonId = null;
+                  let toJsonError = null;
+                  try {
+                    const j = cred.toJSON();
+                    toJsonOk = Boolean(j && typeof j === 'object');
+                    toJsonId = j && j.id ? String(j.id) : null;
+                  } catch (e) {
+                    toJsonError = String(e);
+                  }
+                  const authData = cred.response.getAuthenticatorData();
+                  const pubKey = cred.response.getPublicKey();
+                  const pubKeyAlg = cred.response.getPublicKeyAlgorithm();
+                  const transports = cred.response.getTransports();
+                  let clientDataParsed = null;
+                  try {
+                    const text = new TextDecoder().decode(new Uint8Array(cred.response.clientDataJSON));
+                    clientDataParsed = JSON.parse(text);
+                  } catch {}
+                  window.__hybridCreateState = {
+                    status: 'resolved',
+                    isPublicKeyCredential: cred instanceof PublicKeyCredential,
+                    isAttestationResponse: cred.response instanceof AuthenticatorAttestationResponse,
+                    type: cred.type,
+                    id: cred.id,
+                    idIsBase64Url: typeof cred.id === 'string' && /^[A-Za-z0-9_-]+$/.test(cred.id) && cred.id.length > 0,
+                    rawIdIsArrayBuffer: cred.rawId instanceof ArrayBuffer,
+                    clientDataIsArrayBuffer: cred.response.clientDataJSON instanceof ArrayBuffer,
+                    clientDataType: clientDataParsed && clientDataParsed.type,
+                    attestationIsArrayBuffer: cred.response.attestationObject instanceof ArrayBuffer,
+                    attestationLen: cred.response.attestationObject instanceof ArrayBuffer ? cred.response.attestationObject.byteLength : -1,
+                    authDataIsArrayBuffer: authData instanceof ArrayBuffer,
+                    authDataLen: authData instanceof ArrayBuffer ? authData.byteLength : -1,
+                    pubKeyIsArrayBuffer: pubKey instanceof ArrayBuffer,
+                    pubKeyLen: pubKey instanceof ArrayBuffer ? pubKey.byteLength : -1,
+                    pubKeyAlg,
+                    transports,
+                    hasHybridTransport: Array.isArray(transports) && transports.includes('hybrid'),
+                    toJsonIsFn: typeof cred.toJSON === 'function',
+                    toJsonOk,
+                    toJsonMatchesId: toJsonId === cred.id,
+                    toJsonError,
+                  };
+                })
+                .catch((err) => {
+                  window.__hybridCreateState = {
+                    status: 'rejected',
+                    name: err && err.name ? String(err.name) : String(err),
+                    message: err && err.message ? String(err.message) : String(err),
+                  };
+                });
+              return true;
+            })()`,
+          );
+
+          const methodPickerReady = await waitForAsync(
+            async () => {
+              if (!webAuthnWindow?.topPopoverOverlay.isMounted() || !topPopoverWc) return false;
+              const info = await evaluate<{ stage: string; methodCount: number }>(
+                topPopoverWc,
+                `(() => {
+                  const sheet = document.querySelector('.tilde-webauthn-hybrid-sheet');
+                  const methods = document.querySelectorAll('.tilde-webauthn-hybrid-sheet .tilde-webauthn-method');
+                  return {
+                    stage: sheet ? sheet.getAttribute('data-hybrid-stage') || '' : '',
+                    methodCount: methods.length,
+                  };
+                })()`,
+              );
+              return info.stage === 'choose-method' && info.methodCount === 2;
+            },
+            6000,
+            40,
+          );
+          hybridCreatePickerZOrder = inspectTopPopoverZOrder();
+
+          if (methodPickerReady) {
+            await delay(60);
+            const phoneBtnCenter = await evaluate<{ x: number; y: number } | null>(
+              topPopoverWc!,
+              `(() => {
+                const btns = Array.from(document.querySelectorAll('.tilde-webauthn-hybrid-sheet .tilde-webauthn-method'));
+                const target = btns.find((b) => (b.textContent || '').includes('iPhone')) || btns[1];
+                if (!target) return null;
+                const r = target.getBoundingClientRect();
+                return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+              })()`,
+            );
+            if (phoneBtnCenter) {
+              await clickTopPopoverCenter(phoneBtnCenter);
+            }
+          }
+
+          hybridCreateQrMounted = await waitForAsync(
+            async () => {
+              if (!webAuthnWindow?.topPopoverOverlay.isMounted() || !topPopoverWc) return false;
+              const info = await evaluate<{ stage: string; hasSvg: boolean; pathLen: number }>(
+                topPopoverWc,
+                `(() => {
+                  const sheet = document.querySelector('.tilde-webauthn-hybrid-sheet');
+                  const svg = document.querySelector('.tilde-webauthn-qr-svg');
+                  const path = svg ? svg.querySelector('path') : null;
+                  const d = path ? path.getAttribute('d') || '' : '';
+                  return {
+                    stage: sheet ? sheet.getAttribute('data-hybrid-stage') || '' : '',
+                    hasSvg: Boolean(svg),
+                    pathLen: d.length,
+                  };
+                })()`,
+              );
+              return info.stage === 'qr-ready' && info.hasSvg && info.pathLen > 40;
+            },
+            6000,
+            40,
+          );
+
+          hybridCreateSessionRef = mockPhoneServer.getLatestSession();
+          if (hybridCreateQrMounted && hybridCreateSessionRef) {
+            hybridCreateSessionRef.triggerBleAdvert();
+          }
+
+          const hybridCreateSettled = await waitForAsync(
+            async () => {
+              const st = await evaluate<{ status: string }>(
+                tiledPaneWc!,
+                'window.__hybridCreateState || { status: "missing" }',
+              );
+              return st.status !== 'pending' && !webAuthnWindow!.topPopoverOverlay.isMounted();
+            },
+            8000,
+            40,
+          );
+          hybridCreatePageResult = await evaluate<Record<string, unknown>>(
+            tiledPaneWc!,
+            'window.__hybridCreateState || null',
+          );
+          webAuthnHybridCreateChoiceE2eOk = Boolean(
+            methodPickerReady &&
+              hybridCreatePickerZOrder?.strictlyAboveAllPanes &&
+              hybridCreateQrMounted &&
+              hybridCreateSettled &&
+              hybridCreateSessionRef &&
+              hybridCreateSessionRef.wsConnected &&
+              hybridCreateSessionRef.noiseHandshakeCompleted &&
+              hybridCreateSessionRef.receivedCtapCommands.includes(0x01) &&
+              hybridCreateSessionRef.scanner.stopped &&
+              hybridCreatePageResult?.status === 'resolved' &&
+              hybridCreatePageResult?.isPublicKeyCredential === true &&
+              hybridCreatePageResult?.isAttestationResponse === true &&
+              hybridCreatePageResult?.type === 'public-key' &&
+              hybridCreatePageResult?.idIsBase64Url === true &&
+              hybridCreatePageResult?.rawIdIsArrayBuffer === true &&
+              hybridCreatePageResult?.clientDataIsArrayBuffer === true &&
+              hybridCreatePageResult?.clientDataType === 'webauthn.create' &&
+              hybridCreatePageResult?.attestationIsArrayBuffer === true &&
+              Number(hybridCreatePageResult?.attestationLen) > 0 &&
+              hybridCreatePageResult?.authDataIsArrayBuffer === true &&
+              Number(hybridCreatePageResult?.authDataLen) > 37 &&
+              hybridCreatePageResult?.pubKeyIsArrayBuffer === true &&
+              Number(hybridCreatePageResult?.pubKeyLen) > 0 &&
+              hybridCreatePageResult?.pubKeyAlg === -7 &&
+              hybridCreatePageResult?.hasHybridTransport === true &&
+              hybridCreatePageResult?.toJsonIsFn === true &&
+              hybridCreatePageResult?.toJsonOk === true &&
+              hybridCreatePageResult?.toJsonMatchesId === true &&
+              !hybridCreatePageResult?.toJsonError &&
+              !webAuthnWindow.topPopoverOverlay.isMounted(),
+          );
+        } finally {
+          webAuthnMgr.setCapabilityStatus(expectedStatus);
+        }
+
+        // 2h. E2E #3: Cancel button click, Escape key, AbortController.abort(), and Pane Close
+        //     must each tear down `#top-popover`, stop the active BLE scanner, and reject cleanly.
+        const startPendingHybridGetOnPane = async (
+          targetWc: WebContents,
+          varName: string,
+          withAbortController = false,
+        ): Promise<boolean> => {
+          await evaluate<boolean>(
+            targetWc,
+            `(() => {
+              ${withAbortController ? `window.${varName}Abort = new AbortController();` : ''}
+              window.${varName} = { status: 'pending' };
+              navigator.credentials
+                .get({
+                  ${withAbortController ? `signal: window.${varName}Abort.signal,` : ''}
+                  publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
+                })
+                .then(() => {
+                  window.${varName} = { status: 'resolved' };
+                })
+                .catch((err) => {
+                  window.${varName} = {
+                    status: 'rejected',
+                    name: err && err.name ? String(err.name) : String(err),
+                  };
+                });
+              return true;
+            })()`,
+          );
+          return waitForAsync(
+            async () => {
+              if (!webAuthnWindow?.topPopoverOverlay.isMounted() || !topPopoverWc) return false;
+              return evaluate<boolean>(
+                topPopoverWc,
+                "document.querySelector('.tilde-webauthn-hybrid-sheet')?.getAttribute('data-hybrid-stage') === 'qr-ready'",
+              );
+            },
+            6000,
+            40,
+          );
+        };
+
+        // (a) Cancel button click
+        const cancelBtnQrReady = await startPendingHybridGetOnPane(tiledPaneWc!, '__hybridCancelBtn');
+        const cancelBtnSession = mockPhoneServer.getLatestSession();
+        if (cancelBtnQrReady) {
+          await delay(60);
+          const hybridCancelCenter = await evaluate<{ x: number; y: number } | null>(
+            topPopoverWc!,
+            `(() => {
+              const btns = Array.from(document.querySelectorAll('.tilde-webauthn-hybrid-sheet .tilde-webauthn-actions button'));
+              const target = btns.find((b) => (b.textContent || '').trim() === 'Cancel') || btns[btns.length - 1];
+              if (!target) return null;
+              const r = target.getBoundingClientRect();
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`,
+          );
+          if (hybridCancelCenter) {
+            await clickTopPopoverCenter(hybridCancelCenter);
+          }
+        }
+        const cancelBtnSettled = await waitForAsync(
+          async () => {
+            const st = await evaluate<{ status: string; name?: string }>(
+              tiledPaneWc!,
+              'window.__hybridCancelBtn || { status: "missing" }',
+            );
+            return st.status === 'rejected' && !webAuthnWindow!.topPopoverOverlay.isMounted();
+          },
+          5000,
+          40,
+        );
+        const cancelBtnResult = await evaluate<{ status: string; name?: string }>(
+          tiledPaneWc!,
+          'window.__hybridCancelBtn || null',
+        );
+
+        // (b) Escape key
+        const escapeQrReady = await startPendingHybridGetOnPane(tiledPaneWc!, '__hybridEsc');
+        const escapeSession = mockPhoneServer.getLatestSession();
+        if (escapeQrReady) {
+          await delay(60);
+          topPopoverWc!.focus();
+          topPopoverWc!.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+          topPopoverWc!.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+        }
+        const escapeSettled = await waitForAsync(
+          async () => {
+            const st = await evaluate<{ status: string; name?: string }>(
+              tiledPaneWc!,
+              'window.__hybridEsc || { status: "missing" }',
+            );
+            return st.status === 'rejected' && !webAuthnWindow!.topPopoverOverlay.isMounted();
+          },
+          5000,
+          40,
+        );
+        const escapeResult = await evaluate<{ status: string; name?: string }>(
+          tiledPaneWc!,
+          'window.__hybridEsc || null',
+        );
+
+        // (c) AbortController.abort()
+        const abortQrReady = await startPendingHybridGetOnPane(tiledPaneWc!, '__hybridAbort', true);
+        const abortSession = mockPhoneServer.getLatestSession();
+        if (abortQrReady) {
+          await delay(60);
+          await evaluate<void>(tiledPaneWc!, 'window.__hybridAbortAbort.abort()');
+        }
+        const abortSettled = await waitForAsync(
+          async () => {
+            const st = await evaluate<{ status: string; name?: string }>(
+              tiledPaneWc!,
+              'window.__hybridAbort || { status: "missing" }',
+            );
+            return st.status === 'rejected' && !webAuthnWindow!.topPopoverOverlay.isMounted();
+          },
+          5000,
+          40,
+        );
+        const abortResult = await evaluate<{ status: string; name?: string }>(
+          tiledPaneWc!,
+          'window.__hybridAbort || null',
+        );
+
+        // (d) Pane close cancels active hybrid ceremony and stops BLE scanner
+        const hybridClosePaneId = webAuthnController.splitPane(
+          tiledPaneId,
+          'bottom',
+          webAuthnClosePaneUrl,
+        );
+        const hybridCloseWc = hybridClosePaneId
+          ? await waitForPaneWebContents(webAuthnWindow, hybridClosePaneId, 6000)
+          : null;
+        const hybridClosePaneLoaded = await waitForAsync(
+          async () =>
+            Boolean(
+              hybridCloseWc &&
+                !hybridCloseWc.isDestroyed() &&
+                hybridCloseWc.getURL().startsWith(webAuthnClosePaneUrl) &&
+                (await evaluate<boolean>(hybridCloseWc, "document.readyState === 'complete'")),
+            ),
+          6000,
+          40,
+        );
+        await delay(100);
+        const paneCloseQrReady = hybridClosePaneLoaded
+          ? await startPendingHybridGetOnPane(hybridCloseWc!, '__hybridPaneClose')
+          : false;
+        const paneCloseSession = mockPhoneServer.getLatestSession();
+        if (paneCloseQrReady && hybridClosePaneId) {
+          webAuthnController.closePane(hybridClosePaneId);
+        }
+        const paneCloseSettled = await waitFor(
+          () =>
+            !webAuthnWindow!.topPopoverOverlay.isMounted() &&
+            webAuthnMgr!.getPendingHybridPrompts().length === 0 &&
+            Boolean(paneCloseSession?.scanner.stopped),
+          5000,
+          40,
+        );
+
+        webAuthnHybridCancelAbortCloseE2eOk = Boolean(
+          cancelBtnQrReady &&
+            cancelBtnSettled &&
+            cancelBtnResult?.name === 'NotAllowedError' &&
+            cancelBtnSession?.scanner.stopped === true &&
+            escapeQrReady &&
+            escapeSettled &&
+            escapeResult?.name === 'NotAllowedError' &&
+            escapeSession?.scanner.stopped === true &&
+            abortQrReady &&
+            abortSettled &&
+            abortResult?.name === 'AbortError' &&
+            abortSession?.scanner.stopped === true &&
+            paneCloseQrReady &&
+            paneCloseSettled &&
+            paneCloseSession?.scanner.stopped === true &&
+            webAuthnMgr.getPendingHybridPrompts().length === 0,
+        );
+
         // Helper to emit Electron's `select-webauthn-account` session event.
         const emitSelectWebAuthnAccount = (
           frame: unknown,
@@ -12517,7 +13095,6 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           return { calls };
         };
 
-        const topPopoverWc = webAuthnWindow.topPopoverOverlay.getWebContents();
         const waitForPickerReady = async (): Promise<{
           mounted: boolean;
           strictlyAboveAllPanes: boolean;
@@ -12696,13 +13273,64 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         webAuthnReport = {
           bridgeStatus,
           shellAttachRejected,
-          ceremonyOutcome,
+          waShellRejectedChannels,
+          waTopPopoverRejectedChannels,
+          bleSelfTestResult,
+          capabilityProbe,
           googleAuthCoexistence: {
             ok: webAuthnGoogleAuthCoexistenceOk,
             googleAuthEnv,
             returnedLabEnv,
             lastGoogleAuthReq,
             lastReturnedLabReq,
+          },
+          hybridGet: {
+            ok: webAuthnHybridGetE2eOk,
+            qrMounted: hybridGetQrMounted,
+            zOrder: hybridGetZOrder,
+            promptQrUriPrefix: hybridGetPromptSnap?.qrUri?.slice(0, 16) ?? null,
+            wsConnected: hybridGetSession?.wsConnected ?? false,
+            subprotocol: hybridGetSession?.receivedSubprotocol ?? null,
+            noiseHandshakeCompleted: hybridGetSession?.noiseHandshakeCompleted ?? false,
+            ctapCommands: hybridGetSession?.receivedCtapCommands ?? [],
+            scannerStopped: hybridGetSession?.scanner.stopped ?? false,
+            pageResult: hybridGetPageResult,
+          },
+          hybridCreateChoice: {
+            ok: webAuthnHybridCreateChoiceE2eOk,
+            pickerZOrder: hybridCreatePickerZOrder,
+            qrMounted: hybridCreateQrMounted,
+            wsConnected: hybridCreateSessionRef?.wsConnected ?? false,
+            noiseHandshakeCompleted: hybridCreateSessionRef?.noiseHandshakeCompleted ?? false,
+            ctapCommands: hybridCreateSessionRef?.receivedCtapCommands ?? [],
+            scannerStopped: hybridCreateSessionRef?.scanner.stopped ?? false,
+            pageResult: hybridCreatePageResult,
+          },
+          hybridCancelAbortClose: {
+            ok: webAuthnHybridCancelAbortCloseE2eOk,
+            cancelBtn: {
+              qrReady: cancelBtnQrReady,
+              settled: cancelBtnSettled,
+              result: cancelBtnResult,
+              scannerStopped: cancelBtnSession?.scanner.stopped ?? false,
+            },
+            escape: {
+              qrReady: escapeQrReady,
+              settled: escapeSettled,
+              result: escapeResult,
+              scannerStopped: escapeSession?.scanner.stopped ?? false,
+            },
+            abort: {
+              qrReady: abortQrReady,
+              settled: abortSettled,
+              result: abortResult,
+              scannerStopped: abortSession?.scanner.stopped ?? false,
+            },
+            paneClose: {
+              qrReady: paneCloseQrReady,
+              settled: paneCloseSettled,
+              scannerStopped: paneCloseSession?.scanner.stopped ?? false,
+            },
           },
           picker1,
           prompt1Calls: prompt1.calls,
@@ -12750,6 +13378,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         }
         try {
           webAuthnMgr?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          await mockPhoneServer?.close();
         } catch {
           // ignore
         }
@@ -13688,8 +14321,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       webAuthnStatusIpcOk,
       ...(webAuthnProvisionedTouchId
         ? { webAuthnTouchIdAvailableOk }
-        : { webAuthnUnprovisionedNoHangOk }),
+        : {}),
+      webAuthnIpcShellRejectedOk,
+      webAuthnBleScannerSelfTestOk,
       webAuthnGoogleAuthCoexistenceOk,
+      webAuthnHybridGetE2eOk,
+      webAuthnHybridCreateChoiceE2eOk,
+      webAuthnHybridCancelAbortCloseE2eOk,
       webAuthnPickerZOrderAndSelectOk,
       webAuthnPickerCancelAndCloseOk,
       webAuthnE2eConsoleClean: webAuthnE2eDiagnostics.consoleErrors.length === 0,

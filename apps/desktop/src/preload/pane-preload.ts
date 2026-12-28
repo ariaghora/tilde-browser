@@ -740,6 +740,13 @@ function isWebAuthnHybridAllowedHere(): boolean {
     if (isGoogleAuthHostName(hostname)) {
       return GOOGLE_PASSKEY_CHALLENGE_PATH_RE.test(loc.pathname || '');
     }
+    if (
+      protocol === 'http:' &&
+      (hostname === 'localhost' || hostname === '127.0.0.1') &&
+      (loc.pathname || '').startsWith('/mock-google-auth/')
+    ) {
+      return GOOGLE_PASSKEY_CHALLENGE_PATH_RE.test(loc.pathname || '');
+    }
     return true;
   } catch {
     return false;

@@ -234,7 +234,7 @@ export const SMOKE_SUITE_REGISTRY: Readonly<Record<SmokeSuiteName, SmokeSuiteMet
   webauthn: {
     name: 'webauthn',
     description:
-      'WebAuthn / Passkey capability status IPC, non-hanging unprovisioned fallback guard on localhost, and top-layer Passkey Account Picker z-order & input',
+      'WebAuthn Hybrid Passkey (QR / caBLEv2) + Touch ID E2E, top-layer QR/method sheets, Cancel/Esc/Abort/close teardown, IPC shell isolation, Google BotGuard coexistence, and BLE scanner self-test',
     defaultEnabled: true,
     requiresVisibleWindows: false,
     needsMainWindow: false,
