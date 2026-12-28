@@ -57,6 +57,14 @@ const CH_WEBAUTHN_PERFORM_NATIVE_CREATE = 'tilde:webauthn:perform-native-platfor
 const CH_WEBAUTHN_CANCEL_NATIVE = 'tilde:webauthn:cancel-native-platform-ceremony';
 const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
 
+// Built-in password manager isolated-world IPC channels (verbatim from src/shared/contract.ts).
+const CH_PASSWORD_FIELD_FOCUS = 'tilde:pane-password-field-focus';
+const CH_PASSWORD_FIELD_BLUR = 'tilde:pane-password-field-blur';
+const CH_PASSWORD_FIELD_ANCHOR_UPDATE = 'tilde:pane-password-field-anchor-update';
+const CH_PASSWORD_FORM_SUBMITTED = 'tilde:pane-password-form-submitted';
+const CH_PASSWORD_APPLY_FILL = 'tilde:pane-password-apply-fill';
+const CH_PASSWORD_SET_ENABLED = 'tilde:pane-password-set-enabled';
+
 const EXTERNAL_EDGE_MARGIN = 44;
 const MOVE_THROTTLE_MS = 16;
 const EXTERNAL_THROTTLE_MS = 32;
@@ -1832,6 +1840,877 @@ installWebAuthnHybridBridgeIfAllowed();
 ipcRenderer.on(CH_WEBAUTHN_RECHECK, () => {
   installWebAuthnHybridBridgeIfAllowed();
 });
+
+// ---------------------------------------------------------------------------
+// Built-in Password Manager — Isolated-World Form Detector & Autofill Applier
+//
+// Security & Google BotGuard (rrk=46) invariants:
+// - Runs 100% inside the sandboxed preload's isolated world (`contextIsolation: true`).
+// - ZERO main-world `webFrame.executeJavaScript(...)` calls.
+// - ZERO mutations to `window`, `navigator`, or DOM prototypes.
+// - ZERO DOM nodes or attributes injected into web pages (autofill UI lives in
+//   Tilde's native `#top-popover` `WebContentsView`).
+// - Immediately silent when `passwordManagerEnabled === false`.
+// ---------------------------------------------------------------------------
+
+type IsolatedPasswordFieldKind = 'username' | 'current-password' | 'new-password';
+
+interface PasswordAnchorRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const PW_NON_CREDENTIAL_INPUT_TYPES = new Set([
+  'hidden',
+  'checkbox',
+  'radio',
+  'submit',
+  'button',
+  'reset',
+  'image',
+  'file',
+  'range',
+  'color',
+  'date',
+  'datetime-local',
+  'month',
+  'time',
+  'week',
+  'number',
+  'search',
+  'url',
+]);
+
+const PW_EXCLUDED_NON_PASSWORD_HINT_RE =
+  /\b(?:otp|totp|2fa|mfa|pin|cvv|cvc|captcha|search|query|coupon|promo|postal|zip)\b|one[-_ ]?time|verification[-_ ]?code|security[-_ ]?code|auth[-_ ]?code/i;
+const PW_EXCLUDED_PASSWORD_HINT_RE =
+  /\b(?:otp|totp|2fa|mfa|cvv|cvc)\b|one[-_ ]?time|verification[-_ ]?code/i;
+const PW_NEW_PASSWORD_HINT_RE =
+  /new[-_ ]?pass|confirm[-_ ]?pass|re[-_ ]?type|repeat[-_ ]?pass|verify[-_ ]?pass|create[-_ ]?pass|choose[-_ ]?pass|set[-_ ]?pass|pass(?:word)?[-_ ]?(?:2|confirm|again|repeat|new)/i;
+const PW_CURRENT_PASSWORD_HINT_RE = /current[-_ ]?pass|old[-_ ]?pass|existing[-_ ]?pass/i;
+const PW_SIGNUP_CONTEXT_RE =
+  /sign[-_ ]?up|register|create[-_ ]?account|new[-_ ]?account|reset[-_ ]?pass|change[-_ ]?pass|update[-_ ]?pass|set[-_ ]?pass/i;
+const PW_USERNAME_HINT_RE =
+  /\b(?:username|user[-_ ]?name|user[-_ ]?id|login|login[-_ ]?id|email|e-mail|identifier|account[-_ ]?id|apple[-_ ]?id)\b/i;
+const PW_AUTH_CONTEXT_RE =
+  /sign[-_ ]?in|log[-_ ]?in|auth|account|session|sso|oauth|identifier|password/i;
+const PW_SUBMIT_BUTTON_TEXT_RE =
+  /\b(?:sign[-_ ]?in|log[-_ ]?in|continue|next|submit|create[-_ ]?account|sign[-_ ]?up|register|save[-_ ]?password|reset[-_ ]?password|update[-_ ]?password)\b/i;
+
+const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+  HTMLInputElement.prototype,
+  'value',
+)?.set;
+
+function getEligiblePasswordOrigin(): string | null {
+  try {
+    const loc = window.location;
+    if (!loc) return null;
+    if (loc.protocol !== 'http:' && loc.protocol !== 'https:') return null;
+    if (!loc.hostname || !loc.origin || loc.origin === 'null') return null;
+    return loc.origin;
+  } catch {
+    return null;
+  }
+}
+
+function getAutocompleteTokens(input: HTMLInputElement): string[] {
+  const raw = input.getAttribute('autocomplete');
+  if (!raw) return [];
+  return raw
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function getInputHintText(input: HTMLInputElement): string {
+  const parts = [
+    input.getAttribute('name'),
+    input.getAttribute('id'),
+    input.getAttribute('placeholder'),
+    input.getAttribute('aria-label'),
+    input.getAttribute('data-testid'),
+  ];
+  return parts
+    .filter((part): part is string => typeof part === 'string' && part.length > 0)
+    .join(' ')
+    .slice(0, 320);
+}
+
+function isInputVisible(input: HTMLInputElement): boolean {
+  if (input.hidden || input.type === 'hidden') return false;
+  try {
+    const rect = input.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    const style = window.getComputedStyle(input);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getViewportRelativeAnchorRect(input: HTMLInputElement): PasswordAnchorRect | null {
+  try {
+    const rect = input.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    let x = rect.left;
+    let y = rect.top;
+    let curWin: Window = window;
+    let depth = 0;
+    while (curWin !== curWin.top && depth < 8) {
+      const frameEl = curWin.frameElement;
+      if (!frameEl) break;
+      const frameRect = frameEl.getBoundingClientRect();
+      x += frameRect.left;
+      y += frameRect.top;
+      if (!curWin.parent || curWin.parent === curWin) break;
+      curWin = curWin.parent;
+      depth += 1;
+    }
+    return {
+      x: Math.round(x * 100) / 100,
+      y: Math.round(y * 100) / 100,
+      width: Math.round(rect.width * 100) / 100,
+      height: Math.round(rect.height * 100) / 100,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractInputFromEvent(event: Event): HTMLInputElement | null {
+  if (typeof event.composedPath === 'function') {
+    const path = event.composedPath();
+    for (let i = 0; i < path.length; i += 1) {
+      const node = path[i];
+      if (node instanceof HTMLInputElement) {
+        return node;
+      }
+    }
+  }
+  return event.target instanceof HTMLInputElement ? event.target : null;
+}
+
+function findCredentialScopeRoot(el: Element): ParentNode {
+  if (el instanceof HTMLInputElement && el.form) {
+    return el.form;
+  }
+  const closestForm = el.closest('form, [role="form"], dialog');
+  if (closestForm) return closestForm;
+  const root = el.getRootNode();
+  if (root instanceof ShadowRoot || root instanceof Document) {
+    return root;
+  }
+  return document;
+}
+
+function collectInputsInScope(root: ParentNode, maxDepth = 4): HTMLInputElement[] {
+  const results: HTMLInputElement[] = [];
+  const seen = new Set<HTMLInputElement>();
+
+  const visit = (node: ParentNode, depth: number): void => {
+    if (results.length >= 200) return;
+    if (node instanceof HTMLFormElement) {
+      const elements = node.elements;
+      for (let i = 0; i < elements.length && results.length < 200; i += 1) {
+        const item = elements[i];
+        if (item instanceof HTMLInputElement && !seen.has(item)) {
+          seen.add(item);
+          results.push(item);
+        }
+      }
+    }
+    const directInputs = node.querySelectorAll('input');
+    for (let i = 0; i < directInputs.length && results.length < 200; i += 1) {
+      const item = directInputs[i];
+      if (item instanceof HTMLInputElement && !seen.has(item)) {
+        seen.add(item);
+        results.push(item);
+      }
+    }
+    if (depth >= maxDepth) return;
+    const allElements = node.querySelectorAll('*');
+    const limit = Math.min(allElements.length, 400);
+    for (let i = 0; i < limit && results.length < 200; i += 1) {
+      const child = allElements[i];
+      if (child && child.shadowRoot) {
+        visit(child.shadowRoot, depth + 1);
+      }
+    }
+  };
+
+  visit(root, 0);
+  return results;
+}
+
+function getScopeContextText(scope: ParentNode): string {
+  const chunks: string[] = [];
+  try {
+    chunks.push(window.location.pathname || '');
+  } catch {
+    // ignore
+  }
+  if (scope instanceof HTMLFormElement) {
+    chunks.push(scope.getAttribute('action') || '');
+    chunks.push(scope.getAttribute('name') || '');
+    chunks.push(scope.getAttribute('id') || '');
+  } else if (scope instanceof Element) {
+    chunks.push(scope.getAttribute('id') || '');
+    chunks.push(scope.getAttribute('aria-label') || '');
+  }
+  try {
+    const buttons = scope.querySelectorAll('button, input[type="submit"], [role="button"]');
+    const limit = Math.min(buttons.length, 8);
+    for (let i = 0; i < limit; i += 1) {
+      const btn = buttons[i];
+      if (!btn) continue;
+      if (btn instanceof HTMLInputElement) {
+        chunks.push(btn.value || '');
+      } else {
+        chunks.push(btn.textContent || '');
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return chunks.join(' ').replace(/\s+/g, ' ').slice(0, 600);
+}
+
+function classifyPasswordField(
+  input: HTMLInputElement,
+  scope: ParentNode,
+  scopeInputs: HTMLInputElement[],
+  allowDisabledOrReadOnly = false,
+): IsolatedPasswordFieldKind | null {
+  if (!allowDisabledOrReadOnly && (input.disabled || input.readOnly)) {
+    return null;
+  }
+
+  const inputType = (input.type || 'text').toLowerCase();
+  if (PW_NON_CREDENTIAL_INPUT_TYPES.has(inputType)) {
+    return null;
+  }
+
+  const acTokens = getAutocompleteTokens(input);
+  if (
+    acTokens.includes('one-time-code') ||
+    acTokens.some((token) => token.startsWith('cc-'))
+  ) {
+    return null;
+  }
+
+  const hint = getInputHintText(input);
+
+  if (inputType === 'password') {
+    if (PW_EXCLUDED_PASSWORD_HINT_RE.test(hint)) {
+      return null;
+    }
+    if (acTokens.includes('new-password')) {
+      return 'new-password';
+    }
+    if (acTokens.includes('current-password')) {
+      return 'current-password';
+    }
+    if (PW_NEW_PASSWORD_HINT_RE.test(hint)) {
+      return 'new-password';
+    }
+    if (PW_CURRENT_PASSWORD_HINT_RE.test(hint)) {
+      return 'current-password';
+    }
+
+    const visiblePasswordInputs = scopeInputs.filter(
+      (candidate) =>
+        (candidate.type || '').toLowerCase() === 'password' &&
+        !candidate.disabled &&
+        isInputVisible(candidate),
+    );
+    const pwIndex = visiblePasswordInputs.indexOf(input);
+    if (visiblePasswordInputs.length >= 3) {
+      return pwIndex === 0 ? 'current-password' : 'new-password';
+    }
+    if (visiblePasswordInputs.length === 2) {
+      const firstHint = getInputHintText(visiblePasswordInputs[0]!);
+      if (PW_CURRENT_PASSWORD_HINT_RE.test(firstHint)) {
+        return pwIndex === 0 ? 'current-password' : 'new-password';
+      }
+      return 'new-password';
+    }
+
+    const scopeContext = getScopeContextText(scope);
+    if (PW_SIGNUP_CONTEXT_RE.test(scopeContext)) {
+      return 'new-password';
+    }
+
+    return 'current-password';
+  }
+
+  if (inputType !== 'email' && inputType !== 'text' && inputType !== 'tel') {
+    return null;
+  }
+  if (PW_EXCLUDED_NON_PASSWORD_HINT_RE.test(hint)) {
+    return null;
+  }
+
+  if (acTokens.includes('username')) {
+    return 'username';
+  }
+  if (acTokens.includes('email') && inputType !== 'tel') {
+    return 'username';
+  }
+
+  const visiblePasswordInputs = scopeInputs.filter(
+    (candidate) =>
+      (candidate.type || '').toLowerCase() === 'password' &&
+      !candidate.disabled &&
+      isInputVisible(candidate),
+  );
+
+  if (visiblePasswordInputs.length > 0) {
+    const firstPasswordIdx = scopeInputs.indexOf(visiblePasswordInputs[0]!);
+    let nearestPrecedingUsername: HTMLInputElement | null = null;
+    for (let i = firstPasswordIdx - 1; i >= 0; i -= 1) {
+      const candidate = scopeInputs[i]!;
+      const candType = (candidate.type || 'text').toLowerCase();
+      if (candType !== 'email' && candType !== 'text' && candType !== 'tel') continue;
+      if (candidate.disabled || !isInputVisible(candidate)) continue;
+      const candAc = getAutocompleteTokens(candidate);
+      if (
+        candAc.includes('one-time-code') ||
+        candAc.some((token) => token.startsWith('cc-'))
+      ) {
+        continue;
+      }
+      if (PW_EXCLUDED_NON_PASSWORD_HINT_RE.test(getInputHintText(candidate))) continue;
+      nearestPrecedingUsername = candidate;
+      break;
+    }
+    if (
+      input === nearestPrecedingUsername ||
+      inputType === 'email' ||
+      PW_USERNAME_HINT_RE.test(hint)
+    ) {
+      return 'username';
+    }
+    return null;
+  }
+
+  // Two-step login heuristic (no visible password input yet on step 1).
+  if (inputType === 'tel') {
+    return null;
+  }
+  if (inputType === 'email' || PW_USERNAME_HINT_RE.test(hint)) {
+    const scopeContext = getScopeContextText(scope);
+    if (
+      input.name === 'identifier' ||
+      input.id === 'identifierId' ||
+      PW_AUTH_CONTEXT_RE.test(scopeContext)
+    ) {
+      return 'username';
+    }
+  }
+
+  return null;
+}
+
+function setNativeInputValue(input: HTMLInputElement, value: string): void {
+  if (nativeInputValueSetter) {
+    nativeInputValueSetter.call(input, value);
+  } else {
+    input.value = value;
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+function installIsolatedPasswordDetector(): void {
+  let passwordManagerEnabled = true;
+  let fieldTokenSeq = 1;
+  const inputToToken = new WeakMap<HTMLInputElement, string>();
+  const tokenToInput = new Map<string, HTMLInputElement>();
+
+  let focusedInput: HTMLInputElement | null = null;
+  let focusedToken: string | null = null;
+  let focusedKind: IsolatedPasswordFieldKind | null = null;
+  let lastFocusedInput: HTMLInputElement | null = null;
+  let lastAnchorRect: PasswordAnchorRect | null = null;
+  let anchorRafId: number | null = null;
+  let anchorListenersAttached = false;
+
+  let lastObservedOrigin = '';
+  let lastObservedUsername = '';
+  let lastObservedPassword = '';
+  let lastSubmittedSig = '';
+  let lastSubmittedAt = 0;
+
+  const getOrAssignFieldToken = (input: HTMLInputElement): string => {
+    const existing = inputToToken.get(input);
+    if (existing) {
+      tokenToInput.set(existing, input);
+      return existing;
+    }
+    const token = `pwf-${fieldTokenSeq++}`;
+    inputToToken.set(input, token);
+    if (tokenToInput.size > 64) {
+      for (const [k, el] of tokenToInput.entries()) {
+        if (!el.isConnected) {
+          tokenToInput.delete(k);
+        }
+      }
+    }
+    tokenToInput.set(token, input);
+    return token;
+  };
+
+  const stopAnchorTracking = (): void => {
+    if (anchorRafId !== null) {
+      window.cancelAnimationFrame(anchorRafId);
+      anchorRafId = null;
+    }
+    if (anchorListenersAttached) {
+      window.removeEventListener('scroll', scheduleAnchorUpdate, true);
+      window.removeEventListener('resize', scheduleAnchorUpdate, false);
+      window.visualViewport?.removeEventListener('scroll', scheduleAnchorUpdate);
+      window.visualViewport?.removeEventListener('resize', scheduleAnchorUpdate);
+      anchorListenersAttached = false;
+    }
+  };
+
+  const scheduleAnchorUpdate = (): void => {
+    if (!passwordManagerEnabled || !focusedInput || !focusedToken) return;
+    if (anchorRafId !== null) return;
+    anchorRafId = window.requestAnimationFrame(() => {
+      anchorRafId = null;
+      if (!passwordManagerEnabled || !focusedInput || !focusedToken) {
+        stopAnchorTracking();
+        return;
+      }
+      if (!focusedInput.isConnected) {
+        stopAnchorTracking();
+        return;
+      }
+      const origin = getEligiblePasswordOrigin();
+      if (!origin) return;
+      const nextRect = getViewportRelativeAnchorRect(focusedInput);
+      if (!nextRect) return;
+      if (
+        lastAnchorRect &&
+        Math.abs(nextRect.x - lastAnchorRect.x) < 0.5 &&
+        Math.abs(nextRect.y - lastAnchorRect.y) < 0.5 &&
+        Math.abs(nextRect.width - lastAnchorRect.width) < 0.5 &&
+        Math.abs(nextRect.height - lastAnchorRect.height) < 0.5
+      ) {
+        return;
+      }
+      lastAnchorRect = nextRect;
+      ipcRenderer.send(CH_PASSWORD_FIELD_ANCHOR_UPDATE, {
+        origin,
+        anchorRect: nextRect,
+        fieldToken: focusedToken,
+      });
+    });
+  };
+
+  const startAnchorTracking = (): void => {
+    if (anchorListenersAttached) return;
+    anchorListenersAttached = true;
+    window.addEventListener('scroll', scheduleAnchorUpdate, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleAnchorUpdate, { passive: true });
+    window.visualViewport?.addEventListener('scroll', scheduleAnchorUpdate, { passive: true });
+    window.visualViewport?.addEventListener('resize', scheduleAnchorUpdate, { passive: true });
+  };
+
+  const emitFieldFocus = (input: HTMLInputElement): void => {
+    if (!passwordManagerEnabled) return;
+    const origin = getEligiblePasswordOrigin();
+    if (!origin) return;
+
+    const scope = findCredentialScopeRoot(input);
+    const scopeInputs = collectInputsInScope(scope);
+    const fieldKind = classifyPasswordField(input, scope, scopeInputs);
+    if (!fieldKind) return;
+
+    const anchorRect = getViewportRelativeAnchorRect(input);
+    if (!anchorRect) return;
+
+    const fieldToken = getOrAssignFieldToken(input);
+    focusedInput = input;
+    focusedToken = fieldToken;
+    focusedKind = fieldKind;
+    lastFocusedInput = input;
+    lastAnchorRect = anchorRect;
+    startAnchorTracking();
+
+    ipcRenderer.send(CH_PASSWORD_FIELD_FOCUS, {
+      origin,
+      url: window.location.href,
+      fieldKind,
+      anchorRect,
+      canGeneratePassword: fieldKind === 'new-password',
+      fieldToken,
+      isTopFrame: window === window.top,
+    });
+  };
+
+  const extractCredentialsFromScope = (
+    scope: ParentNode,
+    fallbackInput?: HTMLInputElement | null,
+  ): { username: string; password: string } => {
+    const scopeInputs = collectInputsInScope(scope);
+    let username = '';
+    let password = '';
+
+    for (let i = 0; i < scopeInputs.length; i += 1) {
+      const candidate = scopeInputs[i]!;
+      const kind = classifyPasswordField(candidate, scope, scopeInputs, true);
+      if (!kind) continue;
+      if (kind === 'username') {
+        const trimmed = candidate.value.trim();
+        if (trimmed && !username) {
+          username = trimmed;
+        }
+      } else if (kind === 'current-password' || kind === 'new-password') {
+        if (candidate.value.length > 0 && !password) {
+          password = candidate.value;
+        }
+      }
+    }
+
+    if (fallbackInput && !password && (fallbackInput.type || '').toLowerCase() === 'password') {
+      password = fallbackInput.value;
+    }
+    if (fallbackInput && !username && (fallbackInput.type || '').toLowerCase() !== 'password') {
+      const kind = classifyPasswordField(fallbackInput, scope, scopeInputs, true);
+      if (kind === 'username') {
+        username = fallbackInput.value.trim();
+      }
+    }
+
+    const origin = getEligiblePasswordOrigin() ?? '';
+    if (origin && origin === lastObservedOrigin) {
+      if (!username && lastObservedUsername) {
+        username = lastObservedUsername;
+      }
+      if (!password && lastObservedPassword) {
+        password = lastObservedPassword;
+      }
+    }
+
+    return { username, password };
+  };
+
+  const reportFormSubmission = (scope: ParentNode, fallbackInput?: HTMLInputElement | null): void => {
+    if (!passwordManagerEnabled) return;
+    const origin = getEligiblePasswordOrigin();
+    if (!origin) return;
+
+    const { username, password } = extractCredentialsFromScope(scope, fallbackInput);
+    if (!username && !password) return;
+
+    const sig = `${origin}\u0000${username}\u0000${password.length}`;
+    const now = performance.now();
+    if (sig === lastSubmittedSig && now - lastSubmittedAt < 400) {
+      return;
+    }
+    lastSubmittedSig = sig;
+    lastSubmittedAt = now;
+
+    ipcRenderer.send(CH_PASSWORD_FORM_SUBMITTED, {
+      origin,
+      url: window.location.href,
+      title: document.title || '',
+      username,
+      password,
+      usernameOnly: password.length === 0 && username.length > 0,
+    });
+  };
+
+  const resetStateOnDisable = (): void => {
+    stopAnchorTracking();
+    focusedInput = null;
+    focusedToken = null;
+    focusedKind = null;
+    lastFocusedInput = null;
+    lastAnchorRect = null;
+    lastObservedOrigin = '';
+    lastObservedUsername = '';
+    lastObservedPassword = '';
+    tokenToInput.clear();
+  };
+
+  ipcRenderer.on(CH_PASSWORD_SET_ENABLED, (_event, raw: unknown) => {
+    let nextEnabled: boolean | null = null;
+    if (typeof raw === 'boolean') {
+      nextEnabled = raw;
+    } else if (raw && typeof raw === 'object' && typeof (raw as { enabled?: unknown }).enabled === 'boolean') {
+      nextEnabled = (raw as { enabled: boolean }).enabled;
+    }
+    if (nextEnabled === null) return;
+    passwordManagerEnabled = nextEnabled;
+    if (!passwordManagerEnabled) {
+      resetStateOnDisable();
+    }
+  });
+
+  ipcRenderer.on(CH_PASSWORD_APPLY_FILL, (_event, raw: unknown) => {
+    if (!passwordManagerEnabled) return;
+    if (!raw || typeof raw !== 'object') return;
+    const payload = raw as {
+      origin?: unknown;
+      username?: unknown;
+      password?: unknown;
+      fieldToken?: unknown;
+      generated?: unknown;
+    };
+
+    const currentOrigin = getEligiblePasswordOrigin();
+    if (!currentOrigin || typeof payload.origin !== 'string' || payload.origin !== currentOrigin) {
+      return;
+    }
+
+    const fillPassword = typeof payload.password === 'string' ? payload.password : '';
+    const fillUsername = typeof payload.username === 'string' ? payload.username : '';
+    const isGenerated = payload.generated === true;
+    if (!fillPassword && !fillUsername) return;
+
+    let targetInput: HTMLInputElement | null = null;
+    if (typeof payload.fieldToken === 'string' && payload.fieldToken) {
+      const byToken = tokenToInput.get(payload.fieldToken);
+      if (byToken && byToken.isConnected) {
+        targetInput = byToken;
+      }
+    }
+    if (!targetInput && focusedInput && focusedInput.isConnected) {
+      targetInput = focusedInput;
+    }
+    if (!targetInput && lastFocusedInput && lastFocusedInput.isConnected) {
+      targetInput = lastFocusedInput;
+    }
+    if (!targetInput && document.activeElement instanceof HTMLInputElement) {
+      targetInput = document.activeElement;
+    }
+    if (!targetInput || targetInput.disabled || targetInput.readOnly) return;
+
+    const scope = findCredentialScopeRoot(targetInput);
+    const scopeInputs = collectInputsInScope(scope);
+    const targetKind = classifyPasswordField(targetInput, scope, scopeInputs);
+
+    if (isGenerated) {
+      if ((targetInput.type || '').toLowerCase() === 'password') {
+        setNativeInputValue(targetInput, fillPassword);
+      }
+      for (let i = 0; i < scopeInputs.length; i += 1) {
+        const candidate = scopeInputs[i]!;
+        if (candidate === targetInput || candidate.disabled || candidate.readOnly) continue;
+        if ((candidate.type || '').toLowerCase() !== 'password') continue;
+        if (!isInputVisible(candidate)) continue;
+        const candKind = classifyPasswordField(candidate, scope, scopeInputs);
+        if (candKind === 'new-password' && candidate.value.length === 0) {
+          setNativeInputValue(candidate, fillPassword);
+        }
+      }
+      return;
+    }
+
+    if (targetKind === 'username') {
+      if (fillUsername) {
+        setNativeInputValue(targetInput, fillUsername);
+      }
+      if (fillPassword) {
+        const pwField = scopeInputs.find(
+          (candidate) =>
+            candidate !== targetInput &&
+            (candidate.type || '').toLowerCase() === 'password' &&
+            !candidate.disabled &&
+            !candidate.readOnly &&
+            isInputVisible(candidate),
+        );
+        if (pwField) {
+          setNativeInputValue(pwField, fillPassword);
+        }
+      }
+      return;
+    }
+
+    if (fillPassword) {
+      setNativeInputValue(targetInput, fillPassword);
+    }
+    if (fillUsername) {
+      const userField = scopeInputs.find(
+        (candidate) =>
+          candidate !== targetInput &&
+          !candidate.disabled &&
+          !candidate.readOnly &&
+          isInputVisible(candidate) &&
+          classifyPasswordField(candidate, scope, scopeInputs) === 'username',
+      );
+      if (userField && (userField.value.trim().length === 0 || userField.value.trim() === fillUsername)) {
+        setNativeInputValue(userField, fillUsername);
+      }
+    }
+  });
+
+  window.addEventListener(
+    'focusin',
+    (event: Event) => {
+      if (!passwordManagerEnabled) return;
+      const input = extractInputFromEvent(event);
+      if (!input) return;
+      emitFieldFocus(input);
+    },
+    true,
+  );
+
+  window.addEventListener(
+    'click',
+    (event: Event) => {
+      if (!passwordManagerEnabled) return;
+      const input = extractInputFromEvent(event);
+      if (input) {
+        if (input === focusedInput || document.activeElement === input) {
+          emitFieldFocus(input);
+        }
+        return;
+      }
+
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      let buttonEl: Element | null = null;
+      for (let i = 0; i < path.length; i += 1) {
+        const node = path[i];
+        if (!(node instanceof Element)) continue;
+        if (
+          node instanceof HTMLButtonElement ||
+          (node instanceof HTMLInputElement && (node.type === 'submit' || node.type === 'button')) ||
+          node.getAttribute('role') === 'button'
+        ) {
+          buttonEl = node;
+          break;
+        }
+      }
+      if (!buttonEl) return;
+      const btnText = (
+        buttonEl instanceof HTMLInputElement ? buttonEl.value : buttonEl.textContent || ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const isSubmitType =
+        (buttonEl instanceof HTMLButtonElement && (buttonEl.type === 'submit' || !buttonEl.hasAttribute('type'))) ||
+        (buttonEl instanceof HTMLInputElement && buttonEl.type === 'submit');
+      if (!isSubmitType && !PW_SUBMIT_BUTTON_TEXT_RE.test(btnText)) return;
+
+      const scope = findCredentialScopeRoot(buttonEl);
+      const { username, password } = extractCredentialsFromScope(scope);
+      if (password.length > 0 || (username.length > 0 && PW_AUTH_CONTEXT_RE.test(getScopeContextText(scope)))) {
+        reportFormSubmission(scope);
+      }
+    },
+    true,
+  );
+
+  window.addEventListener(
+    'input',
+    (event: Event) => {
+      if (!passwordManagerEnabled) return;
+      const input = extractInputFromEvent(event);
+      if (!input) return;
+      const origin = getEligiblePasswordOrigin();
+      if (!origin) return;
+
+      const scope = findCredentialScopeRoot(input);
+      const scopeInputs = collectInputsInScope(scope);
+      const kind = classifyPasswordField(input, scope, scopeInputs);
+      if (!kind) return;
+
+      if (lastObservedOrigin !== origin) {
+        lastObservedOrigin = origin;
+        lastObservedUsername = '';
+        lastObservedPassword = '';
+      }
+      if (kind === 'username') {
+        const trimmed = input.value.trim();
+        if (trimmed) lastObservedUsername = trimmed;
+      } else {
+        if (input.value.length > 0) lastObservedPassword = input.value;
+      }
+    },
+    true,
+  );
+
+  window.addEventListener(
+    'focusout',
+    (event: Event) => {
+      if (!passwordManagerEnabled) return;
+      const input = extractInputFromEvent(event);
+      if (!input || input !== focusedInput) return;
+
+      const origin = getEligiblePasswordOrigin();
+      const token = focusedToken;
+      const kind = focusedKind;
+      const usernameCandidate = kind === 'username' ? input.value.trim() : '';
+
+      stopAnchorTracking();
+      focusedInput = null;
+      focusedToken = null;
+      focusedKind = null;
+      lastAnchorRect = null;
+
+      if (origin) {
+        ipcRenderer.send(CH_PASSWORD_FIELD_BLUR, {
+          origin,
+          ...(token ? { fieldToken: token } : {}),
+          ...(usernameCandidate ? { usernameCandidate } : {}),
+        });
+      }
+    },
+    true,
+  );
+
+  window.addEventListener(
+    'submit',
+    (event: Event) => {
+      if (!passwordManagerEnabled) return;
+      const target = event.target;
+      const scope: ParentNode =
+        target instanceof HTMLFormElement
+          ? target
+          : target instanceof Element
+            ? findCredentialScopeRoot(target)
+            : document;
+      reportFormSubmission(scope, focusedInput);
+    },
+    true,
+  );
+
+  window.addEventListener(
+    'keydown',
+    (event: KeyboardEvent) => {
+      if (!passwordManagerEnabled) return;
+      if (event.key !== 'Enter' || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      const input = extractInputFromEvent(event);
+      if (!input) return;
+      const scope = findCredentialScopeRoot(input);
+      const scopeInputs = collectInputsInScope(scope);
+      const kind = classifyPasswordField(input, scope, scopeInputs);
+      if (!kind) return;
+      if (kind === 'username' && input.value.trim().length === 0) return;
+      if (kind !== 'username' && input.value.length === 0) return;
+      reportFormSubmission(scope, input);
+    },
+    true,
+  );
+
+  window.addEventListener('pagehide', () => {
+    stopAnchorTracking();
+  });
+}
+
+installIsolatedPasswordDetector();
 
 // Keep Tilde's link-drag and option-click listeners strictly scoped to the
 // top-level frame so iframe coordinates never collide.
