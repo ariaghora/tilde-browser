@@ -843,9 +843,10 @@ function attachScopedGoogleAuthListeners(
   // When a browsing WebContents opens a Google Auth OAuth popup via `window.open`,
   // Chromium initializes the popup's first NavigationEntry with the opener's
   // non-overridden Chrome UA even if `setUserAgent` ran during `web-contents-created`.
-  // Re-issuing `loadURL(details.url)` once from `did-create-window` commits the
-  // popup's first entry with `navigator.userAgent === Safari 18.4` while preserving
-  // `window.opener` and issuing a single HTTP request.
+  // Wait for `window.open`'s renderer-initiated navigation to start (or fire
+  // immediately if it already started) before re-issuing `loadURL(popupUrl)` once
+  // so Chromium's initial navigation can never race after and overwrite our
+  // Safari UA override, while preserving `window.opener`.
   wc.on('did-create-window', (childWindow, details) => {
     try {
       const popupUrl = typeof details?.url === 'string' ? details.url : '';
@@ -857,16 +858,39 @@ function attachScopedGoogleAuthListeners(
         popupWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
       }
       if (typeof popupWc.loadURL === 'function') {
-        setImmediate(() => {
-          if (popupWc.isDestroyed()) return;
-          if (typeof popupWc.setUserAgent === 'function') {
-            popupWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
-          }
-          const p = popupWc.loadURL(popupUrl);
-          if (p && typeof p.catch === 'function') {
-            p.catch(() => undefined);
-          }
-        });
+        let handedOff = false;
+        const triggerPopupReload = (targetUrl: string): void => {
+          if (handedOff || popupWc.isDestroyed()) return;
+          handedOff = true;
+          setImmediate(() => {
+            if (popupWc.isDestroyed()) return;
+            if (typeof popupWc.setUserAgent === 'function') {
+              popupWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+            }
+            const p = popupWc.loadURL(targetUrl);
+            if (p && typeof p.catch === 'function') {
+              p.catch(() => undefined);
+            }
+          });
+        };
+        const currentPopupUrl = typeof popupWc.getURL === 'function' ? popupWc.getURL() : '';
+        const alreadyLoading = typeof popupWc.isLoading === 'function' && popupWc.isLoading();
+        if (alreadyLoading || (currentPopupUrl && tracker.isGoogleAuthUrl(currentPopupUrl))) {
+          triggerPopupReload(currentPopupUrl && tracker.isGoogleAuthUrl(currentPopupUrl) ? currentPopupUrl : popupUrl);
+        } else if (typeof popupWc.on === 'function') {
+          const onFirstNav = (navEvent: unknown, navUrl: string, isInPlace?: boolean, isMainFrame?: boolean): void => {
+            if (!isMainFrameDocumentNavigation(navEvent, isInPlace, isMainFrame)) return;
+            if (!navUrl || !tracker.isGoogleAuthUrl(navUrl)) return;
+            popupWc.removeListener?.('did-start-navigation', onFirstNav as never);
+            triggerPopupReload(navUrl);
+          };
+          popupWc.on('did-start-navigation', onFirstNav as never);
+          setTimeout(() => {
+            if (!popupWc.isDestroyed()) {
+              popupWc.removeListener?.('did-start-navigation', onFirstNav as never);
+            }
+          }, GOOGLE_AUTH_POPUP_TTL_MS).unref?.();
+        }
       }
     } catch {
       // ignore destroyed/malformed popup window
