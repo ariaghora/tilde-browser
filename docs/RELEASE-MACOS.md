@@ -224,6 +224,7 @@ Both `apps/desktop/build/entitlements.mac.plist` and `apps/desktop/build/entitle
 - `com.apple.security.cs.disable-library-validation`: Required so castLabs ECS can `dlopen` the Google-signed Widevine CDM (`libwidevinecdm.dylib`) downloaded at runtime by `components`.
 - `com.apple.security.network.client`, `com.apple.security.device.audio-input`, `com.apple.security.device.camera`: Standard web browser network and WebRTC capabilities.
 
+<!-- rabbet:claim key=doc-webauthn-provisioning-profile kind=rationale supports=entity-39ef13a2b6b9f777,entity-59869e07506869c4,entity-7cc9d8b056baab9a,entity-29e9ab9e9e234851 -->
 macOS enforces that `keychain-access-groups` is a **provisioning-profile-backed** entitlement for Developer ID applications. Adding `keychain-access-groups` unconditionally to `apps/desktop/build/entitlements.mac.plist` without an embedded `Contents/embedded.provisionprofile` causes macOS `taskgated` / AMFI to terminate the app at launch (`SIGKILL` / `Code Signature Invalid`). For this reason, `entitlements.mac.plist` never declares `keychain-access-groups`; instead, `release-mac.sh` injects `com.apple.application-identifier` and `keychain-access-groups` (`<TEAM_ID>.<BUNDLE_ID>.webauthn`) into a temporary merged entitlements plist **only** when a valid Developer ID `.provisionprofile` is supplied.
 
 1-minute Apple Developer Portal setup to enable Touch ID WebAuthn passkeys in signed builds:
