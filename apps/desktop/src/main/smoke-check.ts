@@ -12566,13 +12566,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   toJsonError = String(e);
                 }
                 try {
-                  'use strict';
-                  const custom = () => ({ id: cred.id, overridden: true });
-                  cred.toJSON = custom;
-                  const overridden = cred.toJSON();
-                  toJsonWritableStrict = Boolean(
-                    cred.toJSON === custom && overridden && overridden.overridden === true,
-                  );
+                  toJsonWritableStrict = (function () {
+                    'use strict';
+                    const custom = () => ({ id: cred.id, overridden: true });
+                    cred.toJSON = custom;
+                    const overridden = cred.toJSON();
+                    return Boolean(
+                      cred.toJSON === custom && overridden && overridden.overridden === true,
+                    );
+                  })();
                 } catch (e) {
                   toJsonError = toJsonError || String(e);
                 }
@@ -12751,13 +12753,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     toJsonError = String(e);
                   }
                   try {
-                    'use strict';
-                    const custom = () => ({ id: cred.id, overridden: true });
-                    cred.toJSON = custom;
-                    const overridden = cred.toJSON();
-                    toJsonWritableStrict = Boolean(
-                      cred.toJSON === custom && overridden && overridden.overridden === true,
-                    );
+                    toJsonWritableStrict = (function () {
+                      'use strict';
+                      const custom = () => ({ id: cred.id, overridden: true });
+                      cred.toJSON = custom;
+                      const overridden = cred.toJSON();
+                      return Boolean(
+                        cred.toJSON === custom && overridden && overridden.overridden === true,
+                      );
+                    })();
                   } catch (e) {
                     toJsonError = toJsonError || String(e);
                   }
