@@ -193,7 +193,7 @@ private final class FidoBLEScanner: NSObject, CBCentralManagerDelegate {
     isScanning = false
 
     stdoutQueue.sync {
-      fflush(stdout)
+      _ = fflush(stdout)
     }
     exit(code)
   }
@@ -308,13 +308,13 @@ private final class FidoBLEScanner: NSObject, CBCentralManagerDelegate {
 signal(SIGPIPE, SIG_IGN)
 setbuf(stdout, nil)
 
-let config = parseArgs()
+private let config = parseArgs()
 
 if config.selfTest {
   _ = emitJSONLine(#"{"type":"ready","selfTest":true}"#)
   exit(0)
 }
 
-let scanner = FidoBLEScanner(timeoutSeconds: config.timeoutSeconds)
+private let scanner = FidoBLEScanner(timeoutSeconds: config.timeoutSeconds)
 scanner.start()
 dispatchMain()
