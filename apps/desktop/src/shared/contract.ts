@@ -455,6 +455,40 @@ export interface WebAuthnCapabilityStatus {
     | 'not-packaged';
 }
 
+export type WebAuthnOperationKind = 'get' | 'create';
+
+export type WebAuthnMethodChoice = 'touch-id' | 'hybrid-qr';
+
+export type WebAuthnHybridStage =
+  | 'choose-method'
+  | 'qr-ready'
+  | 'ble-connecting'
+  | 'tunnel-connected'
+  | 'waiting-device'
+  | 'bluetooth-permission'
+  | 'bluetooth-off'
+  | 'bluetooth-unavailable'
+  | 'error';
+
+export interface WebAuthnHybridPromptSnapshot {
+  requestId: string;
+  paneId: string | null;
+  operation: WebAuthnOperationKind;
+  relyingPartyId: string;
+  origin: string;
+  stage: WebAuthnHybridStage;
+  /** FIDO:/... CTAP 2.2 hybrid QR code URI (present when stage is qr-ready / ble-connecting / tunnel-connected / waiting-device). */
+  qrUri: string | null;
+  /** True when local macOS Touch ID is provisioned and allowed by the request's attachment constraints. */
+  touchIdAvailable: boolean;
+  /** Optional user display hint for create() (e.g. username / displayName). */
+  userDisplayName?: string;
+  /** Optional human-readable error message when stage === 'error'. */
+  errorMessage?: string;
+  /** True when the user can retry generating a fresh QR code / rescanning Bluetooth. */
+  canRetry?: boolean;
+}
+
 export interface ToastSnapshot {
   id: string;
   message: string;
@@ -622,6 +656,8 @@ export interface WorkspaceSnapshot {
   pendingHttpAuth?: HttpAuthPromptSnapshot | null;
   /** Pending WebAuthn / Passkey account selection prompt, if any. */
   pendingWebAuthnAccountPrompt?: WebAuthnAccountPromptSnapshot | null;
+  /** Pending WebAuthn CTAP 2.2 hybrid passkey (Phone QR / caBLEv2) or unified method picker prompt, if any. */
+  pendingWebAuthnHybridPrompt?: WebAuthnHybridPromptSnapshot | null;
   /** Platform WebAuthn / Touch ID Passkey capability status, if available. */
   webAuthnStatus?: WebAuthnCapabilityStatus;
   /** Active transient toast notifications. */
@@ -916,6 +952,9 @@ export interface TildeShellBridge {
   /** WebAuthn / Passkey account picker response and Touch ID capability status. */
   respondWebAuthnAccount?(requestId: string, credentialId: string | null): Promise<boolean>;
   getWebAuthnStatus?(): Promise<WebAuthnCapabilityStatus>;
+  chooseWebAuthnMethod?(requestId: string, method: WebAuthnMethodChoice): Promise<boolean>;
+  cancelWebAuthnHybrid?(requestId: string): Promise<boolean>;
+  retryWebAuthnHybrid?(requestId: string): Promise<boolean>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -1071,6 +1110,9 @@ export const IPC_CHANNELS = {
     cancelUpdateDownload: 'tilde:cancel-update-download',
     respondWebAuthnAccount: 'tilde:respond-webauthn-account',
     getWebAuthnStatus: 'tilde:get-webauthn-status',
+    chooseWebAuthnMethod: 'tilde:choose-webauthn-method',
+    cancelWebAuthnHybrid: 'tilde:cancel-webauthn-hybrid',
+    retryWebAuthnHybrid: 'tilde:retry-webauthn-hybrid',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',
@@ -1110,5 +1152,10 @@ export const IPC_CHANNELS = {
     managementSetEnabled: 'tilde:webstore:management-set-enabled',
     managementUninstall: 'tilde:webstore:management-uninstall',
     managementEvent: 'tilde:webstore:management-event',
+  },
+  webauthn: {
+    startHybridCeremony: 'tilde:webauthn:start-hybrid-ceremony',
+    cancelHybridCeremony: 'tilde:webauthn:cancel-hybrid-ceremony',
+    getCapability: 'tilde:webauthn:get-capability',
   },
 } as const;

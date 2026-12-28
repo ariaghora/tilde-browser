@@ -35,6 +35,7 @@ import type {
   UpdateStatusSnapshot,
   UrlSuggestion,
   WebAuthnCapabilityStatus,
+  WebAuthnMethodChoice,
   WebStoreInstallResult,
   WebStoreInstallSource,
   WorkspaceSnapshot,
@@ -167,6 +168,9 @@ const CH: typeof IPC_CHANNELS.shell = {
   cancelUpdateDownload: 'tilde:cancel-update-download',
   respondWebAuthnAccount: 'tilde:respond-webauthn-account',
   getWebAuthnStatus: 'tilde:get-webauthn-status',
+  chooseWebAuthnMethod: 'tilde:choose-webauthn-method',
+  cancelWebAuthnHybrid: 'tilde:cancel-webauthn-hybrid',
+  retryWebAuthnHybrid: 'tilde:retry-webauthn-hybrid',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -767,6 +771,18 @@ const bridge: Required<TildeShellBridge> = {
 
   getWebAuthnStatus(): Promise<WebAuthnCapabilityStatus> {
     return ipcRenderer.invoke(CH.getWebAuthnStatus) as Promise<WebAuthnCapabilityStatus>;
+  },
+
+  chooseWebAuthnMethod(requestId: string, method: WebAuthnMethodChoice): Promise<boolean> {
+    return ipcRenderer.invoke(CH.chooseWebAuthnMethod, requestId, method) as Promise<boolean>;
+  },
+
+  cancelWebAuthnHybrid(requestId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.cancelWebAuthnHybrid, requestId) as Promise<boolean>;
+  },
+
+  retryWebAuthnHybrid(requestId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.retryWebAuthnHybrid, requestId) as Promise<boolean>;
   },
 };
 
