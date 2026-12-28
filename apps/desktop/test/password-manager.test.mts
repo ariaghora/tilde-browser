@@ -645,7 +645,7 @@ test('strict opt-out disabling, new-password generation, CSV import, and pane cl
     // new-password field opens popover with canGeneratePassword even with 0 saved entries
     const genPopover = h.manager.handleFieldFocus({
       paneId: 'pane-signup',
-      origin: 'https://fresh-signup.example.com/register',
+      origin: 'https://fresh-signup.dev/register',
       fieldKind: 'new-password',
       anchorRect: { x: 20, y: 40, width: 240, height: 34 },
       fieldToken: 'pwf-gen',
@@ -656,7 +656,7 @@ test('strict opt-out disabling, new-password generation, CSV import, and pane cl
 
     const genFill = h.manager.resolveGeneratedPasswordFill(
       'pane-signup',
-      'https://fresh-signup.example.com/register',
+      'https://fresh-signup.dev/register',
       { length: 24 },
     );
     assert.equal(genFill.ok, true);
@@ -757,11 +757,14 @@ test('pane-preload isolated-world password detector preserves zero-BotGuard-impa
   const sectionEnd = preloadSource.indexOf('installIsolatedPasswordDetector();');
   assert.ok(sectionStart > 0 && sectionEnd > sectionStart, 'Expected isolated password detector section in pane-preload.ts');
   const pwSection = preloadSource.slice(sectionStart, sectionEnd + 'installIsolatedPasswordDetector();'.length);
+  const pwCodeOnly = pwSection
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
 
-  assert.equal(pwSection.includes('executeJavaScript'), false, 'Password manager MUST NOT inject main-world JS');
-  assert.equal(pwSection.includes('createElement'), false, 'Password manager MUST NOT inject overlay DOM into web pages');
-  assert.equal(pwSection.includes('appendChild'), false, 'Password manager MUST NOT mutate page DOM');
-  assert.equal(pwSection.includes('insertBefore'), false, 'Password manager MUST NOT mutate page DOM');
+  assert.equal(pwCodeOnly.includes('executeJavaScript'), false, 'Password manager MUST NOT inject main-world JS');
+  assert.equal(pwCodeOnly.includes('createElement'), false, 'Password manager MUST NOT inject overlay DOM into web pages');
+  assert.equal(pwCodeOnly.includes('appendChild'), false, 'Password manager MUST NOT mutate page DOM');
+  assert.equal(pwCodeOnly.includes('insertBefore'), false, 'Password manager MUST NOT mutate page DOM');
   assert.ok(
     pwSection.includes("Object.getOwnPropertyDescriptor(\n  HTMLInputElement.prototype,\n  'value',") ||
       pwSection.includes("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')"),
