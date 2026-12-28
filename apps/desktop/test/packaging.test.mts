@@ -1468,3 +1468,310 @@ test('release-mac.sh generates valid Squirrel.Mac ditto .zip archives and static
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+function createSignedTestProvisioningProfile(
+  dir: string,
+  fileName: string,
+  options: {
+    teamId: string;
+    applicationIdentifier: string;
+    keychainAccessGroups: string[];
+  },
+): string {
+  const keyPath = path.join(dir, `${fileName}.key.pem`);
+  const certPath = path.join(dir, `${fileName}.cert.pem`);
+  const plistPath = path.join(dir, `${fileName}.plist`);
+  const outPath = path.join(dir, fileName);
+
+  const kagEntries = options.keychainAccessGroups
+    .map((group) => `      <string>${group}</string>`)
+    .join('\n');
+
+  writeFileSync(
+    plistPath,
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>TeamIdentifier</key>
+  <array><string>${options.teamId}</string></array>
+  <key>Entitlements</key>
+  <dict>
+    <key>com.apple.application-identifier</key>
+    <string>${options.applicationIdentifier}</string>
+    <key>keychain-access-groups</key>
+    <array>
+${kagEntries}
+    </array>
+  </dict>
+</dict>
+</plist>
+`,
+    'utf8',
+  );
+
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-subj',
+      '/CN=Tilde Test Provisioning Profile',
+      '-days',
+      '1',
+    ],
+    { stdio: 'pipe' },
+  );
+
+  execFileSync(
+    'openssl',
+    [
+      'cms',
+      '-sign',
+      '-in',
+      plistPath,
+      '-signer',
+      certPath,
+      '-inkey',
+      keyPath,
+      '-nodetach',
+      '-outform',
+      'DER',
+      '-out',
+      outPath,
+    ],
+    { stdio: 'pipe' },
+  );
+
+  return outPath;
+}
+
+test('base entitlements.mac.plist and entitlements.mac.inherit.plist NEVER declare keychain-access-groups unconditionally', () => {
+  for (const fileName of ['entitlements.mac.plist', 'entitlements.mac.inherit.plist']) {
+    const content = readFileSync(path.join(buildDir, fileName), 'utf8');
+    assert.equal(
+      content.includes('keychain-access-groups'),
+      false,
+      `${fileName} must NEVER unconditionally declare keychain-access-groups (AMFI SIGKILL without embedded.provisionprofile)`,
+    );
+    assert.equal(
+      content.includes('com.apple.application-identifier'),
+      false,
+      `${fileName} must NEVER unconditionally declare com.apple.application-identifier`,
+    );
+  }
+});
+
+test('release-mac.sh --provisioning-profile validates CMS profile, injects conditional WebAuthn entitlements, and keeps unprovisioned builds safe', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-provisioning-profile-test-'));
+  const cleanEnv = {
+    ...process.env,
+    XDG_CONFIG_HOME: path.join(tempRoot, 'empty-xdg'),
+    TILDE_PROVISIONING_PROFILE: '',
+    APPLE_TEAM_ID: '',
+  };
+
+  try {
+    // 1. Unprovisioned dry-run must NOT inject keychain-access-groups or embed a profile
+    const unprovisionedOut = execFileSync('bash', [releaseScript, '--dry-run'], {
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+    assert.ok(
+      unprovisionedOut.includes('Touch ID Passkeys: disabled (no provisioning profile'),
+      'unprovisioned dry-run should clearly state Touch ID passkeys are disabled',
+    );
+    assert.equal(
+      unprovisionedOut.includes('Contents/embedded.provisionprofile'),
+      false,
+      'unprovisioned dry-run must not embed a provisioning profile',
+    );
+    assert.ok(
+      unprovisionedOut.includes(`--entitlements "${path.join(buildDir, 'entitlements.mac.plist')}"`),
+      'unprovisioned dry-run must sign main app with base entitlements.mac.plist',
+    );
+
+    // 2. Valid CMS provisioning profile -> enables Touch ID WebAuthn, embeds profile, merges entitlements
+    const validProfile = createSignedTestProvisioningProfile(tempRoot, 'valid.provisionprofile', {
+      teamId: 'ABCDE12345',
+      applicationIdentifier: 'ABCDE12345.com.tilde.browser',
+      keychainAccessGroups: ['ABCDE12345.*'],
+    });
+    const provisionedOut = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--provisioning-profile', validProfile],
+      { encoding: 'utf8', env: cleanEnv },
+    );
+    assert.ok(
+      provisionedOut.includes('Touch ID Passkeys: enabled (ABCDE12345.com.tilde.browser.webauthn'),
+      'provisioned dry-run must report enabled Touch ID WebAuthn keychain group',
+    );
+    const embedIdx = provisionedOut.indexOf('Contents/embedded.provisionprofile');
+    const mergedSignIdx = provisionedOut.indexOf('--entitlements "<temp-merged-entitlements.plist>"');
+    const helperSignIdx = provisionedOut.indexOf('entitlements.mac.inherit.plist');
+    assert.ok(embedIdx !== -1, 'provisioned dry-run must copy embedded.provisionprofile');
+    assert.ok(mergedSignIdx > embedIdx, 'embedded.provisionprofile must be copied BEFORE main codesign');
+    assert.ok(helperSignIdx !== -1, 'helper bundles must continue using entitlements.mac.inherit.plist');
+    assert.ok(
+      provisionedOut.includes('com.apple.application-identifier=ABCDE12345.com.tilde.browser'),
+      'merged entitlements plan must include com.apple.application-identifier',
+    );
+    assert.ok(
+      provisionedOut.includes('keychain-access-groups=[ABCDE12345.com.tilde.browser.webauthn]'),
+      'merged entitlements plan must include derived keychain-access-groups',
+    );
+
+    // 3. Auto-discovery from ${XDG_CONFIG_HOME}/tilde/embedded.provisionprofile
+    const xdgDir = path.join(tempRoot, 'auto-xdg');
+    mkdirSync(path.join(xdgDir, 'tilde'), { recursive: true });
+    writeFileSync(
+      path.join(xdgDir, 'tilde', 'embedded.provisionprofile'),
+      readFileSync(validProfile),
+    );
+    const autoOut = execFileSync('bash', [releaseScript, '--dry-run'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, XDG_CONFIG_HOME: xdgDir },
+    });
+    assert.ok(
+      autoOut.includes('profile auto-discovered:'),
+      'release-mac.sh must auto-discover ~/.config/tilde/embedded.provisionprofile',
+    );
+
+    // 4. Mismatched bundle ID fails loudly
+    const wrongBundleProfile = createSignedTestProvisioningProfile(
+      tempRoot,
+      'wrong-bundle.provisionprofile',
+      {
+        teamId: 'ABCDE12345',
+        applicationIdentifier: 'ABCDE12345.com.other.app',
+        keychainAccessGroups: ['ABCDE12345.*'],
+      },
+    );
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseScript, '--dry-run', '--provisioning-profile', wrongBundleProfile], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: cleanEnv,
+        }),
+      (err: unknown) => {
+        const stderr = String((err as { stderr?: Buffer | string }).stderr ?? '');
+        return stderr.includes('does not match bundle ID');
+      },
+    );
+
+    // 5. Missing keychain-access-groups authorization fails loudly
+    const noKagProfile = createSignedTestProvisioningProfile(
+      tempRoot,
+      'no-kag.provisionprofile',
+      {
+        teamId: 'ABCDE12345',
+        applicationIdentifier: 'ABCDE12345.com.tilde.browser',
+        keychainAccessGroups: ['OTHER99999.*'],
+      },
+    );
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseScript, '--dry-run', '--provisioning-profile', noKagProfile], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: cleanEnv,
+        }),
+      (err: unknown) => {
+        const stderr = String((err as { stderr?: Buffer | string }).stderr ?? '');
+        return stderr.includes('does not authorize ABCDE12345.com.tilde.browser.webauthn');
+      },
+    );
+
+    // 6. --provisioning-profile combined with --unsigned fails with exit code 2
+    assert.throws(
+      () =>
+        execFileSync('bash', [releaseScript, '--unsigned', '--dry-run', '--provisioning-profile', validProfile], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: cleanEnv,
+        }),
+      (err: unknown) => (err as { status?: number }).status === 2,
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('install-mac.sh forwards --provisioning-profile in signed mode and rejects it with --unsigned', () => {
+  if (process.platform !== 'darwin') return;
+
+  const installScript = path.join(scriptsDir, 'install-mac.sh');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-install-profile-test-'));
+
+  try {
+    const destDir = path.join(tempRoot, 'Applications');
+    mkdirSync(destDir, { recursive: true });
+    const profilePath = path.join(tempRoot, 'test.provisionprofile');
+    writeFileSync(profilePath, 'stub', 'utf8');
+
+    const helpOutput = execFileSync('bash', [installScript, '--help'], { encoding: 'utf8' });
+    assert.ok(helpOutput.includes('--provisioning-profile'), 'install-mac.sh --help must document --provisioning-profile');
+
+    const dryRunOut = execFileSync(
+      'bash',
+      [
+        installScript,
+        '--signed',
+        '--dry-run',
+        '--dest',
+        destDir,
+        '--provisioning-profile',
+        profilePath,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.ok(
+      dryRunOut.includes(`--provisioning-profile ${profilePath}`),
+      'install-mac.sh --signed must forward --provisioning-profile to release-mac.sh',
+    );
+
+    assert.throws(
+      () =>
+        execFileSync(
+          'bash',
+          [installScript, '--unsigned', '--dry-run', '--dest', destDir, '--provisioning-profile', profilePath],
+          { encoding: 'utf8', stdio: 'pipe' },
+        ),
+      (err: unknown) => (err as { status?: number }).status === 2,
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('.github/workflows/release-mac.yml supports optional APPLE_PROVISIONING_PROFILE_BASE64 secret cleanly', () => {
+  const workflowPath = path.join(repoRoot, '.github', 'workflows', 'release-mac.yml');
+  const content = readFileSync(workflowPath, 'utf8');
+  assert.ok(
+    content.includes('APPLE_PROVISIONING_PROFILE_BASE64'),
+    'release-mac.yml must wire optional APPLE_PROVISIONING_PROFILE_BASE64 secret',
+  );
+  assert.ok(
+    content.includes('TILDE_PROVISIONING_PROFILE'),
+    'release-mac.yml must export decoded profile path to TILDE_PROVISIONING_PROFILE',
+  );
+  assert.ok(
+    content.includes('--provisioning-profile "${TILDE_PROVISIONING_PROFILE}"'),
+    'release-mac.yml must conditionally pass --provisioning-profile to release-mac.sh',
+  );
+  assert.ok(
+    content.includes('"${RUNNER_TEMP}/embedded.provisionprofile"'),
+    'release-mac.yml cleanup step must remove temporary embedded.provisionprofile',
+  );
+});
