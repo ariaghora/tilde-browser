@@ -48,6 +48,12 @@ const CH_WS_MANAGEMENT_UNINSTALL = 'tilde:webstore:management-uninstall';
 const CH_WS_MANAGEMENT_EVENT = 'tilde:webstore:management-event';
 const CHROME_WEBSTORE_ORIGIN = 'https://chromewebstore.google.com';
 
+// WebAuthn FIDO2 Hybrid Passkey + Touch ID IPC channels (verbatim from src/shared/contract.ts).
+const CH_WEBAUTHN_START_HYBRID = 'tilde:webauthn:start-hybrid-ceremony';
+const CH_WEBAUTHN_CANCEL_HYBRID = 'tilde:webauthn:cancel-hybrid-ceremony';
+const CH_WEBAUTHN_GET_CAPABILITY = 'tilde:webauthn:get-capability';
+const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
+
 const EXTERNAL_EDGE_MARGIN = 44;
 const MOVE_THROTTLE_MS = 16;
 const EXTERNAL_THROTTLE_MS = 32;
@@ -687,6 +693,902 @@ function installChromeWebStoreShimIfAllowed(): void {
 }
 
 installChromeWebStoreShimIfAllowed();
+
+const REGIONAL_GOOGLE_AUTH_HOST_RE = /^accounts\.google\.[a-z]{2,3}(?:\.[a-z]{2})?$/i;
+const GOOGLE_PASSKEY_CHALLENGE_PATH_RE =
+  /\/(?:(?:v\d+\/)?signin\/(?:v\d+\/)?)?challenge\/(?:pk|sk)(?:\/|$)/i;
+
+function isGoogleAuthHostName(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'accounts.google.com' ||
+    host.endsWith('.accounts.google.com') ||
+    REGIONAL_GOOGLE_AUTH_HOST_RE.test(host) ||
+    host === 'accounts.youtube.com' ||
+    host.endsWith('.accounts.youtube.com') ||
+    host === 'myaccount.google.com'
+  );
+}
+
+/**
+ * Determines whether Tilde's WebAuthn Touch ID + Hybrid QR bridge may activate
+ * on the current document:
+ * - Strictly HTTPS origins, OR loopback `http://localhost` / `http://127.0.0.1`
+ *   for local development and E2E tests.
+ * - Strictly skips `file:`, `devtools:`, `about:`, `chrome-extension:`, etc.
+ * - Strictly skips `accounts.google.*` (and related Google auth hosts) EXCEPT
+ *   on passkey / security-key challenge paths (`/challenge/pk`, `/challenge/sk`,
+ *   `/signin/v2/challenge/pk`, `/signin/v2/challenge/sk`, etc.) so Google
+ *   BotGuard (`rrk=46`) on identifier/password pages sees 100% native
+ *   `CredentialsContainer.prototype` and `PublicKeyCredential`.
+ */
+function isWebAuthnHybridAllowedHere(): boolean {
+  try {
+    const loc = window.location;
+    if (!loc) return false;
+    const protocol = loc.protocol;
+    const hostname = (loc.hostname || '').toLowerCase();
+    if (!hostname) return false;
+    if (protocol === 'https:') {
+      // allowed below
+    } else if (protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1')) {
+      // allowed loopback dev / E2E origin
+    } else {
+      return false;
+    }
+    if (!loc.origin || loc.origin === 'null') return false;
+    if (isGoogleAuthHostName(hostname)) {
+      return GOOGLE_PASSKEY_CHALLENGE_PATH_RE.test(loc.pathname || '');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds the isolated main-world WebAuthn orchestration IIFE.
+ *
+ * Hard invariants:
+ * - ZERO custom globals on `window` or `navigator`.
+ * - ZERO custom symbols or properties stamped onto `CredentialsContainer.prototype`
+ *   or `PublicKeyCredential` (all state lives strictly in IIFE closure variables).
+ * - Wraps `CredentialsContainer.prototype.get` / `.create` (NEVER own properties
+ *   on `navigator.credentials`), so password-manager extensions (1Password,
+ *   Bitwarden) that override `navigator.credentials` run first.
+ * - Communicates with the sandboxed preload exclusively via a nonce-authenticated
+ *   private `MessageChannel`.
+ */
+function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
+  const serializedNonce = JSON.stringify(handshakeNonce);
+  return `(() => {
+    'use strict';
+    const NONCE = ${serializedNonce};
+    const proto =
+      typeof CredentialsContainer === 'function' ? CredentialsContainer.prototype : null;
+    if (!proto) return;
+    const origGet = proto.get;
+    const origCreate = proto.create;
+    if (typeof origGet !== 'function' || typeof origCreate !== 'function') return;
+
+    let port = null;
+    let nextRpcId = 1;
+    let clientReqSeq = 1;
+    const pendingRpc = new Map();
+    const outboundQueue = [];
+
+    const handlePortMessage = (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'response' && typeof msg.id === 'number') {
+        const entry = pendingRpc.get(msg.id);
+        if (!entry) return;
+        pendingRpc.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(
+            new Error(
+              typeof msg.error === 'string' && msg.error
+                ? msg.error
+                : 'WebAuthn bridge request failed',
+            ),
+          );
+        }
+      }
+    };
+
+    const onHandshake = (event) => {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object' || data.__tildeWaInit !== NONCE) return;
+      if (!event.ports || event.ports.length === 0) return;
+      event.stopImmediatePropagation();
+      window.removeEventListener('message', onHandshake, true);
+      port = event.ports[0];
+      port.onmessage = handlePortMessage;
+      if (typeof port.start === 'function') port.start();
+      while (outboundQueue.length > 0) {
+        port.postMessage(outboundQueue.shift());
+      }
+    };
+    window.addEventListener('message', onHandshake, true);
+
+    const sendRpc = (method, args) =>
+      new Promise((resolve, reject) => {
+        const id = nextRpcId++;
+        pendingRpc.set(id, { resolve, reject });
+        const message = { type: 'request', id, method, args };
+        if (port) {
+          port.postMessage(message);
+        } else {
+          outboundQueue.push(message);
+        }
+      });
+
+    const makeDomException = (message, name) => {
+      try {
+        return new DOMException(message, name);
+      } catch {
+        const err = new Error(message);
+        err.name = name;
+        return err;
+      }
+    };
+
+    const bufferSourceToBase64Url = (input) => {
+      if (typeof input === 'string') return input;
+      let bytes = null;
+      if (input instanceof ArrayBuffer) {
+        bytes = new Uint8Array(input);
+      } else if (ArrayBuffer.isView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      }
+      if (!bytes) return null;
+      const CHUNK = 0x8000;
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+        binary += String.fromCharCode.apply(null, slice);
+      }
+      return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+    };
+
+    const base64UrlToArrayBuffer = (b64url) => {
+      const normalized = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/');
+      const padLen = (4 - (normalized.length % 4)) % 4;
+      const padded = normalized + '='.repeat(padLen);
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes.buffer;
+    };
+
+    const sanitizeJsonValue = (value, depth) => {
+      if (depth > 6 || value === undefined || value === null) return value;
+      const t = typeof value;
+      if (t === 'boolean' || t === 'number' || t === 'string') return value;
+      if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+        return bufferSourceToBase64Url(value);
+      }
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeJsonValue(item, depth + 1));
+      }
+      if (t === 'object') {
+        const out = {};
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i += 1) {
+          const k = keys[i];
+          const v = sanitizeJsonValue(value[k], depth + 1);
+          if (v !== undefined) out[k] = v;
+        }
+        return out;
+      }
+      return undefined;
+    };
+
+    const serializeDescriptors = (list) => {
+      if (!Array.isArray(list)) return undefined;
+      const out = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        const id = bufferSourceToBase64Url(item.id);
+        if (!id) continue;
+        const entry = {
+          type: typeof item.type === 'string' && item.type ? item.type : 'public-key',
+          id,
+        };
+        if (Array.isArray(item.transports)) {
+          const transports = item.transports.filter((t) => typeof t === 'string' && t);
+          if (transports.length > 0) entry.transports = transports;
+        }
+        out.push(entry);
+      }
+      return out.length > 0 ? out : undefined;
+    };
+
+    const resolveGetAttachment = (pk) => {
+      if (!pk || typeof pk !== 'object') return undefined;
+      if (pk.authenticatorAttachment === 'platform' || pk.authenticatorAttachment === 'cross-platform') {
+        return pk.authenticatorAttachment;
+      }
+      if (Array.isArray(pk.allowCredentials) && pk.allowCredentials.length > 0) {
+        const allInternalOnly = pk.allowCredentials.every(
+          (entry) =>
+            entry &&
+            Array.isArray(entry.transports) &&
+            entry.transports.length > 0 &&
+            entry.transports.every((transport) => transport === 'internal'),
+        );
+        if (allInternalOnly) return 'platform';
+      }
+      if (Array.isArray(pk.hints) && pk.hints.length > 0) {
+        const hasClientDevice = pk.hints.includes('client-device');
+        const hasExternal = pk.hints.includes('hybrid') || pk.hints.includes('security-key');
+        if (hasExternal && !hasClientDevice) return 'cross-platform';
+      }
+      return undefined;
+    };
+
+    const serializeGetOptions = (pk) => {
+      const challenge = bufferSourceToBase64Url(pk.challenge);
+      if (!challenge) {
+        throw new TypeError('PublicKeyCredentialRequestOptions.challenge is required.');
+      }
+      const rpId =
+        typeof pk.rpId === 'string' && pk.rpId.trim()
+          ? pk.rpId.trim()
+          : window.location.hostname;
+      const allowCredentials = serializeDescriptors(pk.allowCredentials);
+      const userVerification =
+        pk.userVerification === 'required' ||
+        pk.userVerification === 'preferred' ||
+        pk.userVerification === 'discouraged'
+          ? pk.userVerification
+          : undefined;
+      const timeout =
+        typeof pk.timeout === 'number' && Number.isFinite(pk.timeout) && pk.timeout > 0
+          ? pk.timeout
+          : undefined;
+      const extensions =
+        pk.extensions && typeof pk.extensions === 'object'
+          ? sanitizeJsonValue(pk.extensions, 0)
+          : undefined;
+      return {
+        challenge,
+        rpId,
+        ...(allowCredentials ? { allowCredentials } : {}),
+        ...(userVerification ? { userVerification } : {}),
+        ...(timeout !== undefined ? { timeout } : {}),
+        ...(extensions ? { extensions } : {}),
+      };
+    };
+
+    const serializeCreateOptions = (pk) => {
+      const challenge = bufferSourceToBase64Url(pk.challenge);
+      if (!challenge) {
+        throw new TypeError('PublicKeyCredentialCreationOptions.challenge is required.');
+      }
+      const rpObj = pk.rp && typeof pk.rp === 'object' ? pk.rp : {};
+      const rpId =
+        typeof rpObj.id === 'string' && rpObj.id.trim()
+          ? rpObj.id.trim()
+          : window.location.hostname;
+      const rpName = typeof rpObj.name === 'string' ? rpObj.name : rpId;
+
+      const userObj = pk.user && typeof pk.user === 'object' ? pk.user : null;
+      const userId = userObj ? bufferSourceToBase64Url(userObj.id) : null;
+      if (!userId) {
+        throw new TypeError('PublicKeyCredentialCreationOptions.user.id is required.');
+      }
+      const user = {
+        id: userId,
+        ...(typeof userObj.name === 'string' ? { name: userObj.name } : {}),
+        ...(typeof userObj.displayName === 'string' ? { displayName: userObj.displayName } : {}),
+      };
+
+      const pubKeyCredParams = Array.isArray(pk.pubKeyCredParams)
+        ? pk.pubKeyCredParams
+            .filter((p) => p && typeof p === 'object' && typeof p.alg === 'number' && Number.isFinite(p.alg))
+            .map((p) => ({
+              type: typeof p.type === 'string' && p.type ? p.type : 'public-key',
+              alg: p.alg,
+            }))
+        : undefined;
+
+      const excludeCredentials = serializeDescriptors(pk.excludeCredentials);
+
+      let authenticatorSelection;
+      if (pk.authenticatorSelection && typeof pk.authenticatorSelection === 'object') {
+        const sel = pk.authenticatorSelection;
+        authenticatorSelection = {
+          ...(sel.authenticatorAttachment === 'platform' ||
+          sel.authenticatorAttachment === 'cross-platform'
+            ? { authenticatorAttachment: sel.authenticatorAttachment }
+            : {}),
+          ...(sel.residentKey === 'discouraged' ||
+          sel.residentKey === 'preferred' ||
+          sel.residentKey === 'required'
+            ? { residentKey: sel.residentKey }
+            : {}),
+          ...(typeof sel.requireResidentKey === 'boolean'
+            ? { requireResidentKey: sel.requireResidentKey }
+            : {}),
+          ...(sel.userVerification === 'required' ||
+          sel.userVerification === 'preferred' ||
+          sel.userVerification === 'discouraged'
+            ? { userVerification: sel.userVerification }
+            : {}),
+        };
+      }
+
+      const attestation =
+        pk.attestation === 'none' ||
+        pk.attestation === 'indirect' ||
+        pk.attestation === 'direct' ||
+        pk.attestation === 'enterprise'
+          ? pk.attestation
+          : undefined;
+      const timeout =
+        typeof pk.timeout === 'number' && Number.isFinite(pk.timeout) && pk.timeout > 0
+          ? pk.timeout
+          : undefined;
+      const extensions =
+        pk.extensions && typeof pk.extensions === 'object'
+          ? sanitizeJsonValue(pk.extensions, 0)
+          : undefined;
+
+      return {
+        challenge,
+        rp: { id: rpId, name: rpName },
+        user,
+        ...(pubKeyCredParams && pubKeyCredParams.length > 0 ? { pubKeyCredParams } : {}),
+        ...(excludeCredentials ? { excludeCredentials } : {}),
+        ...(authenticatorSelection ? { authenticatorSelection } : {}),
+        ...(attestation ? { attestation } : {}),
+        ...(timeout !== undefined ? { timeout } : {}),
+        ...(extensions ? { extensions } : {}),
+      };
+    };
+
+    const cloneExtensionResults = (rawExt) => {
+      if (!rawExt || typeof rawExt !== 'object') return {};
+      try {
+        return JSON.parse(JSON.stringify(rawExt));
+      } catch {
+        return Object.assign({}, rawExt);
+      }
+    };
+
+    const buildPublicKeyCredential = (operation, rawCred) => {
+      const id = String(rawCred.id || '');
+      const rawIdStr = String(rawCred.rawId || id);
+      const rawIdBuf = base64UrlToArrayBuffer(rawIdStr);
+      const attachment = rawCred.authenticatorAttachment || 'cross-platform';
+      const extSnapshot = cloneExtensionResults(rawCred.clientExtensionResults);
+
+      const credProto =
+        typeof PublicKeyCredential === 'function'
+          ? PublicKeyCredential.prototype
+          : Object.prototype;
+      const cred = Object.create(credProto);
+
+      let response;
+      let toJsonFn;
+
+      if (operation === 'create') {
+        const respProto =
+          typeof AuthenticatorAttestationResponse === 'function'
+            ? AuthenticatorAttestationResponse.prototype
+            : Object.prototype;
+        response = Object.create(respProto);
+
+        const clientDataBuf = base64UrlToArrayBuffer(rawCred.response.clientDataJSON);
+        const attestationBuf = base64UrlToArrayBuffer(rawCred.response.attestationObject);
+        const authDataBuf = base64UrlToArrayBuffer(rawCred.response.authenticatorData);
+        const pubKeyBuf =
+          typeof rawCred.response.publicKey === 'string' && rawCred.response.publicKey
+            ? base64UrlToArrayBuffer(rawCred.response.publicKey)
+            : null;
+        const pubKeyAlg =
+          typeof rawCred.response.publicKeyAlgorithm === 'number'
+            ? rawCred.response.publicKeyAlgorithm
+            : -7;
+        const baseTransports = Array.isArray(rawCred.response.transports)
+          ? rawCred.response.transports.filter((t) => typeof t === 'string' && t)
+          : [];
+        const transports = [];
+        for (const t of ['hybrid', 'internal', ...baseTransports]) {
+          if (!transports.includes(t)) transports.push(t);
+        }
+
+        Object.defineProperties(response, {
+          clientDataJSON: { value: clientDataBuf, enumerable: true, configurable: true, writable: false },
+          attestationObject: { value: attestationBuf, enumerable: true, configurable: true, writable: false },
+          getTransports: {
+            value: function getTransports() {
+              return transports.slice();
+            },
+            enumerable: true,
+            configurable: true,
+            writable: false,
+          },
+          getAuthenticatorData: {
+            value: function getAuthenticatorData() {
+              return authDataBuf.slice(0);
+            },
+            enumerable: true,
+            configurable: true,
+            writable: false,
+          },
+          getPublicKey: {
+            value: function getPublicKey() {
+              return pubKeyBuf ? pubKeyBuf.slice(0) : null;
+            },
+            enumerable: true,
+            configurable: true,
+            writable: false,
+          },
+          getPublicKeyAlgorithm: {
+            value: function getPublicKeyAlgorithm() {
+              return pubKeyAlg;
+            },
+            enumerable: true,
+            configurable: true,
+            writable: false,
+          },
+        });
+
+        toJsonFn = function toJSON() {
+          return {
+            id,
+            rawId: rawIdStr,
+            type: 'public-key',
+            authenticatorAttachment: attachment,
+            response: {
+              clientDataJSON: rawCred.response.clientDataJSON,
+              authenticatorData: rawCred.response.authenticatorData,
+              transports: transports.slice(),
+              publicKeyAlgorithm: pubKeyAlg,
+              ...(typeof rawCred.response.publicKey === 'string' && rawCred.response.publicKey
+                ? { publicKey: rawCred.response.publicKey }
+                : {}),
+              attestationObject: rawCred.response.attestationObject,
+            },
+            clientExtensionResults: cloneExtensionResults(extSnapshot),
+          };
+        };
+      } else {
+        const respProto =
+          typeof AuthenticatorAssertionResponse === 'function'
+            ? AuthenticatorAssertionResponse.prototype
+            : Object.prototype;
+        response = Object.create(respProto);
+
+        const clientDataBuf = base64UrlToArrayBuffer(rawCred.response.clientDataJSON);
+        const authDataBuf = base64UrlToArrayBuffer(rawCred.response.authenticatorData);
+        const signatureBuf = base64UrlToArrayBuffer(rawCred.response.signature);
+        const userHandleBuf =
+          typeof rawCred.response.userHandle === 'string' && rawCred.response.userHandle.length > 0
+            ? base64UrlToArrayBuffer(rawCred.response.userHandle)
+            : null;
+
+        Object.defineProperties(response, {
+          clientDataJSON: { value: clientDataBuf, enumerable: true, configurable: true, writable: false },
+          authenticatorData: { value: authDataBuf, enumerable: true, configurable: true, writable: false },
+          signature: { value: signatureBuf, enumerable: true, configurable: true, writable: false },
+          userHandle: { value: userHandleBuf, enumerable: true, configurable: true, writable: false },
+        });
+
+        toJsonFn = function toJSON() {
+          return {
+            id,
+            rawId: rawIdStr,
+            type: 'public-key',
+            authenticatorAttachment: attachment,
+            response: {
+              clientDataJSON: rawCred.response.clientDataJSON,
+              authenticatorData: rawCred.response.authenticatorData,
+              signature: rawCred.response.signature,
+              ...(typeof rawCred.response.userHandle === 'string' &&
+              rawCred.response.userHandle.length > 0
+                ? { userHandle: rawCred.response.userHandle }
+                : {}),
+            },
+            clientExtensionResults: cloneExtensionResults(extSnapshot),
+          };
+        };
+      }
+
+      Object.defineProperties(cred, {
+        id: { value: id, enumerable: true, configurable: true, writable: false },
+        rawId: { value: rawIdBuf, enumerable: true, configurable: true, writable: false },
+        type: { value: 'public-key', enumerable: true, configurable: true, writable: false },
+        authenticatorAttachment: {
+          value: attachment,
+          enumerable: true,
+          configurable: true,
+          writable: false,
+        },
+        response: { value: response, enumerable: true, configurable: true, writable: false },
+        getClientExtensionResults: {
+          value: function getClientExtensionResults() {
+            return cloneExtensionResults(extSnapshot);
+          },
+          enumerable: true,
+          configurable: true,
+          writable: false,
+        },
+        toJSON: {
+          value: toJsonFn,
+          enumerable: true,
+          configurable: true,
+          writable: false,
+        },
+      });
+
+      return cred;
+    };
+
+    const runHybridCeremony = (operation, options, allowMethodChoice, attachment) => {
+      const signal = options.signal;
+      if (signal && signal.aborted) {
+        return Promise.reject(makeDomException('The operation was aborted.', 'AbortError'));
+      }
+
+      let publicKey;
+      try {
+        publicKey =
+          operation === 'create'
+            ? serializeCreateOptions(options.publicKey)
+            : serializeGetOptions(options.publicKey);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+
+      const clientRequestId = 'wa-' + Date.now() + '-' + (clientReqSeq++);
+      const crossOrigin = window !== window.top;
+      let topOrigin;
+      if (crossOrigin) {
+        try {
+          if (window.top && window.top.location && window.top.location.origin) {
+            topOrigin = window.top.location.origin;
+          }
+        } catch {
+          // Cross-origin top frame: leave topOrigin undefined.
+        }
+      }
+
+      const payload = {
+        clientRequestId,
+        operation,
+        allowMethodChoice: Boolean(allowMethodChoice),
+        origin: window.location.origin,
+        crossOrigin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(attachment ? { authenticatorAttachment: attachment } : {}),
+        ...(typeof publicKey.timeout === 'number' ? { timeoutMs: publicKey.timeout } : {}),
+        publicKey,
+      };
+
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const onAbort = () => {
+          if (done) return;
+          done = true;
+          sendRpc('cancelHybridCeremony', [clientRequestId]).catch(() => {});
+          reject(makeDomException('The operation was aborted.', 'AbortError'));
+        };
+
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const cleanup = () => {
+          if (signal) {
+            try {
+              signal.removeEventListener('abort', onAbort);
+            } catch {}
+          }
+        };
+
+        sendRpc('startHybridCeremony', [payload]).then(
+          (res) => {
+            cleanup();
+            if (done) return;
+            done = true;
+            if (!res || typeof res !== 'object') {
+              reject(makeDomException('Hybrid passkey ceremony returned no result.', 'NotAllowedError'));
+              return;
+            }
+            if (res.ok === true && res.delegateToNativeTouchId === true) {
+              resolve({ delegateToNativeTouchId: true });
+              return;
+            }
+            if (res.ok === true && res.credential) {
+              try {
+                resolve({
+                  delegateToNativeTouchId: false,
+                  credential: buildPublicKeyCredential(operation, res.credential),
+                });
+              } catch (buildErr) {
+                reject(
+                  makeDomException(
+                    buildErr && buildErr.message
+                      ? buildErr.message
+                      : 'Failed to construct PublicKeyCredential.',
+                    'OperationError',
+                  ),
+                );
+              }
+              return;
+            }
+            reject(
+              makeDomException(
+                typeof res.errorMessage === 'string' && res.errorMessage
+                  ? res.errorMessage
+                  : 'The passkey request was not allowed.',
+                typeof res.errorName === 'string' && res.errorName
+                  ? res.errorName
+                  : 'NotAllowedError',
+              ),
+            );
+          },
+          (err) => {
+            cleanup();
+            if (done) return;
+            done = true;
+            reject(
+              makeDomException(
+                err && err.message ? err.message : 'Hybrid passkey bridge error.',
+                'NotAllowedError',
+              ),
+            );
+          },
+        );
+      });
+    };
+
+    const fetchCapability = () =>
+      sendRpc('getCapability', []).catch(() => ({
+        touchIdConfigured: false,
+        hybridSupported: true,
+        reason: 'not-packaged',
+        accountPromptCancelledSeq: 0,
+      }));
+
+    if (typeof PublicKeyCredential === 'function') {
+      if (typeof PublicKeyCredential.isConditionalMediationAvailable === 'function') {
+        const origIsConditional =
+          PublicKeyCredential.isConditionalMediationAvailable.bind(PublicKeyCredential);
+        PublicKeyCredential.isConditionalMediationAvailable = function isConditionalMediationAvailable() {
+          return fetchCapability().then((cap) =>
+            cap && cap.touchIdConfigured ? origIsConditional() : false,
+          );
+        };
+      }
+      if (typeof PublicKeyCredential.getClientCapabilities === 'function') {
+        const origGetCaps =
+          PublicKeyCredential.getClientCapabilities.bind(PublicKeyCredential);
+        PublicKeyCredential.getClientCapabilities = function getClientCapabilities() {
+          return Promise.all([origGetCaps(), fetchCapability()]).then(([caps, cap]) => {
+            if (!caps || typeof caps !== 'object') return caps;
+            if (cap && cap.touchIdConfigured) {
+              return Object.assign({}, caps, { hybridTransport: true });
+            }
+            return Object.assign({}, caps, {
+              conditionalCreate: false,
+              conditionalGet: false,
+              passkeyPlatformAuthenticator: false,
+              userVerifyingPlatformAuthenticator: false,
+              hybridTransport: true,
+            });
+          });
+        };
+      }
+    }
+
+    proto.get = function get(options) {
+      if (!options || typeof options !== 'object' || !options.publicKey) {
+        return origGet.call(this, options);
+      }
+      const self = this;
+      if (options.signal && options.signal.aborted) {
+        return Promise.reject(makeDomException('The operation was aborted.', 'AbortError'));
+      }
+
+      return (async () => {
+        const cap = await fetchCapability();
+        if (options.signal && options.signal.aborted) {
+          throw makeDomException('The operation was aborted.', 'AbortError');
+        }
+
+        if (options.mediation === 'conditional') {
+          if (cap && cap.touchIdConfigured) {
+            return await origGet.call(self, options);
+          }
+          throw makeDomException(
+            'Conditional passkey sign-in is unavailable because Touch ID is not configured in this build.',
+            'NotAllowedError',
+          );
+        }
+
+        const attachment = resolveGetAttachment(options.publicKey);
+        const touchIdConfigured = Boolean(cap && cap.touchIdConfigured);
+
+        if (touchIdConfigured && attachment !== 'cross-platform') {
+          try {
+            return await origGet.call(self, options);
+          } catch (nativeErr) {
+            if (options.signal && options.signal.aborted) {
+              throw nativeErr;
+            }
+            const isNotAllowed =
+              nativeErr && typeof nativeErr === 'object' && nativeErr.name === 'NotAllowedError';
+            if (!isNotAllowed || attachment === 'platform') {
+              throw nativeErr;
+            }
+            const capAfter = await fetchCapability();
+            const cancelledBefore = Number(cap && cap.accountPromptCancelledSeq) || 0;
+            const cancelledAfter = Number(capAfter && capAfter.accountPromptCancelledSeq) || 0;
+            if (cancelledAfter > cancelledBefore) {
+              throw nativeErr;
+            }
+            const hybridOutcome = await runHybridCeremony('get', options, false, attachment);
+            if (hybridOutcome.delegateToNativeTouchId) {
+              return await origGet.call(self, options);
+            }
+            return hybridOutcome.credential;
+          }
+        }
+
+        if (attachment === 'platform' && !touchIdConfigured) {
+          throw makeDomException(
+            'Platform Touch ID authenticator is not available in this build.',
+            'NotAllowedError',
+          );
+        }
+
+        const hybridOutcome = await runHybridCeremony('get', options, false, attachment);
+        if (hybridOutcome.delegateToNativeTouchId) {
+          return await origGet.call(self, options);
+        }
+        return hybridOutcome.credential;
+      })();
+    };
+
+    proto.create = function create(options) {
+      if (!options || typeof options !== 'object' || !options.publicKey) {
+        return origCreate.call(this, options);
+      }
+      const self = this;
+      if (options.signal && options.signal.aborted) {
+        return Promise.reject(makeDomException('The operation was aborted.', 'AbortError'));
+      }
+
+      return (async () => {
+        const cap = await fetchCapability();
+        if (options.signal && options.signal.aborted) {
+          throw makeDomException('The operation was aborted.', 'AbortError');
+        }
+        const touchIdConfigured = Boolean(cap && cap.touchIdConfigured);
+        const sel = options.publicKey.authenticatorSelection;
+        const attachment =
+          sel &&
+          (sel.authenticatorAttachment === 'platform' ||
+            sel.authenticatorAttachment === 'cross-platform')
+            ? sel.authenticatorAttachment
+            : undefined;
+
+        if (attachment === 'platform') {
+          if (touchIdConfigured) {
+            return await origCreate.call(self, options);
+          }
+          throw makeDomException(
+            'Platform Touch ID authenticator is not available in this build.',
+            'NotAllowedError',
+          );
+        }
+
+        if (attachment === 'cross-platform') {
+          const hybridOutcome = await runHybridCeremony(
+            'create',
+            options,
+            false,
+            'cross-platform',
+          );
+          return hybridOutcome.credential;
+        }
+
+        const allowMethodChoice = touchIdConfigured;
+        const hybridOutcome = await runHybridCeremony(
+          'create',
+          options,
+          allowMethodChoice,
+          undefined,
+        );
+        if (hybridOutcome.delegateToNativeTouchId) {
+          return await origCreate.call(self, options);
+        }
+        return hybridOutcome.credential;
+      })();
+    };
+  })();`;
+}
+
+let webAuthnHybridInstalled = false;
+
+function installWebAuthnHybridBridgeIfAllowed(): void {
+  if (webAuthnHybridInstalled) return;
+  if (!isWebAuthnHybridAllowedHere()) return;
+  webAuthnHybridInstalled = true;
+
+  const targetOrigin = window.location.origin;
+  const postMessageToSelf = window.postMessage.bind(window);
+  const handshakeNonce = createWebStoreHandshakeNonce();
+  const channel = new MessageChannel();
+  const port = channel.port1;
+
+  const handleRpc = async (method: string, args: unknown[]): Promise<unknown> => {
+    switch (method) {
+      case 'getCapability':
+        return ipcRenderer.invoke(CH_WEBAUTHN_GET_CAPABILITY);
+      case 'startHybridCeremony':
+        return ipcRenderer.invoke(CH_WEBAUTHN_START_HYBRID, args[0]);
+      case 'cancelHybridCeremony':
+        return ipcRenderer.invoke(CH_WEBAUTHN_CANCEL_HYBRID, args[0]);
+      default:
+        throw new Error(`Unsupported WebAuthn bridge method: ${method}`);
+    }
+  };
+
+  port.onmessage = (event: MessageEvent) => {
+    const data = event.data as
+      | { type?: unknown; id?: unknown; method?: unknown; args?: unknown }
+      | null;
+    if (!data || data.type !== 'request' || typeof data.id !== 'number' || typeof data.method !== 'string') {
+      return;
+    }
+    const id = data.id;
+    const method = data.method;
+    const args = Array.isArray(data.args) ? data.args : [];
+    void handleRpc(method, args).then(
+      (result) => {
+        port.postMessage({ type: 'response', id, ok: true, result });
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        port.postMessage({ type: 'response', id, ok: false, error: message });
+      },
+    );
+  };
+  port.start();
+
+  void webFrame
+    .executeJavaScript(buildWebAuthnHybridMainWorldScript(handshakeNonce), false)
+    .then(() => {
+      if (!isWebAuthnHybridAllowedHere()) return;
+      postMessageToSelf({ __tildeWaInit: handshakeNonce }, targetOrigin, [channel.port2]);
+    })
+    .catch(() => {
+      webAuthnHybridInstalled = false;
+    });
+}
+
+installWebAuthnHybridBridgeIfAllowed();
+
+// Support SPA in-page navigations (e.g. accounts.google.com identifier -> /challenge/pk)
+// without ever injecting main-world code on pre-passkey BotGuard pages.
+ipcRenderer.on(CH_WEBAUTHN_RECHECK, () => {
+  installWebAuthnHybridBridgeIfAllowed();
+});
 
 // Keep Tilde's link-drag and option-click listeners strictly scoped to the
 // top-level frame so iframe coordinates never collide.
