@@ -8630,6 +8630,7 @@ export function registerShellIpcHandlers(): void {
       record.authenticatorAttachment === 'cross-platform'
         ? record.authenticatorAttachment
         : undefined;
+    const touchIdAllowed = record.touchIdAllowed !== false && attachment !== 'cross-platform';
     const timeoutMs =
       typeof record.timeoutMs === 'number' && Number.isFinite(record.timeoutMs) && record.timeoutMs > 0
         ? Math.min(Math.max(Math.floor(record.timeoutMs), 5_000), 600_000)
@@ -8721,7 +8722,7 @@ export function registerShellIpcHandlers(): void {
         senderWebContentsId: event.sender.id,
         operation: 'create',
         allowMethodChoice,
-        touchIdAllowed: attachment !== 'cross-platform',
+        touchIdAllowed,
         origin: validated.origin,
         crossOrigin,
         ...(topOrigin ? { topOrigin } : {}),
@@ -8755,7 +8756,7 @@ export function registerShellIpcHandlers(): void {
       senderWebContentsId: event.sender.id,
       operation: 'get',
       allowMethodChoice: false,
-      touchIdAllowed: attachment !== 'cross-platform',
+      touchIdAllowed,
       origin: validated.origin,
       crossOrigin,
       ...(topOrigin ? { topOrigin } : {}),

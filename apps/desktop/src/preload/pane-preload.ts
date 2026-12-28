@@ -1240,7 +1240,13 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
       return cred;
     };
 
-    const runHybridCeremony = (operation, options, allowMethodChoice, attachment) => {
+    const runHybridCeremony = (
+      operation,
+      options,
+      allowMethodChoice,
+      attachment,
+      touchIdAllowed = true,
+    ) => {
       const signal = options.signal;
       if (signal && signal.aborted) {
         return Promise.reject(makeDomException('The operation was aborted.', 'AbortError'));
@@ -1273,6 +1279,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
         clientRequestId,
         operation,
         allowMethodChoice: Boolean(allowMethodChoice),
+        touchIdAllowed: Boolean(touchIdAllowed),
         origin: window.location.origin,
         crossOrigin,
         ...(topOrigin ? { topOrigin } : {}),
@@ -1448,10 +1455,10 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             if (cancelledAfter > cancelledBefore) {
               throw nativeErr;
             }
-            const hybridOutcome = await runHybridCeremony('get', options, false, attachment);
-            if (hybridOutcome.delegateToNativeTouchId) {
-              return await origGet.call(self, options);
-            }
+            // Native Touch ID was already attempted and found zero matching local
+            // credentials for this RP; do not offer a dead-end "Use Touch ID Instead"
+            // retry button on the QR fallback sheet.
+            const hybridOutcome = await runHybridCeremony('get', options, false, attachment, false);
             return hybridOutcome.credential;
           }
         }
@@ -1463,10 +1470,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
           );
         }
 
-        const hybridOutcome = await runHybridCeremony('get', options, false, attachment);
-        if (hybridOutcome.delegateToNativeTouchId) {
-          return await origGet.call(self, options);
-        }
+        const hybridOutcome = await runHybridCeremony('get', options, false, attachment, false);
         return hybridOutcome.credential;
       })();
     };

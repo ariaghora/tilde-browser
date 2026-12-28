@@ -1022,6 +1022,30 @@ test('WebAuthnManager orchestrates hybrid method choice, retry, cancel, lifecycl
   const paneCloseOutcome = await paneClosePromise;
   assert.equal(paneCloseOutcome.ok, false);
 
+  // 3b. get() fallback after local Touch ID miss suppresses "Use Touch ID Instead"
+  const fallbackGetPromise = manager.startHybridCeremony({
+    clientRequestId: 'req-get-no-local-touchid',
+    windowId: 4,
+    paneId: 'pane-4',
+    operation: 'get',
+    allowMethodChoice: false,
+    touchIdAllowed: false,
+    origin: 'https://github.com',
+    request: {
+      rpId: 'github.com',
+      challenge: 'Y2hhbGxlbmdl',
+      origin: 'https://github.com',
+    },
+  });
+  const fallbackPrompt = manager.getPendingHybridPrompt({ windowId: 4 });
+  assert.ok(fallbackPrompt);
+  assert.equal(fallbackPrompt.stage, 'qr-ready');
+  assert.equal(fallbackPrompt.touchIdAvailable, false);
+  assert.equal(manager.chooseMethod(fallbackPrompt.requestId, 'touch-id'), false);
+  assert.equal(manager.cancelHybrid(fallbackPrompt.requestId), true);
+  const fallbackOutcome = await fallbackGetPromise;
+  assert.equal(fallbackOutcome.ok, false);
+
   // 4. Explicit select-webauthn-account cancel increments pane sequence
   const ses = new FakeSession({ partition: 'persist:profile-default' });
   manager.attachToSession(ses, {
