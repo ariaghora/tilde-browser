@@ -71,9 +71,28 @@ import type {
   WebAuthnAccountOption,
   WebAuthnAccountPromptSnapshot,
   WebAuthnCapabilityStatus,
+  WebAuthnHybridPromptSnapshot,
+  WebAuthnHybridStage,
+  WebAuthnMethodChoice,
+  WebAuthnOperationKind,
 } from '../shared/contract';
 import { isGoogleAuthHost } from './browser-identity';
 import { SHELL_SESSION_PARTITION } from './extensions/extension-manager';
+import {
+  createHybridWebAuthnSession,
+  DEFAULT_HYBRID_TIMEOUT_MS,
+  HybridWebAuthnError,
+  type HybridGetAssertionOptions,
+  type HybridGetAssertionResult,
+  type HybridMakeCredentialOptions,
+  type HybridMakeCredentialResult,
+  type HybridSessionStateEvent,
+  type HybridWebAuthnResult,
+  type HybridWebAuthnSessionOptions,
+} from './webauthn-hybrid';
+
+const GOOGLE_PASSKEY_CHALLENGE_PATH_RE =
+  /\/(?:(?:v\d+\/)?signin\/(?:v\d+\/)?)?challenge\/(?:pk|sk)(?:\/|$)/i;
 
 export const DEFAULT_WEBAUTHN_PROMPT_REASON = 'verify your identity on $1';
 export const DEFAULT_WEBAUTHN_ACCOUNT_TIMEOUT_MS = 60_000;
@@ -162,6 +181,63 @@ export type WebAuthnPromptsChangeListener = (
   prompts: WebAuthnAccountPromptSnapshot[],
 ) => void;
 
+export type WebAuthnHybridPromptsChangeListener = (
+  prompts: WebAuthnHybridPromptSnapshot[],
+) => void;
+
+export interface HybridSessionLike {
+  readonly qrUri: string;
+  run(): Promise<HybridWebAuthnResult>;
+  cancel(reason?: string): void;
+}
+
+export type HybridSessionFactory = (
+  options: HybridWebAuthnSessionOptions,
+) => HybridSessionLike;
+
+export interface WebAuthnRendererCapabilitySnapshot {
+  readonly touchIdConfigured: boolean;
+  readonly hybridSupported: boolean;
+  readonly reason: WebAuthnCapabilityStatus['reason'];
+  readonly accountPromptCancelledSeq: number;
+}
+
+export interface StartHybridCeremonyParams {
+  readonly clientRequestId?: string;
+  readonly windowId: number | null;
+  readonly paneId: string | null;
+  readonly senderWebContentsId?: number | null;
+  readonly operation: WebAuthnOperationKind;
+  readonly allowMethodChoice?: boolean;
+  readonly touchIdAllowed?: boolean;
+  readonly origin: string;
+  readonly crossOrigin?: boolean;
+  readonly topOrigin?: string;
+  readonly timeoutMs?: number;
+  readonly request: HybridMakeCredentialOptions | HybridGetAssertionOptions;
+}
+
+export type StartHybridCeremonyOutcome =
+  | { readonly ok: true; readonly delegateToNativeTouchId: true }
+  | {
+      readonly ok: true;
+      readonly delegateToNativeTouchId?: false;
+      readonly operation: 'get';
+      readonly credential: HybridGetAssertionResult;
+    }
+  | {
+      readonly ok: true;
+      readonly delegateToNativeTouchId?: false;
+      readonly operation: 'create';
+      readonly credential: HybridMakeCredentialResult;
+    }
+  | {
+      readonly ok: false;
+      readonly errorName: string;
+      readonly errorMessage: string;
+      readonly errorCode?: string;
+    };
+
 export interface InspectMacWebAuthnCapabilityOptions {
   readonly platform?: NodeJS.Platform;
   readonly isPackaged?: boolean;
@@ -198,6 +274,9 @@ export interface WebAuthnManagerOptions {
   readonly capabilityStatus?: WebAuthnCapabilityStatus;
   readonly accountSelectionTimeoutMs?: number;
   readonly roamingFallbackTimeoutMs?: number;
+  readonly hybridTimeoutMs?: number;
+  readonly scannerBinaryPath?: string;
+  readonly hybridSessionFactory?: HybridSessionFactory;
   readonly detectRoamingSecurityKey?: () => boolean;
   /**
    * Optional predicate for URLs where the unprovisioned main-world WebAuthn
@@ -220,6 +299,23 @@ interface PendingAccountRequest {
   readonly allowedCredentialIds: ReadonlySet<string>;
   readonly callback: WebAuthnSelectAccountCallback;
   settled: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingHybridRequest {
+  snapshot: WebAuthnHybridPromptSnapshot;
+  readonly windowId: number | null;
+  readonly senderWebContentsId: number | null;
+  readonly clientRequestId: string | null;
+  readonly params: StartHybridCeremonyParams;
+  activeSession: HybridSessionLike | null;
+  settled: boolean;
+  readonly resolve: (outcome: StartHybridCeremonyOutcome) => void;
+  lastError: {
+    readonly errorName: string;
+    readonly errorMessage: string;
+    readonly errorCode?: string;
+  } | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -737,30 +833,16 @@ export function buildUnprovisionedWebAuthnGuardScript(
 
   return `(() => {
   try {
-    const GUARD_SYM = Symbol.for('__tilde_webauthn_guard_v1__');
-    const CONFIG_SYM = Symbol.for('__tilde_webauthn_guard_config_v1__');
-    const nextConfig = {
+    const cfg = {
       timeoutMs: ${effectiveTimeoutMs},
       roamingSecurityKeyPresent: ${roamingPresent ? 'true' : 'false'},
       reason: ${JSON.stringify(reason)},
     };
     const proto = typeof CredentialsContainer === 'function' ? CredentialsContainer.prototype : null;
     if (!proto) return;
-
-    Object.defineProperty(proto, CONFIG_SYM, {
-      value: nextConfig,
-      configurable: true,
-      writable: true,
-      enumerable: false,
-    });
-
-    if (proto[GUARD_SYM]) return;
-    Object.defineProperty(proto, GUARD_SYM, {
-      value: true,
-      configurable: false,
-      writable: false,
-      enumerable: false,
-    });
+    if (typeof proto.get === 'function' && proto.get.name === 'tildeUnprovisionedWebAuthnGuard') {
+      return;
+    }
 
     const makeNotAllowedError = (message) =>
       new DOMException(message, 'NotAllowedError');
@@ -814,7 +896,6 @@ export function buildUnprovisionedWebAuthnGuardScript(
           return origFn.call(this, options);
         }
 
-        const cfg = proto[CONFIG_SYM] || nextConfig;
         if (options.mediation === 'conditional') {
           return Promise.reject(
             makeNotAllowedError(
@@ -989,6 +1070,129 @@ function isHttpOrHttpsUrl(rawUrl: string | null | undefined): boolean {
   return rawUrl.startsWith('https://') || rawUrl.startsWith('http://');
 }
 
+/**
+ * True when a pathname on a Google auth host (`accounts.google.*`) represents
+ * an actual passkey / security-key challenge step (post-BotGuard).
+ */
+export function isGooglePasskeyChallengePath(pathname: string | null | undefined): boolean {
+  if (typeof pathname !== 'string' || !pathname) return false;
+  return GOOGLE_PASSKEY_CHALLENGE_PATH_RE.test(pathname);
+}
+
+/**
+ * True when `rawUrl` targets a Google auth host specifically on a passkey or
+ * security-key challenge path (never true on identifier/password pages).
+ */
+export function isGooglePasskeyChallengeUrl(rawUrl: string | null | undefined): boolean {
+  if (typeof rawUrl !== 'string' || !isGoogleAuthHost(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return isGooglePasskeyChallengePath(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when `origin` is a secure WebAuthn origin (`https:` or loopback
+ * `http://localhost` / `http://127.0.0.1` for local development & E2E).
+ */
+export function isAllowedWebAuthnOrigin(origin: string | null | undefined): boolean {
+  if (typeof origin !== 'string' || !origin.trim()) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.origin !== origin) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return false;
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isIpLiteralHost(hostname: string): boolean {
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname.includes(':');
+}
+
+/**
+ * Validates a WebAuthn Relying Party ID (`rpId`) against an origin's hostname
+ * per W3C WebAuthn §5.4.2 (exact match or registrable domain suffix match).
+ */
+export function isValidRpIdForOrigin(rpId: string, origin: string): boolean {
+  if (typeof rpId !== 'string') return false;
+  const cleanRpId = rpId.trim().toLowerCase();
+  if (
+    !cleanRpId ||
+    cleanRpId.length > 253 ||
+    /[\s:/\\]/.test(cleanRpId) ||
+    cleanRpId.startsWith('.') ||
+    cleanRpId.endsWith('.') ||
+    cleanRpId.includes('..')
+  ) {
+    return false;
+  }
+  if (!isAllowedWebAuthnOrigin(origin)) return false;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    if (host === cleanRpId) return true;
+    if (isIpLiteralHost(host) || isIpLiteralHost(cleanRpId)) return false;
+    return host.endsWith(`.${cleanRpId}`);
+  } catch {
+    return false;
+  }
+}
+
+export function validateHybridOriginAndRpId(
+  origin: string,
+  rpId: string,
+  senderUrl?: string | null,
+):
+  | { readonly ok: true; readonly origin: string; readonly rpId: string }
+  | { readonly ok: false; readonly errorName: string; readonly errorMessage: string } {
+  const cleanOrigin = typeof origin === 'string' ? origin.trim() : '';
+  if (!isAllowedWebAuthnOrigin(cleanOrigin)) {
+    return {
+      ok: false,
+      errorName: 'SecurityError',
+      errorMessage: 'WebAuthn hybrid passkeys require an HTTPS or localhost origin.',
+    };
+  }
+  if (senderUrl && isHttpOrHttpsUrl(senderUrl)) {
+    try {
+      const actualOrigin = new URL(senderUrl).origin;
+      if (actualOrigin !== cleanOrigin) {
+        return {
+          ok: false,
+          errorName: 'SecurityError',
+          errorMessage: 'WebAuthn request origin does not match sender frame origin.',
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        errorName: 'SecurityError',
+        errorMessage: 'Invalid sender frame URL for WebAuthn request.',
+      };
+    }
+  }
+  const cleanRpId =
+    typeof rpId === 'string' && rpId.trim()
+      ? rpId.trim().toLowerCase()
+      : new URL(cleanOrigin).hostname.toLowerCase();
+  if (!isValidRpIdForOrigin(cleanRpId, cleanOrigin)) {
+    return {
+      ok: false,
+      errorName: 'SecurityError',
+      errorMessage: `The relying party ID "${cleanRpId}" is not valid for origin "${cleanOrigin}".`,
+    };
+  }
+  return { ok: true, origin: cleanOrigin, rpId: cleanRpId };
+}
+
 function cloneAccountPromptSnapshot(
   snapshot: WebAuthnAccountPromptSnapshot,
 ): WebAuthnAccountPromptSnapshot {
@@ -1000,20 +1204,46 @@ function cloneAccountPromptSnapshot(
   };
 }
 
+function cloneHybridPromptSnapshot(
+  snapshot: WebAuthnHybridPromptSnapshot,
+): WebAuthnHybridPromptSnapshot {
+  return {
+    requestId: snapshot.requestId,
+    paneId: snapshot.paneId,
+    operation: snapshot.operation,
+    relyingPartyId: snapshot.relyingPartyId,
+    origin: snapshot.origin,
+    stage: snapshot.stage,
+    qrUri: snapshot.qrUri,
+    touchIdAvailable: snapshot.touchIdAvailable,
+    ...(snapshot.userDisplayName !== undefined ? { userDisplayName: snapshot.userDisplayName } : {}),
+    ...(snapshot.errorMessage !== undefined ? { errorMessage: snapshot.errorMessage } : {}),
+    ...(snapshot.canRetry !== undefined ? { canRetry: snapshot.canRetry } : {}),
+  };
+}
+
 /**
- * Coordinates per-profile Electron `select-webauthn-account` account pickers
+ * Coordinates per-profile Electron `select-webauthn-account` account pickers,
+ * FIDO2 CTAP 2.2 Hybrid Passkey (QR Code / caBLEv2) ceremonies,
  * and unprovisioned non-hanging fallback guards across windows and panes.
  */
 export class WebAuthnManager {
   private capabilityStatus: WebAuthnCapabilityStatus;
   private readonly accountSelectionTimeoutMs: number;
   private readonly roamingFallbackTimeoutMs: number;
+  private readonly hybridTimeoutMs: number;
+  private readonly scannerBinaryPath?: string;
+  private hybridSessionFactory: HybridSessionFactory | null;
   private readonly detectRoamingSecurityKey: () => boolean;
   private readonly shouldSkipGuardUrl: (url: string) => boolean;
   private readonly log: (message: string) => void;
 
   private readonly pending = new Map<string, PendingAccountRequest>();
   private readonly subscribers = new Set<WebAuthnPromptsChangeListener>();
+  private readonly pendingHybrid = new Map<string, PendingHybridRequest>();
+  private readonly hybridSubscribers = new Set<WebAuthnHybridPromptsChangeListener>();
+  private readonly accountPromptCancelledSeqByPane = new Map<string, number>();
+  private accountPromptCancelledSeqGlobal = 0;
   private readonly attachedSessions = new Map<WebAuthnSessionLike, () => void>();
   private readonly attachedWebContents = new Map<WebAuthnWebContentsLike, () => void>();
   private seq = 0;
@@ -1029,6 +1259,9 @@ export class WebAuthnManager {
       options.accountSelectionTimeoutMs ?? DEFAULT_WEBAUTHN_ACCOUNT_TIMEOUT_MS;
     this.roamingFallbackTimeoutMs =
       options.roamingFallbackTimeoutMs ?? DEFAULT_ROAMING_FALLBACK_TIMEOUT_MS;
+    this.hybridTimeoutMs = options.hybridTimeoutMs ?? DEFAULT_HYBRID_TIMEOUT_MS;
+    this.scannerBinaryPath = options.scannerBinaryPath;
+    this.hybridSessionFactory = options.hybridSessionFactory ?? null;
     this.detectRoamingSecurityKey =
       options.detectRoamingSecurityKey ?? (() => detectRoamingFido2SecurityKey());
     this.shouldSkipGuardUrl = options.shouldSkipGuardUrl ?? isGoogleAuthHost;
@@ -1041,6 +1274,31 @@ export class WebAuthnManager {
 
   setCapabilityStatus(status: WebAuthnCapabilityStatus): void {
     this.capabilityStatus = { ...status };
+  }
+
+  /**
+   * Sets or clears a custom `HybridSessionFactory` (used by `--smoke-check`
+   * and unit tests to inject a loopback mock caBLEv2 authenticator without
+   * physical Bluetooth hardware).
+   */
+  setHybridSessionFactory(factory: HybridSessionFactory | null): void {
+    this.hybridSessionFactory = factory;
+  }
+
+  getAccountPromptCancelledSeq(paneId?: string | null): number {
+    if (paneId) {
+      return this.accountPromptCancelledSeqByPane.get(paneId) ?? 0;
+    }
+    return this.accountPromptCancelledSeqGlobal;
+  }
+
+  getRendererCapability(paneId?: string | null): WebAuthnRendererCapabilitySnapshot {
+    return {
+      touchIdConfigured: this.capabilityStatus.touchIdConfigured,
+      hybridSupported: true,
+      reason: this.capabilityStatus.reason,
+      accountPromptCancelledSeq: this.getAccountPromptCancelledSeq(paneId),
+    };
   }
 
   /**
@@ -1219,6 +1477,13 @@ export class WebAuthnManager {
     };
   }
 
+  onHybridPromptsChange(listener: WebAuthnHybridPromptsChangeListener): () => void {
+    this.hybridSubscribers.add(listener);
+    return () => {
+      this.hybridSubscribers.delete(listener);
+    };
+  }
+
   getPendingPrompts(filter?: {
     readonly windowId?: number | null;
     readonly paneId?: string | null;
@@ -1244,6 +1509,271 @@ export class WebAuthnManager {
     return prompts[0] ?? null;
   }
 
+  getPendingHybridPrompts(filter?: {
+    readonly windowId?: number | null;
+    readonly paneId?: string | null;
+  }): WebAuthnHybridPromptSnapshot[] {
+    const results: WebAuthnHybridPromptSnapshot[] = [];
+    for (const entry of this.pendingHybrid.values()) {
+      if (entry.settled) continue;
+      if (filter?.windowId !== undefined && entry.windowId !== filter.windowId) {
+        continue;
+      }
+      if (filter?.paneId !== undefined && entry.snapshot.paneId !== filter.paneId) {
+        continue;
+      }
+      results.push(cloneHybridPromptSnapshot(entry.snapshot));
+    }
+    return results;
+  }
+
+  getPendingHybridPrompt(filter?: {
+    readonly windowId?: number | null;
+    readonly paneId?: string | null;
+  }): WebAuthnHybridPromptSnapshot | null {
+    const prompts = this.getPendingHybridPrompts(filter);
+    return prompts[0] ?? null;
+  }
+
+  /**
+   * Starts a unified Touch ID / FIDO2 CTAP 2.2 Hybrid Passkey ceremony.
+   *
+   * When `allowMethodChoice` is true and Touch ID is configured & permitted,
+   * opens at `stage: 'choose-method'` so the user can choose between local
+   * Touch ID (`delegateToNativeTouchId: true`) or scanning a QR code on a phone.
+   * Otherwise immediately starts the caBLEv2 hybrid session at `stage: 'qr-ready'`.
+   */
+  startHybridCeremony(
+    params: StartHybridCeremonyParams,
+  ): Promise<StartHybridCeremonyOutcome> {
+    if (this.disposed) {
+      return Promise.resolve({
+        ok: false,
+        errorName: 'AbortError',
+        errorMessage: 'WebAuthn manager has been disposed.',
+      });
+    }
+
+    // Replace any stale active hybrid ceremony for the same pane so two QR
+    // sheets never stack simultaneously on one pane.
+    if (params.paneId) {
+      for (const existing of [...this.pendingHybrid.values()]) {
+        if (existing.snapshot.paneId === params.paneId && !existing.settled) {
+          this.settleHybridEntry(
+            existing,
+            {
+              ok: false,
+              errorName: 'AbortError',
+              errorMessage: 'Superseded by a newer passkey request.',
+            },
+            false,
+          );
+        }
+      }
+    }
+
+    const touchIdAvailable = Boolean(
+      this.capabilityStatus.touchIdConfigured && params.touchIdAllowed !== false,
+    );
+    const initialStage: WebAuthnHybridStage =
+      params.allowMethodChoice && touchIdAvailable ? 'choose-method' : 'qr-ready';
+
+    const relyingPartyId =
+      params.operation === 'create'
+        ? (params.request as HybridMakeCredentialOptions).rp.id
+        : (params.request as HybridGetAssertionOptions).rpId;
+
+    const userDisplayName =
+      params.operation === 'create'
+        ? (
+            (params.request as HybridMakeCredentialOptions).user.displayName?.trim() ||
+            (params.request as HybridMakeCredentialOptions).user.name?.trim() ||
+            undefined
+          )
+        : undefined;
+
+    const requestId = `webauthn-hybrid-${++this.seq}`;
+
+    return new Promise<StartHybridCeremonyOutcome>((resolve) => {
+      const snapshot: WebAuthnHybridPromptSnapshot = {
+        requestId,
+        paneId: params.paneId,
+        operation: params.operation,
+        relyingPartyId,
+        origin: params.origin,
+        stage: initialStage,
+        qrUri: null,
+        touchIdAvailable,
+        ...(userDisplayName ? { userDisplayName } : {}),
+      };
+
+      const entry: PendingHybridRequest = {
+        snapshot,
+        windowId: params.windowId,
+        senderWebContentsId: params.senderWebContentsId ?? null,
+        clientRequestId: params.clientRequestId ?? null,
+        params,
+        activeSession: null,
+        settled: false,
+        resolve,
+        lastError: null,
+        timer: null,
+      };
+
+      this.pendingHybrid.set(requestId, entry);
+      this.armHybridSafetyTimer(entry);
+
+      if (initialStage === 'choose-method') {
+        this.emitHybridPromptsChange();
+      } else {
+        this.launchHybridSession(entry);
+      }
+    });
+  }
+
+  /**
+   * Handles the user's method choice from the unified passkey sheet:
+   * - `'touch-id'`: tears down any active hybrid session and resolves the
+   *   ceremony with `{ ok: true, delegateToNativeTouchId: true }` so the
+   *   renderer immediately invokes native Touch ID.
+   * - `'hybrid-qr'`: transitions from `'choose-method'` to `'qr-ready'` and
+   *   starts the caBLEv2 hybrid session.
+   */
+  chooseMethod(requestId: string, choice: WebAuthnMethodChoice): boolean {
+    const entry = this.pendingHybrid.get(requestId);
+    if (!entry || entry.settled) return false;
+
+    if (choice === 'touch-id') {
+      if (!entry.snapshot.touchIdAvailable) return false;
+      return this.settleHybridEntry(entry, {
+        ok: true,
+        delegateToNativeTouchId: true,
+      });
+    }
+
+    if (choice === 'hybrid-qr') {
+      this.armHybridSafetyTimer(entry);
+      if (entry.activeSession && entry.snapshot.stage !== 'choose-method') {
+        return true;
+      }
+      this.launchHybridSession(entry);
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Cancels an active hybrid passkey ceremony and cleans up BLE / WebSocket
+   * resources.
+   */
+  cancelHybrid(
+    requestId: string,
+    options: { readonly aborted?: boolean; readonly reason?: string } = {},
+  ): boolean {
+    const entry = this.pendingHybrid.get(requestId);
+    if (!entry || entry.settled) return false;
+    const aborted = Boolean(options.aborted);
+    const errorName = aborted
+      ? 'AbortError'
+      : (entry.lastError?.errorName ?? 'NotAllowedError');
+    const errorMessage =
+      options.reason ??
+      (aborted
+        ? 'The operation was aborted.'
+        : (entry.lastError?.errorMessage ?? 'The passkey request was cancelled.'));
+    return this.settleHybridEntry(entry, {
+      ok: false,
+      errorName,
+      errorMessage,
+      ...(entry.lastError?.errorCode ? { errorCode: entry.lastError.errorCode } : {}),
+    });
+  }
+
+  /**
+   * Cancels an active hybrid ceremony initiated by a renderer preload using its
+   * client-generated `clientRequestId` (e.g., when `options.signal` aborts).
+   */
+  cancelHybridByClientRequestId(
+    clientRequestId: string,
+    filter?: { readonly windowId?: number | null; readonly paneId?: string | null },
+  ): boolean {
+    const cleanId = clientRequestId.trim();
+    if (!cleanId) return false;
+    for (const entry of [...this.pendingHybrid.values()]) {
+      if (entry.settled || entry.clientRequestId !== cleanId) continue;
+      if (filter?.windowId !== undefined && entry.windowId !== filter.windowId) {
+        continue;
+      }
+      if (filter?.paneId !== undefined && entry.snapshot.paneId !== filter.paneId) {
+        continue;
+      }
+      return this.cancelHybrid(entry.snapshot.requestId, {
+        aborted: true,
+        reason: 'The operation was aborted.',
+      });
+    }
+    return false;
+  }
+
+  /**
+   * Cancels all pending hybrid ceremonies initiated by a specific sender
+   * `WebContents` ID (e.g., when an OAuth popup closes).
+   */
+  cancelHybridForSenderWebContents(webContentsId: number): number {
+    let cancelled = 0;
+    for (const entry of [...this.pendingHybrid.values()]) {
+      if (entry.senderWebContentsId === webContentsId && !entry.settled) {
+        if (
+          this.settleHybridEntry(
+            entry,
+            {
+              ok: false,
+              errorName: 'AbortError',
+              errorMessage: 'The passkey request was cancelled because the page closed.',
+            },
+            false,
+          )
+        ) {
+          cancelled += 1;
+        }
+      }
+    }
+    if (cancelled > 0) {
+      this.emitHybridPromptsChange();
+    }
+    return cancelled;
+  }
+
+  /**
+   * Retries a failed / timed-out / Bluetooth-errored hybrid ceremony by
+   * tearing down any previous session and starting a fresh caBLEv2 session
+   * with a freshly generated QR code.
+   */
+  retryHybrid(requestId: string): boolean {
+    const entry = this.pendingHybrid.get(requestId);
+    if (!entry || entry.settled) return false;
+
+    const prevSession = entry.activeSession;
+    entry.activeSession = null;
+    if (prevSession) {
+      try {
+        prevSession.cancel('Retrying hybrid passkey ceremony');
+      } catch {
+        // ignore
+      }
+    }
+    entry.lastError = null;
+    entry.snapshot = {
+      ...entry.snapshot,
+      errorMessage: undefined,
+      canRetry: undefined,
+    };
+    this.armHybridSafetyTimer(entry);
+    this.launchHybridSession(entry);
+    return true;
+  }
+
   /**
    * Settles a pending `select-webauthn-account` request with the selected
    * `credentialId` or `null` (cancel). Strictly enforces exactly-once callback
@@ -1263,17 +1793,23 @@ export class WebAuthnManager {
       return false;
     }
 
+    if (credentialId === null) {
+      this.recordExplicitAccountPromptCancel(entry.snapshot.paneId);
+    }
+
     return this.settlePendingEntry(entry, credentialId);
   }
 
   cancelRequest(requestId: string): boolean {
     const entry = this.pending.get(requestId);
     if (!entry || entry.settled) return false;
+    this.recordExplicitAccountPromptCancel(entry.snapshot.paneId);
     return this.settlePendingEntry(entry, null);
   }
 
   cancelForPane(paneId: string): number {
     let cancelled = 0;
+    let cancelledHybrid = 0;
     for (const entry of [...this.pending.values()]) {
       if (entry.snapshot.paneId === paneId && !entry.settled) {
         if (this.settlePendingEntry(entry, null, false)) {
@@ -1281,14 +1817,35 @@ export class WebAuthnManager {
         }
       }
     }
+    for (const entry of [...this.pendingHybrid.values()]) {
+      if (entry.snapshot.paneId === paneId && !entry.settled) {
+        if (
+          this.settleHybridEntry(
+            entry,
+            {
+              ok: false,
+              errorName: 'AbortError',
+              errorMessage: 'The passkey request was cancelled.',
+            },
+            false,
+          )
+        ) {
+          cancelledHybrid += 1;
+        }
+      }
+    }
     if (cancelled > 0) {
       this.emitPromptsChange();
     }
-    return cancelled;
+    if (cancelledHybrid > 0) {
+      this.emitHybridPromptsChange();
+    }
+    return cancelled + cancelledHybrid;
   }
 
   cancelForWindow(windowId: number): number {
     let cancelled = 0;
+    let cancelledHybrid = 0;
     for (const entry of [...this.pending.values()]) {
       if (entry.windowId === windowId && !entry.settled) {
         if (this.settlePendingEntry(entry, null, false)) {
@@ -1296,10 +1853,30 @@ export class WebAuthnManager {
         }
       }
     }
+    for (const entry of [...this.pendingHybrid.values()]) {
+      if (entry.windowId === windowId && !entry.settled) {
+        if (
+          this.settleHybridEntry(
+            entry,
+            {
+              ok: false,
+              errorName: 'AbortError',
+              errorMessage: 'The passkey request was cancelled because the window closed.',
+            },
+            false,
+          )
+        ) {
+          cancelledHybrid += 1;
+        }
+      }
+    }
     if (cancelled > 0) {
       this.emitPromptsChange();
     }
-    return cancelled;
+    if (cancelledHybrid > 0) {
+      this.emitHybridPromptsChange();
+    }
+    return cancelled + cancelledHybrid;
   }
 
   dispose(): void {
@@ -1324,10 +1901,277 @@ export class WebAuthnManager {
         }
       }
     }
+    let cancelledAnyHybrid = false;
+    for (const entry of [...this.pendingHybrid.values()]) {
+      if (!entry.settled) {
+        if (
+          this.settleHybridEntry(
+            entry,
+            {
+              ok: false,
+              errorName: 'AbortError',
+              errorMessage: 'WebAuthn manager disposed.',
+            },
+            false,
+          )
+        ) {
+          cancelledAnyHybrid = true;
+        }
+      }
+    }
     if (cancelledAny) {
       this.emitPromptsChange();
     }
+    if (cancelledAnyHybrid) {
+      this.emitHybridPromptsChange();
+    }
     this.subscribers.clear();
+    this.hybridSubscribers.clear();
+    this.accountPromptCancelledSeqByPane.clear();
+  }
+
+  private recordExplicitAccountPromptCancel(paneId: string | null): void {
+    this.accountPromptCancelledSeqGlobal += 1;
+    if (paneId) {
+      this.accountPromptCancelledSeqByPane.set(paneId, this.accountPromptCancelledSeqGlobal);
+    }
+  }
+
+  private armHybridSafetyTimer(entry: PendingHybridRequest): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const requestedTimeout =
+      typeof entry.params.timeoutMs === 'number' &&
+      Number.isFinite(entry.params.timeoutMs) &&
+      entry.params.timeoutMs > 0
+        ? entry.params.timeoutMs
+        : this.hybridTimeoutMs;
+    // Keep safety cleanup timer slightly longer than the active caBLEv2
+    // session timeout so an abandoned error/choose-method sheet still cleans up.
+    const safetyMs = Math.max(requestedTimeout + 60_000, 120_000);
+    if (safetyMs > 0 && Number.isFinite(safetyMs)) {
+      entry.timer = setTimeout(() => {
+        if (!entry.settled) {
+          this.log(
+            `WebAuthn hybrid ceremony ${entry.snapshot.requestId} abandoned; cleaning up.`,
+          );
+          this.settleHybridEntry(entry, {
+            ok: false,
+            errorName: 'NotAllowedError',
+            errorMessage: 'The passkey request timed out.',
+          });
+        }
+      }, safetyMs);
+      entry.timer.unref?.();
+    }
+  }
+
+  private launchHybridSession(entry: PendingHybridRequest): void {
+    if (entry.settled || this.disposed) return;
+
+    const prevSession = entry.activeSession;
+    entry.activeSession = null;
+    if (prevSession) {
+      try {
+        prevSession.cancel('Restarting hybrid passkey session');
+      } catch {
+        // ignore
+      }
+    }
+
+    const effectiveTimeoutMs =
+      typeof entry.params.timeoutMs === 'number' &&
+      Number.isFinite(entry.params.timeoutMs) &&
+      entry.params.timeoutMs > 0
+        ? entry.params.timeoutMs
+        : this.hybridTimeoutMs;
+
+    const factory: HybridSessionFactory =
+      this.hybridSessionFactory ?? ((opts) => createHybridWebAuthnSession(opts));
+
+    let session: HybridSessionLike;
+    try {
+      const onStateChange = (event: HybridSessionStateEvent) => {
+        if (entry.settled || entry.activeSession !== session) return;
+        if (
+          event.stage === 'completed' ||
+          event.stage === 'cancelled' ||
+          event.stage === 'error'
+        ) {
+          return;
+        }
+        const canRetry =
+          event.stage === 'bluetooth-permission' ||
+          event.stage === 'bluetooth-off' ||
+          event.stage === 'bluetooth-unavailable' ||
+          event.stage === 'qr-ready';
+        entry.snapshot = {
+          ...entry.snapshot,
+          stage: event.stage,
+          qrUri: event.qrUri || entry.snapshot.qrUri,
+          ...(event.errorMessage ? { errorMessage: event.errorMessage } : { errorMessage: undefined }),
+          canRetry,
+        };
+        this.emitHybridPromptsChange();
+      };
+
+      const baseOptions = {
+        timeoutMs: effectiveTimeoutMs,
+        ...(this.scannerBinaryPath ? { scannerBinaryPath: this.scannerBinaryPath } : {}),
+        onStateChange,
+      };
+      const sessionOptions: HybridWebAuthnSessionOptions =
+        entry.params.operation === 'create'
+          ? {
+              ...baseOptions,
+              operation: 'create',
+              request: entry.params.request as HybridMakeCredentialOptions,
+            }
+          : {
+              ...baseOptions,
+              operation: 'get',
+              request: entry.params.request as HybridGetAssertionOptions,
+            };
+      session = factory(sessionOptions);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : `Failed to initialize hybrid passkey: ${String(error)}`;
+      entry.lastError = {
+        errorName: 'NotAllowedError',
+        errorMessage: message,
+      };
+      entry.snapshot = {
+        ...entry.snapshot,
+        stage: 'error',
+        errorMessage: message,
+        canRetry: true,
+      };
+      this.emitHybridPromptsChange();
+      return;
+    }
+
+    entry.activeSession = session;
+    entry.snapshot = {
+      ...entry.snapshot,
+      stage: 'qr-ready',
+      qrUri: session.qrUri,
+      errorMessage: undefined,
+      canRetry: true,
+    };
+    this.emitHybridPromptsChange();
+
+    void session.run().then(
+      (result) => {
+        if (entry.settled || entry.activeSession !== session) return;
+        if (entry.params.operation === 'create') {
+          this.settleHybridEntry(entry, {
+            ok: true,
+            operation: 'create',
+            credential: result as HybridMakeCredentialResult,
+          });
+        } else {
+          this.settleHybridEntry(entry, {
+            ok: true,
+            operation: 'get',
+            credential: result as HybridGetAssertionResult,
+          });
+        }
+      },
+      (error: unknown) => {
+        if (entry.settled || entry.activeSession !== session) return;
+        entry.activeSession = null;
+
+        const isHybridErr = error instanceof HybridWebAuthnError;
+        const errorName = isHybridErr ? error.domExceptionName : 'NotAllowedError';
+        const errorCode = isHybridErr ? error.code : 'protocol-error';
+        const errorMessage =
+          error instanceof Error && error.message
+            ? error.message
+            : 'Hybrid passkey ceremony failed.';
+
+        if (errorCode === 'cancelled' || errorName === 'AbortError') {
+          this.settleHybridEntry(entry, {
+            ok: false,
+            errorName,
+            errorMessage,
+            errorCode,
+          });
+          return;
+        }
+
+        if (errorName === 'InvalidStateError') {
+          this.settleHybridEntry(entry, {
+            ok: false,
+            errorName: 'InvalidStateError',
+            errorMessage,
+            errorCode,
+          });
+          return;
+        }
+
+        const failureStage: WebAuthnHybridStage =
+          errorCode === 'bluetooth-permission'
+            ? 'bluetooth-permission'
+            : errorCode === 'bluetooth-off'
+              ? 'bluetooth-off'
+              : errorCode === 'bluetooth-unavailable'
+                ? 'bluetooth-unavailable'
+                : 'error';
+
+        entry.lastError = { errorName, errorMessage, errorCode };
+        entry.snapshot = {
+          ...entry.snapshot,
+          stage: failureStage,
+          errorMessage,
+          canRetry: true,
+        };
+        this.emitHybridPromptsChange();
+      },
+    );
+  }
+
+  private settleHybridEntry(
+    entry: PendingHybridRequest,
+    outcome: StartHybridCeremonyOutcome,
+    emitChange = true,
+  ): boolean {
+    if (entry.settled) return false;
+    entry.settled = true;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const session = entry.activeSession;
+    entry.activeSession = null;
+    if (session) {
+      try {
+        session.cancel('Hybrid passkey ceremony settled');
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingHybrid.delete(entry.snapshot.requestId);
+    try {
+      entry.resolve(outcome);
+    } finally {
+      if (emitChange) {
+        this.emitHybridPromptsChange();
+      }
+    }
+    return true;
+  }
+
+  private emitHybridPromptsChange(): void {
+    const prompts = this.getPendingHybridPrompts();
+    for (const listener of [...this.hybridSubscribers]) {
+      try {
+        listener(prompts);
+      } catch (error) {
+        this.log(`WebAuthn hybrid prompt listener threw: ${String(error)}`);
+      }
+    }
   }
 
   private handleSelectWebAuthnAccount(
