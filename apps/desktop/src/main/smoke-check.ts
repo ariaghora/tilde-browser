@@ -38,12 +38,16 @@ import {
   notifyGoogleAuthPopupOpening,
   prepareWebContentsForUrl,
 } from './browser-identity';
+import { buildPaneContextMenuTemplate } from './browsing-helpers';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
 import {
   assertChromeWebStoreIpcEvent,
+  chromeExtensionBridgeRegistry,
   createExtensionManager,
   encodeChromiumExtensionId,
   SHELL_SESSION_PARTITION,
+  type ElectronNotificationConstructor,
+  type ElectronNotificationLike,
   type ExtensionManager,
   type WebStoreFetchLike,
   type WebStoreResponseLike,
@@ -94,6 +98,12 @@ import {
   createWebAuthnManager,
   type WebAuthnManager,
 } from './webauthn';
+import { cborEncode, type CborValue } from './webauthn-cbor';
+import {
+  createMacOsPasskeyNativeAdapter,
+  MacOsPasskeyNativeError,
+  type RawMacOsPasskeyAddon,
+} from './webauthn-macos-native';
 import {
   MainWindow,
   mainWindowRegistry,
@@ -908,6 +918,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let cwsInstallTopLayerAndProfileIsolationOk = false;
   let cwsCancelCleansStagedTempOk = false;
   let cwsReport: Record<string, unknown> = {};
+  let extRuntimeDynamicActionAndOnClickedOk = false;
+  let extRuntimeContextMenusOk = false;
+  let extRuntimeCookiesIsolationOk = false;
+  let extRuntimeWebNavigationOk = false;
+  let extRuntimeNotificationsOk = false;
+  let extRuntimeTabsExpandedOk = false;
+  let extRuntimeCommandsAndOptionsPageOk = false;
+  let extRuntimeReport: Record<string, unknown> = {};
+  let extRuntimeE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
   let cwsE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
@@ -1038,6 +1061,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let webAuthnIpcShellRejectedOk = false;
   let webAuthnBleScannerSelfTestOk = false;
   let webAuthnGoogleAuthCoexistenceOk = false;
+  let macOsPasskeyAddonLoadOk = false;
+  let macOsPasskeyEntitledMockE2eOk = false;
   let webAuthnHybridGetE2eOk = false;
   let webAuthnHybridCreateChoiceE2eOk = false;
   let webAuthnHybridCancelAbortCloseE2eOk = false;
@@ -5694,6 +5719,878 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           }
         }
 
+        // 3.7 Full Chrome Extension Runtime E2E (silent multi-profile):
+        //     chrome.action dynamic badge/title/setPopup('')+onClicked,
+        //     chrome.contextMenus -> buildPaneContextMenuTemplate -> onClicked,
+        //     chrome.cookies CRUD + onChanged + strict Profile A vs Profile B isolation,
+        //     chrome.webNavigation onCommitted/onCompleted/getAllFrames,
+        //     chrome.notifications create/getAll/update/clear (silent mock Notification),
+        //     expanded chrome.tabs (captureVisibleTab, getZoom/setZoom, goBack/goForward, duplicate),
+        //     chrome.commands.onCommand + chrome.runtime.openOptionsPage().
+        if (sampleExtExists && baseUrl) {
+          const extRtDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-ext-runtime-'));
+          let extRtProfileStore: ProfileStore | null = null;
+          let extRtSettingsStore: SettingsStore | null = null;
+          let extRtManager: ProfileRuntimeManager | null = null;
+          let profileAWin: MainWindow | null = null;
+          let profileBWin: MainWindow | null = null;
+          const previousMainWindowForRt = mainWindow;
+
+          const mockNotifRecords: Array<{
+            title: string;
+            body: string;
+            shown: boolean;
+            closed: boolean;
+          }> = [];
+          class SilentMockNotification extends EventEmitter implements ElectronNotificationLike {
+            private readonly record: {
+              title: string;
+              body: string;
+              shown: boolean;
+              closed: boolean;
+            };
+            static isSupported(): boolean {
+              return true;
+            }
+            constructor(opts: { title: string; body: string }) {
+              super();
+              this.record = { title: opts.title, body: opts.body, shown: false, closed: false };
+              mockNotifRecords.push(this.record);
+            }
+            show(): void {
+              this.record.shown = true;
+              this.emit('show');
+            }
+            close(): void {
+              this.record.closed = true;
+              this.emit('close');
+            }
+          }
+
+          try {
+            log('e2e: Full Chrome Extension Runtime (action, contextMenus, cookies isolation, webNavigation, notifications, tabs, commands, openOptionsPage)');
+            extRtSettingsStore = createSettingsStore({ dataDir: extRtDataDir, log });
+            extRtProfileStore = createProfileStore({ dataDir: extRtDataDir, log });
+            const profileA = extRtProfileStore.get(DEFAULT_PROFILE_ID)!;
+            const profileB = extRtProfileStore.create({ name: 'Work Ext Isolation', icon: 'briefcase' });
+
+            extRtManager = createProfileRuntimeManager({
+              dataDir: extRtDataDir,
+              settingsStore: extRtSettingsStore,
+              shellSession: session.fromPartition(SHELL_SESSION_PARTITION),
+              extensionNotificationCtor:
+                SilentMockNotification as unknown as ElectronNotificationConstructor,
+              resolvePaneId: (webContents, profileId) => {
+                if (!webContents) return null;
+                const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+                if (!match || match.window.profileId !== profileId) return null;
+                return match.paneId;
+              },
+              resolveProfileTabIds: (profileId) => {
+                const ids: number[] = [];
+                for (const win of mainWindowRegistry.getWindowsByProfile(profileId)) {
+                  for (const tab of win.getChromeTabs()) {
+                    ids.push(tab.id);
+                  }
+                }
+                return ids;
+              },
+              log,
+            });
+
+            const rtA = await extRtManager.ensureProfileInitialized(profileA.id);
+            const rtB = await extRtManager.ensureProfileInitialized(profileB.id);
+
+            const ctrlA = createTilingCoreWorkspaceController({
+              initialUrl: `${baseUrl}/alpha`,
+            });
+            const ctrlB = createTilingCoreWorkspaceController({
+              initialUrl: `${baseUrl}/alpha`,
+            });
+
+            profileAWin = new MainWindow({
+              controller: ctrlA,
+              preloadPath: options.preloadPath,
+              overlayPreloadPath: options.overlayPreloadPath,
+              commandPreloadPath: options.commandPreloadPath,
+              panePreloadPath: options.panePreloadPath,
+              userAgent: drm.userAgent,
+              profileId: profileA.id,
+              browsingSession: rtA.session as ElectronSession,
+              browsingStore: rtA.browsingStore,
+              extensionManager: rtA.extensionManager,
+              extensionActionStore: rtA.extensionActionStore,
+              extensionContextMenus: rtA.extensionContextMenus,
+              extensionWebNavigation: rtA.extensionWebNavigation,
+              settingsStore: extRtSettingsStore,
+              show: false,
+              animateLayout: false,
+              log,
+            });
+            profileBWin = new MainWindow({
+              controller: ctrlB,
+              preloadPath: options.preloadPath,
+              overlayPreloadPath: options.overlayPreloadPath,
+              commandPreloadPath: options.commandPreloadPath,
+              panePreloadPath: options.panePreloadPath,
+              userAgent: drm.userAgent,
+              profileId: profileB.id,
+              browsingSession: rtB.session as ElectronSession,
+              browsingStore: rtB.browsingStore,
+              extensionManager: rtB.extensionManager,
+              extensionActionStore: rtB.extensionActionStore,
+              extensionContextMenus: rtB.extensionContextMenus,
+              extensionWebNavigation: rtB.extensionWebNavigation,
+              settingsStore: extRtSettingsStore,
+              show: false,
+              animateLayout: false,
+              log,
+            });
+
+            await Promise.all([
+              withTimeout(profileAWin.chromeReady, 8000, undefined),
+              withTimeout(profileBWin.chromeReady, 8000, undefined),
+            ]);
+            const chromeWcA = profileAWin.chromeView.webContents;
+            const chromeWcB = profileBWin.chromeView.webContents;
+            await Promise.all([
+              waitForAsync(
+                async () => (await evaluate<string>(chromeWcA, 'typeof window.tilde')) === 'object',
+                6000,
+                50,
+              ),
+              waitForAsync(
+                async () => (await evaluate<string>(chromeWcB, 'typeof window.tilde')) === 'object',
+                6000,
+                50,
+              ),
+            ]);
+
+            const getStateA = (): Promise<WorkspaceSnapshot> =>
+              evaluate<WorkspaceSnapshot>(chromeWcA, 'window.tilde.getState()');
+            const getStateB = (): Promise<WorkspaceSnapshot> =>
+              evaluate<WorkspaceSnapshot>(chromeWcB, 'window.tilde.getState()');
+
+            // Load sample-mv3-ext into BOTH Profile A and Profile B
+            setActiveMainWindow(profileAWin);
+            const loadA = await rtA.extensionManager.loadExtension(sampleExtDir);
+            const loadB = await rtB.extensionManager.loadExtension(sampleExtDir);
+            const extIdA = loadA?.id ?? null;
+            const extIdB = loadB?.id ?? null;
+
+            const initSnapA = await getStateA();
+            const paneAId = initSnapA.activePaneId;
+            const paneAWc = await waitForPaneWebContents(profileAWin, paneAId, 6000);
+            await waitForAsync(
+              async () =>
+                Boolean(
+                  paneAWc &&
+                    !paneAWc.isDestroyed() &&
+                    paneAWc.getURL().startsWith(`${baseUrl}/alpha`) &&
+                    (await evaluate<boolean>(paneAWc, "document.readyState === 'complete'")),
+                ),
+              6000,
+              50,
+            );
+
+            // Open popup in Profile A to establish a live MV3 service worker messaging channel
+            const openPopupAndWait = async (
+              win: MainWindow,
+              extId: string,
+            ): Promise<WebContents | null> => {
+              setActiveMainWindow(win);
+              await win.openExtensionPopup(extId, { x: 1100, y: 10, width: 28, height: 28 });
+              const ready = await waitForAsync(async () => {
+                const wc = win.extensionPopup.getWebContents();
+                if (!wc || wc.isDestroyed()) return false;
+                try {
+                  return await evaluate<boolean>(
+                    wc,
+                    "document.documentElement.dataset.tildeExtBridgeReady === '1' && typeof window.__tildeExtSendMessage === 'function'",
+                  );
+                } catch {
+                  return false;
+                }
+              }, 8000, 80);
+              return ready ? win.extensionPopup.getWebContents() : null;
+            };
+
+            const sendSwMsg = async <T = Record<string, unknown>>(
+              extPageWc: WebContents,
+              payload: Record<string, unknown>,
+            ): Promise<T> =>
+              evaluate<T>(
+                extPageWc,
+                `window.__tildeExtSendMessage(${JSON.stringify(payload)})`,
+              );
+
+            const popupWcA = extIdA ? await openPopupAndWait(profileAWin, extIdA) : null;
+            const popupWcB = extIdB ? await openPopupAndWait(profileBWin, extIdB) : null;
+            setActiveMainWindow(profileAWin);
+
+            let actionDetails: Record<string, unknown> = {};
+            let ctxMenuDetails: Record<string, unknown> = {};
+            let cookieDetails: Record<string, unknown> = {};
+            let webNavDetails: Record<string, unknown> = {};
+            let notifDetails: Record<string, unknown> = {};
+            let tabsDetails: Record<string, unknown> = {};
+            let cmdOptDetails: Record<string, unknown> = {};
+
+            if (extIdA && extIdB && popupWcA && popupWcB && paneAWc) {
+              await sendSwMsg(popupWcA, { type: 'reset-events' });
+              await sendSwMsg(popupWcB, { type: 'reset-events' });
+
+              // (1) chrome.runtime.openOptionsPage() -> opens options.html in a live pane
+              //     (also gives us a persistent extension page in Profile A after clearing popup)
+              const openOptRes = await sendSwMsg<{ ok: boolean; error?: string }>(popupWcA, {
+                type: 'test-open-options',
+              });
+              const optionsUrlA = `chrome-extension://${extIdA}/options.html`;
+              const optionsPaneOpened = await waitForAsync(async () => {
+                const snap = await getStateA();
+                return snap.panes.some((p) => p.url === optionsUrlA);
+              }, 6000, 50);
+              const snapWithOptions = await getStateA();
+              const optionsPane = snapWithOptions.panes.find((p) => p.url === optionsUrlA) ?? null;
+              const optionsWcA = optionsPane
+                ? await waitForPaneWebContents(profileAWin, optionsPane.id, 6000)
+                : null;
+              const optionsPageReady = optionsWcA
+                ? await waitForAsync(async () => {
+                    try {
+                      return await evaluate<boolean>(
+                        optionsWcA,
+                        "document.documentElement.dataset.tildeExtOptionsReady === '1' && typeof window.__tildeExtSendMessage === 'function'",
+                      );
+                    } catch {
+                      return false;
+                    }
+                  }, 6000, 60)
+                : false;
+
+              // Re-focus our HTTP web pane A for active-tab APIs
+              await evaluate<void>(
+                chromeWcA,
+                `window.tilde.focusPane(${JSON.stringify(paneAId)})`,
+              );
+              await delay(60);
+
+              const swChannelA = optionsPageReady && optionsWcA ? optionsWcA : popupWcA;
+
+              // (2) chrome.action dynamic badgeText, badgeBackgroundColor, title -> WorkspaceSnapshot.extensions
+              //     + setPopup({ popup: '' }) -> toolbar click dispatches chrome.action.onClicked!
+              const actionSetRes = await sendSwMsg<{
+                ok: boolean;
+                badgeText?: string;
+                badgeColor?: number[];
+                actionTitle?: string;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-action-state',
+                text: '42',
+                color: '#FF3B30',
+                title: 'Dynamic Title 42',
+              });
+              const snapActionSynced = await waitForAsync(async () => {
+                const s = await getStateA();
+                const item = s.extensions?.find((e) => e.id === extIdA);
+                return Boolean(
+                  item?.badge?.text === '42' &&
+                    item?.actionTitle === 'Dynamic Title 42' &&
+                    Boolean(item?.badge?.backgroundColor),
+                );
+              }, 4000, 50);
+              const snapAAfterBadge = await getStateA();
+              const extSnapA = snapAAfterBadge.extensions?.find((e) => e.id === extIdA);
+              const snapBAfterBadge = await getStateB();
+              const extSnapB = snapBAfterBadge.extensions?.find((e) => e.id === extIdB);
+              const badgeIsolatedFromB =
+                extSnapB?.badge?.text !== '42' && extSnapB?.actionTitle !== 'Dynamic Title 42';
+
+              // Clear popup -> close open popup -> click toolbar icon -> must fire chrome.action.onClicked
+              const clearPopupRes = await sendSwMsg<{ ok: boolean; popup?: string }>(swChannelA, {
+                type: 'test-action-set-popup',
+                popup: '',
+              });
+              profileAWin.closeExtensionPopup(false);
+              await waitFor(() => !profileAWin!.extensionPopup.isOpen(), 2000, 40);
+              const snapAfterClearPopup = await getStateA();
+              const extSnapNoPopup = snapAfterClearPopup.extensions?.find((e) => e.id === extIdA);
+
+              setActiveMainWindow(profileAWin);
+              const toolbarClickRes = await profileAWin.openExtensionPopup(extIdA, {
+                x: 1100,
+                y: 10,
+                width: 28,
+                height: 28,
+              });
+              await delay(100);
+              const popupStayedClosedOnClick = !profileAWin.extensionPopup.isOpen();
+              const actionClickedObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: { actionClicked?: Array<{ tabId: number | null; url: string | null }> };
+                }>(swChannelA, { type: 'get-events' });
+                return Boolean(ev?.events?.actionClicked && ev.events.actionClicked.length >= 1);
+              }, 4000, 60);
+              const actionEvents = await sendSwMsg<{
+                ok: boolean;
+                events?: { actionClicked?: Array<{ tabId: number | null; url: string | null }> };
+              }>(swChannelA, { type: 'get-events' });
+              const firstActionClick = actionEvents?.events?.actionClicked?.[0] ?? null;
+
+              // Restore default popup path
+              await sendSwMsg(swChannelA, { type: 'test-action-set-popup', popup: 'popup.html' });
+
+              extRuntimeDynamicActionAndOnClickedOk = Boolean(
+                actionSetRes?.ok === true &&
+                  actionSetRes.badgeText === '42' &&
+                  actionSetRes.actionTitle === 'Dynamic Title 42' &&
+                  snapActionSynced &&
+                  extSnapA?.badge?.text === '42' &&
+                  Boolean(extSnapA?.badge?.backgroundColor) &&
+                  extSnapA?.actionTitle === 'Dynamic Title 42' &&
+                  badgeIsolatedFromB &&
+                  clearPopupRes?.ok === true &&
+                  clearPopupRes.popup === '' &&
+                  extSnapNoPopup?.hasPopup === false &&
+                  toolbarClickRes === true &&
+                  popupStayedClosedOnClick &&
+                  actionClickedObserved &&
+                  firstActionClick?.tabId === paneAWc.id &&
+                  Boolean(firstActionClick?.url?.startsWith(`${baseUrl}/alpha`)),
+              );
+              actionDetails = {
+                actionSetRes,
+                extSnapA: extSnapA ? { badge: extSnapA.badge, actionTitle: extSnapA.actionTitle } : null,
+                badgeIsolatedFromB,
+                clearPopupRes,
+                extSnapNoPopupHasPopup: extSnapNoPopup?.hasPopup,
+                toolbarClickRes,
+                popupStayedClosedOnClick,
+                firstActionClick,
+              };
+
+              // (3) chrome.contextMenus.create -> buildPaneContextMenuTemplate -> click -> onClicked
+              const ctxCreateRes = await sendSwMsg<{ ok: boolean; id?: string; error?: string }>(
+                swChannelA,
+                {
+                  type: 'test-context-menu-create',
+                  id: 'tilde-e2e-ctx-item',
+                  title: 'Sample E2E Inspect',
+                  contexts: ['page', 'selection'],
+                },
+              );
+              const pageUrlA = paneAWc.getURL();
+              const matchedCtxItemsA = rtA.extensionContextMenus.getMenuItemsForContext({
+                pageUrl: pageUrlA,
+                selectionText: 'selected-sample-text',
+                isEditable: false,
+                isFrame: false,
+              });
+              const matchedCtxItemsB = rtB.extensionContextMenus.getMenuItemsForContext({
+                pageUrl: pageUrlA,
+                selectionText: 'selected-sample-text',
+                isEditable: false,
+                isFrame: false,
+              });
+              const builtTemplate = buildPaneContextMenuTemplate(
+                {
+                  linkURL: '',
+                  mediaType: 'none',
+                  srcURL: '',
+                  isEditable: false,
+                  selectionText: 'selected-sample-text',
+                  x: 40,
+                  y: 40,
+                },
+                {
+                  canGoBack: false,
+                  canGoForward: false,
+                  openLinkInSplitRight: () => undefined,
+                  openLinkInSplitBelow: () => undefined,
+                  openLinkInNewTab: () => undefined,
+                  copyText: () => undefined,
+                  saveImage: () => undefined,
+                  copyImageAt: () => undefined,
+                  goBack: () => undefined,
+                  goForward: () => undefined,
+                  reload: () => undefined,
+                  inspectElement: () => undefined,
+                  extensionMenuItems: matchedCtxItemsA,
+                  onExtensionMenuItemClick: (targetExtId, info) => {
+                    const tabInfo = chromeExtensionBridgeRegistry.findTabById(rtA.session, paneAWc.id);
+                    chromeExtensionBridgeRegistry.dispatchContextMenuClicked(
+                      rtA.session,
+                      targetExtId,
+                      info,
+                      tabInfo,
+                    );
+                  },
+                },
+              );
+              const findTemplateItem = (
+                items: Electron.MenuItemConstructorOptions[],
+                label: string,
+              ): Electron.MenuItemConstructorOptions | null => {
+                for (const it of items) {
+                  if (it.label === label) return it;
+                  if (Array.isArray(it.submenu)) {
+                    const nested = findTemplateItem(
+                      it.submenu as Electron.MenuItemConstructorOptions[],
+                      label,
+                    );
+                    if (nested) return nested;
+                  }
+                }
+                return null;
+              };
+              const ctxTemplateItem = findTemplateItem(builtTemplate, 'Sample E2E Inspect');
+              if (ctxTemplateItem && typeof ctxTemplateItem.click === 'function') {
+                (ctxTemplateItem.click as () => void)();
+              }
+              const ctxClickedObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: {
+                    contextMenuClicked?: Array<{
+                      menuItemId: string | null;
+                      selectionText: string | null;
+                      pageUrl: string | null;
+                      tabId: number | null;
+                    }>;
+                  };
+                }>(swChannelA, { type: 'get-events' });
+                return Boolean(
+                  ev?.events?.contextMenuClicked?.some(
+                    (c) => c.menuItemId === 'tilde-e2e-ctx-item',
+                  ),
+                );
+              }, 4000, 60);
+              const ctxEventsAfter = await sendSwMsg<{
+                ok: boolean;
+                events?: {
+                  contextMenuClicked?: Array<{
+                    menuItemId: string | null;
+                    selectionText: string | null;
+                    pageUrl: string | null;
+                    tabId: number | null;
+                  }>;
+                };
+              }>(swChannelA, { type: 'get-events' });
+              const matchedCtxClick =
+                ctxEventsAfter?.events?.contextMenuClicked?.find(
+                  (c) => c.menuItemId === 'tilde-e2e-ctx-item',
+                ) ?? null;
+              extRuntimeContextMenusOk = Boolean(
+                ctxCreateRes?.ok === true &&
+                  matchedCtxItemsA.some((i) => i.menuItemId === 'tilde-e2e-ctx-item') &&
+                  !matchedCtxItemsB.some((i) => i.menuItemId === 'tilde-e2e-ctx-item') &&
+                  ctxTemplateItem !== null &&
+                  ctxClickedObserved &&
+                  matchedCtxClick?.selectionText === 'selected-sample-text' &&
+                  matchedCtxClick?.pageUrl === pageUrlA &&
+                  matchedCtxClick?.tabId === paneAWc.id,
+              );
+              ctxMenuDetails = {
+                ctxCreateRes,
+                matchedCtxCountA: matchedCtxItemsA.length,
+                matchedCtxCountB: matchedCtxItemsB.length,
+                templateFound: ctxTemplateItem !== null,
+                matchedCtxClick,
+              };
+
+              // (4) chrome.cookies set/get/getAll/remove + onChanged in Profile A,
+              //     strictly invisible from Profile B!
+              const cookieUrl = `${baseUrl}/alpha`;
+              const cookieSetRes = await sendSwMsg<{
+                ok: boolean;
+                cookie?: { name?: string; value?: string } | null;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-cookies-set',
+                url: cookieUrl,
+                name: 'tilde_ext_iso',
+                value: 'profile-a-secret-99',
+              });
+              const cookieGetA = await sendSwMsg<{
+                ok: boolean;
+                cookie?: { name?: string; value?: string } | null;
+                all?: Array<{ name?: string; value?: string }>;
+              }>(swChannelA, {
+                type: 'test-cookies-get',
+                url: cookieUrl,
+                name: 'tilde_ext_iso',
+              });
+              const cookieGetB = await sendSwMsg<{
+                ok: boolean;
+                cookie?: { name?: string; value?: string } | null;
+                all?: Array<{ name?: string; value?: string }>;
+              }>(popupWcB, {
+                type: 'test-cookies-get',
+                url: cookieUrl,
+                name: 'tilde_ext_iso',
+              });
+              const cookieChangedSetObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: {
+                    cookieChanged?: Array<{
+                      removed: boolean;
+                      name: string | null;
+                      value: string | null;
+                    }>;
+                  };
+                }>(swChannelA, { type: 'get-events' });
+                return Boolean(
+                  ev?.events?.cookieChanged?.some(
+                    (c) =>
+                      c.removed === false &&
+                      c.name === 'tilde_ext_iso' &&
+                      c.value === 'profile-a-secret-99',
+                  ),
+                );
+              }, 4000, 60);
+              const cookieRemoveA = await sendSwMsg<{
+                ok: boolean;
+                removed?: { name?: string } | null;
+                after?: { name?: string } | null;
+              }>(swChannelA, {
+                type: 'test-cookies-remove',
+                url: cookieUrl,
+                name: 'tilde_ext_iso',
+              });
+              const cookieChangedRemoveObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: {
+                    cookieChanged?: Array<{
+                      removed: boolean;
+                      name: string | null;
+                    }>;
+                  };
+                }>(swChannelA, { type: 'get-events' });
+                return Boolean(
+                  ev?.events?.cookieChanged?.some(
+                    (c) => c.removed === true && c.name === 'tilde_ext_iso',
+                  ),
+                );
+              }, 4000, 60);
+              const eventsB = await sendSwMsg<{
+                ok: boolean;
+                events?: { cookieChanged?: Array<{ name: string | null }> };
+              }>(popupWcB, { type: 'get-events' });
+              const cookieBNeverSawA = !eventsB?.events?.cookieChanged?.some(
+                (c) => c.name === 'tilde_ext_iso',
+              );
+              extRuntimeCookiesIsolationOk = Boolean(
+                cookieSetRes?.ok === true &&
+                  cookieSetRes.cookie?.value === 'profile-a-secret-99' &&
+                  cookieGetA?.ok === true &&
+                  cookieGetA.cookie?.value === 'profile-a-secret-99' &&
+                  cookieGetA.all?.some(
+                    (c) => c.name === 'tilde_ext_iso' && c.value === 'profile-a-secret-99',
+                  ) &&
+                  cookieGetB?.ok === true &&
+                  cookieGetB.cookie == null &&
+                  !cookieGetB.all?.some((c) => c.name === 'tilde_ext_iso') &&
+                  cookieChangedSetObserved &&
+                  cookieRemoveA?.ok === true &&
+                  cookieRemoveA.after == null &&
+                  cookieChangedRemoveObserved &&
+                  cookieBNeverSawA,
+              );
+              cookieDetails = {
+                cookieSetRes,
+                cookieGetA: { single: cookieGetA?.cookie, count: cookieGetA?.all?.length },
+                cookieGetB: { single: cookieGetB?.cookie, count: cookieGetB?.all?.length },
+                cookieChangedSetObserved,
+                cookieChangedRemoveObserved,
+                cookieBNeverSawA,
+              };
+
+              // (5) chrome.webNavigation onCommitted + onCompleted + getAllFrames
+              const webNavTargetUrl = `${baseUrl}/beta?webnav=e2e`;
+              await evaluate<void>(
+                chromeWcA,
+                `window.tilde.navigatePane(${JSON.stringify(paneAId)}, ${JSON.stringify(webNavTargetUrl)})`,
+              );
+              const webNavEventsObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: {
+                    webNavCommitted?: Array<{ tabId: number | null; frameId: number | null; url: string | null }>;
+                    webNavCompleted?: Array<{ tabId: number | null; frameId: number | null; url: string | null }>;
+                  };
+                }>(swChannelA, { type: 'get-events' });
+                const hasCommitted = Boolean(
+                  ev?.events?.webNavCommitted?.some(
+                    (e) => e.tabId === paneAWc.id && e.frameId === 0 && e.url === webNavTargetUrl,
+                  ),
+                );
+                const hasCompleted = Boolean(
+                  ev?.events?.webNavCompleted?.some(
+                    (e) => e.tabId === paneAWc.id && e.frameId === 0 && e.url === webNavTargetUrl,
+                  ),
+                );
+                return hasCommitted && hasCompleted;
+              }, 6000, 60);
+              const framesRes = await sendSwMsg<{
+                ok: boolean;
+                frames?: Array<{ frameId: number; url: string }>;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-webnav-get-all-frames',
+                tabId: paneAWc.id,
+              });
+              extRuntimeWebNavigationOk = Boolean(
+                webNavEventsObserved &&
+                  framesRes?.ok === true &&
+                  Array.isArray(framesRes.frames) &&
+                  framesRes.frames.some((f) => f.frameId === 0 && f.url === webNavTargetUrl),
+              );
+              webNavDetails = { webNavTargetUrl, webNavEventsObserved, framesRes };
+
+              // (6) chrome.notifications create / getAll / update / clear (silent mock ctor)
+              const notifRes = await sendSwMsg<{
+                ok: boolean;
+                createdId?: string;
+                allBefore?: Record<string, true>;
+                updated?: boolean;
+                cleared?: boolean;
+                allAfter?: Record<string, true>;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-notifications',
+                id: 'tilde-e2e-notif-1',
+                title: 'Tilde E2E Notice',
+                message: 'Silent notification check',
+              });
+              extRuntimeNotificationsOk = Boolean(
+                notifRes?.ok === true &&
+                  notifRes.createdId === 'tilde-e2e-notif-1' &&
+                  notifRes.allBefore?.['tilde-e2e-notif-1'] === true &&
+                  notifRes.updated === true &&
+                  notifRes.cleared === true &&
+                  !notifRes.allAfter?.['tilde-e2e-notif-1'] &&
+                  mockNotifRecords.some((r) => r.shown && r.closed),
+              );
+              notifDetails = { notifRes, mockNotifCount: mockNotifRecords.length };
+
+              // (7) Expanded chrome.tabs: captureVisibleTab, getZoom/setZoom, goBack/goForward, duplicate
+              await evaluate<void>(
+                chromeWcA,
+                `window.tilde.focusPane(${JSON.stringify(paneAId)})`,
+              );
+              await delay(80);
+              const captureRes = await sendSwMsg<{
+                ok: boolean;
+                dataUrl?: string;
+                error?: string;
+              }>(swChannelA, { type: 'test-tabs-capture' });
+              const capturePngOk = Boolean(
+                captureRes?.ok === true &&
+                  typeof captureRes.dataUrl === 'string' &&
+                  captureRes.dataUrl.startsWith('data:image/png;base64,') &&
+                  Buffer.from(
+                    captureRes.dataUrl.slice('data:image/png;base64,'.length),
+                    'base64',
+                  )
+                    .subarray(0, 8)
+                    .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+              );
+
+              const zoomRes = await sendSwMsg<{
+                ok: boolean;
+                initialZoom?: number;
+                updatedZoom?: number;
+                restoredZoom?: number;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-tabs-zoom',
+                tabId: paneAWc.id,
+                zoomFactor: 1.25,
+              });
+              const zoomOk = Boolean(
+                zoomRes?.ok === true &&
+                  typeof zoomRes.updatedZoom === 'number' &&
+                  Math.abs(zoomRes.updatedZoom - 1.25) < 0.05 &&
+                  typeof zoomRes.restoredZoom === 'number' &&
+                  Math.abs(zoomRes.restoredZoom - 1.0) < 0.05,
+              );
+
+              const goBackRes = await sendSwMsg<{ ok: boolean; error?: string }>(swChannelA, {
+                type: 'test-tabs-go-back',
+                tabId: paneAWc.id,
+              });
+              const wentBackOk = await waitFor(
+                () => !paneAWc.isDestroyed() && paneAWc.getURL().startsWith(`${baseUrl}/alpha`),
+                4000,
+                50,
+              );
+              const goForwardRes = await sendSwMsg<{ ok: boolean; error?: string }>(swChannelA, {
+                type: 'test-tabs-go-forward',
+                tabId: paneAWc.id,
+              });
+              const wentForwardOk = await waitFor(
+                () => !paneAWc.isDestroyed() && paneAWc.getURL() === webNavTargetUrl,
+                4000,
+                50,
+              );
+
+              const paneCountBeforeDup = (await getStateA()).panes.length;
+              const dupRes = await sendSwMsg<{
+                ok: boolean;
+                tab?: { id?: number; url?: string } | null;
+                error?: string;
+              }>(swChannelA, {
+                type: 'test-tabs-duplicate',
+                tabId: paneAWc.id,
+              });
+              const paneCountAfterDup = (await getStateA()).panes.length;
+              const dupOk = Boolean(
+                dupRes?.ok === true &&
+                  typeof dupRes.tab?.id === 'number' &&
+                  dupRes.tab.id !== paneAWc.id &&
+                  paneCountAfterDup === paneCountBeforeDup + 1,
+              );
+
+              extRuntimeTabsExpandedOk = Boolean(
+                capturePngOk && zoomOk && goBackRes?.ok && wentBackOk && goForwardRes?.ok && wentForwardOk && dupOk,
+              );
+              tabsDetails = {
+                capturePngOk,
+                capturePrefix: captureRes?.dataUrl?.slice(0, 32) ?? null,
+                captureError: captureRes?.error ?? null,
+                zoomRes,
+                wentBackOk,
+                wentForwardOk,
+                dupRes,
+                paneCountBeforeDup,
+                paneCountAfterDup,
+              };
+
+              // (8) chrome.commands.onCommand (Alt+Shift+T -> 'toggle-theme') + openOptionsPage
+              await evaluate<void>(
+                chromeWcA,
+                `window.tilde.focusPane(${JSON.stringify(paneAId)})`,
+              );
+              await delay(60);
+              paneAWc.sendInputEvent({
+                type: 'keyDown',
+                keyCode: 'T',
+                modifiers: ['alt', 'shift'],
+              });
+              paneAWc.sendInputEvent({
+                type: 'keyUp',
+                keyCode: 'T',
+                modifiers: ['alt', 'shift'],
+              });
+              const commandEventObserved = await waitForAsync(async () => {
+                const ev = await sendSwMsg<{
+                  ok: boolean;
+                  events?: { commands?: Array<{ command: string; tabId: number | null }> };
+                }>(swChannelA, { type: 'get-events' });
+                return Boolean(
+                  ev?.events?.commands?.some((c) => c.command === 'toggle-theme'),
+                );
+              }, 4000, 60);
+
+              extRuntimeCommandsAndOptionsPageOk = Boolean(
+                openOptRes?.ok === true &&
+                  optionsPaneOpened &&
+                  optionsPageReady &&
+                  commandEventObserved,
+              );
+              cmdOptDetails = {
+                openOptRes,
+                optionsPaneOpened,
+                optionsPageReady,
+                commandEventObserved,
+              };
+            }
+
+            extRuntimeReport = {
+              extIdA,
+              extIdB,
+              dynamicActionAndOnClicked: {
+                ok: extRuntimeDynamicActionAndOnClickedOk,
+                ...actionDetails,
+              },
+              contextMenus: {
+                ok: extRuntimeContextMenusOk,
+                ...ctxMenuDetails,
+              },
+              cookiesIsolation: {
+                ok: extRuntimeCookiesIsolationOk,
+                ...cookieDetails,
+              },
+              webNavigation: {
+                ok: extRuntimeWebNavigationOk,
+                ...webNavDetails,
+              },
+              notifications: {
+                ok: extRuntimeNotificationsOk,
+                ...notifDetails,
+              },
+              tabsExpanded: {
+                ok: extRuntimeTabsExpandedOk,
+                ...tabsDetails,
+              },
+              commandsAndOptionsPage: {
+                ok: extRuntimeCommandsAndOptionsPageOk,
+                ...cmdOptDetails,
+              },
+            };
+          } catch (error) {
+            notes.push(`Full extension runtime E2E failed: ${String(error)}`);
+          } finally {
+            for (const w of [profileAWin, profileBWin]) {
+              if (!w) continue;
+              extRuntimeE2eDiagnostics.consoleErrors.push(
+                ...w.diagnostics.consoleErrors,
+                ...w.extensionPopup.diagnostics.consoleErrors,
+              );
+              extRuntimeE2eDiagnostics.pageCrashes.push(
+                ...w.diagnostics.pageCrashes,
+                ...w.extensionPopup.diagnostics.pageCrashes,
+              );
+              extRuntimeE2eDiagnostics.loadFailures.push(
+                ...w.diagnostics.loadFailures,
+                ...w.extensionPopup.diagnostics.loadFailures,
+              );
+              try {
+                if (!w.window.isDestroyed()) {
+                  w.window.destroy();
+                }
+              } catch {
+                // ignore
+              }
+            }
+            setActiveMainWindow(previousMainWindowForRt);
+            try {
+              extRtManager?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              extRtProfileStore?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              extRtSettingsStore?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              rmSync(extRtDataDir, { recursive: true, force: true });
+            } catch {
+              // ignore
+            }
+          }
+        }
+
         track3Report = {
           sampleExtExists,
           loadedExtId,
@@ -5724,6 +6621,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             cancelCleansStagedTempOk: cwsCancelCleansStagedTempOk,
             details: cwsReport,
           },
+          runtime: extRuntimeReport,
         };
       }
         endSuite('extensions', extT0);
@@ -12282,6 +13180,47 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           : { ok: false, exitCode: null, parsed: null, stdout: '', stderr: `missing: ${bleScannerBinPath}` };
         webAuthnBleScannerSelfTestOk = bleSelfTestResult.ok;
 
+        // 2b-ii. Load the real compiled macOS Passkey native N-API addon
+        //        (`dist/native/tilde-passkey-macos.node`) inside live castLabs Electron 45
+        //        and verify unentitled capability reporting without crashing or throwing.
+        let nativeAddonProbe: {
+          resolvedPath: string | null;
+          loadError: string | null;
+          capability: Record<string, unknown> | null;
+          managerStatus: WebAuthnCapabilityStatus | null;
+        } = {
+          resolvedPath: null,
+          loadError: null,
+          capability: null,
+          managerStatus: null,
+        };
+        try {
+          const realPasskeyAdapter = createMacOsPasskeyNativeAdapter();
+          const realCap = realPasskeyAdapter.getCapability();
+          const realLoadErr = realPasskeyAdapter.getLoadError();
+          nativeAddonProbe = {
+            resolvedPath: realPasskeyAdapter.resolvedAddonPath,
+            loadError: realLoadErr ? String(realLoadErr) : null,
+            capability: { ...realCap },
+            managerStatus: expectedStatus,
+          };
+          macOsPasskeyAddonLoadOk = Boolean(
+            realLoadErr === null &&
+              typeof realPasskeyAdapter.resolvedAddonPath === 'string' &&
+              realPasskeyAdapter.resolvedAddonPath.endsWith('tilde-passkey-macos.node') &&
+              realCap.loaded === true &&
+              realCap.macosSupported === true &&
+              realCap.entitled === false &&
+              realCap.authorizationState === 'unsupported' &&
+              expectedStatus.nativeAddonLoaded === true &&
+              expectedStatus.icloudKeychainEntitled === false &&
+              expectedStatus.icloudKeychainAuthorizationState === 'unsupported',
+          );
+        } catch (err) {
+          nativeAddonProbe.loadError = String(err);
+          macOsPasskeyAddonLoadOk = false;
+        }
+
         // 2c. Verify secure context + zero custom symbols on CredentialsContainer.prototype +
         //     conditional mediation / platform authenticator capability reporting.
         await delay(150);
@@ -12353,6 +13292,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const googleAuthEnv = googleAuthPaneLoaded
           ? await evaluate<{
               ua: string;
+              hasWindowChrome: boolean;
+              credOwnPropCount: number;
+              uvpaaNative: boolean;
               protoSymbolCount: number;
               getNative: boolean;
               createNative: boolean;
@@ -12361,6 +13303,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               tiledPaneWc!,
               `({
                 ua: navigator.userAgent,
+                hasWindowChrome: 'chrome' in window,
+                credOwnPropCount:
+                  navigator.credentials ? Object.getOwnPropertyNames(navigator.credentials).length : -1,
+                uvpaaNative:
+                  typeof PublicKeyCredential === 'function' &&
+                  typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function' &&
+                  Function.prototype.toString.call(PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable).includes('[native code]'),
                 protoSymbolCount:
                   typeof CredentialsContainer === 'function'
                     ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).filter((s) => s !== Symbol.toStringTag).length
@@ -12423,6 +13372,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             lastGoogleAuthReq?.ua === GOOGLE_AUTH_USER_AGENT &&
             lastGoogleAuthReq?.hasSecCh === false &&
             googleAuthEnv?.ua === GOOGLE_AUTH_USER_AGENT &&
+            googleAuthEnv?.hasWindowChrome === false &&
+            googleAuthEnv?.credOwnPropCount === 0 &&
+            googleAuthEnv?.uvpaaNative === true &&
             googleAuthEnv?.protoSymbolCount === 0 &&
             googleAuthEnv?.getNative === true &&
             googleAuthEnv?.createNative === true &&
@@ -13303,12 +14255,543 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             !webAuthnWindow.topPopoverOverlay.isMounted(),
         );
 
+        // 5. Mock Entitled Native macOS Passkey (`MacOsPasskeyNativeAdapter`) Live E2E:
+        //    Injects an entitled mock adapter into a live hidden MainWindow (with tiled +
+        //    floating panes) and verifies:
+        //      (a) navigator.credentials.get() -> PublicKeyCredential instanceof & writable strict toJSON
+        //      (b) navigator.credentials.create() -> PublicKeyCredential instanceof & writable strict toJSON
+        //      (c) no-credentials -> clean fallback to Hybrid QR sheet above tiled+floating panes
+        //      (d) explicit user cancel -> rejects with NotAllowedError WITHOUT opening a second sheet
+        let entitledMockDetails: Record<string, unknown> = {};
+        {
+          let entitledWin: MainWindow | null = null;
+          let entitledMgr: WebAuthnManager | null = null;
+          let detachEntitledSession: (() => void) | null = null;
+          let entitledSession: ElectronSession | null = null;
+          const prevWinBeforeEntitled = webAuthnWindow;
+          try {
+            let mockAssertionMode: 'success' | 'no-credentials' | 'cancelled' = 'success';
+            let mockAssertionCalls = 0;
+            let mockRegistrationCalls = 0;
+            let lastAssertionWindowHandleLen = 0;
+            let lastAssertionRpId = '';
+            let lastRegistrationWindowHandleLen = 0;
+
+            const buildMockNativeAttestationObject = (
+              rpId: string,
+              credentialId: Buffer,
+            ): Buffer => {
+              const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+              const jwk = publicKey.export({ format: 'jwk' });
+              const x = Buffer.from(jwk.x!, 'base64url');
+              const y = Buffer.from(jwk.y!, 'base64url');
+              const coseKey = cborEncode(
+                new Map<number, CborValue>([
+                  [1, 2],
+                  [3, -7],
+                  [-1, 1],
+                  [-2, x],
+                  [-3, y],
+                ]) as unknown as CborValue,
+              );
+              const rpIdHash = crypto.createHash('sha256').update(rpId, 'utf8').digest();
+              const flags = 0x01 | 0x04 | 0x08 | 0x10 | 0x40; // UP|UV|BE|BS|AT
+              const signCount = Buffer.alloc(4);
+              signCount.writeUInt32BE(1, 0);
+              const aaguid = Buffer.alloc(16, 0xcd);
+              const credIdLen = Buffer.alloc(2);
+              credIdLen.writeUInt16BE(credentialId.length, 0);
+              const authData = Buffer.concat([
+                rpIdHash,
+                Buffer.from([flags]),
+                signCount,
+                aaguid,
+                credIdLen,
+                credentialId,
+                coseKey,
+              ]);
+              return cborEncode(
+                new Map<string, CborValue>([
+                  ['fmt', 'none'],
+                  ['authData', authData],
+                  ['attStmt', new Map()],
+                ]),
+              );
+            };
+
+            const mockRawAddon: RawMacOsPasskeyAddon = {
+              getCapability: () => ({
+                loaded: true,
+                macosSupported: true,
+                entitled: true,
+                authorizationState: 'authorized',
+              }),
+              requestAuthorization: async () => 'authorized',
+              listPlatformCredentials: async () => [],
+              performAssertion: async (opts) => {
+                mockAssertionCalls += 1;
+                lastAssertionWindowHandleLen = opts.nativeWindowHandle.length;
+                lastAssertionRpId = opts.rpId;
+                if (mockAssertionMode === 'no-credentials') {
+                  throw new MacOsPasskeyNativeError('No matching passkeys in iCloud Keychain.', {
+                    code: 'no-credentials',
+                    domExceptionName: 'NotAllowedError',
+                  });
+                }
+                if (mockAssertionMode === 'cancelled') {
+                  throw new MacOsPasskeyNativeError('The user cancelled Touch ID.', {
+                    code: 'cancelled',
+                    domExceptionName: 'NotAllowedError',
+                  });
+                }
+                const credId = Buffer.from('native-macos-passkey-cred-id-01');
+                const clientDataJSON = Buffer.from(
+                  JSON.stringify({
+                    type: 'webauthn.get',
+                    challenge: opts.challenge.toString('base64url'),
+                    origin: opts.origin,
+                    crossOrigin: Boolean(opts.crossOrigin),
+                  }),
+                  'utf8',
+                );
+                const rpIdHash = crypto.createHash('sha256').update(opts.rpId, 'utf8').digest();
+                const authData = Buffer.concat([
+                  rpIdHash,
+                  Buffer.from([0x05]), // UP|UV
+                  Buffer.from([0, 0, 0, 2]),
+                ]);
+                return {
+                  credentialId: credId,
+                  rawClientDataJSON: clientDataJSON,
+                  rawAuthenticatorData: authData,
+                  signature: Buffer.from('mock-native-der-signature-bytes'),
+                  userID: Buffer.from('mac-user-handle-1'),
+                  attachment: 'platform',
+                };
+              },
+              performRegistration: async (opts) => {
+                mockRegistrationCalls += 1;
+                lastRegistrationWindowHandleLen = opts.nativeWindowHandle.length;
+                const credId = Buffer.from('native-macos-created-cred-id-02');
+                const clientDataJSON = Buffer.from(
+                  JSON.stringify({
+                    type: 'webauthn.create',
+                    challenge: opts.challenge.toString('base64url'),
+                    origin: opts.origin,
+                    crossOrigin: Boolean(opts.crossOrigin),
+                  }),
+                  'utf8',
+                );
+                const rawAttestationObject = buildMockNativeAttestationObject(opts.rpId, credId);
+                return {
+                  credentialId: credId,
+                  rawClientDataJSON: clientDataJSON,
+                  rawAttestationObject,
+                  attachment: 'platform',
+                };
+              },
+              cancel: () => true,
+            };
+
+            const mockEntitledAdapter = createMacOsPasskeyNativeAdapter({
+              platform: 'darwin',
+              addonPath: '/mock/tilde-passkey-macos.node',
+              fileExists: () => true,
+              loadAddon: () => mockRawAddon,
+            });
+
+            entitledMgr = createWebAuthnManager({
+              capabilityStatus,
+              nativePasskeyAdapter: mockEntitledAdapter,
+              detectRoamingSecurityKey: () => false,
+              shouldSkipGuardUrl: isWebAuthnMockGoogleAuthUrl,
+              log,
+            });
+            entitledMgr.setHybridSessionFactory(mockPhoneServer.sessionFactory);
+
+            const entitledPartition = `persist:smoke-webauthn-entitled-${process.pid}-${Date.now()}`;
+            entitledSession = session.fromPartition(entitledPartition);
+            const entitledCtrl = createTilingCoreWorkspaceController({
+              initialUrl: webAuthnLabUrl,
+            });
+            entitledWin = new MainWindow({
+              controller: entitledCtrl,
+              preloadPath: options.preloadPath,
+              overlayPreloadPath: options.overlayPreloadPath,
+              commandPreloadPath: options.commandPreloadPath,
+              panePreloadPath: options.panePreloadPath,
+              userAgent: drm.userAgent,
+              browsingSession: entitledSession,
+              webAuthnManager: entitledMgr,
+              show: false,
+              animateLayout: false,
+              log,
+            });
+            setActiveMainWindow(entitledWin);
+            detachEntitledSession = entitledMgr.attachToSession(entitledSession, {
+              partition: entitledPartition,
+              resolveTarget: (frame) => {
+                if (!entitledWin || entitledWin.isDestroyed()) {
+                  return { windowId: null, paneId: null, reject: true };
+                }
+                if (frame && entitledWin.isShellFrame(frame)) {
+                  return { windowId: null, paneId: null, reject: true };
+                }
+                const paneId = entitledWin.getPaneIdForFrame(frame);
+                return {
+                  windowId: entitledWin.windowId,
+                  paneId: paneId ?? entitledWin.controller.getSnapshot().activePaneId ?? null,
+                };
+              },
+            });
+
+            await withTimeout(entitledWin.chromeReady, 8000, undefined);
+            const entitledChromeWc = entitledWin.chromeView.webContents;
+            await waitForAsync(
+              async () => (await evaluate<string>(entitledChromeWc, 'typeof window.tilde')) === 'object',
+              6000,
+              40,
+            );
+            const entitledInitSnap = await evaluate<WorkspaceSnapshot>(
+              entitledChromeWc,
+              'window.tilde.getState()',
+            );
+            const entitledTiledId = entitledInitSnap.activePaneId;
+            // Also float a second pane so we prove no-credentials Hybrid QR mounts above tiled + floating panes
+            const entitledFloatId = entitledCtrl.splitPane(entitledTiledId, 'right', webAuthnLabUrl);
+            if (entitledFloatId) {
+              entitledCtrl.floatPane(entitledFloatId);
+            }
+            const entitledPaneWc = await waitForPaneWebContents(entitledWin, entitledTiledId, 6000);
+            await waitForAsync(
+              async () =>
+                Boolean(
+                  entitledPaneWc &&
+                    !entitledPaneWc.isDestroyed() &&
+                    entitledPaneWc.getURL().startsWith(webAuthnLabUrl) &&
+                    (await evaluate<boolean>(entitledPaneWc, "document.readyState === 'complete'")),
+                ),
+              6000,
+              40,
+            );
+            await delay(120);
+
+            const entitledBridgeStatus = await evaluate<WebAuthnCapabilityStatus>(
+              entitledChromeWc,
+              'window.tilde.getWebAuthnStatus()',
+            );
+
+            // (a) Native macOS credentials.get() success
+            mockAssertionMode = 'success';
+            const nativeGetRes = await evaluate<{
+              ok: boolean;
+              isPublicKeyCredential?: boolean;
+              isAssertionResponse?: boolean;
+              attachment?: string | null;
+              toJsonOk?: boolean;
+              toJsonMatchesId?: boolean;
+              toJsonWritableStrict?: boolean;
+              error?: string;
+            }>(
+              entitledPaneWc!,
+              `(async () => {
+                try {
+                  const challenge = new Uint8Array(16);
+                  for (let i = 0; i < challenge.length; i += 1) challenge[i] = i + 1;
+                  const cred = await navigator.credentials.get({
+                    publicKey: { challenge, rpId: 'localhost', userVerification: 'preferred' },
+                  });
+                  const json = cred.toJSON();
+                  let toJsonWritableStrict = false;
+                  (function () {
+                    'use strict';
+                    cred.toJSON = function () { return { strictPatched: true }; };
+                    toJsonWritableStrict = Boolean(cred.toJSON().strictPatched === true);
+                  })();
+                  return {
+                    ok: true,
+                    isPublicKeyCredential: cred instanceof PublicKeyCredential,
+                    isAssertionResponse: cred.response instanceof AuthenticatorAssertionResponse,
+                    attachment: cred.authenticatorAttachment ?? null,
+                    toJsonOk: Boolean(json && typeof json === 'object'),
+                    toJsonMatchesId: Boolean(json && json.id === cred.id),
+                    toJsonWritableStrict,
+                  };
+                } catch (e) {
+                  return { ok: false, error: String(e && e.name ? e.name + ': ' + e.message : e) };
+                }
+              })()`,
+            );
+            const nativeGetNoPopover = !entitledWin.topPopoverOverlay.isMounted();
+
+            // (b) Native macOS credentials.create() success
+            const nativeCreateRes = await evaluate<{
+              ok: boolean;
+              isPublicKeyCredential?: boolean;
+              isAttestationResponse?: boolean;
+              attachment?: string | null;
+              authDataLen?: number;
+              pubKeyLen?: number;
+              pubKeyAlg?: number;
+              hasInternalTransport?: boolean;
+              toJsonOk?: boolean;
+              toJsonMatchesId?: boolean;
+              toJsonWritableStrict?: boolean;
+              error?: string;
+            }>(
+              entitledPaneWc!,
+              `(async () => {
+                try {
+                  const challenge = new Uint8Array(16);
+                  for (let i = 0; i < challenge.length; i += 1) challenge[i] = (i + 9) & 0xff;
+                  const cred = await navigator.credentials.create({
+                    publicKey: {
+                      challenge,
+                      rp: { name: 'Tilde Native Smoke', id: 'localhost' },
+                      user: { id: new Uint8Array([1, 2, 3, 4]), name: 'mac@tilde.dev', displayName: 'Mac User' },
+                      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                    },
+                  });
+                  const json = cred.toJSON();
+                  let toJsonWritableStrict = false;
+                  (function () {
+                    'use strict';
+                    cred.toJSON = function () { return { strictPatched: true }; };
+                    toJsonWritableStrict = Boolean(cred.toJSON().strictPatched === true);
+                  })();
+                  const authData = cred.response.getAuthenticatorData();
+                  const pubKey = cred.response.getPublicKey();
+                  const transports = cred.response.getTransports();
+                  return {
+                    ok: true,
+                    isPublicKeyCredential: cred instanceof PublicKeyCredential,
+                    isAttestationResponse: cred.response instanceof AuthenticatorAttestationResponse,
+                    attachment: cred.authenticatorAttachment ?? null,
+                    authDataLen: authData instanceof ArrayBuffer ? authData.byteLength : 0,
+                    pubKeyLen: pubKey instanceof ArrayBuffer ? pubKey.byteLength : 0,
+                    pubKeyAlg: cred.response.getPublicKeyAlgorithm(),
+                    hasInternalTransport: Array.isArray(transports) && transports.includes('internal'),
+                    toJsonOk: Boolean(json && typeof json === 'object'),
+                    toJsonMatchesId: Boolean(json && json.id === cred.id),
+                    toJsonWritableStrict,
+                  };
+                } catch (e) {
+                  return { ok: false, error: String(e && e.name ? e.name + ': ' + e.message : e) };
+                }
+              })()`,
+            );
+
+            // (c) `no-credentials` falls back cleanly to Hybrid QR sheet strictly above tiled + floating panes
+            mockAssertionMode = 'no-credentials';
+            const entitledTopPopoverWc = entitledWin.topPopoverOverlay.getWebContents();
+            await evaluate<boolean>(
+              entitledPaneWc!,
+              `(() => {
+                const challenge = new Uint8Array(16);
+                window.__nativeNoCredsState = { status: 'pending' };
+                navigator.credentials
+                  .get({ publicKey: { challenge, rpId: 'localhost' } })
+                  .then((cred) => {
+                    window.__nativeNoCredsState = {
+                      status: 'resolved',
+                      isPublicKeyCredential: cred instanceof PublicKeyCredential,
+                    };
+                  })
+                  .catch((err) => {
+                    window.__nativeNoCredsState = {
+                      status: 'rejected',
+                      name: err && err.name ? String(err.name) : String(err),
+                    };
+                  });
+                return true;
+              })()`,
+            );
+            const noCredsFallbackQrMounted = await waitForAsync(async () => {
+              if (!entitledWin?.topPopoverOverlay.isMounted() || !entitledTopPopoverWc) return false;
+              return evaluate<boolean>(
+                entitledTopPopoverWc,
+                "document.querySelector('.tilde-webauthn-hybrid-sheet')?.getAttribute('data-hybrid-stage') === 'qr-ready'",
+              );
+            }, 6000, 40);
+
+            // Check z-order of Hybrid QR sheet above BOTH tiled and floating panes
+            const entitledChildren = entitledWin.window.contentView.children;
+            const entitledPopoverView = entitledWin.topPopoverOverlay.getView();
+            const entitledPopoverIdx = entitledPopoverView
+              ? entitledChildren.indexOf(entitledPopoverView)
+              : -1;
+            const entitledSnapNow = entitledWin.controller.getSnapshot();
+            const entitledPaneIndices: number[] = [];
+            for (const p of entitledSnapNow.panes) {
+              const v = entitledWin.paneViews.getHostView(p.id);
+              if (v) entitledPaneIndices.push(entitledChildren.indexOf(v));
+            }
+            for (const fp of entitledSnapNow.floatingPanes ?? []) {
+              const cv = entitledWin.floatingChrome.getView(fp.id);
+              if (cv) entitledPaneIndices.push(entitledChildren.indexOf(cv));
+              const wv = entitledWin.paneViews.getHostView(fp.id);
+              if (wv) entitledPaneIndices.push(entitledChildren.indexOf(wv));
+            }
+            const entitledMaxPaneIdx =
+              entitledPaneIndices.length > 0 ? Math.max(...entitledPaneIndices) : -1;
+            const noCredsQrAboveAllPanes =
+              (entitledSnapNow.floatingPanes ?? []).length >= 1 &&
+              entitledPopoverIdx >= 0 &&
+              entitledMaxPaneIdx >= 0 &&
+              entitledPopoverIdx > entitledMaxPaneIdx;
+
+            // Complete the fallback Hybrid QR ceremony via mock loopback phone so it settles cleanly
+            const noCredsHybridSession = mockPhoneServer.getLatestSession();
+            if (noCredsFallbackQrMounted && noCredsHybridSession) {
+              noCredsHybridSession.triggerBleAdvert();
+            }
+            const noCredsSettled = await waitForAsync(async () => {
+              const st = await evaluate<{ status: string }>(
+                entitledPaneWc!,
+                'window.__nativeNoCredsState || { status: "missing" }',
+              );
+              return st.status === 'resolved' && !entitledWin!.topPopoverOverlay.isMounted();
+            }, 8000, 50);
+
+            // (d) Explicit user cancel (`cancelled`) rejects with NotAllowedError WITHOUT opening a second sheet
+            mockAssertionMode = 'cancelled';
+            const sessionBeforeCancel = mockPhoneServer.getLatestSession();
+            let sheetMountedDuringCancel = false;
+            const cancelCheckRes = await evaluate<{
+              status: string;
+              name?: string;
+              message?: string;
+            }>(
+              entitledPaneWc!,
+              `(async () => {
+                try {
+                  await navigator.credentials.get({
+                    publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
+                  });
+                  return { status: 'resolved' };
+                } catch (err) {
+                  return {
+                    status: 'rejected',
+                    name: err && err.name ? String(err.name) : String(err),
+                    message: err && err.message ? String(err.message) : '',
+                  };
+                }
+              })()`,
+            );
+            await delay(100);
+            sheetMountedDuringCancel = entitledWin.topPopoverOverlay.isMounted();
+            const noNewHybridSessionOnCancel =
+              mockPhoneServer.getLatestSession() === sessionBeforeCancel &&
+              entitledMgr.getPendingHybridPrompts().length === 0;
+
+            macOsPasskeyEntitledMockE2eOk = Boolean(
+              entitledBridgeStatus?.icloudKeychainEntitled === true &&
+                entitledBridgeStatus?.icloudKeychainAuthorizationState === 'authorized' &&
+                mockAssertionCalls >= 3 &&
+                mockRegistrationCalls === 1 &&
+                lastAssertionWindowHandleLen > 0 &&
+                lastAssertionRpId === 'localhost' &&
+                lastRegistrationWindowHandleLen > 0 &&
+                nativeGetRes.ok === true &&
+                nativeGetRes.isPublicKeyCredential === true &&
+                nativeGetRes.isAssertionResponse === true &&
+                nativeGetRes.attachment === 'platform' &&
+                nativeGetRes.toJsonOk === true &&
+                nativeGetRes.toJsonMatchesId === true &&
+                nativeGetRes.toJsonWritableStrict === true &&
+                nativeGetNoPopover &&
+                nativeCreateRes.ok === true &&
+                nativeCreateRes.isPublicKeyCredential === true &&
+                nativeCreateRes.isAttestationResponse === true &&
+                nativeCreateRes.attachment === 'platform' &&
+                Number(nativeCreateRes.authDataLen) > 37 &&
+                Number(nativeCreateRes.pubKeyLen) > 0 &&
+                nativeCreateRes.pubKeyAlg === -7 &&
+                nativeCreateRes.hasInternalTransport === true &&
+                nativeCreateRes.toJsonOk === true &&
+                nativeCreateRes.toJsonMatchesId === true &&
+                nativeCreateRes.toJsonWritableStrict === true &&
+                noCredsFallbackQrMounted &&
+                noCredsQrAboveAllPanes &&
+                noCredsSettled &&
+                cancelCheckRes.status === 'rejected' &&
+                cancelCheckRes.name === 'NotAllowedError' &&
+                !sheetMountedDuringCancel &&
+                noNewHybridSessionOnCancel,
+            );
+            entitledMockDetails = {
+              entitledBridgeStatus,
+              mockAssertionCalls,
+              mockRegistrationCalls,
+              lastAssertionWindowHandleLen,
+              lastRegistrationWindowHandleLen,
+              nativeGetRes,
+              nativeGetNoPopover,
+              nativeCreateRes,
+              noCredsFallbackQrMounted,
+              noCredsQrAboveAllPanes,
+              entitledPopoverIdx,
+              entitledMaxPaneIdx,
+              noCredsSettled,
+              cancelCheckRes,
+              sheetMountedDuringCancel,
+              noNewHybridSessionOnCancel,
+            };
+          } catch (err) {
+            notes.push(`macOS entitled passkey mock E2E failed: ${String(err)}`);
+            entitledMockDetails.error = String(err);
+          } finally {
+            if (entitledWin) {
+              webAuthnE2eDiagnostics.consoleErrors.push(
+                ...entitledWin.diagnostics.consoleErrors,
+                ...entitledWin.topPopoverOverlay.diagnostics.consoleErrors,
+              );
+              webAuthnE2eDiagnostics.pageCrashes.push(
+                ...entitledWin.diagnostics.pageCrashes,
+                ...entitledWin.topPopoverOverlay.diagnostics.pageCrashes,
+              );
+              webAuthnE2eDiagnostics.loadFailures.push(
+                ...entitledWin.diagnostics.loadFailures,
+                ...entitledWin.topPopoverOverlay.diagnostics.loadFailures,
+              );
+            }
+            try {
+              detachEntitledSession?.();
+            } catch {
+              // ignore
+            }
+            try {
+              if (entitledWin && !entitledWin.window.isDestroyed()) {
+                entitledWin.window.destroy();
+              }
+            } catch {
+              // ignore
+            }
+            setActiveMainWindow(prevWinBeforeEntitled);
+            try {
+              entitledMgr?.dispose();
+            } catch {
+              // ignore
+            }
+            try {
+              await entitledSession?.clearStorageData();
+            } catch {
+              // ignore
+            }
+          }
+        }
+
         webAuthnReport = {
           bridgeStatus,
           shellAttachRejected,
           waShellRejectedChannels,
           waTopPopoverRejectedChannels,
           bleSelfTestResult,
+          nativeAddonProbe,
+          entitledMock: {
+            ok: macOsPasskeyEntitledMockE2eOk,
+            ...entitledMockDetails,
+          },
           capabilityProbe,
           googleAuthCoexistence: {
             ok: webAuthnGoogleAuthCoexistenceOk,
@@ -14217,6 +15700,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
 
   if (hasSuite('extensions')) {
     activeDiagEntries.push(['cwsE2e', cwsE2eDiagnostics]);
+    activeDiagEntries.push(['extRuntimeE2e', extRuntimeE2eDiagnostics]);
     Object.assign(checks, {
       track3ExtensionLoadAndMetadata,
       track3ContentScriptAndIsolation,
@@ -14232,6 +15716,15 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       cwsCancelCleansStagedTempOk,
       cwsE2eConsoleClean: cwsE2eDiagnostics.consoleErrors.length === 0,
       cwsE2eNoPageCrash: cwsE2eDiagnostics.pageCrashes.length === 0,
+      extRuntimeDynamicActionAndOnClickedOk,
+      extRuntimeContextMenusOk,
+      extRuntimeCookiesIsolationOk,
+      extRuntimeWebNavigationOk,
+      extRuntimeNotificationsOk,
+      extRuntimeTabsExpandedOk,
+      extRuntimeCommandsAndOptionsPageOk,
+      extRuntimeE2eConsoleClean: extRuntimeE2eDiagnostics.consoleErrors.length === 0,
+      extRuntimeE2eNoPageCrash: extRuntimeE2eDiagnostics.pageCrashes.length === 0,
     });
     details.extensions = track3Report;
   }
@@ -14358,6 +15851,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       webAuthnIpcShellRejectedOk,
       webAuthnBleScannerSelfTestOk,
       webAuthnGoogleAuthCoexistenceOk,
+      macOsPasskeyAddonLoadOk,
+      macOsPasskeyEntitledMockE2eOk,
       webAuthnHybridGetE2eOk,
       webAuthnHybridCreateChoiceE2eOk,
       webAuthnHybridCancelAbortCloseE2eOk,
