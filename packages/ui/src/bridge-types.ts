@@ -315,6 +315,12 @@ export interface TildeSettings {
   memorySaverEnabled: boolean;
   memorySaverIdleMinutes: number;
   memorySaverNeverSleepHosts: string[];
+  /** Master toggle for Tilde's built-in password manager (defaults to `true`; disable when using an extension). */
+  passwordManagerEnabled?: boolean;
+  /** Automatically offer to save or update credentials on form submission (defaults to `true`). */
+  passwordManagerAutoOfferSave?: boolean;
+  /** Require macOS Touch ID / user presence before revealing or copying stored passwords (defaults to `true`). */
+  passwordManagerRequireTouchId?: boolean;
 }
 
 export type TildeSettingsPatch = Partial<TildeSettings>;
@@ -470,6 +476,116 @@ export interface WebAuthnHybridPromptSnapshot {
   canRetry?: boolean;
 }
 
+/** Metadata-only summary of a stored password entry. NEVER includes plaintext password values. */
+export interface PasswordEntrySummary {
+  id: string;
+  origin: string;
+  hostname: string;
+  username: string;
+  displayName?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt?: number;
+  usedCount: number;
+}
+
+export type PasswordAutofillFieldKind = 'username' | 'current-password' | 'new-password';
+
+export interface PasswordAutofillOption {
+  id: string;
+  origin: string;
+  hostname: string;
+  username: string;
+  displayName?: string;
+}
+
+export interface PasswordAutofillPopoverData {
+  paneId: string;
+  origin: string;
+  hostname: string;
+  fieldKind: PasswordAutofillFieldKind;
+  canGeneratePassword: boolean;
+  options: PasswordAutofillOption[];
+}
+
+/** Metadata-only snapshot of a pending credential save/update prompt. NEVER includes plaintext password values. */
+export interface PasswordSavePromptSnapshot {
+  promptId: string;
+  paneId: string;
+  origin: string;
+  hostname: string;
+  username: string;
+  mode: 'save' | 'update';
+  existingEntryId?: string;
+  passwordLength: number;
+  createdAt: number;
+}
+
+export type PasswordSavePromptDecision = 'save' | 'update' | 'never' | 'dismiss';
+
+export interface SavePasswordInput {
+  origin: string;
+  username: string;
+  password: string;
+  displayName?: string;
+}
+
+export interface UpdatePasswordInput {
+  origin?: string;
+  username?: string;
+  password?: string;
+  displayName?: string;
+}
+
+export interface PasswordRevealResult {
+  ok: boolean;
+  password?: string;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface PasswordCopyResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface GeneratePasswordOptions {
+  length?: number;
+  uppercase?: boolean;
+  lowercase?: boolean;
+  digits?: boolean;
+  symbols?: boolean;
+}
+
+export interface GeneratedPasswordResult {
+  password: string;
+  length: number;
+}
+
+export interface PasswordImportResult {
+  ok: boolean;
+  cancelled?: boolean;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  error?: string;
+}
+
+export interface PasswordExportResult {
+  ok: boolean;
+  cancelled?: boolean;
+  exportedCount: number;
+  filePath?: string;
+  error?: string;
+}
+
+export interface NeverSaveOriginEntry {
+  origin: string;
+  hostname: string;
+  createdAt: number;
+}
+
 export interface ToastSnapshot {
   id: string;
   message: string;
@@ -546,7 +662,8 @@ export type TopPopoverKind =
   | 'pane-devtools-menu'
   | 'pane-overflow-menu'
   | 'tabbar-overflow-menu'
-  | 'profile-switcher';
+  | 'profile-switcher'
+  | 'password-autofill';
 
 export interface TopPopoverState {
   kind: TopPopoverKind;
@@ -560,6 +677,7 @@ export interface TopPopoverState {
   /** Authoritative suggestion list synced from the URL bar editor. */
   suggestions?: UrlSuggestion[];
   siteInfo?: SiteInfoSnapshot | null;
+  passwordAutofill?: PasswordAutofillPopoverData | null;
 }
 
 export interface WorkspaceSnapshot {
@@ -646,6 +764,8 @@ export interface WorkspaceSnapshot {
   pendingWebAuthnHybridPrompt?: WebAuthnHybridPromptSnapshot | null;
   /** Platform WebAuthn / Touch ID Passkey capability status, if available. */
   webAuthnStatus?: WebAuthnCapabilityStatus;
+  /** Pending built-in password manager save/update prompt (metadata only, never plaintext), if any. */
+  pendingPasswordSavePrompt?: PasswordSavePromptSnapshot | null;
   /** Active transient toast notifications. */
   toasts?: ToastSnapshot[];
   /** Active browser profile owning this window (defaults to the `'default'` Personal profile). */
@@ -939,6 +1059,25 @@ export interface TildeShellBridge {
   chooseWebAuthnMethod?(requestId: string, method: WebAuthnMethodChoice): Promise<boolean>;
   cancelWebAuthnHybrid?(requestId: string): Promise<boolean>;
   retryWebAuthnHybrid?(requestId: string): Promise<boolean>;
+  /** Built-in password manager vault, CSV import/export, autofill, and save prompt controls. */
+  listPasswords?(query?: string): Promise<PasswordEntrySummary[]>;
+  savePassword?(input: SavePasswordInput): Promise<PasswordEntrySummary>;
+  updatePassword?(id: string, patch: UpdatePasswordInput): Promise<PasswordEntrySummary | null>;
+  deletePassword?(id: string): Promise<boolean>;
+  revealPassword?(id: string): Promise<PasswordRevealResult>;
+  copyPassword?(id: string): Promise<PasswordCopyResult>;
+  generatePassword?(options?: GeneratePasswordOptions): Promise<GeneratedPasswordResult>;
+  listNeverSavePasswordOrigins?(): Promise<NeverSaveOriginEntry[]>;
+  removeNeverSavePasswordOrigin?(origin: string): Promise<boolean>;
+  importPasswordsCsv?(filePath?: string): Promise<PasswordImportResult>;
+  exportPasswordsCsv?(filePath?: string): Promise<PasswordExportResult>;
+  selectPasswordAutofill?(paneId: string, entryId: string): Promise<boolean>;
+  fillGeneratedPassword?(paneId: string, options?: GeneratePasswordOptions): Promise<boolean>;
+  respondPasswordSavePrompt?(
+    promptId: string,
+    decision: PasswordSavePromptDecision,
+    options?: { username?: string },
+  ): Promise<boolean>;
 }
 
 export interface TildeOverlayBridge {

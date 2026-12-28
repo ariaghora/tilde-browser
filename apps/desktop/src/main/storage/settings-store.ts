@@ -74,11 +74,18 @@ export interface MemorySaverSettings {
   neverSleepAudible: boolean;
 }
 
+export interface PasswordManagerSettings {
+  enabled: boolean;
+  autoOfferSave: boolean;
+  requireTouchId: boolean;
+}
+
 export interface TildeSettings {
   general: GeneralSettings;
   appearance: AppearanceSettings;
   privacy: PrivacySettings;
   memorySaver: MemorySaverSettings;
+  passwords: PasswordManagerSettings;
 }
 
 export interface TildeSettingsPatch {
@@ -86,6 +93,7 @@ export interface TildeSettingsPatch {
   appearance?: Partial<AppearanceSettings>;
   privacy?: Partial<PrivacySettings>;
   memorySaver?: Partial<MemorySaverSettings>;
+  passwords?: Partial<PasswordManagerSettings>;
 }
 
 export type SettingsChangeListener = (
@@ -159,6 +167,11 @@ export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
     neverSleepPinned: true,
     neverSleepAudible: true,
   }),
+  passwords: Object.freeze({
+    enabled: true,
+    autoOfferSave: true,
+    requireTouchId: true,
+  }),
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -222,6 +235,7 @@ export function cloneSettings(settings: TildeSettings): TildeSettings {
       ...settings.memorySaver,
       excludedDomains: [...settings.memorySaver.excludedDomains],
     },
+    passwords: { ...settings.passwords },
   };
 }
 
@@ -234,6 +248,7 @@ export function normalizeSettings(raw: unknown): TildeSettings {
   const appearanceRaw = isRecord(root.appearance) ? root.appearance : {};
   const privacyRaw = isRecord(root.privacy) ? root.privacy : {};
   const memorySaverRaw = isRecord(root.memorySaver) ? root.memorySaver : {};
+  const passwordsRaw = isRecord(root.passwords) ? root.passwords : {};
 
   return {
     general: {
@@ -338,6 +353,20 @@ export function normalizeSettings(raw: unknown): TildeSettings {
         DEFAULT_TILDE_SETTINGS.memorySaver.neverSleepAudible,
       ),
     },
+    passwords: {
+      enabled: normalizeBoolean(
+        passwordsRaw.enabled,
+        DEFAULT_TILDE_SETTINGS.passwords.enabled,
+      ),
+      autoOfferSave: normalizeBoolean(
+        passwordsRaw.autoOfferSave,
+        DEFAULT_TILDE_SETTINGS.passwords.autoOfferSave,
+      ),
+      requireTouchId: normalizeBoolean(
+        passwordsRaw.requireTouchId,
+        DEFAULT_TILDE_SETTINGS.passwords.requireTouchId,
+      ),
+    },
   };
 }
 
@@ -410,6 +439,14 @@ function settingsEqual(a: TildeSettings, b: TildeSettings): boolean {
     }
   }
 
+  if (
+    a.passwords.enabled !== b.passwords.enabled ||
+    a.passwords.autoOfferSave !== b.passwords.autoOfferSave ||
+    a.passwords.requireTouchId !== b.passwords.requireTouchId
+  ) {
+    return false;
+  }
+
   return true;
 }
 
@@ -466,6 +503,7 @@ export class SettingsStore {
       appearance: mergeSection(previous.appearance, patch?.appearance),
       privacy: mergeSection(previous.privacy, patch?.privacy),
       memorySaver: mergeSection(previous.memorySaver, patch?.memorySaver),
+      passwords: mergeSection(previous.passwords, patch?.passwords),
     };
     const next = normalizeSettings(mergedRaw);
     this.current = next;

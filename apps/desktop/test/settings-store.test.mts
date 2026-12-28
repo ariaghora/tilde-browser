@@ -107,6 +107,11 @@ test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-ex
       neverSleepPinned: true,
       neverSleepAudible: true,
     },
+    passwords: {
+      enabled: true,
+      autoOfferSave: true,
+      requireTouchId: true,
+    },
   });
 
   assert.equal(storageBarrel.SettingsStore, SettingsStore);
@@ -476,6 +481,113 @@ test('SettingsStore persists general.autoCheckUpdates and normalizes missing/inv
       createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().general.autoCheckUpdates,
       true,
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore persists passwords settings, supports partial patches, normalizes legacy/invalid payloads, and resets cleanly', () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Fresh store defaults all passwords flags to true and returns defensive clones.
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(store.get().passwords, {
+      enabled: true,
+      autoOfferSave: true,
+      requireTouchId: true,
+    });
+
+    const snapshot = store.get();
+    snapshot.passwords.enabled = false;
+    assert.equal(store.get().passwords.enabled, true);
+
+    const events: Array<{
+      prev: SettingsStoreModule.PasswordManagerSettings;
+      next: SettingsStoreModule.PasswordManagerSettings;
+    }> = [];
+    store.onChange((next, prev) => {
+      events.push({ prev: prev.passwords, next: next.passwords });
+    });
+
+    // 2. Partial patch updates only targeted field and preserves untouched fields.
+    const afterDisable = store.update({ passwords: { enabled: false } });
+    assert.deepEqual(afterDisable.passwords, {
+      enabled: false,
+      autoOfferSave: true,
+      requireTouchId: true,
+    });
+
+    // No-op update with identical passwords value must not fire duplicate notifications.
+    store.update({ passwords: { enabled: false } });
+    assert.equal(events.length, 1);
+
+    // Patching another passwords field preserves enabled: false.
+    const afterPartial = store.update({
+      passwords: { autoOfferSave: false, requireTouchId: false },
+    });
+    assert.deepEqual(afterPartial.passwords, {
+      enabled: false,
+      autoOfferSave: false,
+      requireTouchId: false,
+    });
+    assert.equal(events.length, 2);
+
+    // Patching an unrelated section preserves passwords values.
+    const afterUnrelated = store.update({ general: { searchEngine: 'kagi' } });
+    assert.deepEqual(afterUnrelated.passwords, {
+      enabled: false,
+      autoOfferSave: false,
+      requireTouchId: false,
+    });
+    assert.equal(afterUnrelated.general.searchEngine, 'kagi');
+
+    // 3. Reloading from disk preserves persisted passwords settings.
+    const reloaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(reloaded.get().passwords, {
+      enabled: false,
+      autoOfferSave: false,
+      requireTouchId: false,
+    });
+
+    // 4. reset() restores passwords defaults on disk and notifies listeners.
+    const afterReset = store.reset();
+    assert.deepEqual(afterReset.passwords, {
+      enabled: true,
+      autoOfferSave: true,
+      requireTouchId: true,
+    });
+    assert.deepEqual(
+      createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } }).get().passwords,
+      DEFAULT_TILDE_SETTINGS.passwords,
+    );
+
+    // 5. Backward-compatible normalization for legacy settings.json lacking `passwords`.
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({
+        general: { searchEngine: 'duckduckgo' },
+        memorySaver: { enabled: false },
+      }),
+      'utf8',
+    );
+    const legacyLoaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(legacyLoaded.get().passwords, {
+      enabled: true,
+      autoOfferSave: true,
+      requireTouchId: true,
+    });
+    assert.equal(legacyLoaded.get().general.searchEngine, 'duckduckgo');
+    assert.equal(legacyLoaded.get().memorySaver.enabled, false);
+
+    // 6. Invalid non-boolean values fall back safely to true.
+    const normalizedInvalid = normalizeSettings({
+      passwords: { enabled: 'no', autoOfferSave: 0, requireTouchId: null },
+    });
+    assert.deepEqual(normalizedInvalid.passwords, {
+      enabled: true,
+      autoOfferSave: true,
+      requireTouchId: true,
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

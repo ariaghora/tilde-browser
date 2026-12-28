@@ -15,12 +15,22 @@ import type {
   DockDirection,
   ExtensionLoadResult,
   ExtensionSnapshot,
+  GeneratedPasswordResult,
+  GeneratePasswordOptions,
   IPC_CHANNELS,
   LinkDragStartPayload,
   LinkDropPayload,
+  NeverSaveOriginEntry,
+  PasswordCopyResult,
+  PasswordEntrySummary,
+  PasswordExportResult,
+  PasswordImportResult,
+  PasswordRevealResult,
+  PasswordSavePromptDecision,
   PermissionDecision,
   ProfileSummary,
   Rect,
+  SavePasswordInput,
   SiteInfoSnapshot,
   SitePermissionEntry,
   SitePermissionKind,
@@ -31,6 +41,7 @@ import type {
   TildeSettingsPatch,
   TildeShellBridge,
   TopPopoverState,
+  UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
@@ -171,6 +182,20 @@ const CH: typeof IPC_CHANNELS.shell = {
   chooseWebAuthnMethod: 'tilde:choose-webauthn-method',
   cancelWebAuthnHybrid: 'tilde:cancel-webauthn-hybrid',
   retryWebAuthnHybrid: 'tilde:retry-webauthn-hybrid',
+  listPasswords: 'tilde:list-passwords',
+  savePassword: 'tilde:save-password',
+  updatePassword: 'tilde:update-password',
+  deletePassword: 'tilde:delete-password',
+  revealPassword: 'tilde:reveal-password',
+  copyPassword: 'tilde:copy-password',
+  generatePassword: 'tilde:generate-password',
+  listNeverSavePasswordOrigins: 'tilde:list-never-save-password-origins',
+  removeNeverSavePasswordOrigin: 'tilde:remove-never-save-password-origin',
+  importPasswordsCsv: 'tilde:import-passwords-csv',
+  exportPasswordsCsv: 'tilde:export-passwords-csv',
+  selectPasswordAutofill: 'tilde:select-password-autofill',
+  fillGeneratedPassword: 'tilde:fill-generated-password',
+  respondPasswordSavePrompt: 'tilde:respond-password-save-prompt',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -783,6 +808,78 @@ const bridge: Required<TildeShellBridge> = {
 
   retryWebAuthnHybrid(requestId: string): Promise<boolean> {
     return ipcRenderer.invoke(CH.retryWebAuthnHybrid, requestId) as Promise<boolean>;
+  },
+
+  listPasswords(query?: string): Promise<PasswordEntrySummary[]> {
+    return ipcRenderer.invoke(CH.listPasswords, query) as Promise<PasswordEntrySummary[]>;
+  },
+
+  savePassword(input: SavePasswordInput): Promise<PasswordEntrySummary> {
+    return ipcRenderer.invoke(CH.savePassword, input) as Promise<PasswordEntrySummary>;
+  },
+
+  updatePassword(id: string, patch: UpdatePasswordInput): Promise<PasswordEntrySummary | null> {
+    return ipcRenderer.invoke(
+      CH.updatePassword,
+      id,
+      patch,
+    ) as Promise<PasswordEntrySummary | null>;
+  },
+
+  deletePassword(id: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.deletePassword, id) as Promise<boolean>;
+  },
+
+  revealPassword(id: string): Promise<PasswordRevealResult> {
+    return ipcRenderer.invoke(CH.revealPassword, id) as Promise<PasswordRevealResult>;
+  },
+
+  copyPassword(id: string): Promise<PasswordCopyResult> {
+    return ipcRenderer.invoke(CH.copyPassword, id) as Promise<PasswordCopyResult>;
+  },
+
+  generatePassword(options?: GeneratePasswordOptions): Promise<GeneratedPasswordResult> {
+    return ipcRenderer.invoke(CH.generatePassword, options) as Promise<GeneratedPasswordResult>;
+  },
+
+  listNeverSavePasswordOrigins(): Promise<NeverSaveOriginEntry[]> {
+    return ipcRenderer.invoke(CH.listNeverSavePasswordOrigins) as Promise<NeverSaveOriginEntry[]>;
+  },
+
+  removeNeverSavePasswordOrigin(origin: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.removeNeverSavePasswordOrigin, origin) as Promise<boolean>;
+  },
+
+  importPasswordsCsv(filePath?: string): Promise<PasswordImportResult> {
+    return ipcRenderer.invoke(CH.importPasswordsCsv, filePath) as Promise<PasswordImportResult>;
+  },
+
+  exportPasswordsCsv(filePath?: string): Promise<PasswordExportResult> {
+    return ipcRenderer.invoke(CH.exportPasswordsCsv, filePath) as Promise<PasswordExportResult>;
+  },
+
+  selectPasswordAutofill(paneId: string, entryId: string): Promise<boolean> {
+    return ipcRenderer.invoke(CH.selectPasswordAutofill, paneId, entryId) as Promise<boolean>;
+  },
+
+  fillGeneratedPassword(
+    paneId: string,
+    options?: GeneratePasswordOptions,
+  ): Promise<boolean> {
+    return ipcRenderer.invoke(CH.fillGeneratedPassword, paneId, options) as Promise<boolean>;
+  },
+
+  respondPasswordSavePrompt(
+    promptId: string,
+    decision: PasswordSavePromptDecision,
+    options?: { username?: string },
+  ): Promise<boolean> {
+    return ipcRenderer.invoke(
+      CH.respondPasswordSavePrompt,
+      promptId,
+      decision,
+      options,
+    ) as Promise<boolean>;
   },
 };
 
