@@ -32,8 +32,10 @@ import {
   chromeExtensionBridgeRegistry,
   extractManifestCommands,
   manifestHasServiceWorker,
+  type ChromeBridgeExtensionMetadata,
   type ChromeCommandInfo,
 } from './chrome-api-bridge';
+import { ChromeActionStateStore } from './chrome-action-store';
 import { extractManifestPermissionLists, normalizeChromeExtensionId } from './webstore';
 
 /**
@@ -170,6 +172,7 @@ export interface ExtensionChangeEvent {
     | 'disabled'
     | 'updated'
     | 'pinned'
+    | 'action-state'
     | 'session-sync';
   extensionId?: string;
   extension?: ExtensionSnapshot;
@@ -183,6 +186,8 @@ export interface ExtensionManagerOptions extends DataDirOptions {
   dialog?: ExtensionDialogLike | null;
   /** Optional parent BaseWindow getter for native open dialog sheets. */
   getParentWindow?: () => unknown;
+  /** Optional externally shared `ChromeActionStateStore` for dynamic `chrome.action` overrides. */
+  actionStore?: ChromeActionStateStore;
   /** Optional change listener invoked whenever the extension list updates. */
   onChange?: (extensions: ExtensionSnapshot[], change?: ExtensionChangeEvent) => void;
   /** Optional lifecycle listener for `chrome.management` onInstalled/onUninstalled/onEnabled/onDisabled events. */
@@ -350,6 +355,9 @@ export class ExtensionManager {
   private runtimeSession: ExtensionSessionLike | null = null;
   private sessionHooksBound = false;
   private detachChromeApiBridge: (() => void) | null = null;
+  private readonly actionStore: ChromeActionStateStore;
+  private readonly ownsActionStore: boolean;
+  private unsubscribeActionStore: (() => void) | null = null;
   private initialized = false;
   private disposed = false;
 
@@ -386,6 +394,10 @@ export class ExtensionManager {
     if (!entry || !entry.loaded) return;
     entry.loaded = false;
     entry.url = undefined;
+    this.actionStore.clearExtension(entry.id);
+    if (this.runtimeSession) {
+      chromeExtensionBridgeRegistry.clearExtensionState(this.runtimeSession, entry.id);
+    }
     this.emitChange({
       reason: 'session-sync',
       extensionId: entry.id,
@@ -402,6 +414,33 @@ export class ExtensionManager {
     this.getParentWindow = options.getParentWindow;
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? defaultLog;
+
+    this.ownsActionStore = !options.actionStore;
+    this.actionStore =
+      options.actionStore ??
+      new ChromeActionStateStore({
+        resolveExtensionDir: (extensionId) => this.findEntryById(extensionId)?.path,
+        getExtensionDefaults: (extensionId) => {
+          const entry = this.findEntryById(extensionId);
+          if (!entry) return null;
+          return {
+            extensionDir: entry.path,
+            actionTitle: entry.actionTitle,
+            defaultPopup: entry.defaultPopup,
+            iconDataUrl: entry.iconDataUrl,
+          };
+        },
+      });
+    this.unsubscribeActionStore = this.actionStore.subscribe((event) => {
+      if (this.disposed || !event.extensionId) return;
+      const entry = this.findEntryById(event.extensionId);
+      if (!entry) return;
+      this.emitChange({
+        reason: 'action-state',
+        extensionId: entry.id,
+        extension: this.toSnapshot(entry),
+      });
+    });
 
     if (options.onChange) {
       this.listeners.add(options.onChange);
@@ -421,6 +460,11 @@ export class ExtensionManager {
 
   getExtractedRootDir(): string {
     return this.extractedRootDir;
+  }
+
+  /** Returns the per-profile `ChromeActionStateStore` overlaying dynamic `chrome.action` state. */
+  getActionStore(): ChromeActionStateStore {
+    return this.actionStore;
   }
 
   subscribe(
@@ -495,20 +539,45 @@ export class ExtensionManager {
   }
 
   /** Returns cloned snapshots of all registered extensions in stable installation order. */
-  listExtensions(): ExtensionSnapshot[] {
+  listExtensions(tabId?: number): ExtensionSnapshot[] {
     return Array.from(this.entries.values())
       .sort((a, b) => a.addedAt - b.addedAt || a.name.localeCompare(b.name))
-      .map((entry) => this.toSnapshot(entry));
+      .map((entry) => this.toSnapshot(entry, tabId));
   }
 
-  getExtension(extensionId: string): ExtensionSnapshot | null {
-    return this.getExtensionById(extensionId);
+  getExtension(extensionId: string, tabId?: number): ExtensionSnapshot | null {
+    return this.getExtensionById(extensionId, tabId);
   }
 
   /** Looks up an extension snapshot by runtime ID or persisted Chrome Web Store ID. */
-  getExtensionById(id: string): ExtensionSnapshot | null {
+  getExtensionById(id: string, tabId?: number): ExtensionSnapshot | null {
     const entry = this.findEntryById(id);
-    return entry ? this.toSnapshot(entry) : null;
+    return entry ? this.toSnapshot(entry, tabId) : null;
+  }
+
+  /** Returns bridge-scoped extension metadata (permissions, directory, options URL, commands). */
+  getBridgeExtensionMetadata(extensionId: string): ChromeBridgeExtensionMetadata | null {
+    const entry = this.findEntryById(extensionId);
+    if (!entry) return null;
+    const baseUrl = normalizeExtensionBaseUrl(entry.id, entry.url);
+    return {
+      id: entry.id,
+      name: entry.name,
+      path: entry.path,
+      ...(entry.iconDataUrl ? { iconDataUrl: entry.iconDataUrl } : {}),
+      ...(entry.actionTitle ? { actionTitle: entry.actionTitle } : {}),
+      ...(entry.defaultPopup ? { defaultPopup: entry.defaultPopup } : {}),
+      ...(entry.optionsPage
+        ? {
+            optionsPage: entry.optionsPage,
+            optionsUrl: resolveExtensionPageUrl(baseUrl, entry.optionsPage),
+          }
+        : {}),
+      permissions: entry.permissions ? [...entry.permissions] : [],
+      hostPermissions: entry.hostPermissions ? [...entry.hostPermissions] : [],
+      commands: entry.commands ? entry.commands.map((cmd) => ({ ...cmd })) : [],
+      allowFileAccess: true,
+    };
   }
 
   /** Returns manifest-declared `chrome.commands` for `extensionId` (used by the Chrome extension API bridge). */
@@ -541,7 +610,7 @@ export class ExtensionManager {
       shortName: entry?.shortName || item.name,
       description: item.description ?? '',
       version: item.version,
-      enabled: item.enabled,
+      enabled: entry ? entry.enabled : item.enabled,
       mayDisable: true,
       isApp: false,
       type: 'extension',
@@ -824,6 +893,10 @@ export class ExtensionManager {
       if (entry.loaded) {
         this.unloadFromSession(entry.id);
       }
+      this.actionStore.clearExtension(entry.id);
+      if (this.runtimeSession) {
+        chromeExtensionBridgeRegistry.clearExtensionState(this.runtimeSession, entry.id);
+      }
       entry.enabled = false;
       entry.loaded = false;
       entry.url = undefined;
@@ -866,6 +939,10 @@ export class ExtensionManager {
       this.unloadFromSession(entry.id);
       entry.loaded = false;
       entry.url = undefined;
+    }
+    this.actionStore.clearExtension(entry.id);
+    if (this.runtimeSession) {
+      chromeExtensionBridgeRegistry.clearExtensionState(this.runtimeSession, entry.id);
     }
 
     const parsed = parseExtensionManifest(entry.path);
@@ -913,6 +990,10 @@ export class ExtensionManager {
     if (entry.loaded) {
       this.unloadFromSession(entry.id);
     }
+    this.actionStore.clearExtension(entry.id);
+    if (this.runtimeSession) {
+      chromeExtensionBridgeRegistry.clearExtensionState(this.runtimeSession, entry.id);
+    }
 
     this.entries.delete(entry.id);
     this.persistRegistry();
@@ -945,6 +1026,19 @@ export class ExtensionManager {
       // ignore
     }
     this.detachChromeApiBridge = null;
+    try {
+      this.unsubscribeActionStore?.();
+    } catch {
+      // ignore
+    }
+    this.unsubscribeActionStore = null;
+    if (this.ownsActionStore) {
+      try {
+        this.actionStore.dispose();
+      } catch {
+        // ignore
+      }
+    }
     const extApi = this.runtimeSession?.extensions;
     if (this.sessionHooksBound && extApi) {
       if (typeof extApi.off === 'function') {
@@ -998,7 +1092,9 @@ export class ExtensionManager {
     extApi.on('extension-unloaded', this.handleSessionExtensionUnloaded);
     if (sess && !this.detachChromeApiBridge) {
       this.detachChromeApiBridge = chromeExtensionBridgeRegistry.attachSession(sess, {
+        actionStore: this.actionStore,
         getExtensionCommands: (extensionId) => this.getExtensionCommands(extensionId),
+        getExtensionInfo: (extensionId) => this.getBridgeExtensionMetadata(extensionId),
         log: this.log,
       });
     }
@@ -1291,25 +1387,31 @@ export class ExtensionManager {
     }
   }
 
-  private toSnapshot(entry: ExtensionEntry): ExtensionSnapshot {
+  private toSnapshot(entry: ExtensionEntry, tabId?: number): ExtensionSnapshot {
     const baseUrl = normalizeExtensionBaseUrl(entry.id, entry.url);
+    const effectiveAction = this.actionStore.getEffectiveState(entry.id, tabId);
+    const effectiveIcon = effectiveAction.iconDataUrl || entry.iconDataUrl;
+    const effectivePopup = effectiveAction.defaultPopup;
+    const effectiveActionTitle = effectiveAction.actionTitle;
+    const effectiveEnabled = entry.enabled && effectiveAction.actionEnabled;
     return {
       id: entry.id,
       name: entry.name,
       version: entry.version,
       description: entry.description,
       ...(entry.manifestVersion !== undefined ? { manifestVersion: entry.manifestVersion } : {}),
-      ...(entry.iconDataUrl
-        ? { iconDataUrl: entry.iconDataUrl, iconUrl: entry.iconDataUrl }
+      ...(effectiveIcon
+        ? { iconDataUrl: effectiveIcon, iconUrl: effectiveIcon }
         : {}),
-      ...(entry.defaultPopup
+      ...(effectivePopup
         ? {
-            defaultPopup: entry.defaultPopup,
-            popupUrl: resolveExtensionPageUrl(baseUrl, entry.defaultPopup),
+            defaultPopup: effectivePopup,
+            popupUrl: resolveExtensionPageUrl(baseUrl, effectivePopup),
             hasPopup: true,
           }
         : { hasPopup: false }),
-      ...(entry.actionTitle ? { actionTitle: entry.actionTitle } : {}),
+      ...(effectiveActionTitle ? { actionTitle: effectiveActionTitle } : {}),
+      ...(effectiveAction.badge ? { badge: { ...effectiveAction.badge } } : {}),
       ...(entry.optionsPage
         ? {
             optionsPage: entry.optionsPage,
@@ -1317,7 +1419,7 @@ export class ExtensionManager {
             hasOptionsPage: true,
           }
         : { hasOptionsPage: false }),
-      enabled: entry.enabled,
+      enabled: effectiveEnabled,
       pinned: entry.pinned,
       loaded: entry.loaded,
       path: entry.path,

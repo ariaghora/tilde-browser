@@ -5,3 +5,8 @@ export * from './popup-host';
 export * from './webstore';
 export * from './webstore-coordinator';
 export * from './chrome-api-bridge';
+export * from './chrome-action-store';
+export * from './chrome-context-menus';
+export * from './chrome-cookies-bridge';
+export * from './chrome-web-navigation';
+export * from './chrome-notifications';

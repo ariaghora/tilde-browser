@@ -32,6 +32,39 @@ import type {
 } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  ChromeActionStateStore,
+  colorStringToChromeRgba,
+  type ChromeActionBadgeColorDetails,
+  type ChromeActionBadgeTextDetails,
+  type ChromeActionIconDetails,
+  type ChromeActionPopupDetails,
+  type ChromeActionTabDetails,
+  type ChromeActionTitleDetails,
+} from './chrome-action-store';
+import {
+  ChromeContextMenusRegistry,
+  type ChromeContextMenuCreateProperties,
+  type ChromeContextMenuId,
+  type ChromeContextMenuOnClickData,
+  type ChromeContextMenuUpdateProperties,
+} from './chrome-context-menus';
+import {
+  ChromeCookiesBridge,
+  type ChromeCookieGetAllDetails,
+  type ChromeCookieGetDetails,
+  type ChromeCookieRemoveDetails,
+  type ChromeCookieSetDetails,
+  type ElectronCookieSessionLike,
+  type ElectronCookiesLike,
+} from './chrome-cookies-bridge';
+import {
+  ChromeNotificationsBridge,
+  type ChromeNotificationOptions,
+  type ElectronNotificationConstructor,
+} from './chrome-notifications';
+import { ChromeWebNavigationTracker } from './chrome-web-navigation';
+import { resolvePathInsideExtension } from './manifest';
 
 export const CHROME_EXT_RPC_CHANNEL = 'tilde:ext-api:rpc';
 export const CHROME_EXT_EVENT_CHANNEL = 'tilde:ext-api:event';
@@ -107,6 +140,37 @@ export interface ChromeTabsUpdateProperties {
   autoDiscardable?: boolean;
 }
 
+export interface ChromeTabsCaptureVisibleTabOptions {
+  format?: 'jpeg' | 'png';
+  quality?: number;
+}
+
+export interface ChromeTabsMoveProperties {
+  windowId?: number;
+  index: number;
+}
+
+export interface ChromeTabsHighlightInfo {
+  windowId?: number;
+  tabs: number | number[];
+}
+
+export interface ChromeTabsInjectDetails {
+  code?: string;
+  file?: string;
+  allFrames?: boolean;
+  frameId?: number;
+  matchAboutBlank?: boolean;
+  runAt?: 'document_start' | 'document_end' | 'document_idle';
+  cssOrigin?: 'author' | 'user';
+}
+
+export interface ChromePlatformInfo {
+  os: 'mac' | 'win' | 'android' | 'cros' | 'linux' | 'openbsd' | 'fuchsia';
+  arch: 'arm' | 'arm64' | 'x86-32' | 'x86-64' | 'mips' | 'mips64';
+  nacl_arch: 'arm' | 'arm64' | 'x86-32' | 'x86-64' | 'mips' | 'mips64';
+}
+
 export interface ChromeWindowInfo {
   id: number;
   focused: boolean;
@@ -165,6 +229,21 @@ export interface ChromeExtensionBridgeEvent {
   args: unknown[];
 }
 
+export interface ChromeBridgeExtensionMetadata {
+  id: string;
+  name: string;
+  path?: string;
+  iconDataUrl?: string;
+  actionTitle?: string;
+  defaultPopup?: string;
+  optionsPage?: string;
+  optionsUrl?: string;
+  permissions?: string[];
+  hostPermissions?: string[];
+  commands?: ChromeCommandInfo[];
+  allowFileAccess?: boolean;
+}
+
 export interface ChromeExtensionWindowHost {
   readonly windowId: number;
   readonly profileId: string;
@@ -180,18 +259,82 @@ export interface ChromeExtensionWindowHost {
   focusChromeWindow(): void;
   updateChromeWindow(updateInfo: ChromeWindowsUpdateInfo): ChromeWindowInfo;
   closeChromeWindow(): void;
+  // Optional expanded Chrome Extension runtime callbacks (all have clean fallbacks).
+  getTabWebContents?(tabId: number): WebContents | null;
+  goBackChromeTab?(tabId: number): boolean;
+  goForwardChromeTab?(tabId: number): boolean;
+  duplicateChromeTab?(tabId: number): ChromeTabInfo | null;
+  moveChromeTab?(tabId: number, moveProps: ChromeTabsMoveProperties): ChromeTabInfo | null;
+  highlightChromeTabs?(tabIndices: number[]): ChromeWindowInfo | null;
+  discardChromeTab?(tabId: number): ChromeTabInfo | null;
+  getChromeTabZoom?(tabId: number): number | null;
+  setChromeTabZoom?(tabId: number, zoomFactor: number): boolean;
+  captureVisibleChromeTab?(options?: ChromeTabsCaptureVisibleTabOptions): Promise<string> | string;
+  insertChromeTabCss?(
+    tabId: number,
+    css: string,
+    details?: ChromeTabsInjectDetails,
+  ): Promise<string | void> | string | void;
+  removeChromeTabCss?(
+    tabId: number,
+    css: string,
+    details?: ChromeTabsInjectDetails,
+  ): Promise<void> | void;
+  executeChromeTabScript?(
+    tabId: number,
+    code: string,
+    details?: ChromeTabsInjectDetails,
+  ): Promise<unknown[]> | unknown[];
+  openExtensionActionPopup?(extensionId: string, windowId?: number): Promise<boolean> | boolean;
+  openExtensionOptionsPage?(
+    extensionId: string,
+    optionsUrl: string,
+  ): Promise<ChromeTabInfo | null> | ChromeTabInfo | null;
+}
+
+/** Canonical host adapter type alias for MainWindow / test adapters. */
+export type ChromeExtensionHostAdapter = ChromeExtensionWindowHost;
+
+export interface ChromeWebNavigationBridgeInput {
+  kind:
+    | 'will-navigate'
+    | 'did-start-navigation'
+    | 'did-navigate'
+    | 'dom-ready'
+    | 'did-finish-load'
+    | 'did-fail-load'
+    | 'did-navigate-in-page';
+  tabId: number;
+  url: string;
+  isMainFrame?: boolean;
+  isInPlace?: boolean;
+  frameProcessId?: number;
+  frameRoutingId?: number;
+  processId?: number;
+  errorCode?: number;
+  errorDescription?: string;
+  timeStamp?: number;
 }
 
 export interface ChromeExtensionRpcCaller {
   extensionId: string | null;
   currentWindowId: number | null;
   profileId?: string;
+  senderTabId?: number | null;
 }
 
 export interface AttachExtensionBridgeSessionOptions {
   profileId?: string;
   preloadPath?: string;
   getExtensionCommands?: (extensionId: string) => ChromeCommandInfo[];
+  getExtensionInfo?: (extensionId: string) => ChromeBridgeExtensionMetadata | null | undefined;
+  actionStore?: ChromeActionStateStore;
+  contextMenus?: ChromeContextMenusRegistry;
+  cookiesBridge?: ChromeCookiesBridge | null;
+  cookies?: ElectronCookiesLike;
+  webNavigation?: ChromeWebNavigationTracker;
+  notifications?: ChromeNotificationsBridge;
+  NotificationCtor?: ElectronNotificationConstructor | null;
   log?: (message: string) => void;
 }
 
@@ -453,6 +596,104 @@ export function resolveDefaultExtensionApiPreloadPath(): string {
   return path.resolve(__dirname, '../../preload/extension-api-preload.js');
 }
 
+/** Returns Chrome `runtime.getPlatformInfo()` metadata for the current macOS process. */
+export function getChromePlatformInfo(): ChromePlatformInfo {
+  const arch: ChromePlatformInfo['arch'] = process.arch === 'arm64' ? 'arm64' : 'x86-64';
+  return {
+    os: 'mac',
+    arch,
+    nacl_arch: arch,
+  };
+}
+
+const RESTRICTED_INJECTION_SCHEMES = new Set([
+  'chrome:',
+  'chrome-extension:',
+  'devtools:',
+  'tilde:',
+  'javascript:',
+  'view-source:',
+  'data:',
+  'about:',
+]);
+
+/**
+ * Enforces Chrome-spec host / `activeTab` / `file://` permission checks before
+ * `tabs.executeScript`, `tabs.insertCSS`, or `tabs.removeCSS` runs against a tab.
+ */
+export function canExtensionInjectIntoUrl(
+  rawUrl: string | null | undefined,
+  meta: ChromeBridgeExtensionMetadata | null | undefined,
+  options: { isActiveTab?: boolean } = {},
+): { allowed: boolean; reason?: string } {
+  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { allowed: false, reason: 'Cannot access a tab with an empty URL.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { allowed: false, reason: `Cannot access invalid URL: "${rawUrl}".` };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (RESTRICTED_INJECTION_SCHEMES.has(protocol)) {
+    return { allowed: false, reason: `Cannot access a ${protocol}// URL.` };
+  }
+
+  const perms = new Set(meta?.permissions ?? []);
+  const hostPatterns: string[] = [];
+  for (const pattern of meta?.hostPermissions ?? []) {
+    if (typeof pattern === 'string' && pattern.trim()) hostPatterns.push(pattern.trim());
+  }
+  // MV2 manifests may list host patterns inside `permissions`.
+  for (const entry of meta?.permissions ?? []) {
+    if (typeof entry === 'string' && (entry === '<all_urls>' || entry.includes('://'))) {
+      hostPatterns.push(entry.trim());
+    }
+  }
+
+  if (protocol === 'file:') {
+    if (meta?.allowFileAccess !== true) {
+      return {
+        allowed: false,
+        reason: 'Cannot access a file:// URL without explicit file scheme permission.',
+      };
+    }
+    const matchesFilePattern = hostPatterns.some((pattern) => {
+      const lower = pattern.toLowerCase();
+      if (lower === '<all_urls>') return true;
+      if (!lower.startsWith('file://')) return false;
+      return matchesChromeUrlPattern(parsed.toString(), pattern);
+    });
+    if (!matchesFilePattern) {
+      return {
+        allowed: false,
+        reason: `Extension lacks host permission for file URL "${parsed.toString()}".`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return { allowed: false, reason: `Cannot access unsupported URL scheme "${protocol}".` };
+  }
+
+  const hasMatchingHost = hostPatterns.some((pattern) =>
+    matchesChromeUrlPattern(parsed.toString(), pattern),
+  );
+  if (hasMatchingHost) {
+    return { allowed: true };
+  }
+  if (perms.has('activeTab') && options.isActiveTab === true) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: `Cannot access contents of url "${parsed.toString()}". Extension manifest must request permission to access this host.`,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Electron runtime helpers (lazy require so this module stays pure-Node testable)
 // ---------------------------------------------------------------------------
@@ -535,9 +776,27 @@ interface SessionBridgeAttachment {
   profileId?: string;
   readonly preloadIds: string[];
   readonly commandProviders: Set<(extensionId: string) => ChromeCommandInfo[]>;
+  readonly extensionInfoProviders: Set<
+    (extensionId: string) => ChromeBridgeExtensionMetadata | null | undefined
+  >;
   readonly extensionFrames: Set<WebContents>;
   readonly boundServiceWorkers: WeakSet<object>;
   readonly activeServiceWorkers: Map<number, ServiceWorkerMain>;
+  actionStore: ChromeActionStateStore;
+  ownsActionStore: boolean;
+  contextMenus: ChromeContextMenusRegistry;
+  ownsContextMenus: boolean;
+  cookiesBridge: ChromeCookiesBridge | null;
+  ownsCookiesBridge: boolean;
+  webNavigation: ChromeWebNavigationTracker;
+  ownsWebNavigation: boolean;
+  notifications: ChromeNotificationsBridge;
+  ownsNotifications: boolean;
+  unsubCookiesChanged: (() => void) | null;
+  unsubWebNavigation: (() => void) | null;
+  unsubNotifications: (() => void) | null;
+  /** Tracks Electron `insertCSS` keys per extensionId -> tabId -> cssContent -> keys[]. */
+  readonly insertedCssKeys: Map<string, Map<number, Map<string, string[]>>>;
   detachServiceWorkerListener: (() => void) | null;
   refCount: number;
   log: (message: string) => void;
@@ -637,27 +896,161 @@ export class ChromeExtensionBridgeRegistry {
 
     let attachment = this.sessions.get(targetSession);
     if (!attachment) {
+      const resolveExtInfo = (extId: string): ChromeBridgeExtensionMetadata | null => {
+        const current = this.sessions.get(targetSession);
+        if (!current) return null;
+        return this.resolveExtensionMetadata(current, extId);
+      };
+
+      const actionStore =
+        options.actionStore ??
+        new ChromeActionStateStore({
+          profileId: options.profileId,
+          resolveExtensionDir: (extId) => resolveExtInfo(extId)?.path,
+          getExtensionDefaults: (extId) => {
+            const info = resolveExtInfo(extId);
+            if (!info) return null;
+            return {
+              extensionDir: info.path,
+              actionTitle: info.actionTitle,
+              defaultPopup: info.defaultPopup,
+              iconDataUrl: info.iconDataUrl,
+            };
+          },
+        });
+      const contextMenus =
+        options.contextMenus ??
+        new ChromeContextMenusRegistry({
+          profileId: options.profileId,
+          getExtensionInfo: (extId) => {
+            const info = resolveExtInfo(extId);
+            if (!info) return null;
+            return {
+              name: info.name,
+              ...(info.iconDataUrl ? { iconDataUrl: info.iconDataUrl } : {}),
+            };
+          },
+        });
+      const webNavigation =
+        options.webNavigation ??
+        new ChromeWebNavigationTracker({
+          profileId: options.profileId,
+        });
+      const notifications =
+        options.notifications ??
+        new ChromeNotificationsBridge({
+          profileId: options.profileId,
+          NotificationCtor: options.NotificationCtor,
+          resolveExtensionDir: (extId) => resolveExtInfo(extId)?.path,
+        });
+
+      let cookiesBridge: ChromeCookiesBridge | null = null;
+      let ownsCookiesBridge = false;
+      if (options.cookiesBridge !== undefined) {
+        cookiesBridge = options.cookiesBridge;
+      } else {
+        const cookiesAdapter =
+          options.cookies ?? (targetSession as Partial<ElectronCookieSessionLike>).cookies;
+        if (
+          cookiesAdapter &&
+          typeof cookiesAdapter.get === 'function' &&
+          typeof cookiesAdapter.set === 'function' &&
+          typeof cookiesAdapter.remove === 'function'
+        ) {
+          cookiesBridge = new ChromeCookiesBridge({
+            session: options.cookies ? undefined : (targetSession as ElectronCookieSessionLike),
+            cookies: cookiesAdapter as ElectronCookiesLike,
+            profileId: options.profileId,
+            getTabIds: () =>
+              this.getHostsForSession(targetSession).flatMap((h) =>
+                h.getChromeTabs().map((t) => t.id),
+              ),
+          });
+          ownsCookiesBridge = true;
+        }
+      }
+
       attachment = {
         session: targetSession,
         profileId: options.profileId,
         preloadIds: [],
         commandProviders: new Set(),
+        extensionInfoProviders: new Set(),
         extensionFrames: new Set(),
         boundServiceWorkers: new WeakSet(),
         activeServiceWorkers: new Map(),
+        actionStore,
+        ownsActionStore: !options.actionStore,
+        contextMenus,
+        ownsContextMenus: !options.contextMenus,
+        cookiesBridge,
+        ownsCookiesBridge,
+        webNavigation,
+        ownsWebNavigation: !options.webNavigation,
+        notifications,
+        ownsNotifications: !options.notifications,
+        unsubCookiesChanged: null,
+        unsubWebNavigation: null,
+        unsubNotifications: null,
+        insertedCssKeys: new Map(),
         detachServiceWorkerListener: null,
         refCount: 0,
         log,
       };
+      this.bindCoreRuntimeEventForwarders(attachment);
       this.sessions.set(targetSession, attachment);
       this.installSessionHooks(attachment, options.preloadPath);
-    } else if (options.profileId && !attachment.profileId) {
-      attachment.profileId = options.profileId;
+    } else {
+      if (options.profileId && !attachment.profileId) {
+        attachment.profileId = options.profileId;
+      }
+      if (options.actionStore && attachment.ownsActionStore && attachment.actionStore !== options.actionStore) {
+        attachment.actionStore.dispose();
+        attachment.actionStore = options.actionStore;
+        attachment.ownsActionStore = false;
+      }
+      if (options.contextMenus && attachment.ownsContextMenus && attachment.contextMenus !== options.contextMenus) {
+        attachment.contextMenus.dispose();
+        attachment.contextMenus = options.contextMenus;
+        attachment.ownsContextMenus = false;
+      }
+      if (options.webNavigation && attachment.ownsWebNavigation && attachment.webNavigation !== options.webNavigation) {
+        attachment.unsubWebNavigation?.();
+        attachment.webNavigation.dispose();
+        attachment.webNavigation = options.webNavigation;
+        attachment.ownsWebNavigation = false;
+        attachment.unsubWebNavigation = attachment.webNavigation.subscribe((ev) => {
+          this.broadcastEvent(attachment!.session, ev.event, [ev.details]);
+        });
+      }
+      if (options.notifications && attachment.ownsNotifications && attachment.notifications !== options.notifications) {
+        attachment.unsubNotifications?.();
+        attachment.notifications.dispose();
+        attachment.notifications = options.notifications;
+        attachment.ownsNotifications = false;
+        attachment.unsubNotifications = attachment.notifications.subscribe((ev) => {
+          this.sendEventToExtension(attachment!.session, ev.extensionId, ev.event, ev.args);
+        });
+      }
+      if (options.cookiesBridge && attachment.cookiesBridge !== options.cookiesBridge) {
+        attachment.unsubCookiesChanged?.();
+        if (attachment.ownsCookiesBridge) {
+          attachment.cookiesBridge?.dispose();
+        }
+        attachment.cookiesBridge = options.cookiesBridge;
+        attachment.ownsCookiesBridge = false;
+        attachment.unsubCookiesChanged = attachment.cookiesBridge.subscribeChanged((changeInfo) => {
+          this.broadcastEvent(attachment!.session, 'cookies.onChanged', [changeInfo]);
+        });
+      }
     }
 
     attachment.refCount += 1;
     if (options.getExtensionCommands) {
       attachment.commandProviders.add(options.getExtensionCommands);
+    }
+    if (options.getExtensionInfo) {
+      attachment.extensionInfoProviders.add(options.getExtensionInfo);
     }
 
     this.ensureGlobalFrameIpcHandler();
@@ -669,12 +1062,183 @@ export class ChromeExtensionBridgeRegistry {
       if (options.getExtensionCommands) {
         attachment!.commandProviders.delete(options.getExtensionCommands);
       }
+      if (options.getExtensionInfo) {
+        attachment!.extensionInfoProviders.delete(options.getExtensionInfo);
+      }
       attachment!.refCount = Math.max(0, attachment!.refCount - 1);
       if (attachment!.refCount === 0) {
         this.teardownSessionHooks(attachment!);
         this.sessions.delete(targetSession);
       }
     };
+  }
+
+  /** Returns the per-session `ChromeActionStateStore`, or `null` if session is not attached. */
+  getActionStore(targetSession: unknown): ChromeActionStateStore | null {
+    return this.sessions.get(targetSession)?.actionStore ?? null;
+  }
+
+  /** Returns the per-session `ChromeContextMenusRegistry`, or `null` if session is not attached. */
+  getContextMenusRegistry(targetSession: unknown): ChromeContextMenusRegistry | null {
+    return this.sessions.get(targetSession)?.contextMenus ?? null;
+  }
+
+  /** Returns the per-session `ChromeCookiesBridge`, or `null` if unavailable. */
+  getCookiesBridge(targetSession: unknown): ChromeCookiesBridge | null {
+    return this.sessions.get(targetSession)?.cookiesBridge ?? null;
+  }
+
+  /** Returns the per-session `ChromeWebNavigationTracker`, or `null` if session is not attached. */
+  getWebNavigationTracker(targetSession: unknown): ChromeWebNavigationTracker | null {
+    return this.sessions.get(targetSession)?.webNavigation ?? null;
+  }
+
+  /** Returns the per-session `ChromeNotificationsBridge`, or `null` if session is not attached. */
+  getNotificationsBridge(targetSession: unknown): ChromeNotificationsBridge | null {
+    return this.sessions.get(targetSession)?.notifications ?? null;
+  }
+
+  /** Looks up a live `ChromeTabInfo` by numeric tab/WebContents ID within `targetSession`. */
+  findTabById(targetSession: unknown, tabId: number): ChromeTabInfo | null {
+    if (!targetSession || typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId <= 0) {
+      return null;
+    }
+    for (const host of this.getHostsForSession(targetSession)) {
+      const found = host.getChromeTabs().find((t) => t.id === tabId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /** Clears per-extension dynamic runtime state (action, contextMenus, notifications, CSS keys) on unload/disable. */
+  clearExtensionState(targetSession: unknown, extensionId: string): void {
+    if (!targetSession || !extensionId) return;
+    const attachment = this.sessions.get(targetSession);
+    if (!attachment) return;
+    const normalized = extensionId.trim().toLowerCase();
+    if (!normalized) return;
+    try {
+      attachment.actionStore.clearExtension(normalized);
+    } catch {
+      // ignore
+    }
+    try {
+      attachment.contextMenus.clearExtension(normalized);
+    } catch {
+      // ignore
+    }
+    try {
+      attachment.notifications.clearExtension(normalized);
+    } catch {
+      // ignore
+    }
+    attachment.insertedCssKeys.delete(normalized);
+  }
+
+  /** Clears per-tab runtime state (action tab overrides, webNavigation frames, CSS keys) when a tab/pane closes. */
+  clearTabState(targetSession: unknown, tabId: number): void {
+    if (!targetSession || typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId <= 0) {
+      return;
+    }
+    const attachment = this.sessions.get(targetSession);
+    if (!attachment) return;
+    try {
+      attachment.actionStore.clearTab(tabId);
+    } catch {
+      // ignore
+    }
+    try {
+      attachment.webNavigation.removeTab(tabId);
+    } catch {
+      // ignore
+    }
+    for (const byTab of attachment.insertedCssKeys.values()) {
+      byTab.delete(tabId);
+    }
+  }
+
+  /**
+   * Dispatches `chrome.action.onClicked` (plus MV2 `browserAction.onClicked` &
+   * `pageAction.onClicked`) strictly to `extensionId` within `targetSession`.
+   */
+  dispatchActionClicked(
+    targetSession: unknown,
+    extensionId: string,
+    tabInfo?: ChromeTabInfo | null,
+  ): void {
+    if (!targetSession || !extensionId) return;
+    const resolvedTab = tabInfo ?? this.resolveActiveTabForSession(targetSession);
+    const args = resolvedTab ? [resolvedTab] : [];
+    this.sendEventToExtension(targetSession, extensionId, 'action.onClicked', args);
+    this.sendEventToExtension(targetSession, extensionId, 'browserAction.onClicked', args);
+    this.sendEventToExtension(targetSession, extensionId, 'pageAction.onClicked', args);
+  }
+
+  /**
+   * Dispatches `chrome.contextMenus.onClicked(info, tab)` strictly to `extensionId`
+   * within `targetSession`.
+   */
+  dispatchContextMenuClicked(
+    targetSession: unknown,
+    extensionId: string,
+    info: ChromeContextMenuOnClickData,
+    tabInfo?: ChromeTabInfo | null,
+  ): void {
+    if (!targetSession || !extensionId) return;
+    const args = tabInfo ? [info, tabInfo] : [info];
+    this.sendEventToExtension(targetSession, extensionId, 'contextMenus.onClicked', args);
+  }
+
+  /**
+   * Routes a `PaneViewManager` navigation event into the session's
+   * `ChromeWebNavigationTracker` without touching `SHELL_SESSION_PARTITION`.
+   */
+  handleWebNavigationEvent(targetSession: unknown, input: ChromeWebNavigationBridgeInput): void {
+    if (!targetSession || isShellSessionObject(targetSession)) return;
+    const attachment = this.sessions.get(targetSession);
+    if (!attachment) return;
+    if (typeof input.tabId !== 'number' || !Number.isInteger(input.tabId) || input.tabId <= 0) {
+      return;
+    }
+    const hookInput = {
+      tabId: input.tabId,
+      url: input.url,
+      processId: input.processId,
+      isMainFrame: input.isMainFrame,
+      isInPlace: input.isInPlace,
+      frameProcessId: input.frameProcessId,
+      frameRoutingId: input.frameRoutingId,
+      errorCode: input.errorCode,
+      error: input.errorDescription,
+      timeStamp: input.timeStamp,
+    };
+    try {
+      switch (input.kind) {
+        case 'will-navigate':
+          attachment.webNavigation.onWillNavigate(hookInput);
+          break;
+        case 'did-start-navigation':
+          attachment.webNavigation.onDidStartNavigation(hookInput);
+          break;
+        case 'did-navigate':
+          attachment.webNavigation.onDidNavigate(hookInput);
+          break;
+        case 'dom-ready':
+          attachment.webNavigation.onDomReady(hookInput);
+          break;
+        case 'did-finish-load':
+          attachment.webNavigation.onDidFinishLoad(hookInput);
+          break;
+        case 'did-fail-load':
+          attachment.webNavigation.onDidFailLoad(hookInput);
+          break;
+        case 'did-navigate-in-page':
+          attachment.webNavigation.onDidNavigateInPage(hookInput);
+          break;
+      }
+    } catch {
+      // Never let webNavigation bookkeeping disrupt pane navigation.
+    }
   }
 
   /**
@@ -823,6 +1387,50 @@ export class ChromeExtensionBridgeRegistry {
   }
 
   /**
+   * Sends a Chrome extension event strictly to running service workers and frames
+   * belonging to `extensionId` within `targetSession`.
+   */
+  sendEventToExtension(
+    targetSession: unknown,
+    extensionId: string,
+    event: string,
+    args: unknown[],
+  ): void {
+    if (!targetSession || !extensionId) return;
+    const attachment = this.sessions.get(targetSession);
+    if (!attachment) return;
+    const targetExtId = extensionId.trim().toLowerCase();
+    if (!targetExtId) return;
+    const payload: ChromeExtensionBridgeEvent = { event, args };
+
+    for (const [versionId, sw] of attachment.activeServiceWorkers.entries()) {
+      try {
+        if (sw.isDestroyed()) {
+          attachment.activeServiceWorkers.delete(versionId);
+          continue;
+        }
+        if (extractExtensionIdFromUrl(sw.scope) !== targetExtId) continue;
+        sw.send(CHROME_EXT_EVENT_CHANNEL, payload);
+      } catch {
+        attachment.activeServiceWorkers.delete(versionId);
+      }
+    }
+
+    for (const wc of Array.from(attachment.extensionFrames)) {
+      try {
+        if (wc.isDestroyed()) {
+          attachment.extensionFrames.delete(wc);
+          continue;
+        }
+        if (extractExtensionIdFromUrl(wc.getURL()) !== targetExtId) continue;
+        wc.send(CHROME_EXT_EVENT_CHANNEL, payload);
+      } catch {
+        attachment.extensionFrames.delete(wc);
+      }
+    }
+  }
+
+  /**
    * Dispatches a Chrome Extension API RPC scoped strictly to `targetSession`.
    * Exported as a public method so pure-Node unit tests can exercise every RPC
    * method and multi-profile isolation invariant directly with mock hosts.
@@ -835,6 +1443,7 @@ export class ChromeExtensionBridgeRegistry {
   ): unknown {
     const args = Array.isArray(rawArgs) ? rawArgs : [];
     const sessionHosts = this.getHostsForSession(targetSession);
+    const attachment = this.sessions.get(targetSession);
     const lastFocusedHost = sessionHosts[0] ?? null;
     const lastFocusedWindowId = lastFocusedHost?.windowId ?? null;
     const currentWindowHost =
@@ -843,12 +1452,230 @@ export class ChromeExtensionBridgeRegistry {
         : undefined) ?? lastFocusedHost;
     const currentWindowId = currentWindowHost?.windowId ?? lastFocusedWindowId;
 
-    switch (method) {
+    // Normalize MV2 browserAction / pageAction method prefixes onto action.*
+    const normalizedMethod = method.startsWith('browserAction.')
+      ? `action.${method.slice('browserAction.'.length)}`
+      : method === 'pageAction.show'
+        ? 'action.enable'
+        : method === 'pageAction.hide'
+          ? 'action.disable'
+          : method === 'pageAction.isShown'
+            ? 'action.isEnabled'
+            : method.startsWith('pageAction.')
+              ? `action.${method.slice('pageAction.'.length)}`
+              : method;
+
+    const requireExtensionId = (): string => {
+      if (!caller.extensionId) {
+        throw new Error(`RPC "${method}" requires an extension caller context.`);
+      }
+      return caller.extensionId.trim().toLowerCase();
+    };
+
+    const requireAttachment = (): SessionBridgeAttachment => {
+      if (!attachment) {
+        throw new Error(`Session is not attached to ChromeExtensionBridgeRegistry for "${method}".`);
+      }
+      return attachment;
+    };
+
+    switch (normalizedMethod) {
       case 'extension.isAllowedFileSchemeAccess':
         return true;
 
       case 'extension.isAllowedIncognitoAccess':
         return false;
+
+      case 'runtime.getPlatformInfo':
+        return getChromePlatformInfo();
+
+      case 'runtime.openOptionsPage': {
+        const extId = requireExtensionId();
+        const meta = attachment ? this.resolveExtensionMetadata(attachment, extId) : null;
+        const optionsUrl =
+          meta?.optionsUrl ||
+          (meta?.optionsPage
+            ? `chrome-extension://${extId}/${meta.optionsPage.replace(/^\/+/, '')}`
+            : undefined);
+        if (!optionsUrl) {
+          throw new Error(`Extension "${extId}" does not declare an options page.`);
+        }
+        const host = currentWindowHost ?? lastFocusedHost;
+        if (!host) {
+          throw new Error('No open browser window available for this profile.');
+        }
+        if (host.openExtensionOptionsPage) {
+          return host.openExtensionOptionsPage(extId, optionsUrl);
+        }
+        // Focus existing options tab if already open in this profile; otherwise open a new tab.
+        for (const candidate of sessionHosts) {
+          const existing = candidate.getChromeTabs().find((t) => t.url === optionsUrl);
+          if (existing) {
+            candidate.updateChromeTab(existing.id, { active: true });
+            candidate.focusChromeWindow();
+            return undefined;
+          }
+        }
+        host.createChromeTab({ url: optionsUrl, active: true });
+        return undefined;
+      }
+
+      // ------------------------------------------------------------------
+      // chrome.action / chrome.browserAction / chrome.pageAction
+      // ------------------------------------------------------------------
+      case 'action.setBadgeText': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionBadgeTextDetails;
+        requireAttachment().actionStore.setBadgeText(extId, details);
+        return undefined;
+      }
+
+      case 'action.getBadgeText': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : undefined) as ChromeActionTabDetails | undefined;
+        return requireAttachment().actionStore.getBadgeText(extId, details);
+      }
+
+      case 'action.setBadgeBackgroundColor': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionBadgeColorDetails;
+        requireAttachment().actionStore.setBadgeBackgroundColor(extId, details);
+        return undefined;
+      }
+
+      case 'action.getBadgeBackgroundColor': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : undefined) as ChromeActionTabDetails | undefined;
+        const color = requireAttachment().actionStore.getBadgeBackgroundColor(extId, details);
+        return colorStringToChromeRgba(color);
+      }
+
+      case 'action.setBadgeTextColor': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionBadgeColorDetails;
+        requireAttachment().actionStore.setBadgeTextColor(extId, details);
+        return undefined;
+      }
+
+      case 'action.getBadgeTextColor': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : undefined) as ChromeActionTabDetails | undefined;
+        const color = requireAttachment().actionStore.getBadgeTextColor(extId, details);
+        return colorStringToChromeRgba(color);
+      }
+
+      case 'action.setTitle': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionTitleDetails;
+        requireAttachment().actionStore.setTitle(extId, details);
+        return undefined;
+      }
+
+      case 'action.getTitle': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : undefined) as ChromeActionTabDetails | undefined;
+        return requireAttachment().actionStore.getTitle(extId, details);
+      }
+
+      case 'action.setPopup': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionPopupDetails;
+        requireAttachment().actionStore.setPopup(extId, details);
+        return undefined;
+      }
+
+      case 'action.getPopup': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : undefined) as ChromeActionTabDetails | undefined;
+        return requireAttachment().actionStore.getPopup(extId, details);
+      }
+
+      case 'action.setIcon': {
+        const extId = requireExtensionId();
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeActionIconDetails;
+        const att = requireAttachment();
+        const meta = this.resolveExtensionMetadata(att, extId);
+        att.actionStore.setIcon(extId, details, meta?.path ? { extensionDir: meta.path } : {});
+        return undefined;
+      }
+
+      case 'action.enable': {
+        const extId = requireExtensionId();
+        const tabId = typeof args[0] === 'number' ? args[0] : undefined;
+        requireAttachment().actionStore.enable(extId, tabId);
+        return undefined;
+      }
+
+      case 'action.disable': {
+        const extId = requireExtensionId();
+        const tabId = typeof args[0] === 'number' ? args[0] : undefined;
+        requireAttachment().actionStore.disable(extId, tabId);
+        return undefined;
+      }
+
+      case 'action.isEnabled': {
+        const extId = requireExtensionId();
+        const tabId =
+          typeof args[0] === 'number'
+            ? args[0]
+            : args[0] && typeof args[0] === 'object' && typeof (args[0] as { tabId?: unknown }).tabId === 'number'
+              ? (args[0] as { tabId: number }).tabId
+              : undefined;
+        return requireAttachment().actionStore.isEnabled(extId, tabId);
+      }
+
+      case 'action.openPopup': {
+        const extId = requireExtensionId();
+        const opts = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as { windowId?: number };
+        const targetHost = this.resolveTargetWindowHost(
+          sessionHosts,
+          opts.windowId,
+          currentWindowHost,
+        );
+        if (!targetHost) {
+          throw new Error('No open browser window available to open extension popup.');
+        }
+        if (!targetHost.openExtensionActionPopup) {
+          throw new Error('Could not open extension popup in this window.');
+        }
+        const result = targetHost.openExtensionActionPopup(extId, targetHost.windowId);
+        if (result && typeof (result as Promise<boolean>).then === 'function') {
+          return (result as Promise<boolean>).then((opened) => {
+            if (!opened) {
+              throw new Error(`Extension "${extId}" does not have an active popup to open.`);
+            }
+            return undefined;
+          });
+        }
+        if (!result) {
+          throw new Error(`Extension "${extId}" does not have an active popup to open.`);
+        }
+        return undefined;
+      }
 
       case 'tabs.query': {
         const queryInfo = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as ChromeTabsQueryInfo;
@@ -960,6 +1787,409 @@ export class ChromeExtensionBridgeRegistry {
         return undefined;
       }
 
+      case 'tabs.goBack': {
+        const rawTabId = typeof args[0] === 'number' ? args[0] : null;
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, rawTabId);
+        if (!located) {
+          throw new Error(rawTabId !== null ? `No tab with id: ${rawTabId}.` : 'No active tab available.');
+        }
+        if (located.host.goBackChromeTab) {
+          located.host.goBackChromeTab(located.tab.id);
+          return undefined;
+        }
+        const wc = located.host.getTabWebContents?.(located.tab.id);
+        if (wc && !wc.isDestroyed()) {
+          const navHistory = (wc as unknown as { navigationHistory?: { canGoBack(): boolean; goBack(): void } }).navigationHistory;
+          if (navHistory && typeof navHistory.goBack === 'function') {
+            if (navHistory.canGoBack()) navHistory.goBack();
+          } else if (typeof (wc as unknown as { canGoBack?: () => boolean }).canGoBack === 'function') {
+            const legacy = wc as unknown as { canGoBack(): boolean; goBack(): void };
+            if (legacy.canGoBack()) legacy.goBack();
+          }
+        }
+        return undefined;
+      }
+
+      case 'tabs.goForward': {
+        const rawTabId = typeof args[0] === 'number' ? args[0] : null;
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, rawTabId);
+        if (!located) {
+          throw new Error(rawTabId !== null ? `No tab with id: ${rawTabId}.` : 'No active tab available.');
+        }
+        if (located.host.goForwardChromeTab) {
+          located.host.goForwardChromeTab(located.tab.id);
+          return undefined;
+        }
+        const wc = located.host.getTabWebContents?.(located.tab.id);
+        if (wc && !wc.isDestroyed()) {
+          const navHistory = (wc as unknown as { navigationHistory?: { canGoForward(): boolean; goForward(): void } }).navigationHistory;
+          if (navHistory && typeof navHistory.goForward === 'function') {
+            if (navHistory.canGoForward()) navHistory.goForward();
+          } else if (typeof (wc as unknown as { canGoForward?: () => boolean }).canGoForward === 'function') {
+            const legacy = wc as unknown as { canGoForward(): boolean; goForward(): void };
+            if (legacy.canGoForward()) legacy.goForward();
+          }
+        }
+        return undefined;
+      }
+
+      case 'tabs.duplicate': {
+        const tabId = typeof args[0] === 'number' ? args[0] : -1;
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, tabId);
+        if (!located) {
+          throw new Error(`No tab with id: ${tabId}.`);
+        }
+        if (located.host.duplicateChromeTab) {
+          const duplicated = located.host.duplicateChromeTab(tabId);
+          if (!duplicated) throw new Error(`Failed to duplicate tab: ${tabId}.`);
+          return duplicated;
+        }
+        const created = located.host.createChromeTab({
+          url: located.tab.url,
+          active: true,
+          index: located.tab.index + 1,
+        });
+        if (!created) throw new Error(`Failed to duplicate tab: ${tabId}.`);
+        return created;
+      }
+
+      case 'tabs.move': {
+        const isArrayInput = Array.isArray(args[0]);
+        const tabIds = normalizeTabIds(args[0]);
+        if (tabIds.length === 0) {
+          throw new Error('chrome.tabs.move requires at least one valid tabId.');
+        }
+        const moveProps = (args[1] && typeof args[1] === 'object'
+          ? args[1]
+          : { index: -1 }) as ChromeTabsMoveProperties;
+        const targetWindowId = moveProps.windowId;
+        const moved: ChromeTabInfo[] = [];
+        for (let i = 0; i < tabIds.length; i += 1) {
+          const tabId = tabIds[i]!;
+          const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, tabId);
+          if (!located) {
+            throw new Error(`No tab with id: ${tabId}.`);
+          }
+          const stepMove: ChromeTabsMoveProperties = {
+            ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+            index: moveProps.index >= 0 ? moveProps.index + i : moveProps.index,
+          };
+          if (located.host.moveChromeTab) {
+            const res = located.host.moveChromeTab(tabId, stepMove);
+            if (res) {
+              moved.push(res);
+              continue;
+            }
+          }
+          if (
+            typeof targetWindowId === 'number' &&
+            targetWindowId !== CHROME_WINDOW_ID_CURRENT &&
+            targetWindowId !== located.host.windowId
+          ) {
+            const destHost = sessionHosts.find((h) => h.windowId === targetWindowId);
+            if (!destHost) {
+              throw new Error(`No window with id: ${targetWindowId}.`);
+            }
+            const created = destHost.createChromeTab({
+              url: located.tab.url,
+              active: located.tab.active,
+              index: stepMove.index >= 0 ? stepMove.index : undefined,
+            });
+            if (created) {
+              located.host.removeChromeTab(tabId);
+              moved.push(created);
+              continue;
+            }
+          }
+          moved.push(located.tab);
+        }
+        return isArrayInput ? moved : moved[0];
+      }
+
+      case 'tabs.getCurrent': {
+        if (typeof caller.senderTabId !== 'number' || !Number.isInteger(caller.senderTabId)) {
+          return undefined;
+        }
+        return this.findTabById(targetSession, caller.senderTabId) ?? undefined;
+      }
+
+      case 'tabs.highlight': {
+        const info = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeTabsHighlightInfo;
+        const targetHost = this.resolveTargetWindowHost(
+          sessionHosts,
+          info.windowId,
+          currentWindowHost,
+        );
+        if (!targetHost) {
+          throw new Error(`No window with id: ${String(info.windowId ?? CHROME_WINDOW_ID_CURRENT)}.`);
+        }
+        const rawIndices = Array.isArray(info.tabs) ? info.tabs : [info.tabs];
+        const indices = rawIndices.filter(
+          (n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0,
+        );
+        if (indices.length === 0) {
+          throw new Error('chrome.tabs.highlight requires at least one valid tab index.');
+        }
+        if (targetHost.highlightChromeTabs) {
+          const win = targetHost.highlightChromeTabs(indices);
+          if (win) return win;
+        }
+        const tabs = targetHost.getChromeTabs();
+        const firstMatch = tabs.find((t) => t.index === indices[0]) ?? tabs[indices[0]];
+        if (!firstMatch) {
+          throw new Error(`No tab at index: ${indices[0]}.`);
+        }
+        targetHost.updateChromeTab(firstMatch.id, { active: true, highlighted: true });
+        return targetHost.getChromeWindowInfo(true, targetHost.windowId === lastFocusedWindowId);
+      }
+
+      case 'tabs.discard': {
+        const rawTabId = typeof args[0] === 'number' ? args[0] : null;
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, rawTabId);
+        if (!located) {
+          throw new Error(rawTabId !== null ? `No tab with id: ${rawTabId}.` : 'No tab available to discard.');
+        }
+        if (located.host.discardChromeTab) {
+          const discarded = located.host.discardChromeTab(located.tab.id);
+          if (discarded) return discarded;
+        }
+        return { ...located.tab, discarded: true };
+      }
+
+      case 'tabs.getZoom': {
+        const rawTabId = typeof args[0] === 'number' ? args[0] : null;
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, rawTabId);
+        if (!located) {
+          throw new Error(rawTabId !== null ? `No tab with id: ${rawTabId}.` : 'No active tab available.');
+        }
+        if (located.host.getChromeTabZoom) {
+          const zoom = located.host.getChromeTabZoom(located.tab.id);
+          if (typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0) return zoom;
+        }
+        const wc = located.host.getTabWebContents?.(located.tab.id);
+        if (wc && !wc.isDestroyed() && typeof wc.getZoomFactor === 'function') {
+          const factor = wc.getZoomFactor();
+          if (typeof factor === 'number' && Number.isFinite(factor) && factor > 0) return factor;
+        }
+        return 1.0;
+      }
+
+      case 'tabs.setZoom': {
+        const rawTabId = typeof args[0] === 'number' ? args[0] : null;
+        const rawFactor = typeof args[1] === 'number' ? args[1] : Number.NaN;
+        if (!Number.isFinite(rawFactor) || rawFactor < 0) {
+          throw new Error('chrome.tabs.setZoom requires a non-negative numeric zoomFactor.');
+        }
+        const zoomFactor = rawFactor === 0 ? 1.0 : Math.min(5.0, Math.max(0.25, rawFactor));
+        const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, rawTabId);
+        if (!located) {
+          throw new Error(rawTabId !== null ? `No tab with id: ${rawTabId}.` : 'No active tab available.');
+        }
+        if (located.host.setChromeTabZoom) {
+          located.host.setChromeTabZoom(located.tab.id, zoomFactor);
+          return undefined;
+        }
+        const wc = located.host.getTabWebContents?.(located.tab.id);
+        if (wc && !wc.isDestroyed() && typeof wc.setZoomFactor === 'function') {
+          wc.setZoomFactor(zoomFactor);
+        }
+        return undefined;
+      }
+
+      case 'tabs.captureVisibleTab': {
+        const rawWindowId = typeof args[0] === 'number' ? args[0] : undefined;
+        const opts = (args[1] && typeof args[1] === 'object'
+          ? args[1]
+          : {}) as ChromeTabsCaptureVisibleTabOptions;
+        const targetHost = this.resolveTargetWindowHost(
+          sessionHosts,
+          rawWindowId,
+          currentWindowHost,
+        );
+        if (!targetHost) {
+          throw new Error('No open browser window available to capture.');
+        }
+        if (targetHost.captureVisibleChromeTab) {
+          return targetHost.captureVisibleChromeTab(opts);
+        }
+        const activeTab = targetHost.getChromeTabs().find((t) => t.active);
+        if (!activeTab) {
+          throw new Error('No active tab available to capture.');
+        }
+        const wc = targetHost.getTabWebContents?.(activeTab.id);
+        if (!wc || wc.isDestroyed() || typeof wc.capturePage !== 'function') {
+          throw new Error('Active tab WebContents is unavailable for captureVisibleTab.');
+        }
+        const format = opts.format === 'jpeg' ? 'jpeg' : 'png';
+        const quality =
+          typeof opts.quality === 'number' && Number.isFinite(opts.quality)
+            ? Math.max(0, Math.min(100, Math.round(opts.quality)))
+            : 92;
+        return wc.capturePage().then((image) => {
+          if (format === 'jpeg') {
+            return `data:image/jpeg;base64,${image.toJPEG(quality).toString('base64')}`;
+          }
+          return `data:image/png;base64,${image.toPNG().toString('base64')}`;
+        });
+      }
+
+      case 'tabs.insertCSS': {
+        const extId = requireExtensionId();
+        const { tabId, details } = this.parseInjectArgs(args);
+        return this.executeTabCssInjection(
+          targetSession,
+          sessionHosts,
+          currentWindowHost,
+          extId,
+          tabId,
+          details,
+          'insert',
+        );
+      }
+
+      case 'tabs.removeCSS': {
+        const extId = requireExtensionId();
+        const { tabId, details } = this.parseInjectArgs(args);
+        return this.executeTabCssInjection(
+          targetSession,
+          sessionHosts,
+          currentWindowHost,
+          extId,
+          tabId,
+          details,
+          'remove',
+        );
+      }
+
+      case 'tabs.executeScript': {
+        const extId = requireExtensionId();
+        const { tabId, details } = this.parseInjectArgs(args);
+        return this.executeTabScriptInjection(
+          targetSession,
+          sessionHosts,
+          currentWindowHost,
+          extId,
+          tabId,
+          details,
+        );
+      }
+
+      // ------------------------------------------------------------------
+      // chrome.contextMenus
+      // ------------------------------------------------------------------
+      case 'contextMenus.create': {
+        const extId = requireExtensionId();
+        const props = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as ChromeContextMenuCreateProperties;
+        return requireAttachment().contextMenus.create(extId, props);
+      }
+
+      case 'contextMenus.update': {
+        const extId = requireExtensionId();
+        const id = args[0] as ChromeContextMenuId;
+        const props = (args[1] && typeof args[1] === 'object'
+          ? args[1]
+          : {}) as ChromeContextMenuUpdateProperties;
+        requireAttachment().contextMenus.update(extId, id, props);
+        return undefined;
+      }
+
+      case 'contextMenus.remove': {
+        const extId = requireExtensionId();
+        const id = args[0] as ChromeContextMenuId;
+        requireAttachment().contextMenus.remove(extId, id);
+        return undefined;
+      }
+
+      case 'contextMenus.removeAll': {
+        const extId = requireExtensionId();
+        requireAttachment().contextMenus.removeAll(extId);
+        return undefined;
+      }
+
+      // ------------------------------------------------------------------
+      // chrome.cookies
+      // ------------------------------------------------------------------
+      case 'cookies.get': {
+        const bridge = requireAttachment().cookiesBridge;
+        if (!bridge) throw new Error('chrome.cookies API is unavailable for this session.');
+        return bridge.get((args[0] ?? {}) as ChromeCookieGetDetails);
+      }
+
+      case 'cookies.getAll': {
+        const bridge = requireAttachment().cookiesBridge;
+        if (!bridge) throw new Error('chrome.cookies API is unavailable for this session.');
+        return bridge.getAll((args[0] ?? {}) as ChromeCookieGetAllDetails);
+      }
+
+      case 'cookies.set': {
+        const bridge = requireAttachment().cookiesBridge;
+        if (!bridge) throw new Error('chrome.cookies API is unavailable for this session.');
+        return bridge.set((args[0] ?? {}) as ChromeCookieSetDetails);
+      }
+
+      case 'cookies.remove': {
+        const bridge = requireAttachment().cookiesBridge;
+        if (!bridge) throw new Error('chrome.cookies API is unavailable for this session.');
+        return bridge.remove((args[0] ?? {}) as ChromeCookieRemoveDetails);
+      }
+
+      case 'cookies.getAllCookieStores': {
+        const bridge = requireAttachment().cookiesBridge;
+        if (!bridge) throw new Error('chrome.cookies API is unavailable for this session.');
+        return bridge.getAllCookieStores();
+      }
+
+      // ------------------------------------------------------------------
+      // chrome.webNavigation
+      // ------------------------------------------------------------------
+      case 'webNavigation.getFrame': {
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as { tabId: number; frameId: number };
+        return requireAttachment().webNavigation.getFrame(details);
+      }
+
+      case 'webNavigation.getAllFrames': {
+        const details = (args[0] && typeof args[0] === 'object'
+          ? args[0]
+          : {}) as { tabId: number };
+        return requireAttachment().webNavigation.getAllFrames(details);
+      }
+
+      // ------------------------------------------------------------------
+      // chrome.notifications
+      // ------------------------------------------------------------------
+      case 'notifications.create': {
+        const extId = requireExtensionId();
+        const first = args[0] as string | ChromeNotificationOptions | undefined;
+        const second = args[1] as ChromeNotificationOptions | undefined;
+        return requireAttachment().notifications.create(extId, first, second);
+      }
+
+      case 'notifications.update': {
+        const extId = requireExtensionId();
+        const id = typeof args[0] === 'string' ? args[0] : '';
+        const opts = (args[1] && typeof args[1] === 'object'
+          ? args[1]
+          : {}) as ChromeNotificationOptions;
+        return requireAttachment().notifications.update(extId, id, opts);
+      }
+
+      case 'notifications.clear': {
+        const extId = requireExtensionId();
+        const id = typeof args[0] === 'string' ? args[0] : '';
+        return requireAttachment().notifications.clear(extId, id);
+      }
+
+      case 'notifications.getAll': {
+        const extId = requireExtensionId();
+        return requireAttachment().notifications.getAll(extId);
+      }
+
       case 'windows.getAll': {
         const opts = (args[0] && typeof args[0] === 'object'
           ? args[0]
@@ -1058,11 +2288,14 @@ export class ChromeExtensionBridgeRegistry {
 
       case 'commands.getAll': {
         if (!caller.extensionId) return [];
-        const attachment = this.sessions.get(targetSession);
         if (!attachment) return [];
         for (const provider of attachment.commandProviders) {
           const list = provider(caller.extensionId);
           if (list.length > 0) return list;
+        }
+        const meta = this.resolveExtensionMetadata(attachment, caller.extensionId);
+        if (meta?.commands && meta.commands.length > 0) {
+          return meta.commands.map((c) => ({ ...c }));
         }
         return [];
       }
@@ -1077,6 +2310,214 @@ export class ChromeExtensionBridgeRegistry {
   }
 
   // ---------------------------------------------------------------- internals
+
+  private bindCoreRuntimeEventForwarders(attachment: SessionBridgeAttachment): void {
+    if (attachment.cookiesBridge) {
+      attachment.unsubCookiesChanged = attachment.cookiesBridge.subscribeChanged((changeInfo) => {
+        this.broadcastEvent(attachment.session, 'cookies.onChanged', [changeInfo]);
+      });
+    }
+    attachment.unsubWebNavigation = attachment.webNavigation.subscribe((ev) => {
+      this.broadcastEvent(attachment.session, ev.event, [ev.details]);
+    });
+    attachment.unsubNotifications = attachment.notifications.subscribe((ev) => {
+      this.sendEventToExtension(attachment.session, ev.extensionId, ev.event, ev.args);
+    });
+  }
+
+  private resolveExtensionMetadata(
+    attachment: SessionBridgeAttachment,
+    extensionId: string,
+  ): ChromeBridgeExtensionMetadata | null {
+    for (const provider of attachment.extensionInfoProviders) {
+      try {
+        const info = provider(extensionId);
+        if (info) return info;
+      } catch {
+        // ignore provider errors
+      }
+    }
+    return null;
+  }
+
+  private resolveActiveTabForSession(targetSession: unknown): ChromeTabInfo | null {
+    const sessionHosts = this.getHostsForSession(targetSession);
+    for (const host of sessionHosts) {
+      const active = host.getChromeTabs().find((t) => t.active);
+      if (active) return active;
+    }
+    return sessionHosts[0]?.getChromeTabs()[0] ?? null;
+  }
+
+  private resolveTabAndHost(
+    sessionHosts: ChromeExtensionWindowHost[],
+    currentWindowHost: ChromeExtensionWindowHost | null,
+    tabId: number | null,
+  ): { host: ChromeExtensionWindowHost; tab: ChromeTabInfo } | null {
+    if (tabId !== null) {
+      for (const host of sessionHosts) {
+        const tab = host.getChromeTabs().find((t) => t.id === tabId);
+        if (tab) return { host, tab };
+      }
+      return null;
+    }
+    const host = currentWindowHost ?? sessionHosts[0] ?? null;
+    if (!host) return null;
+    const active = host.getChromeTabs().find((t) => t.active);
+    return active ? { host, tab: active } : null;
+  }
+
+  private parseInjectArgs(args: unknown[]): {
+    tabId: number | null;
+    details: ChromeTabsInjectDetails;
+  } {
+    if (typeof args[0] === 'number') {
+      return {
+        tabId: args[0],
+        details: (args[1] && typeof args[1] === 'object' ? args[1] : {}) as ChromeTabsInjectDetails,
+      };
+    }
+    if (args[0] === null || args[0] === undefined) {
+      return {
+        tabId: null,
+        details: (args[1] && typeof args[1] === 'object' ? args[1] : {}) as ChromeTabsInjectDetails,
+      };
+    }
+    return {
+      tabId: null,
+      details: (args[0] && typeof args[0] === 'object' ? args[0] : {}) as ChromeTabsInjectDetails,
+    };
+  }
+
+  private resolveInjectSource(
+    extId: string,
+    details: ChromeTabsInjectDetails,
+    meta: ChromeBridgeExtensionMetadata | null,
+    kind: 'script' | 'css',
+  ): string {
+    if (typeof details.code === 'string') {
+      return details.code;
+    }
+    if (typeof details.file === 'string' && details.file.trim()) {
+      if (!meta?.path) {
+        throw new Error(
+          `Cannot resolve ${kind} file "${details.file}" without extension directory for "${extId}".`,
+        );
+      }
+      const resolved = resolvePathInsideExtension(meta.path, details.file.trim());
+      if (!resolved || !fs.existsSync(resolved)) {
+        throw new Error(`Extension ${kind} file not found: "${details.file}".`);
+      }
+      return fs.readFileSync(resolved, 'utf8');
+    }
+    throw new Error(`chrome.tabs.${kind === 'css' ? 'insertCSS' : 'executeScript'} requires "code" or "file".`);
+  }
+
+  private executeTabCssInjection(
+    targetSession: unknown,
+    sessionHosts: ChromeExtensionWindowHost[],
+    currentWindowHost: ChromeExtensionWindowHost | null,
+    extId: string,
+    tabId: number | null,
+    details: ChromeTabsInjectDetails,
+    mode: 'insert' | 'remove',
+  ): unknown {
+    const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, tabId);
+    if (!located) {
+      throw new Error(tabId !== null ? `No tab with id: ${tabId}.` : 'No active tab available.');
+    }
+    const attachment = this.sessions.get(targetSession);
+    const meta = attachment ? this.resolveExtensionMetadata(attachment, extId) : null;
+    const check = canExtensionInjectIntoUrl(located.tab.url, meta, {
+      isActiveTab: located.tab.active,
+    });
+    if (!check.allowed) {
+      throw new Error(check.reason ?? 'Extension does not have permission to inject CSS into this tab.');
+    }
+    const css = this.resolveInjectSource(extId, details, meta, 'css');
+
+    if (mode === 'insert') {
+      if (located.host.insertChromeTabCss) {
+        const res = located.host.insertChromeTabCss(located.tab.id, css, details);
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          return (res as Promise<string | void>).then(() => undefined);
+        }
+        return undefined;
+      }
+      const wc = located.host.getTabWebContents?.(located.tab.id);
+      if (!wc || wc.isDestroyed() || typeof wc.insertCSS !== 'function') {
+        throw new Error(`Tab ${located.tab.id} WebContents is unavailable for insertCSS.`);
+      }
+      const cssOrigin = details.cssOrigin === 'user' ? 'user' : 'author';
+      return wc.insertCSS(css, { cssOrigin }).then((key) => {
+        if (attachment && typeof key === 'string' && key) {
+          let byTab = attachment.insertedCssKeys.get(extId);
+          if (!byTab) {
+            byTab = new Map();
+            attachment.insertedCssKeys.set(extId, byTab);
+          }
+          let byCss = byTab.get(located.tab.id);
+          if (!byCss) {
+            byCss = new Map();
+            byTab.set(located.tab.id, byCss);
+          }
+          const existing = byCss.get(css) ?? [];
+          existing.push(key);
+          byCss.set(css, existing);
+        }
+        return undefined;
+      });
+    }
+
+    if (located.host.removeChromeTabCss) {
+      return located.host.removeChromeTabCss(located.tab.id, css, details);
+    }
+    const wc = located.host.getTabWebContents?.(located.tab.id);
+    if (!wc || wc.isDestroyed() || typeof wc.removeInsertedCSS !== 'function') {
+      return undefined;
+    }
+    const keys = attachment?.insertedCssKeys.get(extId)?.get(located.tab.id)?.get(css);
+    if (!keys || keys.length === 0) {
+      return undefined;
+    }
+    attachment?.insertedCssKeys.get(extId)?.get(located.tab.id)?.delete(css);
+    return Promise.all(keys.map((key) => wc.removeInsertedCSS(key).catch(() => undefined))).then(
+      () => undefined,
+    );
+  }
+
+  private executeTabScriptInjection(
+    targetSession: unknown,
+    sessionHosts: ChromeExtensionWindowHost[],
+    currentWindowHost: ChromeExtensionWindowHost | null,
+    extId: string,
+    tabId: number | null,
+    details: ChromeTabsInjectDetails,
+  ): unknown {
+    const located = this.resolveTabAndHost(sessionHosts, currentWindowHost, tabId);
+    if (!located) {
+      throw new Error(tabId !== null ? `No tab with id: ${tabId}.` : 'No active tab available.');
+    }
+    const attachment = this.sessions.get(targetSession);
+    const meta = attachment ? this.resolveExtensionMetadata(attachment, extId) : null;
+    const check = canExtensionInjectIntoUrl(located.tab.url, meta, {
+      isActiveTab: located.tab.active,
+    });
+    if (!check.allowed) {
+      throw new Error(
+        check.reason ?? 'Extension does not have permission to execute script in this tab.',
+      );
+    }
+    const code = this.resolveInjectSource(extId, details, meta, 'script');
+    if (located.host.executeChromeTabScript) {
+      return located.host.executeChromeTabScript(located.tab.id, code, details);
+    }
+    const wc = located.host.getTabWebContents?.(located.tab.id);
+    if (!wc || wc.isDestroyed() || typeof wc.executeJavaScript !== 'function') {
+      throw new Error(`Tab ${located.tab.id} WebContents is unavailable for executeScript.`);
+    }
+    return wc.executeJavaScript(code, false).then((result) => [result]);
+  }
 
   private promoteFocus(windowId: number): void {
     this.focusOrder = [windowId, ...this.focusOrder.filter((id) => id !== windowId)];
@@ -1243,6 +2684,63 @@ export class ChromeExtensionBridgeRegistry {
     attachment.detachServiceWorkerListener = null;
     attachment.activeServiceWorkers.clear();
     attachment.extensionFrames.clear();
+    attachment.extensionInfoProviders.clear();
+    attachment.insertedCssKeys.clear();
+
+    try {
+      attachment.unsubCookiesChanged?.();
+    } catch {
+      // ignore
+    }
+    attachment.unsubCookiesChanged = null;
+    try {
+      attachment.unsubWebNavigation?.();
+    } catch {
+      // ignore
+    }
+    attachment.unsubWebNavigation = null;
+    try {
+      attachment.unsubNotifications?.();
+    } catch {
+      // ignore
+    }
+    attachment.unsubNotifications = null;
+
+    if (attachment.ownsActionStore) {
+      try {
+        attachment.actionStore.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    if (attachment.ownsContextMenus) {
+      try {
+        attachment.contextMenus.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    if (attachment.ownsCookiesBridge) {
+      try {
+        attachment.cookiesBridge?.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    if (attachment.ownsWebNavigation) {
+      try {
+        attachment.webNavigation.dispose();
+      } catch {
+        // ignore
+      }
+    }
+    if (attachment.ownsNotifications) {
+      try {
+        attachment.notifications.dispose();
+      } catch {
+        // ignore
+      }
+    }
 
     const ses = attachment.session as Partial<Session>;
     if (typeof ses.unregisterPreloadScript === 'function') {
@@ -1293,6 +2791,7 @@ export class ChromeExtensionBridgeRegistry {
             extensionId: extId,
             currentWindowId,
             profileId: attachment?.profileId,
+            senderTabId: typeof sender.id === 'number' ? sender.id : null,
           },
           method,
           args,
