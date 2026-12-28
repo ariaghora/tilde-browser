@@ -411,6 +411,19 @@ test('hasActiveTopLayerSurface & requiresFullWindowTopLayerSurface return true f
   });
   assert.equal(topPopoverMod.hasActiveTopLayerSurface(httpAuthSnap), true);
   assert.equal(topPopoverMod.requiresFullWindowTopLayerSurface(httpAuthSnap), true);
+
+  const webAuthnSnap = makeBaseSnapshot({
+    pendingWebAuthnAccountPrompt: {
+      requestId: 'webauthn-1',
+      paneId: 'pane-1',
+      relyingPartyId: 'github.com',
+      accounts: [
+        { credentialId: 'cred-1', name: 'alice@example.com', displayName: 'Alice' },
+      ],
+    },
+  });
+  assert.equal(topPopoverMod.hasActiveTopLayerSurface(webAuthnSnap), true);
+  assert.equal(topPopoverMod.requiresFullWindowTopLayerSurface(webAuthnSnap), true);
 });
 
 test('TopPopoverController never mounts on link hover or toast, mounts compact pill for pendingPermission, and full-window for interactive popovers', () => {

@@ -88,6 +88,11 @@ import {
   type UpdaterFetchLike,
 } from './updater';
 import {
+  configureMacTouchIdWebAuthn,
+  createWebAuthnManager,
+  type WebAuthnManager,
+} from './webauthn';
+import {
   MainWindow,
   mainWindowRegistry,
   normalizeProfileAvatarIcon,
@@ -111,6 +116,7 @@ import type {
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebAuthnCapabilityStatus,
   WebStoreInstallResult,
   WorkspaceSnapshot,
 } from '../shared/contract';
@@ -1014,6 +1020,16 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     loadFailures: [],
   };
   let multiProfileDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let webAuthnStatusIpcOk = false;
+  let webAuthnUnprovisionedNoHangOk = false;
+  let webAuthnPickerZOrderAndSelectOk = false;
+  let webAuthnPickerCancelAndCloseOk = false;
+  let webAuthnReport: Record<string, unknown> = {};
+  let webAuthnE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -12010,6 +12026,521 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     }
 
     // -------------------------------------------------------------------------
+    // Live Electron E2E: WebAuthn / Passkeys — Capability Status IPC,
+    // Non-Hanging Unprovisioned Guard on Secure Localhost, and Top-Layer
+    // Passkey Account Picker (#top-popover) Z-Order & Real Input Selection
+    // -------------------------------------------------------------------------
+    if (hasSuite('webauthn')) {
+      const webAuthnT0 = beginSuite('webauthn');
+      let webAuthnServer: http.Server | null = null;
+      let webAuthnWindow: MainWindow | null = null;
+      let webAuthnMgr: WebAuthnManager | null = null;
+      let detachWebAuthnSession: (() => void) | null = null;
+      let webAuthnSession: ElectronSession | null = null;
+      try {
+        log('e2e: WebAuthn capability IPC, unprovisioned non-hanging guard on localhost, and top-layer Passkey Account Picker');
+
+        const startedLocalhost = await new Promise<{ server: http.Server; port: number }>(
+          (resolve, reject) => {
+            const srv = http.createServer((req, res) => {
+              const reqPath = (req.url ?? '/').split('?', 1)[0];
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              if (reqPath === '/webauthn-close-pane') {
+                res.end(
+                  '<!doctype html><html><head><meta charset="utf-8"><title>WebAuthn Close Pane</title></head><body><h1>Close Target</h1></body></html>',
+                );
+                return;
+              }
+              res.end(
+                '<!doctype html><html><head><meta charset="utf-8"><title>WebAuthn Lab</title></head><body><h1>WebAuthn Lab</h1></body></html>',
+              );
+            });
+            srv.once('error', reject);
+            srv.listen(0, () => {
+              const addr = srv.address() as net.AddressInfo | null;
+              if (!addr || typeof addr.port !== 'number') {
+                reject(new Error('Failed to bind localhost WebAuthn smoke HTTP server'));
+                return;
+              }
+              resolve({ server: srv, port: addr.port });
+            });
+          },
+        );
+        webAuthnServer = startedLocalhost.server;
+        const webAuthnLabUrl = `http://localhost:${startedLocalhost.port}/webauthn-lab`;
+        const webAuthnClosePaneUrl = `http://localhost:${startedLocalhost.port}/webauthn-close-pane`;
+
+        const capabilityStatus = configureMacTouchIdWebAuthn({
+          app,
+          isPackaged: app.isPackaged,
+          execPath: process.execPath,
+          log,
+        });
+        webAuthnMgr = createWebAuthnManager({
+          capabilityStatus,
+          detectRoamingSecurityKey: () => false,
+          log,
+        });
+
+        const webAuthnPartition = `persist:smoke-webauthn-${process.pid}-${Date.now()}`;
+        webAuthnSession = session.fromPartition(webAuthnPartition);
+        const shellPartitionSession = session.fromPartition(SHELL_SESSION_PARTITION);
+        let shellAttachRejected = false;
+        try {
+          webAuthnMgr.attachToSession(shellPartitionSession, {
+            partition: SHELL_SESSION_PARTITION,
+            resolveTarget: () => null,
+          });
+        } catch {
+          shellAttachRejected = true;
+        }
+
+        const webAuthnController = createTilingCoreWorkspaceController({
+          initialUrl: webAuthnLabUrl,
+        });
+        webAuthnWindow = new MainWindow({
+          controller: webAuthnController,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          browsingSession: webAuthnSession,
+          webAuthnManager: webAuthnMgr,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+        setActiveMainWindow(webAuthnWindow);
+
+        detachWebAuthnSession = webAuthnMgr.attachToSession(webAuthnSession, {
+          partition: webAuthnPartition,
+          resolveTarget: (frame) => {
+            if (!webAuthnWindow || webAuthnWindow.isDestroyed()) {
+              return { windowId: null, paneId: null, reject: true };
+            }
+            if (frame && webAuthnWindow.isShellFrame(frame)) {
+              return { windowId: null, paneId: null, reject: true };
+            }
+            const paneId = webAuthnWindow.getPaneIdForFrame(frame);
+            return {
+              windowId: webAuthnWindow.windowId,
+              paneId: paneId ?? webAuthnWindow.controller.getSnapshot().activePaneId ?? null,
+            };
+          },
+        });
+
+        await withTimeout(webAuthnWindow.chromeReady, 8000, undefined);
+        const webAuthnChromeWc = webAuthnWindow.chromeView.webContents;
+        await waitForAsync(
+          async () =>
+            (await evaluate<string>(webAuthnChromeWc, 'typeof window.tilde')) === 'object' &&
+            (await evaluate<string>(webAuthnChromeWc, 'typeof window.tilde.getWebAuthnStatus')) ===
+              'function' &&
+            (await evaluate<string>(
+              webAuthnChromeWc,
+              'typeof window.tilde.respondWebAuthnAccount',
+            )) === 'function',
+          6000,
+          40,
+        );
+
+        const initialSnap = await evaluate<WorkspaceSnapshot>(
+          webAuthnChromeWc,
+          'window.tilde.getState()',
+        );
+        const tiledPaneId = initialSnap.activePaneId;
+
+        // 1. Preload bridge `window.tilde.getWebAuthnStatus()` matches main-process capability status.
+        const bridgeStatus = await evaluate<WebAuthnCapabilityStatus>(
+          webAuthnChromeWc,
+          'window.tilde.getWebAuthnStatus()',
+        );
+        const expectedStatus = webAuthnMgr.getCapabilityStatus();
+        webAuthnStatusIpcOk = Boolean(
+          shellAttachRejected &&
+            bridgeStatus &&
+            bridgeStatus.touchIdConfigured === expectedStatus.touchIdConfigured &&
+            bridgeStatus.keychainAccessGroup === expectedStatus.keychainAccessGroup &&
+            bridgeStatus.reason === expectedStatus.reason &&
+            initialSnap.webAuthnStatus?.reason === expectedStatus.reason &&
+            bridgeStatus.touchIdConfigured === false,
+        );
+
+        // 2. Non-hanging unprovisioned WebAuthn guard on real `http://localhost:<port>` pane.
+        const tiledPaneWc = await waitForPaneWebContents(webAuthnWindow, tiledPaneId, 6000);
+        await waitForAsync(
+          async () =>
+            Boolean(
+              tiledPaneWc &&
+                !tiledPaneWc.isDestroyed() &&
+                tiledPaneWc.getURL().startsWith(webAuthnLabUrl) &&
+                (await evaluate<boolean>(tiledPaneWc, "document.readyState === 'complete'")),
+            ),
+          8000,
+          50,
+        );
+        // Allow guard injection microtask / executeJavaScript to settle on did-commit/dom-ready.
+        await waitForAsync(
+          async () =>
+            Boolean(
+              tiledPaneWc &&
+                (await evaluate<boolean>(
+                  tiledPaneWc,
+                  "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
+                )),
+            ),
+          4000,
+          40,
+        );
+
+        const ceremonyOutcome = await evaluate<{
+          secureContext: boolean;
+          hasPublicKeyCredential: boolean;
+          conditionalAvailable: boolean;
+          getName: string;
+          getElapsedMs: number;
+          createName: string;
+          createElapsedMs: number;
+        }>(
+          tiledPaneWc!,
+          `(async () => {
+            const secureContext = Boolean(window.isSecureContext);
+            const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
+            const conditionalAvailable = hasPublicKeyCredential && typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
+              ? await PublicKeyCredential.isConditionalMediationAvailable()
+              : false;
+            const t0 = performance.now();
+            let getName = 'resolved';
+            try {
+              await navigator.credentials.get({
+                publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
+              });
+            } catch (err) {
+              getName = err && err.name ? String(err.name) : String(err);
+            }
+            const getElapsedMs = Math.round(performance.now() - t0);
+            const t1 = performance.now();
+            let createName = 'resolved';
+            try {
+              await navigator.credentials.create({
+                publicKey: {
+                  challenge: new Uint8Array(16),
+                  rp: { name: 'Tilde Smoke', id: 'localhost' },
+                  user: {
+                    id: new Uint8Array(8),
+                    name: 'alice@tilde.dev',
+                    displayName: 'Alice',
+                  },
+                  pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                },
+              });
+            } catch (err) {
+              createName = err && err.name ? String(err.name) : String(err);
+            }
+            const createElapsedMs = Math.round(performance.now() - t1);
+            return {
+              secureContext,
+              hasPublicKeyCredential,
+              conditionalAvailable,
+              getName,
+              getElapsedMs,
+              createName,
+              createElapsedMs,
+            };
+          })()`,
+        );
+
+        webAuthnUnprovisionedNoHangOk = Boolean(
+          ceremonyOutcome.secureContext === true &&
+            ceremonyOutcome.hasPublicKeyCredential === true &&
+            ceremonyOutcome.conditionalAvailable === false &&
+            ceremonyOutcome.getName === 'NotAllowedError' &&
+            ceremonyOutcome.getElapsedMs < 3000 &&
+            ceremonyOutcome.createName === 'NotAllowedError' &&
+            ceremonyOutcome.createElapsedMs < 3000,
+        );
+
+        // Create a floating pane + an extra tiled pane so we prove `#top-popover` mounts
+        // strictly above BOTH tiled and floating panes, and also verify pane-close cancellation.
+        const floatingCandidateId = webAuthnController.splitPane(
+          tiledPaneId,
+          'right',
+          webAuthnLabUrl,
+        );
+        if (floatingCandidateId) {
+          webAuthnController.floatPane(floatingCandidateId);
+        }
+        const closeTargetPaneId = webAuthnController.splitPane(
+          tiledPaneId,
+          'bottom',
+          webAuthnClosePaneUrl,
+        );
+        const closeTargetWc = closeTargetPaneId
+          ? await waitForPaneWebContents(webAuthnWindow, closeTargetPaneId, 6000)
+          : null;
+        await waitForAsync(
+          async () => {
+            const snap = await evaluate<WorkspaceSnapshot>(
+              webAuthnChromeWc,
+              'window.tilde.getState()',
+            );
+            return (
+              snap.panes.length >= 2 &&
+              (snap.floatingPanes ?? []).length >= 1 &&
+              Boolean(closeTargetWc && !closeTargetWc.isDestroyed())
+            );
+          },
+          5000,
+          40,
+        );
+
+        // Helper to emit Electron's `select-webauthn-account` session event.
+        const emitSelectWebAuthnAccount = (
+          frame: unknown,
+          relyingPartyId: string,
+          accounts: Array<{ credentialId: string; name: string; displayName?: string }>,
+        ): { calls: Array<string | null | undefined> } => {
+          const calls: Array<string | null | undefined> = [];
+          (webAuthnSession as unknown as NodeJS.EventEmitter).emit(
+            'select-webauthn-account',
+            {},
+            { relyingPartyId, frame, accounts },
+            (credentialId?: string | null) => {
+              calls.push(credentialId);
+            },
+          );
+          return { calls };
+        };
+
+        const topPopoverWc = webAuthnWindow.topPopoverOverlay.getWebContents();
+        const waitForPickerReady = async (): Promise<{
+          mounted: boolean;
+          strictlyAboveAllPanes: boolean;
+          titleText: string;
+          rpText: string;
+          optionTexts: string[];
+        }> => {
+          await waitForAsync(
+            async () => {
+              if (!webAuthnWindow?.topPopoverOverlay.isMounted() || !topPopoverWc) return false;
+              const count = await evaluate<number>(
+                topPopoverWc,
+                "document.querySelectorAll('.tilde-webauthn-option').length",
+              );
+              return count > 0;
+            },
+            6000,
+            40,
+          );
+          const children = webAuthnWindow!.window.contentView.children;
+          const popoverView = webAuthnWindow!.topPopoverOverlay.getView();
+          const popoverIdx = popoverView ? children.indexOf(popoverView) : -1;
+          const snap = webAuthnWindow!.controller.getSnapshot();
+          const paneIndices: number[] = [];
+          for (const p of snap.panes) {
+            const v = webAuthnWindow!.paneViews.getHostView(p.id);
+            if (v) paneIndices.push(children.indexOf(v));
+          }
+          for (const fp of snap.floatingPanes ?? []) {
+            const chromeV = webAuthnWindow!.floatingChrome.getView(fp.id);
+            if (chromeV) paneIndices.push(children.indexOf(chromeV));
+            const webV = webAuthnWindow!.paneViews.getHostView(fp.id);
+            if (webV) paneIndices.push(children.indexOf(webV));
+          }
+          const maxPaneIdx = paneIndices.length > 0 ? Math.max(...paneIndices) : -1;
+          const domInfo = await evaluate<{
+            titleText: string;
+            rpText: string;
+            optionTexts: string[];
+          }>(
+            topPopoverWc!,
+            `({
+              titleText: (document.querySelector('.tilde-webauthn-title')?.textContent || '').trim(),
+              rpText: (document.querySelector('.tilde-webauthn-rp')?.textContent || '').trim(),
+              optionTexts: Array.from(document.querySelectorAll('.tilde-webauthn-option')).map((el) => (el.textContent || '').replace(/\\s+/g, ' ').trim()),
+            })`,
+          );
+          return {
+            mounted: webAuthnWindow!.topPopoverOverlay.isMounted(),
+            strictlyAboveAllPanes:
+              popoverIdx >= 0 && maxPaneIdx >= 0 && popoverIdx > maxPaneIdx,
+            ...domInfo,
+          };
+        };
+
+        // 3. Prompt #1: Verify z-order above tiled & floating panes, DOM rendering,
+        //    keyboard `ArrowDown` + `Enter` selection via real `sendInputEvent`, and clean detach.
+        const prompt1 = emitSelectWebAuthnAccount(tiledPaneWc!.mainFrame, 'localhost', [
+          { credentialId: 'cred-alice-1', name: 'alice@tilde.dev', displayName: 'Alice' },
+          { credentialId: 'cred-bob-2', name: 'bob@tilde.dev', displayName: 'Bob' },
+        ]);
+        const picker1 = await waitForPickerReady();
+        await delay(80);
+        topPopoverWc!.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+        topPopoverWc!.sendInputEvent({ type: 'keyUp', keyCode: 'Down' });
+        await delay(60);
+        topPopoverWc!.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+        topPopoverWc!.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+
+        const prompt1Settled = await waitForAsync(
+          async () =>
+            prompt1.calls.length === 1 &&
+            !webAuthnWindow!.topPopoverOverlay.isMounted() &&
+            (await evaluate<WorkspaceSnapshot>(webAuthnChromeWc, 'window.tilde.getState()'))
+              .pendingWebAuthnAccountPrompt == null,
+          4000,
+          30,
+        );
+        webAuthnPickerZOrderAndSelectOk = Boolean(
+          picker1.mounted &&
+            picker1.strictlyAboveAllPanes &&
+            picker1.titleText === 'Choose a Passkey' &&
+            picker1.rpText === 'localhost' &&
+            picker1.optionTexts.length === 2 &&
+            picker1.optionTexts.some((t) => t.includes('alice@tilde.dev')) &&
+            picker1.optionTexts.some((t) => t.includes('bob@tilde.dev')) &&
+            prompt1Settled &&
+            prompt1.calls.length === 1 &&
+            prompt1.calls[0] === 'cred-bob-2' &&
+            !webAuthnWindow.topPopoverOverlay.isMounted(),
+        );
+
+        // 4a. Prompt #2: Cancel button real `sendInputEvent` click -> settles with `null` & detaches.
+        const prompt2 = emitSelectWebAuthnAccount(tiledPaneWc!.mainFrame, 'localhost', [
+          { credentialId: 'cred-alice-1', name: 'alice@tilde.dev', displayName: 'Alice' },
+        ]);
+        await waitForPickerReady();
+        const cancelCenter = await evaluate<{ x: number; y: number } | null>(
+          topPopoverWc!,
+          `(() => {
+            const btn = document.querySelector('.tilde-webauthn-actions [data-webauthn-cancel="true"]');
+            if (!btn) return null;
+            const r = btn.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`,
+        );
+        if (cancelCenter) {
+          topPopoverWc!.sendInputEvent({
+            type: 'mouseMove',
+            x: cancelCenter.x,
+            y: cancelCenter.y,
+          });
+          topPopoverWc!.sendInputEvent({
+            type: 'mouseDown',
+            x: cancelCenter.x,
+            y: cancelCenter.y,
+            button: 'left',
+            clickCount: 1,
+          });
+          topPopoverWc!.sendInputEvent({
+            type: 'mouseUp',
+            x: cancelCenter.x,
+            y: cancelCenter.y,
+            button: 'left',
+            clickCount: 1,
+          });
+        }
+        const prompt2Cancelled = await waitFor(
+          () => prompt2.calls.length === 1 && !webAuthnWindow!.topPopoverOverlay.isMounted(),
+          4000,
+          30,
+        );
+
+        // 4b. Prompt #3: Real `Escape` key -> settles with `null` & detaches.
+        const prompt3 = emitSelectWebAuthnAccount(tiledPaneWc!.mainFrame, 'localhost', [
+          { credentialId: 'cred-alice-1', name: 'alice@tilde.dev', displayName: 'Alice' },
+        ]);
+        await waitForPickerReady();
+        topPopoverWc!.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        topPopoverWc!.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+        const prompt3Escaped = await waitFor(
+          () => prompt3.calls.length === 1 && !webAuthnWindow!.topPopoverOverlay.isMounted(),
+          4000,
+          30,
+        );
+
+        // 4c. Prompt #4: Pane close cancels pending WebAuthn account prompt -> settles with `null` & detaches.
+        const prompt4 = emitSelectWebAuthnAccount(closeTargetWc!.mainFrame, 'localhost', [
+          { credentialId: 'cred-close-1', name: 'close@tilde.dev' },
+        ]);
+        await waitForPickerReady();
+        webAuthnController.closePane(closeTargetPaneId!);
+        const prompt4PaneClosed = await waitFor(
+          () => prompt4.calls.length === 1 && !webAuthnWindow!.topPopoverOverlay.isMounted(),
+          4000,
+          30,
+        );
+
+        webAuthnPickerCancelAndCloseOk = Boolean(
+          prompt2Cancelled &&
+            prompt2.calls[0] === null &&
+            prompt3Escaped &&
+            prompt3.calls[0] === null &&
+            prompt4PaneClosed &&
+            prompt4.calls[0] === null &&
+            !webAuthnWindow.topPopoverOverlay.isMounted(),
+        );
+
+        webAuthnReport = {
+          bridgeStatus,
+          shellAttachRejected,
+          ceremonyOutcome,
+          picker1,
+          prompt1Calls: prompt1.calls,
+          prompt2Calls: prompt2.calls,
+          prompt3Calls: prompt3.calls,
+          prompt4Calls: prompt4.calls,
+        };
+      } catch (error) {
+        notes.push(`webauthn E2E failed: ${String(error)}`);
+      } finally {
+        if (webAuthnWindow) {
+          webAuthnE2eDiagnostics.consoleErrors.push(
+            ...webAuthnWindow.diagnostics.consoleErrors,
+            ...webAuthnWindow.topPopoverOverlay.diagnostics.consoleErrors,
+          );
+          webAuthnE2eDiagnostics.pageCrashes.push(
+            ...webAuthnWindow.diagnostics.pageCrashes,
+            ...webAuthnWindow.topPopoverOverlay.diagnostics.pageCrashes,
+          );
+          webAuthnE2eDiagnostics.loadFailures.push(
+            ...webAuthnWindow.diagnostics.loadFailures,
+            ...webAuthnWindow.topPopoverOverlay.diagnostics.loadFailures,
+          );
+        }
+        try {
+          detachWebAuthnSession?.();
+        } catch {
+          // ignore
+        }
+        try {
+          if (webAuthnWindow && !webAuthnWindow.window.isDestroyed()) {
+            webAuthnWindow.window.destroy();
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          webAuthnMgr?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          webAuthnServer?.close();
+        } catch {
+          // ignore
+        }
+        try {
+          await webAuthnSession?.clearStorageData();
+        } catch {
+          // ignore
+        }
+      }
+      endSuite('webauthn', webAuthnT0);
+    }
+
+    // -------------------------------------------------------------------------
     // Live Electron E2E: Settings -> Appearance -> Tab bar (`Top` | `Side` | `Hidden`)
     // Immediate Effect, Traffic-Light Sync, Multi-Window Sync, Divergence Edge Case,
     // and Sibling Appearance Settings (Auto-hide pane titlebars, Default zoom, Reduced motion)
@@ -12922,6 +13453,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       autoUpdateE2eNoPageCrash: autoUpdateE2eDiagnostics.pageCrashes.length === 0,
     });
     details.updater = autoUpdateReport;
+  }
+
+  if (hasSuite('webauthn')) {
+    activeDiagEntries.push(['webAuthnE2e', webAuthnE2eDiagnostics]);
+    Object.assign(checks, {
+      webAuthnStatusIpcOk,
+      webAuthnUnprovisionedNoHangOk,
+      webAuthnPickerZOrderAndSelectOk,
+      webAuthnPickerCancelAndCloseOk,
+      webAuthnE2eConsoleClean: webAuthnE2eDiagnostics.consoleErrors.length === 0,
+      webAuthnE2eNoPageCrash: webAuthnE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.webauthn = webAuthnReport;
   }
 
   if (hasSuite('window-focus-os') && allowVisibleWindows) {

@@ -21,6 +21,7 @@ export const SMOKE_SUITE_NAMES = [
   'profiles',
   'theme',
   'updater',
+  'webauthn',
   'window-focus-os',
 ] as const;
 
@@ -222,6 +223,18 @@ export const SMOKE_SUITE_REGISTRY: Readonly<Record<SmokeSuiteName, SmokeSuiteMet
   updater: {
     name: 'updater',
     description: 'Auto-update preload IPC, Settings About (dark & light + z-order), autoCheckUpdates persistence',
+    defaultEnabled: true,
+    requiresVisibleWindows: false,
+    needsMainWindow: false,
+    needsHttpServer: false,
+    needsDrm: false,
+    needsExtensions: false,
+    needsPrivacyServices: false,
+  },
+  webauthn: {
+    name: 'webauthn',
+    description:
+      'WebAuthn / Passkey capability status IPC, non-hanging unprovisioned fallback guard on localhost, and top-layer Passkey Account Picker z-order & input',
     defaultEnabled: true,
     requiresVisibleWindows: false,
     needsMainWindow: false,

@@ -478,6 +478,23 @@ test('WebAuthnManager handles single/multi-account selection, byte credentialId 
   assert.deepEqual(emptyCalls, [null]);
   assert.equal(manager.getPendingPrompts().length, 0);
 
+  // Explicitly rejected target (e.g. shell chrome frame) settles immediately with null
+  const rejectedMgr = webauthn.createWebAuthnManager({ log: () => {} });
+  const rejectedSes = new FakeSession({ partition: 'persist:profile-work' });
+  rejectedMgr.attachToSession(rejectedSes, {
+    resolveTarget: () => ({ windowId: null, paneId: null, reject: true }),
+  });
+  const rejectedCalls: Array<string | null | undefined> = [];
+  rejectedSes.emit(
+    'select-webauthn-account',
+    {},
+    { relyingPartyId: 'example.com', accounts: [{ credentialId: 'c1', name: 'a@b.com' }] },
+    (credId?: string | null) => rejectedCalls.push(credId),
+  );
+  assert.deepEqual(rejectedCalls, [null]);
+  assert.equal(rejectedMgr.getPendingPrompts().length, 0);
+  rejectedMgr.dispose();
+
   manager.dispose();
 });
 
