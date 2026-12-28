@@ -32,6 +32,7 @@ import {
   GOOGLE_AUTH_SAFARI_USER_AGENT,
   isGoogleAuthHost,
   normalizeRequestHeaders,
+  notifyGoogleAuthPopupOpening,
   prepareWebContentsForUrl,
 } from './browser-identity';
 import { readLiveComponentsStatus, type DrmStatus } from './drm';
@@ -454,7 +455,11 @@ function startSmokeHttpServer(): Promise<{
         res.end(
           `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Sign-In</title></head><body>` +
             `<a id="complete-signin" href="/mock-google-auth/callback">Continue to Meet</a>` +
-            `<script>fetch('/mock-google-auth/subresource').then(function(){window.__SUBRESOURCE_DONE=true;});</script>` +
+            `<script>` +
+            `window.__SIGNIN_INIT_UA = navigator.userAgent;` +
+            `window.__HAS_OPENER = Boolean(window.opener);` +
+            `fetch('/mock-google-auth/subresource').then(function(){window.__SUBRESOURCE_DONE=true;});` +
+            `</script>` +
             `</body></html>`,
         );
         return;
@@ -3920,16 +3925,40 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         authFlowWc.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
           if (isMainFrame) authFlowFailures.push({ code, desc, url });
         });
+        authFlowWc.setWindowOpenHandler((details) => {
+          notifyGoogleAuthPopupOpening(authFlowSession, details.url);
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              show: false,
+              width: 480,
+              height: 560,
+              webPreferences: {
+                session: authFlowSession,
+                contextIsolation: true,
+                sandbox: true,
+                nodeIntegration: false,
+              },
+            },
+          };
+        });
         try {
           const startUrl = `${baseUrl}/google-app-start`;
           prepareWebContentsForUrl(authFlowWc, startUrl);
-          await authFlowWc.loadURL(startUrl);
+          await authFlowWc.loadURL(startUrl).catch((error: unknown) => {
+            const errLike = error as { code?: unknown; errno?: unknown } | null;
+            if (errLike?.code === 'ERR_ABORTED' || errLike?.errno === -3) return;
+            throw error;
+          });
           const signinSettled = await waitForAsync(async () => {
             if (authFlowWc.isLoading()) return false;
             if (authFlowWc.getURL() !== `${baseUrl}/mock-google-auth/signin`) return false;
             return Boolean(await evaluate<boolean>(authFlowWc, 'window.__SUBRESOURCE_DONE === true'));
           }, 6000, 50);
           await delay(200);
+          const signinNavUa = signinSettled
+            ? await evaluate<string>(authFlowWc, 'window.__SIGNIN_INIT_UA || navigator.userAgent')
+            : '';
 
           await evaluate<void>(authFlowWc, `document.getElementById('complete-signin').click()`);
           const postLoginSettled = await waitFor(
@@ -3944,47 +3973,99 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           const postLoginNavUa = postLoginSettled
             ? await evaluate<string>(authFlowWc, 'navigator.userAgent')
             : '';
+          const hitsBeforePopup = {
+            appStart: googleAuthFlowHits.appStart,
+            serviceLogin: googleAuthFlowHits.serviceLogin,
+            signin: googleAuthFlowHits.signin,
+            subresource: googleAuthFlowHits.subresource,
+            callback: googleAuthFlowHits.callback,
+            appLoaded: googleAuthFlowHits.appLoaded,
+          };
+          const headersBeforePopup = { ...googleAuthFlowHits.headers };
 
-          const h = googleAuthFlowHits.headers;
+          // Verify third-party OAuth window.open popup to a Google auth URL gets matching Safari UA + preserves window.opener.
+          const oauthPopupUrl = `${baseUrl}/mock-google-auth/signin`;
+          const oauthPopupResult = await new Promise<{ ua: string; hasOpener: boolean } | null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 6000);
+            authFlowWc.once('did-create-window', (childWin) => {
+              try {
+                childWin.hide();
+              } catch {
+                // ignore
+              }
+              const popupWc = childWin.webContents;
+              waitForAsync(async () => {
+                if (popupWc.isLoading() || popupWc.getURL() !== oauthPopupUrl) return false;
+                const ua = await evaluate<string>(popupWc, 'window.__SIGNIN_INIT_UA || ""');
+                return ua === GOOGLE_AUTH_SAFARI_USER_AGENT;
+              }, 5000, 50)
+                .then(async () => {
+                  const raw = await evaluate<string>(
+                    popupWc,
+                    'JSON.stringify({ ua: window.__SIGNIN_INIT_UA || navigator.userAgent, hasOpener: Boolean(window.__HAS_OPENER) })',
+                  );
+                  clearTimeout(timer);
+                  resolve(JSON.parse(raw) as { ua: string; hasOpener: boolean });
+                })
+                .catch(() => {
+                  clearTimeout(timer);
+                  resolve(null);
+                })
+                .finally(() => {
+                  try {
+                    if (!childWin.isDestroyed()) childWin.destroy();
+                  } catch {
+                    // ignore
+                  }
+                });
+            });
+            evaluate<boolean>(
+              authFlowWc,
+              `(() => { window.open(${JSON.stringify(oauthPopupUrl)}, 'gauth-popup-smoke', 'width=480,height=560,popup=yes'); return true; })()`,
+            ).catch(() => {
+              clearTimeout(timer);
+              resolve(null);
+            });
+          });
+
+          const h = headersBeforePopup;
           googleAuthCrossBoundaryRedirectNoLoop = Boolean(
             signinSettled &&
               postLoginSettled &&
               authFlowFailures.length === 0 &&
-              googleAuthFlowHits.appStart === 1 &&
-              googleAuthFlowHits.serviceLogin === 1 &&
-              googleAuthFlowHits.signin === 1 &&
-              googleAuthFlowHits.subresource === 1 &&
-              googleAuthFlowHits.callback === 1 &&
-              googleAuthFlowHits.appLoaded === 1 &&
+              hitsBeforePopup.appStart === 1 &&
+              hitsBeforePopup.serviceLogin === 1 &&
+              hitsBeforePopup.signin === 1 &&
+              hitsBeforePopup.subresource === 1 &&
+              hitsBeforePopup.callback === 1 &&
+              hitsBeforePopup.appLoaded === 1 &&
               h.appStart?.ua === expectedIdentity.userAgent &&
               h.appStart?.hasSecCh === true &&
               h.serviceLogin?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
               h.serviceLogin?.hasSecCh === false &&
               h.signin?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
               h.signin?.hasSecCh === false &&
+              signinNavUa === GOOGLE_AUTH_SAFARI_USER_AGENT &&
               h.subresource?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
               h.subresource?.hasSecCh === false &&
               h.callback?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
               h.callback?.hasSecCh === false &&
               h.appLoaded?.ua === expectedIdentity.userAgent &&
               h.appLoaded?.hasSecCh === true &&
-              postLoginNavUa === expectedIdentity.userAgent,
+              postLoginNavUa === expectedIdentity.userAgent &&
+              oauthPopupResult?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              oauthPopupResult?.hasOpener === true,
           );
           googleAuthCrossBoundaryRedirectReport = {
             ok: googleAuthCrossBoundaryRedirectNoLoop,
             signinSettled,
             postLoginSettled,
             failures: authFlowFailures,
-            hits: {
-              appStart: googleAuthFlowHits.appStart,
-              serviceLogin: googleAuthFlowHits.serviceLogin,
-              signin: googleAuthFlowHits.signin,
-              subresource: googleAuthFlowHits.subresource,
-              callback: googleAuthFlowHits.callback,
-              appLoaded: googleAuthFlowHits.appLoaded,
-            },
+            hits: hitsBeforePopup,
             headers: h,
+            signinNavUa,
             postLoginNavUa,
+            oauthPopupResult,
           };
         } finally {
           try {

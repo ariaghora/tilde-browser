@@ -537,7 +537,7 @@ test('configureBrowserIdentitySession tracks Accept-CH, scopes Safari per auth W
   assert.deepEqual(extResponse, {});
 });
 
-test('will-redirect ignores subframe Google auth redirects, never calls wc.setUserAgent, and scopes HTTP headers cleanly across redirects', () => {
+test('will-redirect ignores subframe Google auth redirects and performs one-shot deferred UA handoff only on main-frame boundary crossings', async () => {
   const profile = identity.buildBrowserIdentityProfile({
     chromeVersion: '156.0.8078.109',
     platform: 'darwin',
@@ -572,14 +572,21 @@ test('will-redirect ignores subframe Google auth redirects, never calls wc.setUs
   identity.configureBrowserIdentitySession(mockSession, { profile });
 
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  let setUserAgentCalls = 0;
+  let currentUa = profile.userAgent;
+  const setUserAgentCalls: string[] = [];
+  const loadUrlCalls: string[] = [];
   const fakeWc = {
     id: 77,
     session: mockSession,
     isDestroyed: () => false,
-    getUserAgent: () => profile.userAgent,
-    setUserAgent: () => {
-      setUserAgentCalls += 1;
+    getUserAgent: () => currentUa,
+    setUserAgent: (ua: string) => {
+      currentUa = ua;
+      setUserAgentCalls.push(ua);
+    },
+    loadURL: (url: string) => {
+      loadUrlCalls.push(url);
+      return Promise.resolve();
     },
     on: (event: string, fn: (...args: unknown[]) => void) => {
       const list = listeners.get(event) ?? [];
@@ -588,18 +595,22 @@ test('will-redirect ignores subframe Google auth redirects, never calls wc.setUs
     },
   };
 
-  // Prepare pane for Netflix — returns null and never calls wc.setUserAgent.
+  // Prepare pane for Netflix — already Chrome UA, so zero setUserAgent calls.
   assert.equal(
     identity.prepareWebContentsForUrl(fakeWc as never, 'https://www.netflix.com/watch/81234567'),
     null,
   );
-  assert.equal(setUserAgentCalls, 0);
+  assert.equal(setUserAgentCalls.length, 0);
 
   // A subframe redirect to accounts.google.com must NOT flip the Netflix pane into Safari mode.
+  let subframePrevented = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({}, 'https://accounts.google.com/o/oauth2/iframerpc', false, false);
+    fn({ preventDefault: () => { subframePrevented = true; } }, 'https://accounts.google.com/o/oauth2/iframerpc', false, false);
   }
-  assert.equal(setUserAgentCalls, 0);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subframePrevented, false);
+  assert.equal(setUserAgentCalls.length, 0);
+  assert.equal(loadUrlCalls.length, 0);
 
   let mslHeaders: Record<string, string> | undefined;
   beforeSendCb!(
@@ -618,13 +629,26 @@ test('will-redirect ignores subframe Google auth redirects, never calls wc.setUs
   assert.equal(mslHeaders['User-Agent'], profile.userAgent);
   assert.equal(mslHeaders['Sec-CH-UA'], profile.secChUa);
 
-  // By contrast, a main-frame redirect to accounts.google.com switches HTTP headers to Safari
-  // WITHOUT calling wc.setUserAgent (which would abort/restart the redirect in Electron),
-  // and a main-frame redirect back to netflix.com restores Chrome.
+  // By contrast, a main-frame redirect to accounts.google.com cancels the in-flight redirect
+  // synchronously and defers setUserAgent(Safari) + loadURL(target) onto setImmediate so
+  // HTTP headers and renderer navigator.userAgent both become Safari without redirect loops.
+  let authRedirectPrevented = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({}, 'https://accounts.google.com/v3/signin/identifier', false, true);
+    fn(
+      { preventDefault: () => { authRedirectPrevented = true; } },
+      'https://accounts.google.com/v3/signin/identifier',
+      false,
+      true,
+    );
   }
-  assert.equal(setUserAgentCalls, 0);
+  assert.equal(authRedirectPrevented, true);
+  // Must NOT call setUserAgent synchronously inside will-redirect.
+  assert.equal(setUserAgentCalls.length, 0);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(setUserAgentCalls, [identity.GOOGLE_AUTH_SAFARI_USER_AGENT]);
+  assert.deepEqual(loadUrlCalls, ['https://accounts.google.com/v3/signin/identifier']);
+  assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+
   let authSubHeaders: Record<string, string> | undefined;
   beforeSendCb!(
     {
@@ -642,10 +666,26 @@ test('will-redirect ignores subframe Google auth redirects, never calls wc.setUs
   assert.equal(authSubHeaders['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(authSubHeaders['Sec-CH-UA'], undefined);
 
+  // A subsequent intra-auth redirect stays on Safari without re-triggering handoff.
+  let intraAuthPrevented = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({}, 'https://www.netflix.com/browse', false, true);
+    fn({ preventDefault: () => { intraAuthPrevented = true; } }, 'https://accounts.google.com/v3/signin/challenge/pwd', false, true);
   }
-  assert.equal(setUserAgentCalls, 0);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(intraAuthPrevented, false);
+  assert.equal(setUserAgentCalls.length, 1);
+  assert.equal(loadUrlCalls.length, 1);
+
+  // Crossing back to netflix.com performs one-shot handoff restoring Chrome UA.
+  let exitRedirectPrevented = false;
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn({ preventDefault: () => { exitRedirectPrevented = true; } }, 'https://www.netflix.com/browse', false, true);
+  }
+  assert.equal(exitRedirectPrevented, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
+  assert.equal(setUserAgentCalls.length, 2);
+  assert.equal(loadUrlCalls[1], 'https://www.netflix.com/browse');
   let restoredHeaders: Record<string, string> | undefined;
   beforeSendCb!(
     {
@@ -748,7 +788,7 @@ test('will-navigate ignores subframe Google auth iframes (e.g. YouTube passive l
   assert.equal(youtubeLandingHeaders['Sec-CH-UA'], profile.secChUa);
 });
 
-test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and bfcache did-navigate never call wc.setUserAgent', () => {
+test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, direct auth prepare, SAML POST safety, and bfcache did-navigate stay consistent with zero loops', async () => {
   const profile = identity.buildBrowserIdentityProfile({
     chromeVersion: '156.0.8078.109',
     platform: 'darwin',
@@ -783,14 +823,21 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
   identity.configureBrowserIdentitySession(mockSession, { profile });
 
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  let setUserAgentCalls = 0;
+  let currentUa = profile.userAgent;
+  const setUserAgentCalls: string[] = [];
+  const loadUrlCalls: string[] = [];
   const fakeWc = {
     id: 101,
     session: mockSession,
     isDestroyed: () => false,
-    getUserAgent: () => profile.userAgent,
-    setUserAgent: () => {
-      setUserAgentCalls += 1;
+    getUserAgent: () => currentUa,
+    setUserAgent: (ua: string) => {
+      currentUa = ua;
+      setUserAgentCalls.push(ua);
+    },
+    loadURL: (url: string) => {
+      loadUrlCalls.push(url);
+      return Promise.resolve();
     },
     on: (event: string, fn: (...args: unknown[]) => void) => {
       const list = listeners.get(event) ?? [];
@@ -826,7 +873,7 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
     return out;
   };
 
-  // 1. Navigate to meet.google.com/new -> redirects to accounts.google.com/ServiceLogin
+  // 1. Navigate to meet.google.com/new -> already Chrome UA, zero setUserAgent calls
   assert.equal(identity.prepareWebContentsForUrl(fakeWc as never, 'https://meet.google.com/new'), null);
   for (const fn of listeners.get('did-start-navigation') ?? []) {
     fn({ isMainFrame: true, isSameDocument: false }, 'https://meet.google.com/new', false, true);
@@ -835,16 +882,41 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
   assert.equal(meetReq['User-Agent'], profile.userAgent);
   assert.equal(meetReq['Sec-CH-UA'], profile.secChUa);
 
-  // 2. 302 redirect to accounts.google.com/ServiceLogin -> Safari UA, zero Sec-CH-UA*, zero setUserAgent calls
+  // 2. 302 redirect to accounts.google.com/ServiceLogin -> one-shot deferred Safari handoff + zero Sec-CH-UA*
+  let preventedToAuth = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({ isMainFrame: true, isSameDocument: false }, 'https://accounts.google.com/ServiceLogin?ltmpl=meet', false, true);
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { preventedToAuth = true; } },
+      'https://accounts.google.com/ServiceLogin?ltmpl=meet',
+      false,
+      true,
+    );
   }
+  assert.equal(preventedToAuth, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(loadUrlCalls[0], 'https://accounts.google.com/ServiceLogin?ltmpl=meet');
+
   const serviceLoginReq = send({
     url: 'https://accounts.google.com/ServiceLogin?ltmpl=meet',
     resourceType: 'mainFrame',
   });
   assert.equal(serviceLoginReq['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(serviceLoginReq['Sec-CH-UA'], undefined);
+
+  // Repeating the same redirect while Safari is already active must NOT re-trigger handoff.
+  let repeatPrevented = false;
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { repeatPrevented = true; } },
+      'https://accounts.google.com/v3/signin/identifier?ltmpl=meet',
+      false,
+      true,
+    );
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(repeatPrevented, false);
+  assert.equal(loadUrlCalls.length, 1);
 
   // Subresource while on accounts.google.com keeps Safari UA and stripped Sec-CH-UA*
   const authJsReq = send({
@@ -854,10 +926,20 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
   assert.equal(authJsReq['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(authJsReq['Sec-CH-UA'], undefined);
 
-  // 3. Post-login 302 redirect back to meet.google.com -> immediately restores Chrome UA + Sec-CH-UA*
+  // 3. Post-login 302 redirect back to meet.google.com -> one-shot deferred handoff restores Chrome UA + Sec-CH-UA*
+  let preventedBackToMeet = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({ isMainFrame: true, isSameDocument: false }, 'https://meet.google.com/abc-defg-hij', false, true);
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { preventedBackToMeet = true; } },
+      'https://meet.google.com/abc-defg-hij',
+      false,
+      true,
+    );
   }
+  assert.equal(preventedBackToMeet, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
+  assert.equal(loadUrlCalls[1], 'https://meet.google.com/abc-defg-hij');
   const postLoginMeetReq = send({
     url: 'https://meet.google.com/abc-defg-hij',
     resourceType: 'mainFrame',
@@ -873,10 +955,24 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
   assert.equal(meetApiReq['User-Agent'], profile.userAgent);
   assert.equal(meetApiReq['Sec-CH-UA'], profile.secChUa);
 
-  // 4. Back/forward bfcache restore from accounts.google.com -> docs.google.com (did-navigate only, no mainFrame HTTP)
+  // 4. SAML ACS POST via will-navigate must NOT call preventDefault() or loadURL (preserves POST body).
+  let samlPrevented = false;
   for (const fn of listeners.get('will-navigate') ?? []) {
-    fn({ isMainFrame: true, isSameDocument: false }, 'https://accounts.google.com/v3/signin/identifier', false, true);
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { samlPrevented = true; } },
+      'https://accounts.google.com/a/corp.example.com/acs',
+      false,
+      true,
+    );
   }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(samlPrevented, false);
+  assert.equal(loadUrlCalls.length, 2);
+
+  // 5. Direct programmatic navigation to accounts.google.com syncs Safari UA before loadURL,
+  //    and back/forward bfcache did-navigate to docs.google.com restores Chrome UA asynchronously.
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/v3/signin/identifier');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(
     send({ url: 'https://play.google.com/log', resourceType: 'xhr' })['User-Agent'],
     identity.GOOGLE_AUTH_SAFARI_USER_AGENT,
@@ -884,9 +980,15 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle and 
   for (const fn of listeners.get('did-navigate') ?? []) {
     fn({}, 'https://docs.google.com/document/u/0/');
   }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
   const docsApiReq = send({ url: 'https://docs.google.com/document/u/0/bind', resourceType: 'xhr' });
   assert.equal(docsApiReq['User-Agent'], profile.userAgent);
   assert.equal(docsApiReq['Sec-CH-UA'], profile.secChUa);
 
-  assert.equal(setUserAgentCalls, 0);
+  // 6. Direct programmatic navigation off auth restores Chrome cleanly when needed.
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/ServiceLogin');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://www.youtube.com/watch?v=123');
+  assert.equal(currentUa, profile.userAgent);
 });

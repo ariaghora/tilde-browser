@@ -125,14 +125,21 @@ export interface ConfigureBrowserIdentitySessionOptions {
   isGoogleAuthUrl?: (url: string | undefined | null) => boolean;
 }
 
+interface PendingGoogleAuthPopup {
+  readonly url: string;
+  readonly deadline: number;
+}
+
 interface SessionIdentityTracker {
   readonly profile: BrowserIdentityProfile;
   readonly googleAuthWebContentsIds: Set<number>;
-  readonly pendingGoogleAuthPopupDeadlines: number[];
+  readonly pendingGoogleAuthPopups: PendingGoogleAuthPopup[];
   readonly isGoogleAuthUrl: (url: string | undefined | null) => boolean;
 }
 
 const GOOGLE_AUTH_POPUP_TTL_MS = 5_000;
+const UA_HANDOFF_DEDUPE_WINDOW_MS = 2_000;
+const UA_HANDOFF_MAX_PER_WINDOW = 4;
 
 /** Desktop macOS Safari UA used strictly on Google sign-in/auth flows. */
 export const GOOGLE_AUTH_SAFARI_USER_AGENT =
@@ -613,25 +620,37 @@ function resolveAcceptLanguages(): string {
   return DEFAULT_ACCEPT_LANGUAGES;
 }
 
+interface WebContentsUaHandoffState {
+  lastKey: string;
+  lastAt: number;
+  recentTimestamps: number[];
+}
+
+function resolveDesiredUserAgent(
+  url: string,
+  tracker: SessionIdentityTracker,
+): string | null {
+  if (tracker.isGoogleAuthUrl(url)) {
+    return GOOGLE_AUTH_SAFARI_USER_AGENT;
+  }
+  if (isHttpOrHttpsUrl(url)) {
+    return tracker.profile.userAgent;
+  }
+  return null;
+}
+
+function isSamlPostPath(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname.toLowerCase();
+    return /(?:^|\/)(?:acs|saml)(?:\/|$)/.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Synchronizes per-WebContents Google Auth header-scoping membership WITHOUT
  * calling `wc.setUserAgent(...)`.
- *
- * CRITICAL INVARIANT (Electron 45 / Chromium 156):
- * Calling `wc.setUserAgent(...)` (or `wc.loadURL(url, { userAgent })` when the
- * UA differs) triggers Chromium's `SetUserAgentOverride`, which synchronously
- * aborts in-flight navigations/redirects (`ERR_ABORTED`) and reloads the
- * pending/previous navigation entry. When combined with redirect/navigation
- * listeners (`will-redirect` + `did-start-navigation`), that creates an
- * infinite abort/reload loop on every Google Workspace app (`meet.google.com`,
- * `mail.google.com`, `docs.google.com`, `drive.google.com`, `calendar.google.com`)
- * redirecting through `accounts.google.com/ServiceLogin`, and cancels link
- * clicks crossing the auth boundary.
- *
- * Instead, every browsing `WebContents` permanently inherits desktop Chrome UA
- * from `session.setUserAgent(...)`, while `webRequest.onBeforeSendHeaders`
- * scopes Safari UA + `Sec-CH-UA*` stripping cleanly at the network layer for
- * tracked `googleAuthWebContentsIds`.
  */
 function syncWebContentsIdentityForUrl(
   wc: WebContents,
@@ -646,6 +665,87 @@ function syncWebContentsIdentityForUrl(
   if (isHttpOrHttpsUrl(url)) {
     tracker.googleAuthWebContentsIds.delete(wc.id);
   }
+}
+
+/**
+ * Performs a one-shot, loop-guarded User-Agent handoff when a main-frame
+ * navigation or HTTP redirect crosses the boundary between normal browsing
+ * (desktop Chrome UA) and Google Auth hosts (desktop macOS Safari UA).
+ *
+ * WHY THIS PATTERN (Electron 45 / Chromium 156):
+ * - Keeping `navigator.userAgent` as Chrome while sending Safari in HTTP headers
+ *   causes Google BotGuard to reject sign-in with `/v3/signin/rejected?rrk=46`.
+ * - Calling `wc.setUserAgent(...)` synchronously inside `will-redirect` or
+ *   `did-redirect-navigation` either aborts the in-flight navigation into an
+ *   infinite redirect loop or crashes Electron 45 with `SIGTRAP`.
+ * - Instead, ONLY when crossing the boundary (`wc.getUserAgent() !== desiredUa`),
+ *   we cancel the in-flight redirect/navigation via `event.preventDefault()` and
+ *   defer `wc.setUserAgent(desiredUa)` + `wc.loadURL(url)` consecutively onto
+ *   `setImmediate`. Running `setUserAgent` + `loadURL` back-to-back outside
+ *   Chromium's synchronous navigation callback stack avoids `SIGTRAP`, prevents
+ *   intermediate reloads of the prior page, completes in 1 hop with zero loops,
+ *   and keeps HTTP `User-Agent` and renderer `navigator.userAgent` 100% aligned.
+ */
+function handoffWebContentsUserAgentIfNeeded(
+  wc: WebContents,
+  event: unknown,
+  url: string,
+  tracker: SessionIdentityTracker,
+  state: WebContentsUaHandoffState,
+  source: 'will-redirect' | 'will-navigate',
+): boolean {
+  if (!url || wc.isDestroyed()) return false;
+  syncWebContentsIdentityForUrl(wc, url, tracker);
+
+  const desiredUa = resolveDesiredUserAgent(url, tracker);
+  if (!desiredUa) return false;
+  if (
+    typeof wc.getUserAgent !== 'function' ||
+    typeof wc.setUserAgent !== 'function' ||
+    typeof wc.loadURL !== 'function'
+  ) {
+    return false;
+  }
+  if (wc.getUserAgent() === desiredUa) return false;
+  if (source === 'will-navigate' && isSamlPostPath(url)) return false;
+
+  const now = Date.now();
+  const key = `${desiredUa}|${url}`;
+  if (key === state.lastKey && now - state.lastAt < UA_HANDOFF_DEDUPE_WINDOW_MS) {
+    return false;
+  }
+  while (
+    state.recentTimestamps.length > 0 &&
+    now - state.recentTimestamps[0]! >= UA_HANDOFF_DEDUPE_WINDOW_MS
+  ) {
+    state.recentTimestamps.shift();
+  }
+  if (state.recentTimestamps.length >= UA_HANDOFF_MAX_PER_WINDOW) {
+    return false;
+  }
+  state.lastKey = key;
+  state.lastAt = now;
+  state.recentTimestamps.push(now);
+
+  const preventable = event as { preventDefault?: () => void } | null | undefined;
+  preventable?.preventDefault?.();
+
+  setImmediate(() => {
+    if (wc.isDestroyed()) return;
+    try {
+      if (wc.getUserAgent() !== desiredUa) {
+        wc.setUserAgent(desiredUa);
+      }
+      const loadPromise = wc.loadURL(url);
+      if (loadPromise && typeof loadPromise.catch === 'function') {
+        loadPromise.catch(() => undefined);
+      }
+    } catch {
+      // ignore destroyed/malformed webContents
+    }
+  });
+
+  return true;
 }
 
 function isMainFrameDocumentNavigation(
@@ -668,11 +768,17 @@ function attachScopedGoogleAuthListeners(
 ): void {
   if (trackedWebContents.has(wc)) return;
   trackedWebContents.add(wc);
+  const handoffState: WebContentsUaHandoffState = {
+    lastKey: '',
+    lastAt: 0,
+    recentTimestamps: [],
+  };
+  let lastDidNavigateSyncKey = '';
 
   wc.on('will-navigate', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
-      syncWebContentsIdentityForUrl(wc, url, tracker);
+      handoffWebContentsUserAgentIfNeeded(wc, event, url, tracker, handoffState, 'will-navigate');
     } catch {
       // ignore destroyed/malformed navigation events
     }
@@ -680,7 +786,7 @@ function attachScopedGoogleAuthListeners(
   wc.on('will-redirect', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
-      syncWebContentsIdentityForUrl(wc, url, tracker);
+      handoffWebContentsUserAgentIfNeeded(wc, event, url, tracker, handoffState, 'will-redirect');
     } catch {
       // ignore
     }
@@ -693,11 +799,29 @@ function attachScopedGoogleAuthListeners(
       // ignore
     }
   });
-  // Keep tracking accurate across bfcache back/forward restores where no
-  // mainFrame HTTP request traverses `webRequest.onBeforeSendHeaders`.
+  // Keep header tracking and renderer UA accurate across bfcache/back/forward
+  // restores where `will-navigate` does not fire.
   wc.on('did-navigate', (_event, url) => {
     try {
       syncWebContentsIdentityForUrl(wc, url, tracker);
+      const desiredUa = resolveDesiredUserAgent(url, tracker);
+      if (
+        desiredUa &&
+        typeof wc.getUserAgent === 'function' &&
+        typeof wc.setUserAgent === 'function' &&
+        wc.getUserAgent() !== desiredUa
+      ) {
+        const syncKey = `${desiredUa}|${url}`;
+        if (syncKey !== lastDidNavigateSyncKey) {
+          lastDidNavigateSyncKey = syncKey;
+          setImmediate(() => {
+            if (wc.isDestroyed()) return;
+            if (wc.getUserAgent() !== desiredUa) {
+              wc.setUserAgent(desiredUa);
+            }
+          });
+        }
+      }
     } catch {
       // ignore
     }
@@ -724,12 +848,30 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
         const tracker = sessionTrackers.get(createdWc.session as unknown as object);
         if (!tracker) return; // Never touch isolated shell/overlay partitions.
         const now = Date.now();
-        while (tracker.pendingGoogleAuthPopupDeadlines.length > 0 && tracker.pendingGoogleAuthPopupDeadlines[0]! < now) {
-          tracker.pendingGoogleAuthPopupDeadlines.shift();
+        while (
+          tracker.pendingGoogleAuthPopups.length > 0 &&
+          tracker.pendingGoogleAuthPopups[0]!.deadline < now
+        ) {
+          tracker.pendingGoogleAuthPopups.shift();
         }
-        if (tracker.pendingGoogleAuthPopupDeadlines.length > 0) {
-          tracker.pendingGoogleAuthPopupDeadlines.shift();
+        if (tracker.pendingGoogleAuthPopups.length > 0) {
+          const pendingPopup = tracker.pendingGoogleAuthPopups.shift()!;
           tracker.googleAuthWebContentsIds.add(createdWc.id);
+          if (typeof createdWc.setUserAgent === 'function') {
+            createdWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+          }
+          // Re-issue the popup's initial navigation on `setImmediate` so its
+          // first NavigationEntry commits with `navigator.userAgent === Safari`
+          // (preserving `window.opener` and issuing a single HTTP request).
+          if (typeof createdWc.loadURL === 'function') {
+            setImmediate(() => {
+              if (createdWc.isDestroyed()) return;
+              const p = createdWc.loadURL(pendingPopup.url);
+              if (p && typeof p.catch === 'function') {
+                p.catch(() => undefined);
+              }
+            });
+          }
         }
         attachScopedGoogleAuthListeners(createdWc, tracker);
       } catch (error) {
@@ -743,11 +885,8 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
 
 /**
  * Prepares a browsing `WebContents` before a programmatic `loadURL(url)` call so
- * per-WebContents Google Auth header-scoping state is synced before the initial
- * network request leaves Chromium.
- *
- * Intentionally returns `null` and NEVER calls `wc.setUserAgent(...)` so
- * Electron never triggers a `SetUserAgentOverride` reload/abort side effect.
+ * both per-WebContents Google Auth header-scoping state and renderer User-Agent
+ * are synced immediately before the initial network request leaves Chromium.
  */
 export function prepareWebContentsForUrl(wc: WebContents, url: string): string | null {
   if (!url || wc.isDestroyed()) return null;
@@ -755,6 +894,15 @@ export function prepareWebContentsForUrl(wc: WebContents, url: string): string |
   if (!tracker) return null;
   attachScopedGoogleAuthListeners(wc, tracker);
   syncWebContentsIdentityForUrl(wc, url, tracker);
+  const desiredUa = resolveDesiredUserAgent(url, tracker);
+  if (
+    desiredUa &&
+    typeof wc.getUserAgent === 'function' &&
+    typeof wc.setUserAgent === 'function' &&
+    wc.getUserAgent() !== desiredUa
+  ) {
+    wc.setUserAgent(desiredUa);
+  }
   return null;
 }
 
@@ -772,10 +920,13 @@ export function notifyGoogleAuthPopupOpening(
   const tracker = sessionTrackers.get(targetSession as object);
   if (!tracker || !tracker.isGoogleAuthUrl(url)) return false;
   const now = Date.now();
-  while (tracker.pendingGoogleAuthPopupDeadlines.length > 0 && tracker.pendingGoogleAuthPopupDeadlines[0]! < now) {
-    tracker.pendingGoogleAuthPopupDeadlines.shift();
+  while (
+    tracker.pendingGoogleAuthPopups.length > 0 &&
+    tracker.pendingGoogleAuthPopups[0]!.deadline < now
+  ) {
+    tracker.pendingGoogleAuthPopups.shift();
   }
-  tracker.pendingGoogleAuthPopupDeadlines.push(now + GOOGLE_AUTH_POPUP_TTL_MS);
+  tracker.pendingGoogleAuthPopups.push({ url, deadline: now + GOOGLE_AUTH_POPUP_TTL_MS });
   return true;
 }
 
@@ -856,7 +1007,7 @@ export function configureBrowserIdentitySession(
   const tracker: SessionIdentityTracker = {
     profile,
     googleAuthWebContentsIds: new Set<number>(),
-    pendingGoogleAuthPopupDeadlines: [],
+    pendingGoogleAuthPopups: [],
     isGoogleAuthUrl,
   };
   sessionTrackers.set(sessionObj, tracker);
