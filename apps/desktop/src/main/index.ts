@@ -18,6 +18,7 @@ import {
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { WorkspaceState } from '@tilde/tiling-core';
 import { installAppMenu } from './app-menu';
 import { applyEarlyBrowserIdentity } from './browser-identity';
@@ -167,7 +168,10 @@ let lastMenuUpdateReadyVersion: string | null = null;
 let lastToastedUpdateVersion: string | null = null;
 let quitFlushed = false;
 let appQuitting = false;
+let bootstrapReady = false;
+let openingExternalUrlWindow: Promise<void> | null = null;
 const pendingExternalUrls: string[] = [];
+const OPENABLE_HTML_FILE_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.xht']);
 
 function isOpenableExternalUrl(rawUrl: string): boolean {
   try {
@@ -178,21 +182,85 @@ function isOpenableExternalUrl(rawUrl: string): boolean {
   }
 }
 
-function handleExternalUrl(rawUrl: string): void {
-  if (!isOpenableExternalUrl(rawUrl)) return;
-  const target = mainWindowRegistry.getFocusedWindow();
-  if (!target || target.isDestroyed()) {
-    pendingExternalUrls.push(rawUrl);
-    return;
+function toOpenableHtmlFileUrl(filePath: string): string | null {
+  if (typeof filePath !== 'string' || filePath.length === 0) return null;
+  const ext = path.extname(filePath).toLowerCase();
+  if (!OPENABLE_HTML_FILE_EXTENSIONS.has(ext)) return null;
+  try {
+    return pathToFileURL(filePath).href;
+  } catch {
+    return null;
   }
-  target.controller.createTab({ url: rawUrl });
+}
+
+function drainPendingExternalUrls(target: MainWindow): void {
+  if (target.isDestroyed() || pendingExternalUrls.length === 0) return;
+  const urls = pendingExternalUrls.splice(0, pendingExternalUrls.length);
+  for (const url of urls) {
+    target.controller.createTab({ url });
+  }
   target.window.show();
   target.window.focus();
+}
+
+function openExternalTargetUrl(url: string): void {
+  if (appQuitting) return;
+  const target = mainWindowRegistry.getFocusedWindow();
+  if (target && !target.isDestroyed()) {
+    target.controller.createTab({ url });
+    target.window.show();
+    target.window.focus();
+    return;
+  }
+
+  pendingExternalUrls.push(url);
+  if (!bootstrapReady || openingExternalUrlWindow) {
+    return;
+  }
+
+  const services = ensureStores();
+  const profileId = services.profiles.getLastActiveProfileId();
+  openingExternalUrlWindow = openOrRestoreProfileWindows(profileId)
+    .then((win) => {
+      if (appQuitting) return;
+      const resolvedTarget = !win.isDestroyed() ? win : mainWindowRegistry.getFocusedWindow();
+      if (resolvedTarget && !resolvedTarget.isDestroyed()) {
+        drainPendingExternalUrls(resolvedTarget);
+      }
+    })
+    .catch((error) => {
+      console.error('[tilde] failed opening window for external URL:', error);
+    })
+    .finally(() => {
+      openingExternalUrlWindow = null;
+      if (!appQuitting && pendingExternalUrls.length > 0) {
+        const fallbackTarget = mainWindowRegistry.getFocusedWindow();
+        if (fallbackTarget && !fallbackTarget.isDestroyed()) {
+          drainPendingExternalUrls(fallbackTarget);
+        }
+      }
+    });
+}
+
+function handleExternalUrl(rawUrl: string): void {
+  if (!isOpenableExternalUrl(rawUrl)) return;
+  openExternalTargetUrl(rawUrl);
+}
+
+function handleExternalFile(filePath: string): void {
+  const fileUrl = toOpenableHtmlFileUrl(filePath);
+  if (!fileUrl) return;
+  openExternalTargetUrl(fileUrl);
 }
 
 app.on('open-url', (event, url) => {
   event.preventDefault();
   handleExternalUrl(url);
+});
+
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  handleExternalFile(filePath);
 });
 
 function shellPreloadPath(): string {
@@ -1343,6 +1411,8 @@ async function bootstrap(): Promise<void> {
     services.updater.start();
   }
 
+  bootstrapReady = true;
+
   const initialWindow = mainWindowRegistry.getFocusedWindow();
   if (staleWorkspaceBundles.length > 0 && initialWindow && !initialWindow.isDestroyed()) {
     initialWindow.pushToast(
@@ -1351,21 +1421,18 @@ async function bootstrap(): Promise<void> {
       8000,
     );
   }
-  if (pendingExternalUrls.length > 0 && initialWindow) {
-    const urls = pendingExternalUrls.splice(0, pendingExternalUrls.length);
-    for (const url of urls) {
-      initialWindow.controller.createTab({ url });
-    }
-    initialWindow.window.show();
-    initialWindow.window.focus();
+  if (initialWindow) {
+    drainPendingExternalUrls(initialWindow);
   }
 
   app.on('second-instance', () => {
     const focused = mainWindowRegistry.getFocusedWindow();
     if (!focused) {
-      void openOrRestoreProfileWindows(services.profiles.getLastActiveProfileId()).catch((error) => {
-        console.error('[tilde] failed opening window on second-instance:', error);
-      });
+      if (!openingExternalUrlWindow) {
+        void openOrRestoreProfileWindows(services.profiles.getLastActiveProfileId()).catch((error) => {
+          console.error('[tilde] failed opening window on second-instance:', error);
+        });
+      }
       return;
     }
     if (!focused.isDestroyed()) {
@@ -1375,7 +1442,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.on('activate', () => {
-    if (mainWindowRegistry.size === 0) {
+    if (mainWindowRegistry.size === 0 && !openingExternalUrlWindow) {
       void openOrRestoreProfileWindows(services.profiles.getLastActiveProfileId()).catch((error) => {
         console.error('[tilde] failed opening window on activate:', error);
       });

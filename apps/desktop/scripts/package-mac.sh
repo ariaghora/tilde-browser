@@ -435,19 +435,28 @@ plist_del "${INFO_PLIST}" "CFBundleURLTypes"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string ${BUNDLE_ID}.url" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleTypeRole string Viewer" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:LSHandlerRank string Default" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string http" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string https" "${INFO_PLIST}"
 
-# Register HTML document viewer capability.
+# Register HTML & XHTML document viewer capabilities (macOS System Settings
+# requires both public.html and public.xhtml alongside http/https to list an
+# app under Desktop & Dock -> Default web browser).
 plist_del "${INFO_PLIST}" "CFBundleDocumentTypes"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string HTML Document" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "${INFO_PLIST}"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Default" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "${INFO_PLIST}"
 /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string public.html" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1 dict" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeName string XHTML Document" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:CFBundleTypeRole string Viewer" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSHandlerRank string Default" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes array" "${INFO_PLIST}"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes:0 string public.xhtml" "${INFO_PLIST}"
 
 # ---------------------------------------------------------------------------
 # 5. Assemble Contents/Resources/app/ (production files only; no dev artifacts)

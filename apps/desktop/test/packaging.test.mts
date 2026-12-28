@@ -80,6 +80,35 @@ test('package-mac.sh enables ATS NSAllowsLocalNetworking for loopback update han
   );
 });
 
+test('package-mac.sh declares http/https URL schemes plus public.html and public.xhtml document types for macOS Default web browser registration', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'package-mac.sh'), 'utf8');
+  const requiredEntries = [
+    'Add :CFBundleURLTypes:0:CFBundleTypeRole string Viewer',
+    'Add :CFBundleURLTypes:0:LSHandlerRank string Default',
+    'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string http',
+    'Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string https',
+    'Add :CFBundleDocumentTypes:0:CFBundleTypeName string HTML Document',
+    'Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer',
+    'Add :CFBundleDocumentTypes:0:LSHandlerRank string Default',
+    'Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string public.html',
+    'Add :CFBundleDocumentTypes:1:CFBundleTypeName string XHTML Document',
+    'Add :CFBundleDocumentTypes:1:CFBundleTypeRole string Viewer',
+    'Add :CFBundleDocumentTypes:1:LSHandlerRank string Default',
+    'Add :CFBundleDocumentTypes:1:LSItemContentTypes:0 string public.xhtml',
+  ];
+  for (const entry of requiredEntries) {
+    assert.ok(
+      scriptContent.includes(entry),
+      `package-mac.sh must include "${entry}" so macOS System Settings lists Tilde as a Default web browser`,
+    );
+  }
+  assert.equal(
+    scriptContent.includes('Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate'),
+    false,
+    'package-mac.sh must register HTML Document with LSHandlerRank Default rather than Alternate',
+  );
+});
+
 test('release-mac.sh --dry-run sequences EVS VMP strictly before Apple codesign and notarization', () => {
   if (process.platform !== 'darwin') return;
 
