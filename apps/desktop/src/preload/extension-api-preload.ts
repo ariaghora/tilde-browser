@@ -5,11 +5,13 @@
  * options pages, MV2 background pages).
  *
  * Bridges Electron 45's missing/incomplete browser-shell Chrome Extension APIs
- * (`chrome.extension.isAllowedFileSchemeAccess`, `chrome.tabs`, `chrome.windows`,
- * `chrome.commands`, `chrome.fontSettings`, `chrome.contextMenus`, and MV2
- * `chrome.browserAction`) to Tilde's per-profile main-process runtime while
- * preserving Chromium's native `chrome.runtime`, `chrome.storage`, `chrome.scripting`,
- * `chrome.alarms`, `chrome.permissions`, `chrome.i18n`, `chrome.action`, and
+ * (`chrome.action`, MV2 `chrome.browserAction` / `chrome.pageAction`,
+ * `chrome.extension`, expanded `chrome.tabs`, `chrome.windows`, `chrome.commands`,
+ * `chrome.fontSettings`, `chrome.contextMenus`, `chrome.cookies`,
+ * `chrome.webNavigation`, `chrome.notifications`, and `chrome.runtime.openOptionsPage`
+ * / `chrome.runtime.getPlatformInfo`) to Tilde's per-profile main-process runtime
+ * while preserving Chromium's native `chrome.runtime`, `chrome.storage`,
+ * `chrome.scripting`, `chrome.alarms`, `chrome.permissions`, `chrome.i18n`, and
  * `chrome.tabs.sendMessage` / `chrome.tabs.connect`.
  *
  * NOTE: sandboxed preload scripts cannot require local modules, so IPC channel
@@ -146,12 +148,109 @@ if (isExtensionContext) {
           return created;
         };
 
+        interface ChromeUrlFilter {
+          hostContains?: string;
+          hostEquals?: string;
+          hostPrefix?: string;
+          hostSuffix?: string;
+          pathContains?: string;
+          pathEquals?: string;
+          pathPrefix?: string;
+          pathSuffix?: string;
+          queryContains?: string;
+          queryEquals?: string;
+          queryPrefix?: string;
+          querySuffix?: string;
+          urlContains?: string;
+          urlEquals?: string;
+          urlMatches?: string;
+          originAndPathMatches?: string;
+          urlPrefix?: string;
+          urlSuffix?: string;
+          schemes?: string[];
+          ports?: Array<number | [number, number]>;
+        }
+
+        interface ChromeEventFilterSpec {
+          url?: ChromeUrlFilter[];
+        }
+
+        const matchesSingleUrlFilter = (rawUrl: string, filter: ChromeUrlFilter): boolean => {
+          if (!filter || typeof filter !== 'object') return true;
+          let parsed: URL;
+          try {
+            parsed = new URL(rawUrl);
+          } catch {
+            return false;
+          }
+          const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+          const host = parsed.hostname.toLowerCase();
+          const pathname = parsed.pathname;
+          const query = parsed.search.replace(/^\?/, '');
+          const originAndPath = `${parsed.origin}${parsed.pathname}`;
+          if (Array.isArray(filter.schemes) && filter.schemes.length > 0) {
+            if (!filter.schemes.some((s) => typeof s === 'string' && s.toLowerCase() === scheme)) {
+              return false;
+            }
+          }
+          if (Array.isArray(filter.ports) && filter.ports.length > 0) {
+            const port = parsed.port ? Number(parsed.port) : scheme === 'https' ? 443 : 80;
+            const portMatch = filter.ports.some((p) =>
+              Array.isArray(p) ? port >= p[0] && port <= p[1] : port === p,
+            );
+            if (!portMatch) return false;
+          }
+          if (typeof filter.hostEquals === 'string' && host !== filter.hostEquals.toLowerCase()) return false;
+          if (typeof filter.hostContains === 'string' && !host.includes(filter.hostContains.toLowerCase())) return false;
+          if (typeof filter.hostPrefix === 'string' && !host.startsWith(filter.hostPrefix.toLowerCase())) return false;
+          if (typeof filter.hostSuffix === 'string' && !host.endsWith(filter.hostSuffix.toLowerCase())) return false;
+          if (typeof filter.pathEquals === 'string' && pathname !== filter.pathEquals) return false;
+          if (typeof filter.pathContains === 'string' && !pathname.includes(filter.pathContains)) return false;
+          if (typeof filter.pathPrefix === 'string' && !pathname.startsWith(filter.pathPrefix)) return false;
+          if (typeof filter.pathSuffix === 'string' && !pathname.endsWith(filter.pathSuffix)) return false;
+          if (typeof filter.queryEquals === 'string' && query !== filter.queryEquals) return false;
+          if (typeof filter.queryContains === 'string' && !query.includes(filter.queryContains)) return false;
+          if (typeof filter.queryPrefix === 'string' && !query.startsWith(filter.queryPrefix)) return false;
+          if (typeof filter.querySuffix === 'string' && !query.endsWith(filter.querySuffix)) return false;
+          if (typeof filter.urlEquals === 'string' && rawUrl !== filter.urlEquals) return false;
+          if (typeof filter.urlContains === 'string' && !rawUrl.includes(filter.urlContains)) return false;
+          if (typeof filter.urlPrefix === 'string' && !rawUrl.startsWith(filter.urlPrefix)) return false;
+          if (typeof filter.urlSuffix === 'string' && !rawUrl.endsWith(filter.urlSuffix)) return false;
+          if (typeof filter.urlMatches === 'string') {
+            try {
+              if (!new RegExp(filter.urlMatches).test(rawUrl)) return false;
+            } catch {
+              return false;
+            }
+          }
+          if (typeof filter.originAndPathMatches === 'string') {
+            try {
+              if (!new RegExp(filter.originAndPathMatches).test(originAndPath)) return false;
+            } catch {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        const matchesEventFilter = (args: unknown[], filter?: ChromeEventFilterSpec): boolean => {
+          if (!filter || !Array.isArray(filter.url) || filter.url.length === 0) return true;
+          const first = args[0] as { url?: unknown } | undefined;
+          const url = typeof first?.url === 'string' ? first.url : '';
+          if (!url) return false;
+          return filter.url.some((entry) => matchesSingleUrlFilter(url, entry));
+        };
+
         // Event bus: routes main-process pushed Chrome events to extension listeners.
-        const eventBuckets = new Map<string, Set<(...args: unknown[]) => void>>();
+        const eventBuckets = new Map<
+          string,
+          Map<(...args: unknown[]) => void, ChromeEventFilterSpec | undefined>
+        >();
         bridge.subscribe((msg) => {
           const bucket = eventBuckets.get(msg.event);
           if (!bucket || bucket.size === 0) return;
-          for (const listener of Array.from(bucket)) {
+          for (const [listener, filter] of Array.from(bucket.entries())) {
+            if (!matchesEventFilter(msg.args, filter)) continue;
             try {
               listener(...msg.args);
             } catch {
@@ -163,14 +262,17 @@ if (isExtensionContext) {
         const createChromeEvent = (eventName: string) => {
           let bucket = eventBuckets.get(eventName);
           if (!bucket) {
-            bucket = new Set();
+            bucket = new Map();
             eventBuckets.set(eventName, bucket);
           }
           const listeners = bucket;
           return {
-            addListener(listener: (...args: unknown[]) => void) {
+            addListener(
+              listener: (...args: unknown[]) => void,
+              filter?: ChromeEventFilterSpec,
+            ) {
               if (typeof listener === 'function') {
-                listeners.add(listener);
+                listeners.set(listener, filter && typeof filter === 'object' ? filter : undefined);
               }
             },
             removeListener(listener: (...args: unknown[]) => void) {
@@ -264,6 +366,81 @@ if (isExtensionContext) {
           }
           return Promise.resolve(value);
         };
+
+        // Serializes DOM/OffscreenCanvas ImageData values safely for Electron IPC.
+        const serializeImageDataEntry = (value: unknown): unknown => {
+          if (!value || typeof value !== 'object') return value;
+          const candidate = value as {
+            width?: unknown;
+            height?: unknown;
+            data?: unknown;
+            dataBase64?: unknown;
+          };
+          if (
+            typeof candidate.width === 'number' &&
+            typeof candidate.height === 'number' &&
+            (candidate.data !== undefined || typeof candidate.dataBase64 === 'string')
+          ) {
+            if (candidate.data instanceof Uint8ClampedArray || candidate.data instanceof Uint8Array) {
+              return {
+                width: candidate.width,
+                height: candidate.height,
+                data: new Uint8Array(
+                  candidate.data.buffer,
+                  candidate.data.byteOffset,
+                  candidate.data.byteLength,
+                ),
+              };
+            }
+            return {
+              width: candidate.width,
+              height: candidate.height,
+              ...(candidate.data !== undefined ? { data: candidate.data } : {}),
+              ...(typeof candidate.dataBase64 === 'string'
+                ? { dataBase64: candidate.dataBase64 }
+                : {}),
+            };
+          }
+          return value;
+        };
+
+        const serializeIconDetails = (rawDetails: unknown): Record<string, unknown> => {
+          const details =
+            rawDetails && typeof rawDetails === 'object'
+              ? { ...(rawDetails as Record<string, unknown>) }
+              : {};
+          const img = details.imageData;
+          if (img && typeof img === 'object') {
+            const asImg = img as { width?: unknown; height?: unknown; data?: unknown };
+            if (typeof asImg.width === 'number' && typeof asImg.height === 'number') {
+              details.imageData = serializeImageDataEntry(img);
+            } else {
+              const mapped: Record<string, unknown> = {};
+              for (const [sizeKey, entry] of Object.entries(img as Record<string, unknown>)) {
+                mapped[sizeKey] = serializeImageDataEntry(entry);
+              }
+              details.imageData = mapped;
+            }
+          }
+          return details;
+        };
+
+        // ------------------------------------------------------------------
+        // 0. chrome.runtime helpers (preserve all native runtime APIs)
+        // ------------------------------------------------------------------
+        const runtimeNs = ensureNamespace('runtime');
+        defineOrAssign(
+          runtimeNs,
+          'openOptionsPage',
+          (callback?: () => void) =>
+            invokeChromeMethod('runtime.openOptionsPage', [], callback, { voidResult: true }),
+        );
+        defineOrAssign(
+          runtimeNs,
+          'getPlatformInfo',
+          (callback?: (platformInfo: unknown) => void) =>
+            invokeChromeMethod('runtime.getPlatformInfo', [], callback),
+        );
 
         // ------------------------------------------------------------------
         // 1. chrome.extension (missing isAllowedFileSchemeAccess, etc.)
@@ -401,6 +578,176 @@ if (isExtensionContext) {
               voidResult: true,
             });
           },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'goBack',
+          (tabIdOrCb?: unknown, maybeCb?: () => void) => {
+            const hasCbFirst = typeof tabIdOrCb === 'function';
+            const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : null;
+            const callback = hasCbFirst ? (tabIdOrCb as () => void) : maybeCb;
+            return invokeChromeMethod('tabs.goBack', [tabId], callback, { voidResult: true });
+          },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'goForward',
+          (tabIdOrCb?: unknown, maybeCb?: () => void) => {
+            const hasCbFirst = typeof tabIdOrCb === 'function';
+            const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : null;
+            const callback = hasCbFirst ? (tabIdOrCb as () => void) : maybeCb;
+            return invokeChromeMethod('tabs.goForward', [tabId], callback, { voidResult: true });
+          },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'duplicate',
+          (tabId: number, callback?: (tab: unknown) => void) =>
+            invokeChromeMethod('tabs.duplicate', [tabId], callback),
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'move',
+          (tabIds: number | number[], moveProperties: unknown, callback?: (tabs: unknown) => void) =>
+            invokeChromeMethod(
+              'tabs.move',
+              [tabIds, moveProperties && typeof moveProperties === 'object' ? moveProperties : {}],
+              callback,
+            ),
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'getCurrent',
+          (callback?: (tab: unknown) => void) =>
+            invokeChromeMethod('tabs.getCurrent', [], callback),
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'highlight',
+          (highlightInfo: unknown, callback?: (win: unknown) => void) =>
+            invokeChromeMethod(
+              'tabs.highlight',
+              [highlightInfo && typeof highlightInfo === 'object' ? highlightInfo : {}],
+              callback,
+            ),
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'discard',
+          (tabIdOrCb?: unknown, maybeCb?: (tab: unknown) => void) => {
+            const hasCbFirst = typeof tabIdOrCb === 'function';
+            const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : null;
+            const callback = hasCbFirst ? (tabIdOrCb as (tab: unknown) => void) : maybeCb;
+            return invokeChromeMethod('tabs.discard', [tabId], callback);
+          },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'getZoom',
+          (tabIdOrCb?: unknown, maybeCb?: (zoomFactor: number) => void) => {
+            const hasCbFirst = typeof tabIdOrCb === 'function';
+            const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : null;
+            const callback = hasCbFirst ? (tabIdOrCb as (zoomFactor: number) => void) : maybeCb;
+            return invokeChromeMethod('tabs.getZoom', [tabId], callback);
+          },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'setZoom',
+          (tabIdOrZoom: unknown, zoomOrCb?: unknown, maybeCb?: () => void) => {
+            let tabId: number | null = null;
+            let zoomFactor: number;
+            let callback: (() => void) | undefined;
+            if (typeof zoomOrCb === 'number') {
+              tabId = typeof tabIdOrZoom === 'number' ? tabIdOrZoom : null;
+              zoomFactor = zoomOrCb;
+              callback = typeof maybeCb === 'function' ? maybeCb : undefined;
+            } else {
+              zoomFactor = typeof tabIdOrZoom === 'number' ? tabIdOrZoom : 0;
+              callback = typeof zoomOrCb === 'function' ? (zoomOrCb as () => void) : undefined;
+            }
+            return invokeChromeMethod('tabs.setZoom', [tabId, zoomFactor], callback, {
+              voidResult: true,
+            });
+          },
+        );
+
+        defineOrAssign(
+          tabsNs,
+          'captureVisibleTab',
+          (windowIdOrOptsOrCb?: unknown, optsOrCb?: unknown, maybeCb?: (dataUrl: string) => void) => {
+            let windowId: number | undefined;
+            let options: Record<string, unknown> = {};
+            let callback: ((dataUrl: string) => void) | undefined;
+            if (typeof windowIdOrOptsOrCb === 'function') {
+              callback = windowIdOrOptsOrCb as (dataUrl: string) => void;
+            } else if (typeof windowIdOrOptsOrCb === 'number') {
+              windowId = windowIdOrOptsOrCb;
+              if (typeof optsOrCb === 'function') {
+                callback = optsOrCb as (dataUrl: string) => void;
+              } else {
+                options =
+                  optsOrCb && typeof optsOrCb === 'object'
+                    ? (optsOrCb as Record<string, unknown>)
+                    : {};
+                callback = typeof maybeCb === 'function' ? maybeCb : undefined;
+              }
+            } else if (windowIdOrOptsOrCb && typeof windowIdOrOptsOrCb === 'object') {
+              options = windowIdOrOptsOrCb as Record<string, unknown>;
+              callback =
+                typeof optsOrCb === 'function' ? (optsOrCb as (dataUrl: string) => void) : undefined;
+            }
+            return invokeChromeMethod('tabs.captureVisibleTab', [windowId, options], callback);
+          },
+        );
+
+        const invokeTabInject = (
+          method: 'tabs.insertCSS' | 'tabs.removeCSS' | 'tabs.executeScript',
+          tabIdOrDetails: unknown,
+          detailsOrCb?: unknown,
+          maybeCb?: (result?: unknown) => void,
+          voidResult = false,
+        ) => {
+          let tabId: number | null = null;
+          let details: Record<string, unknown> = {};
+          let callback: ((result?: unknown) => void) | undefined;
+          if (typeof tabIdOrDetails === 'number') {
+            tabId = tabIdOrDetails;
+            details =
+              detailsOrCb && typeof detailsOrCb === 'object'
+                ? (detailsOrCb as Record<string, unknown>)
+                : {};
+            callback = typeof maybeCb === 'function' ? maybeCb : undefined;
+          } else {
+            details =
+              tabIdOrDetails && typeof tabIdOrDetails === 'object'
+                ? (tabIdOrDetails as Record<string, unknown>)
+                : {};
+            callback =
+              typeof detailsOrCb === 'function'
+                ? (detailsOrCb as (result?: unknown) => void)
+                : undefined;
+          }
+          return invokeChromeMethod(method, [tabId, details], callback, { voidResult });
+        };
+
+        defineOrAssign(tabsNs, 'insertCSS', (a: unknown, b?: unknown, c?: () => void) =>
+          invokeTabInject('tabs.insertCSS', a, b, c, true),
+        );
+        defineOrAssign(tabsNs, 'removeCSS', (a: unknown, b?: unknown, c?: () => void) =>
+          invokeTabInject('tabs.removeCSS', a, b, c, true),
+        );
+        defineOrAssign(tabsNs, 'executeScript', (a: unknown, b?: unknown, c?: (r: unknown[]) => void) =>
+          invokeTabInject('tabs.executeScript', a, b, c as ((r?: unknown) => void) | undefined, false),
         );
 
         defineOrAssign(tabsNs, 'onActivated', createChromeEvent('tabs.onActivated'));
@@ -590,71 +937,466 @@ if (isExtensionContext) {
         }
 
         // ------------------------------------------------------------------
-        // 6. chrome.contextMenus (non-throwing registry + onClicked event)
+        // 6. chrome.action + MV2 chrome.browserAction & chrome.pageAction
         // ------------------------------------------------------------------
-        const contextMenusNs = ensureNamespace('contextMenus');
-        if (typeof contextMenusNs.create !== 'function') {
-          let nextMenuId = 1;
-          const registeredMenus = new Map<string, Record<string, unknown>>();
+        const installActionMethods = (
+          targetNs: Record<string, unknown>,
+          clickedEventName: string,
+        ): void => {
           defineOrAssign(
-            contextMenusNs,
-            'create',
-            (createProperties: Record<string, unknown>, callback?: () => void) => {
-              const id =
-                createProperties &&
-                (typeof createProperties.id === 'string' || typeof createProperties.id === 'number')
-                  ? String(createProperties.id)
-                  : `tilde-ctx-menu-${nextMenuId++}`;
-              registeredMenus.set(id, { ...(createProperties ?? {}), id });
-              if (typeof callback === 'function') {
-                queueMicrotask(() => {
-                  try {
-                    callback();
-                  } catch {
-                    // ignore
-                  }
-                });
-              }
-              return id;
+            targetNs,
+            'setBadgeText',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod(
+                'action.setBadgeText',
+                [details && typeof details === 'object' ? details : {}],
+                callback,
+                { voidResult: true },
+              ),
+          );
+          defineOrAssign(
+            targetNs,
+            'getBadgeText',
+            (detailsOrCb?: unknown, maybeCb?: (text: string) => void) => {
+              const hasCbFirst = typeof detailsOrCb === 'function';
+              const details = !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+              const callback = hasCbFirst ? (detailsOrCb as (text: string) => void) : maybeCb;
+              return invokeChromeMethod('action.getBadgeText', [details], callback);
             },
           );
           defineOrAssign(
-            contextMenusNs,
-            'update',
-            (id: string | number, updateProperties: Record<string, unknown>, callback?: () => void) => {
-              const key = String(id);
-              const existing = registeredMenus.get(key) ?? { id: key };
-              registeredMenus.set(key, { ...existing, ...(updateProperties ?? {}) });
-              return resolveImmediate(undefined, callback);
+            targetNs,
+            'setBadgeBackgroundColor',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod(
+                'action.setBadgeBackgroundColor',
+                [details && typeof details === 'object' ? details : {}],
+                callback,
+                { voidResult: true },
+              ),
+          );
+          defineOrAssign(
+            targetNs,
+            'getBadgeBackgroundColor',
+            (detailsOrCb?: unknown, maybeCb?: (color: number[]) => void) => {
+              const hasCbFirst = typeof detailsOrCb === 'function';
+              const details = !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+              const callback = hasCbFirst ? (detailsOrCb as (color: number[]) => void) : maybeCb;
+              return invokeChromeMethod('action.getBadgeBackgroundColor', [details], callback);
             },
           );
           defineOrAssign(
-            contextMenusNs,
-            'remove',
-            (menuItemId: string | number, callback?: () => void) => {
-              registeredMenus.delete(String(menuItemId));
-              return resolveImmediate(undefined, callback);
+            targetNs,
+            'setBadgeTextColor',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod(
+                'action.setBadgeTextColor',
+                [details && typeof details === 'object' ? details : {}],
+                callback,
+                { voidResult: true },
+              ),
+          );
+          defineOrAssign(
+            targetNs,
+            'getBadgeTextColor',
+            (detailsOrCb?: unknown, maybeCb?: (color: number[]) => void) => {
+              const hasCbFirst = typeof detailsOrCb === 'function';
+              const details = !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+              const callback = hasCbFirst ? (detailsOrCb as (color: number[]) => void) : maybeCb;
+              return invokeChromeMethod('action.getBadgeTextColor', [details], callback);
             },
           );
           defineOrAssign(
-            contextMenusNs,
-            'removeAll',
-            (callback?: () => void) => {
-              registeredMenus.clear();
-              return resolveImmediate(undefined, callback);
+            targetNs,
+            'setTitle',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod(
+                'action.setTitle',
+                [details && typeof details === 'object' ? details : {}],
+                callback,
+                { voidResult: true },
+              ),
+          );
+          defineOrAssign(
+            targetNs,
+            'getTitle',
+            (detailsOrCb?: unknown, maybeCb?: (title: string) => void) => {
+              const hasCbFirst = typeof detailsOrCb === 'function';
+              const details = !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+              const callback = hasCbFirst ? (detailsOrCb as (title: string) => void) : maybeCb;
+              return invokeChromeMethod('action.getTitle', [details], callback);
             },
           );
-        }
-        if (!contextMenusNs.onClicked) {
-          defineOrAssign(contextMenusNs, 'onClicked', createChromeEvent('contextMenus.onClicked'));
-        }
+          defineOrAssign(
+            targetNs,
+            'setPopup',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod(
+                'action.setPopup',
+                [details && typeof details === 'object' ? details : {}],
+                callback,
+                { voidResult: true },
+              ),
+          );
+          defineOrAssign(
+            targetNs,
+            'getPopup',
+            (detailsOrCb?: unknown, maybeCb?: (popup: string) => void) => {
+              const hasCbFirst = typeof detailsOrCb === 'function';
+              const details = !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+              const callback = hasCbFirst ? (detailsOrCb as (popup: string) => void) : maybeCb;
+              return invokeChromeMethod('action.getPopup', [details], callback);
+            },
+          );
+          defineOrAssign(
+            targetNs,
+            'setIcon',
+            (details: unknown, callback?: () => void) =>
+              invokeChromeMethod('action.setIcon', [serializeIconDetails(details)], callback, {
+                voidResult: true,
+              }),
+          );
+          defineOrAssign(
+            targetNs,
+            'enable',
+            (tabIdOrCb?: unknown, maybeCb?: () => void) => {
+              const hasCbFirst = typeof tabIdOrCb === 'function';
+              const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : undefined;
+              const callback = hasCbFirst ? (tabIdOrCb as () => void) : maybeCb;
+              return invokeChromeMethod('action.enable', [tabId], callback, { voidResult: true });
+            },
+          );
+          defineOrAssign(
+            targetNs,
+            'disable',
+            (tabIdOrCb?: unknown, maybeCb?: () => void) => {
+              const hasCbFirst = typeof tabIdOrCb === 'function';
+              const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : undefined;
+              const callback = hasCbFirst ? (tabIdOrCb as () => void) : maybeCb;
+              return invokeChromeMethod('action.disable', [tabId], callback, { voidResult: true });
+            },
+          );
+          defineOrAssign(
+            targetNs,
+            'isEnabled',
+            (tabIdOrCb?: unknown, maybeCb?: (enabled: boolean) => void) => {
+              const hasCbFirst = typeof tabIdOrCb === 'function';
+              const tabId = !hasCbFirst && typeof tabIdOrCb === 'number' ? tabIdOrCb : undefined;
+              const callback = hasCbFirst ? (tabIdOrCb as (enabled: boolean) => void) : maybeCb;
+              return invokeChromeMethod('action.isEnabled', [tabId], callback);
+            },
+          );
+          defineOrAssign(
+            targetNs,
+            'openPopup',
+            (optionsOrCb?: unknown, maybeCb?: () => void) => {
+              const hasCbFirst = typeof optionsOrCb === 'function';
+              const opts =
+                !hasCbFirst && optionsOrCb && typeof optionsOrCb === 'object' ? optionsOrCb : {};
+              const callback = hasCbFirst ? (optionsOrCb as () => void) : maybeCb;
+              return invokeChromeMethod('action.openPopup', [opts], callback, { voidResult: true });
+            },
+          );
+          defineOrAssign(targetNs, 'onClicked', createChromeEvent(clickedEventName));
+        };
+
+        const actionNs = ensureNamespace('action');
+        installActionMethods(actionNs, 'action.onClicked');
+
+        const browserActionNs = ensureNamespace('browserAction');
+        installActionMethods(browserActionNs, 'browserAction.onClicked');
+
+        const pageActionNs = ensureNamespace('pageAction');
+        installActionMethods(pageActionNs, 'pageAction.onClicked');
+        defineOrAssign(pageActionNs, 'show', (tabId: number, callback?: () => void) =>
+          invokeChromeMethod('action.enable', [tabId], callback, { voidResult: true }),
+        );
+        defineOrAssign(pageActionNs, 'hide', (tabId: number, callback?: () => void) =>
+          invokeChromeMethod('action.disable', [tabId], callback, { voidResult: true }),
+        );
+        defineOrAssign(
+          pageActionNs,
+          'isShown',
+          (details: { tabId?: number } | undefined, callback?: (shown: boolean) => void) =>
+            invokeChromeMethod('action.isEnabled', [details?.tabId], callback),
+        );
 
         // ------------------------------------------------------------------
-        // 7. chrome.browserAction (MV2 compatibility alias over chrome.action)
+        // 7. chrome.contextMenus (RPC-backed per-profile native pane menus)
         // ------------------------------------------------------------------
-        if (!chromeObj.browserAction && chromeObj.action && typeof chromeObj.action === 'object') {
-          defineOrAssign(chromeObj, 'browserAction', chromeObj.action);
-        }
+        const contextMenusNs = ensureNamespace('contextMenus');
+        let nextContextMenuId = 1;
+        const contextMenuOnClickHandlers = new Map<string, (info: unknown, tab: unknown) => void>();
+        const contextMenusOnClicked = createChromeEvent('contextMenus.onClicked');
+        contextMenusOnClicked.addListener((info: unknown, tab: unknown) => {
+          if (!info || typeof info !== 'object') return;
+          const menuItemId = (info as { menuItemId?: unknown }).menuItemId;
+          if (typeof menuItemId !== 'string' && typeof menuItemId !== 'number') return;
+          const handler = contextMenuOnClickHandlers.get(String(menuItemId));
+          if (handler) {
+            try {
+              handler(info, tab);
+            } catch {
+              // ignore
+            }
+          }
+        });
+        defineOrAssign(contextMenusNs, 'onClicked', contextMenusOnClicked);
+        defineOrAssign(
+          contextMenusNs,
+          'create',
+          (createProperties: Record<string, unknown>, callback?: () => void) => {
+            const props =
+              createProperties && typeof createProperties === 'object'
+                ? { ...createProperties }
+                : {};
+            const id =
+              typeof props.id === 'string' && props.id.length > 0
+                ? props.id
+                : typeof props.id === 'number'
+                  ? props.id
+                  : `tilde-cm-${nextContextMenuId++}`;
+            props.id = id;
+            if (typeof props.onclick === 'function') {
+              contextMenuOnClickHandlers.set(
+                String(id),
+                props.onclick as (info: unknown, tab: unknown) => void,
+              );
+            }
+            delete props.onclick;
+            const promise = invokeChromeMethod('contextMenus.create', [props], callback, {
+              voidResult: true,
+            });
+            if (promise) {
+              promise.catch(() => undefined);
+            }
+            return id;
+          },
+        );
+        defineOrAssign(
+          contextMenusNs,
+          'update',
+          (id: string | number, updateProperties: Record<string, unknown>, callback?: () => void) => {
+            const props =
+              updateProperties && typeof updateProperties === 'object'
+                ? { ...updateProperties }
+                : {};
+            if (typeof props.onclick === 'function') {
+              contextMenuOnClickHandlers.set(
+                String(id),
+                props.onclick as (info: unknown, tab: unknown) => void,
+              );
+            } else if (props.onclick === null) {
+              contextMenuOnClickHandlers.delete(String(id));
+            }
+            delete props.onclick;
+            return invokeChromeMethod('contextMenus.update', [id, props], callback, {
+              voidResult: true,
+            });
+          },
+        );
+        defineOrAssign(
+          contextMenusNs,
+          'remove',
+          (menuItemId: string | number, callback?: () => void) => {
+            contextMenuOnClickHandlers.delete(String(menuItemId));
+            return invokeChromeMethod('contextMenus.remove', [menuItemId], callback, {
+              voidResult: true,
+            });
+          },
+        );
+        defineOrAssign(
+          contextMenusNs,
+          'removeAll',
+          (callback?: () => void) => {
+            contextMenuOnClickHandlers.clear();
+            return invokeChromeMethod('contextMenus.removeAll', [], callback, {
+              voidResult: true,
+            });
+          },
+        );
+
+        // ------------------------------------------------------------------
+        // 8. chrome.cookies (profile-isolated Electron Session.cookies)
+        // ------------------------------------------------------------------
+        const cookiesNs = ensureNamespace('cookies');
+        defineOrAssign(
+          cookiesNs,
+          'get',
+          (details: unknown, callback?: (cookie: unknown) => void) =>
+            invokeChromeMethod(
+              'cookies.get',
+              [details && typeof details === 'object' ? details : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          cookiesNs,
+          'getAll',
+          (detailsOrCb?: unknown, maybeCb?: (cookies: unknown[]) => void) => {
+            const hasCbFirst = typeof detailsOrCb === 'function';
+            const details =
+              !hasCbFirst && detailsOrCb && typeof detailsOrCb === 'object' ? detailsOrCb : {};
+            const callback = hasCbFirst ? (detailsOrCb as (cookies: unknown[]) => void) : maybeCb;
+            return invokeChromeMethod('cookies.getAll', [details], callback);
+          },
+        );
+        defineOrAssign(
+          cookiesNs,
+          'set',
+          (details: unknown, callback?: (cookie: unknown) => void) =>
+            invokeChromeMethod(
+              'cookies.set',
+              [details && typeof details === 'object' ? details : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          cookiesNs,
+          'remove',
+          (details: unknown, callback?: (details: unknown) => void) =>
+            invokeChromeMethod(
+              'cookies.remove',
+              [details && typeof details === 'object' ? details : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          cookiesNs,
+          'getAllCookieStores',
+          (callback?: (stores: unknown[]) => void) =>
+            invokeChromeMethod('cookies.getAllCookieStores', [], callback),
+        );
+        defineOrAssign(cookiesNs, 'onChanged', createChromeEvent('cookies.onChanged'));
+
+        // ------------------------------------------------------------------
+        // 9. chrome.webNavigation
+        // ------------------------------------------------------------------
+        const webNavigationNs = ensureNamespace('webNavigation');
+        defineOrAssign(
+          webNavigationNs,
+          'getFrame',
+          (details: unknown, callback?: (frame: unknown) => void) =>
+            invokeChromeMethod(
+              'webNavigation.getFrame',
+              [details && typeof details === 'object' ? details : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'getAllFrames',
+          (details: unknown, callback?: (frames: unknown) => void) =>
+            invokeChromeMethod(
+              'webNavigation.getAllFrames',
+              [details && typeof details === 'object' ? details : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onBeforeNavigate',
+          createChromeEvent('webNavigation.onBeforeNavigate'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onCommitted',
+          createChromeEvent('webNavigation.onCommitted'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onDOMContentLoaded',
+          createChromeEvent('webNavigation.onDOMContentLoaded'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onCompleted',
+          createChromeEvent('webNavigation.onCompleted'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onErrorOccurred',
+          createChromeEvent('webNavigation.onErrorOccurred'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onHistoryStateUpdated',
+          createChromeEvent('webNavigation.onHistoryStateUpdated'),
+        );
+        defineOrAssign(
+          webNavigationNs,
+          'onReferenceFragmentUpdated',
+          createChromeEvent('webNavigation.onReferenceFragmentUpdated'),
+        );
+
+        // ------------------------------------------------------------------
+        // 10. chrome.notifications
+        // ------------------------------------------------------------------
+        const notificationsNs = ensureNamespace('notifications');
+        defineOrAssign(
+          notificationsNs,
+          'create',
+          (
+            notificationIdOrOptions: unknown,
+            optionsOrCb?: unknown,
+            maybeCb?: (notificationId: string) => void,
+          ) => {
+            let notificationId: string | undefined;
+            let options: Record<string, unknown> = {};
+            let callback: ((notificationId: string) => void) | undefined;
+            if (typeof notificationIdOrOptions === 'string') {
+              notificationId = notificationIdOrOptions;
+              if (typeof optionsOrCb === 'function') {
+                callback = optionsOrCb as (notificationId: string) => void;
+              } else {
+                options =
+                  optionsOrCb && typeof optionsOrCb === 'object'
+                    ? (optionsOrCb as Record<string, unknown>)
+                    : {};
+                callback = typeof maybeCb === 'function' ? maybeCb : undefined;
+              }
+            } else {
+              options =
+                notificationIdOrOptions && typeof notificationIdOrOptions === 'object'
+                  ? (notificationIdOrOptions as Record<string, unknown>)
+                  : {};
+              callback =
+                typeof optionsOrCb === 'function'
+                  ? (optionsOrCb as (notificationId: string) => void)
+                  : undefined;
+            }
+            return invokeChromeMethod('notifications.create', [notificationId, options], callback);
+          },
+        );
+        defineOrAssign(
+          notificationsNs,
+          'update',
+          (notificationId: string, options: unknown, callback?: (wasUpdated: boolean) => void) =>
+            invokeChromeMethod(
+              'notifications.update',
+              [notificationId, options && typeof options === 'object' ? options : {}],
+              callback,
+            ),
+        );
+        defineOrAssign(
+          notificationsNs,
+          'clear',
+          (notificationId: string, callback?: (wasCleared: boolean) => void) =>
+            invokeChromeMethod('notifications.clear', [notificationId], callback),
+        );
+        defineOrAssign(
+          notificationsNs,
+          'getAll',
+          (callback?: (notifications: Record<string, true>) => void) =>
+            invokeChromeMethod('notifications.getAll', [], callback),
+        );
+        defineOrAssign(notificationsNs, 'onClicked', createChromeEvent('notifications.onClicked'));
+        defineOrAssign(notificationsNs, 'onClosed', createChromeEvent('notifications.onClosed'));
+        defineOrAssign(
+          notificationsNs,
+          'onButtonClicked',
+          createChromeEvent('notifications.onButtonClicked'),
+        );
       },
     });
   } catch {

@@ -52,7 +52,10 @@ import {
   type WorkspaceSnapshot,
 } from '../shared/contract';
 import {
+  chromeExtensionBridgeRegistry,
   isChromeWebStoreOrigin,
+  SHELL_SESSION_PARTITION,
+  type ChromeTabInfo,
   type WebStoreManagementEventPayload,
 } from './extensions';
 import {
@@ -79,6 +82,7 @@ import {
   buildPaneContextMenuTemplate,
   clampZoomFactor,
   classifyWindowOpenAction,
+  convertExtensionContextMenuItemsToElectronTemplate,
   LOCKED_VISUAL_ZOOM_MAX,
   LOCKED_VISUAL_ZOOM_MIN,
   MAX_ZOOM_FACTOR,
@@ -117,6 +121,7 @@ export {
   buildPaneContextMenuTemplate,
   clampZoomFactor,
   classifyWindowOpenAction,
+  convertExtensionContextMenuItemsToElectronTemplate,
   LOCKED_VISUAL_ZOOM_MAX,
   LOCKED_VISUAL_ZOOM_MIN,
   MAX_ZOOM_FACTOR,
@@ -397,6 +402,28 @@ export interface PaneNavigationEvent {
   faviconUrl?: string;
 }
 
+export interface PaneWebNavigationEvent {
+  kind:
+    | 'will-navigate'
+    | 'did-start-navigation'
+    | 'did-navigate'
+    | 'dom-ready'
+    | 'did-finish-load'
+    | 'did-fail-load'
+    | 'did-navigate-in-page';
+  paneId: string;
+  tabId: number;
+  url: string;
+  isMainFrame: boolean;
+  isInPlace?: boolean;
+  frameProcessId?: number;
+  frameRoutingId?: number;
+  processId?: number;
+  errorCode?: number;
+  errorDescription?: string;
+  timeStamp: number;
+}
+
 export interface PaneFoundInPageResult {
   requestId: number;
   activeMatchOrdinal: number;
@@ -541,6 +568,10 @@ export interface PaneViewCallbacks {
   onDuplicatePane?(paneId: string): void;
   /** Context-menu "Sleep Pane" requested for `paneId`. */
   onSleepPane?(paneId: string): void;
+  /** Optional resolver returning the `ChromeTabInfo` for `paneId` (used for `chrome.contextMenus.onClicked`). */
+  getChromeTabInfo?(paneId: string): ChromeTabInfo | null;
+  /** Optional `chrome.webNavigation` lifecycle callback emitted for browsing pane navigations. */
+  onWebNavigationEvent?(paneId: string, event: PaneWebNavigationEvent): void;
 }
 
 export interface PaneViewManagerOptions {
@@ -2901,7 +2932,29 @@ export class PaneViewManager {
       this.showContextMenu(record, params);
     });
 
-    wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    wc.on('will-navigate', (_event, url) => {
+      if (typeof url === 'string' && url) {
+        this.emitWebNavigationHook(record, wc, {
+          kind: 'will-navigate',
+          url,
+          isMainFrame: true,
+        });
+      }
+    });
+
+    wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
+      const navUrl = typeof url === 'string' ? url : '';
+      const mainFrame = isMainFrame !== false;
+      if (navUrl) {
+        this.emitWebNavigationHook(record, wc, {
+          kind: 'did-start-navigation',
+          url: navUrl,
+          isMainFrame: mainFrame,
+          isInPlace: Boolean(isInPlace),
+          frameProcessId: typeof frameProcessId === 'number' ? frameProcessId : undefined,
+          frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
+        });
+      }
       if (!isMainFrame || isInPlace) return;
       if (
         url.toLowerCase() === 'about:blank' &&
@@ -3017,6 +3070,11 @@ export class PaneViewManager {
       ) {
         return;
       }
+      this.emitWebNavigationHook(record, wc, {
+        kind: 'did-navigate',
+        url,
+        isMainFrame: true,
+      });
       const prevUrl = record.requestedUrl || record.lastSnapshotUrl;
       if (prevUrl && url && !sameOrigin(prevUrl, url)) {
         this.webAuthnManager?.cancelForPane(paneId);
@@ -3075,7 +3133,31 @@ export class PaneViewManager {
       }
     });
 
-    wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    wc.on(
+      'did-frame-navigate',
+      (_event, url, _httpResponseCode, _httpStatusText, isMainFrame, frameProcessId, frameRoutingId) => {
+        if (isMainFrame) return;
+        if (typeof url === 'string' && url) {
+          this.emitWebNavigationHook(record, wc, {
+            kind: 'did-navigate',
+            url,
+            isMainFrame: false,
+            frameProcessId: typeof frameProcessId === 'number' ? frameProcessId : undefined,
+            frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
+          });
+        }
+      },
+    );
+
+    wc.on('did-navigate-in-page', (_event, url, isMainFrame, frameProcessId, frameRoutingId) => {
+      this.emitWebNavigationHook(record, wc, {
+        kind: 'did-navigate-in-page',
+        url,
+        isMainFrame: isMainFrame !== false,
+        isInPlace: true,
+        frameProcessId: typeof frameProcessId === 'number' ? frameProcessId : undefined,
+        frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
+      });
       if (!isMainFrame) return;
       record.requestedUrl = url;
       if (url && isGooglePasskeyChallengeUrl(url) && !wc.isDestroyed()) {
@@ -3187,6 +3269,11 @@ export class PaneViewManager {
     wc.on('dom-ready', () => {
       applyPaneVisualZoomLimits(wc, false);
       this.resilience.setLoadProgress(paneId, 0.8);
+      this.emitWebNavigationHook(record, wc, {
+        kind: 'dom-ready',
+        url: safeWebContentsUrl(wc) || record.requestedUrl || '',
+        isMainFrame: true,
+      });
       this.pushNavState(record);
       if (
         this.lastExplicitFocus?.paneId === paneId &&
@@ -3214,6 +3301,11 @@ export class PaneViewManager {
       ) {
         return;
       }
+      this.emitWebNavigationHook(record, wc, {
+        kind: 'did-finish-load',
+        url: finishedUrl,
+        isMainFrame: true,
+      });
       const isSettled = !wc.isDestroyed() && !wc.isLoading();
       if (finishedUrl && isSettled) {
         record.requestedUrl = finishedUrl;
@@ -3252,7 +3344,29 @@ export class PaneViewManager {
       }
     });
 
-    wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    wc.on('did-frame-finish-load', (_event, isMainFrame, frameProcessId, frameRoutingId) => {
+      if (isMainFrame) return;
+      this.emitWebNavigationHook(record, wc, {
+        kind: 'did-finish-load',
+        url: safeWebContentsUrl(wc) || '',
+        isMainFrame: false,
+        frameProcessId: typeof frameProcessId === 'number' ? frameProcessId : undefined,
+        frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
+      });
+    });
+
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame, frameProcessId, frameRoutingId) => {
+      if (errorCode !== -3) {
+        this.emitWebNavigationHook(record, wc, {
+          kind: 'did-fail-load',
+          url: validatedURL || record.requestedUrl || safeWebContentsUrl(wc),
+          isMainFrame: isMainFrame !== false,
+          frameProcessId: typeof frameProcessId === 'number' ? frameProcessId : undefined,
+          frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
+          errorCode,
+          errorDescription,
+        });
+      }
       if (!isMainFrame || errorCode === -3) return; // -3 = ERR_ABORTED
       this.log(`pane ${paneId} did-fail-load (${errorCode} ${errorDescription}) ${validatedURL}`);
       const failedUrl = validatedURL || record.requestedUrl || safeWebContentsUrl(wc);
@@ -3376,7 +3490,14 @@ export class PaneViewManager {
       this.callbacks.onHtmlFullScreenChange?.(paneId, false);
     });
 
+    const webContentsTabId = typeof wc.id === 'number' && Number.isInteger(wc.id) ? wc.id : null;
     wc.on('destroyed', () => {
+      if (!this.callbacks.onWebNavigationEvent && webContentsTabId !== null) {
+        const ses = this.browsingSession ?? wc.session;
+        if (ses && !this.isShellPartitionSession(ses)) {
+          chromeExtensionBridgeRegistry.clearTabState(ses, webContentsTabId);
+        }
+      }
       if (record.isHtmlFullScreen) {
         record.isHtmlFullScreen = false;
         this.callbacks.onHtmlFullScreenChange?.(paneId, false);
@@ -3417,12 +3538,111 @@ export class PaneViewManager {
     });
   }
 
+  private isShellPartitionSession(targetSession: unknown): boolean {
+    if (!targetSession || typeof targetSession !== 'object') return false;
+    const candidate = targetSession as {
+      partition?: unknown;
+      getStoragePath?: () => string | null;
+    };
+    if (typeof candidate.partition === 'string') {
+      const normalized = candidate.partition.trim().toLowerCase();
+      if (
+        normalized === SHELL_SESSION_PARTITION ||
+        normalized === `persist:${SHELL_SESSION_PARTITION}`
+      ) {
+        return true;
+      }
+    }
+    if (typeof candidate.getStoragePath === 'function') {
+      try {
+        const storagePath = candidate.getStoragePath();
+        if (storagePath) {
+          const lowered = storagePath.replace(/\\/g, '/').toLowerCase();
+          if (lowered.endsWith(`/partitions/${SHELL_SESSION_PARTITION}`)) {
+            return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+
+  private emitWebNavigationHook(
+    record: PaneViewRecord,
+    wc: WebContents,
+    event: Omit<PaneWebNavigationEvent, 'paneId' | 'tabId' | 'processId' | 'timeStamp'>,
+  ): void {
+    if (record.isDevToolsHost) return;
+    try {
+      if (wc.isDestroyed()) return;
+    } catch {
+      return;
+    }
+    const tabId = typeof wc.id === 'number' && Number.isInteger(wc.id) && wc.id > 0 ? wc.id : -1;
+    if (tabId <= 0) return;
+    const targetSession = this.browsingSession ?? wc.session;
+    if (targetSession && this.isShellPartitionSession(targetSession)) return;
+
+    let processId = -1;
+    try {
+      const rawPid =
+        typeof (wc as unknown as { getOSProcessId?: () => number }).getOSProcessId === 'function'
+          ? (wc as unknown as { getOSProcessId(): number }).getOSProcessId()
+          : -1;
+      if (typeof rawPid === 'number' && Number.isFinite(rawPid)) processId = rawPid;
+    } catch {
+      // ignore
+    }
+
+    const payload: PaneWebNavigationEvent = {
+      ...event,
+      paneId: record.paneId,
+      tabId,
+      processId,
+      timeStamp: this.now(),
+    };
+
+    try {
+      if (this.callbacks.onWebNavigationEvent) {
+        this.callbacks.onWebNavigationEvent(record.paneId, payload);
+      } else if (targetSession) {
+        chromeExtensionBridgeRegistry.handleWebNavigationEvent(targetSession, payload);
+      }
+    } catch {
+      // Never let webNavigation hooks disrupt pane navigation.
+    }
+  }
+
   private showContextMenu(record: PaneViewRecord, params: ContextMenuParams): void {
     const wc = record.view.webContents;
     if (wc.isDestroyed()) return;
     const paneId = record.paneId;
     const nav = this.navigationPatch(record);
     const isZoomed = this.lastSyncedSnapshot?.zoomedPaneId === paneId;
+    const targetSession = this.browsingSession ?? wc.session;
+    const contextMenus =
+      !record.isDevToolsHost && targetSession && !this.isShellPartitionSession(targetSession)
+        ? chromeExtensionBridgeRegistry.getContextMenusRegistry(targetSession)
+        : null;
+    const pageUrl = params.pageURL || safeWebContentsUrl(wc) || record.requestedUrl || '';
+    const frameUrl =
+      params.frameURL && params.frameURL !== pageUrl ? params.frameURL : undefined;
+    const extensionMenuItems = contextMenus
+      ? contextMenus.getMenuItemsForContext({
+          pageUrl,
+          ...(frameUrl ? { frameUrl } : {}),
+          ...(params.selectionText ? { selectionText: params.selectionText } : {}),
+          ...(params.linkURL ? { linkUrl: params.linkURL } : {}),
+          ...(params.srcURL ? { srcUrl: params.srcURL } : {}),
+          ...(params.mediaType && params.mediaType !== 'none'
+            ? { mediaType: params.mediaType }
+            : {}),
+          isEditable: params.isEditable,
+          isFrame: Boolean(frameUrl),
+        })
+      : [];
     const template = buildPaneContextMenuTemplate(params, {
       canGoBack: Boolean(nav.canGoBack),
       canGoForward: Boolean(nav.canGoForward),
@@ -3507,6 +3727,23 @@ export class PaneViewManager {
           this.log(`inspectElement failed for pane ${paneId}: ${String(error)}`);
         }
       },
+      ...(extensionMenuItems.length > 0
+        ? {
+            extensionMenuItems,
+            onExtensionMenuItemClick: (extensionId, info) => {
+              if (!targetSession) return;
+              const tabInfo =
+                this.callbacks.getChromeTabInfo?.(paneId) ??
+                chromeExtensionBridgeRegistry.findTabById(targetSession, wc.id);
+              chromeExtensionBridgeRegistry.dispatchContextMenuClicked(
+                targetSession,
+                extensionId,
+                info,
+                tabInfo,
+              );
+            },
+          }
+        : {}),
     });
 
     try {

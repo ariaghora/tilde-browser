@@ -11,6 +11,10 @@
 
 import type { ContextMenuParams, MenuItemConstructorOptions } from 'electron';
 import type { PaneSnapshot, Rect } from '../shared/contract';
+import type {
+  ChromeContextMenuOnClickData,
+  ResolvedChromeContextMenuItem,
+} from './extensions/chrome-context-menus';
 import { isWebUrl } from './url';
 
 /** Standard browser zoom factors (1.0 = 100%). */
@@ -274,6 +278,66 @@ export interface PaneContextMenuActions {
   toggleZoomPane?(): void;
   duplicatePane?(): void;
   sleepPane?(): void;
+  /** Optional matching Chrome extension context menu items to append after a divider. */
+  extensionMenuItems?: readonly ResolvedChromeContextMenuItem[];
+  /** Optional callback invoked when a user clicks an appended extension context menu item. */
+  onExtensionMenuItemClick?: (extensionId: string, info: ChromeContextMenuOnClickData) => void;
+}
+
+/**
+ * Converts resolved `ChromeContextMenusRegistry` items (including nested
+ * submenus, checkboxes, radios, separators, and `%s`-interpolated titles) into
+ * native Electron `MenuItemConstructorOptions[]`.
+ */
+export function convertExtensionContextMenuItemsToElectronTemplate(
+  items: readonly ResolvedChromeContextMenuItem[],
+  onClick?: (extensionId: string, info: ChromeContextMenuOnClickData) => void,
+): MenuItemConstructorOptions[] {
+  const out: MenuItemConstructorOptions[] = [];
+  for (const item of items) {
+    if (item.type === 'separator') {
+      out.push({ type: 'separator' });
+      continue;
+    }
+    if (item.type === 'submenu' || (Array.isArray(item.submenu) && item.submenu.length > 0)) {
+      out.push({
+        label: item.label,
+        enabled: item.enabled,
+        submenu: convertExtensionContextMenuItemsToElectronTemplate(item.submenu ?? [], onClick),
+      });
+      continue;
+    }
+    const handleClick = (): void => {
+      const info = item.click?.();
+      if (info) {
+        onClick?.(item.extensionId, info);
+      }
+    };
+    if (item.type === 'checkbox') {
+      out.push({
+        type: 'checkbox',
+        label: item.label,
+        enabled: item.enabled,
+        checked: Boolean(item.checked),
+        click: handleClick,
+      });
+    } else if (item.type === 'radio') {
+      out.push({
+        type: 'radio',
+        label: item.label,
+        enabled: item.enabled,
+        checked: Boolean(item.checked),
+        click: handleClick,
+      });
+    } else {
+      out.push({
+        label: item.label,
+        enabled: item.enabled,
+        click: handleClick,
+      });
+    }
+  }
+  return out;
 }
 
 export function buildPaneContextMenuTemplate(
@@ -410,6 +474,16 @@ export function buildPaneContextMenuTemplate(
       click: () => actions.inspectElement(params.x, params.y),
     },
   );
+
+  if (actions.extensionMenuItems && actions.extensionMenuItems.length > 0) {
+    const extTemplate = convertExtensionContextMenuItemsToElectronTemplate(
+      actions.extensionMenuItems,
+      actions.onExtensionMenuItemClick,
+    );
+    if (extTemplate.length > 0) {
+      items.push({ type: 'separator' }, ...extTemplate);
+    }
+  }
 
   return items;
 }
