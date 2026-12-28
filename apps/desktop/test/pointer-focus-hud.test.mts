@@ -1127,3 +1127,63 @@ test('SwipeIndicatorController.setTheme propagates resolvedTheme into swipe snap
 
   swipe.dispose();
 });
+
+test('TopPopoverController mounts compact overlay for pendingPasswordSavePrompt and full-window for password-autofill', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  const ctrl = new topPopoverMod.TopPopoverController({
+    window: hostWin as unknown as import('electron').BaseWindow,
+    log: () => {},
+  });
+
+  // 1. pendingPasswordSavePrompt ONLY mounts with tight compact bounds at top-right of target pane.
+  const saveSnap = makeBaseSnapshot({
+    pendingPasswordSavePrompt: {
+      promptId: 'pw-save-1',
+      paneId: 'pane-1',
+      origin: 'https://example.com',
+      hostname: 'example.com',
+      username: 'alice@example.com',
+      mode: 'save',
+      passwordLength: 16,
+      createdAt: 3000,
+    },
+  });
+  assert.equal(topPopoverMod.hasActiveTopLayerSurface(saveSnap), true);
+  assert.equal(topPopoverMod.requiresFullWindowTopLayerSurface(saveSnap), false);
+  assert.equal(ctrl.syncActiveState(saveSnap), true);
+  assert.equal(ctrl.isMounted(), true);
+  const saveBounds = ctrl.getAppliedBounds();
+  assert.ok(saveBounds, 'expected compact bounds for pendingPasswordSavePrompt');
+  assert.ok(saveBounds.width > 0 && saveBounds.width < 1440);
+  assert.ok(saveBounds.height > 0 && saveBounds.height <= 300);
+  assert.equal(saveBounds.y, 80);
+
+  // 2. password-autofill mounts full-window above all panes.
+  const autofillSnap = makeBaseSnapshot({
+    topPopover: {
+      kind: 'password-autofill',
+      paneId: 'pane-1',
+      anchorRect: { x: 120, y: 240, width: 280, height: 36 },
+      placement: 'below',
+      passwordAutofill: {
+        paneId: 'pane-1',
+        origin: 'https://example.com',
+        hostname: 'example.com',
+        fieldKind: 'username',
+        canGeneratePassword: false,
+        options: [
+          { id: 'entry-1', origin: 'https://example.com', hostname: 'example.com', username: 'alice@example.com' },
+        ],
+      },
+    },
+  });
+  assert.equal(topPopoverMod.hasActiveTopLayerSurface(autofillSnap), true);
+  assert.equal(topPopoverMod.requiresFullWindowTopLayerSurface(autofillSnap), true);
+  assert.equal(ctrl.syncActiveState(autofillSnap), true);
+  assert.deepEqual(ctrl.getAppliedBounds(), { x: 0, y: 0, width: 1440, height: 900 });
+
+  // 3. Clearing both detaches #top-popover cleanly.
+  assert.equal(ctrl.syncActiveState(makeBaseSnapshot()), false);
+  assert.equal(ctrl.isMounted(), false);
+  ctrl.dispose();
+});

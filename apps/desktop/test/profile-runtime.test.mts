@@ -1312,7 +1312,7 @@ test('per-profile password vault and Chrome native messaging are strictly isolat
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-profile-pw-nm-'));
   try {
     const settingsStore = createSettingsStore({ dataDir: rootDir, log: () => {} });
-    const { provider, defaultSession, shellSession, getPartitionSession } = createMockProvider(rootDir);
+    const { provider, defaultSession, shellSession, partitions } = createMockSessionProvider(rootDir);
     const bridgeRegistry = new extensionsMod.ChromeExtensionBridgeRegistry();
 
     // Deterministic in-memory VaultKeyProtector for pure-Node testing.
@@ -1381,7 +1381,7 @@ test('per-profile password vault and Chrome native messaging are strictly isolat
 
     const personal = manager.getOrCreateRuntime(DEFAULT_PROFILE_ID);
     const work = manager.getOrCreateRuntime('work');
-    const workSession = getPartitionSession('persist:profile-work');
+    const workSession = partitions.get('persist:profile-work');
     assert.ok(workSession);
 
     // Distinct instances per profile, attached to each browsing session, never to shellSession.
