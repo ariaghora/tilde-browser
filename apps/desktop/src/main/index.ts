@@ -341,8 +341,18 @@ function initializeWebAuthnManager(): WebAuthnManager {
   webAuthnManager = createWebAuthnManager({
     capabilityStatus,
     ...(scannerBinaryPath ? { scannerBinaryPath } : {}),
+    resolveNativeWindowHandle: (windowId) => {
+      if (typeof windowId !== 'number') return null;
+      const win = mainWindowRegistry.getWindowById(windowId);
+      if (!win || win.isDestroyed()) return null;
+      return win.getNativeWindowHandle();
+    },
     log: (message) => console.log(`[tilde:webauthn] ${message}`),
   });
+  const fullStatus = webAuthnManager.getCapabilityStatus();
+  console.log(
+    `[tilde:webauthn] Native macOS iCloud Keychain passkey addon: loaded=${Boolean(fullStatus.nativeAddonLoaded)}, entitled=${Boolean(fullStatus.icloudKeychainEntitled)}, auth=${fullStatus.icloudKeychainAuthorizationState ?? 'unsupported'}.`,
+  );
   return webAuthnManager;
 }
 

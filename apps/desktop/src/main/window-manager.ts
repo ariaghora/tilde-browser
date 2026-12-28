@@ -1987,6 +1987,16 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.webAuthnManager;
   }
 
+  /** Returns the native macOS window handle buffer for anchoring native sheets, or `null` when destroyed. */
+  getNativeWindowHandle(): Buffer | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    try {
+      return this.window.getNativeWindowHandle();
+    } catch {
+      return null;
+    }
+  }
+
   /** Returns true when `frame` belongs to any non-browsing shell / overlay view of this window. */
   isShellFrame(frame: WebAuthnFrameLike | null | undefined): boolean {
     if (!frame || this.disposed) return false;
@@ -8775,6 +8785,58 @@ export function registerShellIpcHandlers(): void {
           : '';
     if (!clientRequestId) return false;
     return manager.cancelHybridByClientRequestId(clientRequestId, {
+      windowId: win.windowId,
+      paneId,
+    });
+  });
+
+  ipcMain.handle(WA.performNativePlatformGet, async (event, rawPayload: unknown) => {
+    const { win, paneId, manager } = resolveTrustedWebAuthnPane(event);
+    const senderUrl =
+      (typeof event.senderFrame?.url === 'string' && event.senderFrame.url) ||
+      (!event.sender.isDestroyed() ? event.sender.getURL() : '');
+    return await manager.performNativePlatformGet(
+      {
+        windowId: win.windowId,
+        paneId,
+        senderWebContentsId: event.sender.id,
+        senderUrl,
+        nativeWindowHandle: win.getNativeWindowHandle(),
+      },
+      rawPayload,
+    );
+  });
+
+  ipcMain.handle(WA.performNativePlatformCreate, async (event, rawPayload: unknown) => {
+    const { win, paneId, manager } = resolveTrustedWebAuthnPane(event);
+    const senderUrl =
+      (typeof event.senderFrame?.url === 'string' && event.senderFrame.url) ||
+      (!event.sender.isDestroyed() ? event.sender.getURL() : '');
+    return await manager.performNativePlatformCreate(
+      {
+        windowId: win.windowId,
+        paneId,
+        senderWebContentsId: event.sender.id,
+        senderUrl,
+        nativeWindowHandle: win.getNativeWindowHandle(),
+      },
+      rawPayload,
+    );
+  });
+
+  ipcMain.handle(WA.cancelNativePlatformCeremony, (event, rawRequestId: unknown) => {
+    const { win, paneId, manager } = resolveTrustedWebAuthnPane(event);
+    const requestId =
+      typeof rawRequestId === 'string'
+        ? rawRequestId
+        : rawRequestId && typeof rawRequestId === 'object'
+          ? asString(
+              (rawRequestId as Record<string, unknown>).requestId ??
+                (rawRequestId as Record<string, unknown>).clientRequestId,
+            )
+          : '';
+    if (!requestId) return false;
+    return manager.cancelNativePlatformCeremony(requestId, {
       windowId: win.windowId,
       paneId,
     });

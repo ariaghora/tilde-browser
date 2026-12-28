@@ -52,6 +52,9 @@ const CHROME_WEBSTORE_ORIGIN = 'https://chromewebstore.google.com';
 const CH_WEBAUTHN_START_HYBRID = 'tilde:webauthn:start-hybrid-ceremony';
 const CH_WEBAUTHN_CANCEL_HYBRID = 'tilde:webauthn:cancel-hybrid-ceremony';
 const CH_WEBAUTHN_GET_CAPABILITY = 'tilde:webauthn:get-capability';
+const CH_WEBAUTHN_PERFORM_NATIVE_GET = 'tilde:webauthn:perform-native-platform-get';
+const CH_WEBAUTHN_PERFORM_NATIVE_CREATE = 'tilde:webauthn:perform-native-platform-create';
+const CH_WEBAUTHN_CANCEL_NATIVE = 'tilde:webauthn:cancel-native-platform-ceremony';
 const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
 
 const EXTERNAL_EDGE_MARGIN = 44;
@@ -1108,7 +1111,11 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
           ? rawCred.response.transports.filter((t) => typeof t === 'string' && t)
           : [];
         const transports = [];
-        for (const t of ['hybrid', 'internal', ...baseTransports]) {
+        const seedTransports =
+          rawCred.authenticatorAttachment === 'platform' && baseTransports.length > 0
+            ? baseTransports
+            : ['hybrid', 'internal', ...baseTransports];
+        for (const t of seedTransports) {
           if (!transports.includes(t)) transports.push(t);
         }
 
@@ -1370,22 +1377,151 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
       });
     };
 
+    const runNativePlatformCeremony = (operation, options) => {
+      const signal = options.signal;
+      if (signal && signal.aborted) {
+        return Promise.reject(makeDomException('The operation was aborted.', 'AbortError'));
+      }
+
+      let publicKey;
+      try {
+        publicKey =
+          operation === 'create'
+            ? serializeCreateOptions(options.publicKey)
+            : serializeGetOptions(options.publicKey);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+
+      const clientRequestId = 'wa-native-' + Date.now() + '-' + (clientReqSeq++);
+      const crossOrigin = window !== window.top;
+      let topOrigin;
+      if (crossOrigin) {
+        try {
+          if (window.top && window.top.location && window.top.location.origin) {
+            topOrigin = window.top.location.origin;
+          }
+        } catch {
+          // Cross-origin top frame: leave topOrigin undefined.
+        }
+      }
+
+      const payload = {
+        clientRequestId,
+        origin: window.location.origin,
+        crossOrigin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(typeof options.mediation === 'string' ? { mediation: options.mediation } : {}),
+        publicKey,
+      };
+
+      const rpcMethod =
+        operation === 'create' ? 'performNativePlatformCreate' : 'performNativePlatformGet';
+
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const onAbort = () => {
+          if (done) return;
+          done = true;
+          sendRpc('cancelNativePlatformCeremony', [clientRequestId]).catch(() => {});
+          reject(makeDomException('The operation was aborted.', 'AbortError'));
+        };
+
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const cleanup = () => {
+          if (signal) {
+            try {
+              signal.removeEventListener('abort', onAbort);
+            } catch {}
+          }
+        };
+
+        sendRpc(rpcMethod, [payload]).then(
+          (res) => {
+            cleanup();
+            if (done) return;
+            done = true;
+            if (!res || typeof res !== 'object') {
+              resolve({
+                ok: false,
+                code: 'failed',
+                errorName: 'NotAllowedError',
+                errorMessage: 'Native macOS passkey ceremony returned no result.',
+              });
+              return;
+            }
+            if (res.ok === true && res.credential) {
+              try {
+                resolve({
+                  ok: true,
+                  credential: buildPublicKeyCredential(operation, res.credential),
+                });
+              } catch (buildErr) {
+                reject(
+                  makeDomException(
+                    buildErr && buildErr.message
+                      ? buildErr.message
+                      : 'Failed to construct PublicKeyCredential.',
+                    'OperationError',
+                  ),
+                );
+              }
+              return;
+            }
+            resolve(res);
+          },
+          (err) => {
+            cleanup();
+            if (done) return;
+            done = true;
+            reject(
+              makeDomException(
+                err && err.message ? err.message : 'Native macOS passkey bridge error.',
+                'NotAllowedError',
+              ),
+            );
+          },
+        );
+      });
+    };
+
     const fetchCapability = () =>
       sendRpc('getCapability', []).catch(() => ({
         touchIdConfigured: false,
         hybridSupported: true,
         reason: 'not-packaged',
         accountPromptCancelledSeq: 0,
+        nativeAddonLoaded: false,
+        icloudKeychainEntitled: false,
+        icloudKeychainAuthorizationState: 'unsupported',
       }));
 
     if (typeof PublicKeyCredential === 'function') {
+      if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+        const origIsUvpaa =
+          PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable.bind(PublicKeyCredential);
+        PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable =
+          function isUserVerifyingPlatformAuthenticatorAvailable() {
+            return fetchCapability().then((cap) =>
+              cap && cap.icloudKeychainEntitled === true ? true : origIsUvpaa(),
+            );
+          };
+      }
       if (typeof PublicKeyCredential.isConditionalMediationAvailable === 'function') {
         const origIsConditional =
           PublicKeyCredential.isConditionalMediationAvailable.bind(PublicKeyCredential);
         PublicKeyCredential.isConditionalMediationAvailable = function isConditionalMediationAvailable() {
-          return fetchCapability().then((cap) =>
-            cap && cap.touchIdConfigured ? origIsConditional() : false,
-          );
+          return fetchCapability().then((cap) => {
+            if (cap && cap.icloudKeychainEntitled === true) return true;
+            return cap && cap.touchIdConfigured ? origIsConditional() : false;
+          });
         };
       }
       if (typeof PublicKeyCredential.getClientCapabilities === 'function') {
@@ -1394,6 +1530,15 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
         PublicKeyCredential.getClientCapabilities = function getClientCapabilities() {
           return Promise.all([origGetCaps(), fetchCapability()]).then(([caps, cap]) => {
             if (!caps || typeof caps !== 'object') return caps;
+            if (cap && cap.icloudKeychainEntitled === true) {
+              return Object.assign({}, caps, {
+                conditionalCreate: true,
+                conditionalGet: true,
+                passkeyPlatformAuthenticator: true,
+                userVerifyingPlatformAuthenticator: true,
+                hybridTransport: true,
+              });
+            }
             if (cap && cap.touchIdConfigured) {
               return Object.assign({}, caps, { hybridTransport: true });
             }
@@ -1424,7 +1569,23 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
           throw makeDomException('The operation was aborted.', 'AbortError');
         }
 
+        const icloudKeychainEntitled = Boolean(cap && cap.icloudKeychainEntitled === true);
+
         if (options.mediation === 'conditional') {
+          if (icloudKeychainEntitled) {
+            const nativeRes = await runNativePlatformCeremony('get', options);
+            if (nativeRes && nativeRes.ok === true && nativeRes.credential) {
+              return nativeRes.credential;
+            }
+            throw makeDomException(
+              nativeRes && typeof nativeRes.errorMessage === 'string' && nativeRes.errorMessage
+                ? nativeRes.errorMessage
+                : 'Conditional passkey sign-in failed.',
+              nativeRes && typeof nativeRes.errorName === 'string' && nativeRes.errorName
+                ? nativeRes.errorName
+                : 'NotAllowedError',
+            );
+          }
           if (cap && cap.touchIdConfigured) {
             return await origGet.call(self, options);
           }
@@ -1436,6 +1597,43 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
 
         const attachment = resolveGetAttachment(options.publicKey);
         const touchIdConfigured = Boolean(cap && cap.touchIdConfigured);
+
+        if (icloudKeychainEntitled && attachment !== 'cross-platform') {
+          const nativeRes = await runNativePlatformCeremony('get', options);
+          if (nativeRes && nativeRes.ok === true && nativeRes.credential) {
+            return nativeRes.credential;
+          }
+          if (options.signal && options.signal.aborted) {
+            throw makeDomException('The operation was aborted.', 'AbortError');
+          }
+          if (nativeRes && nativeRes.code === 'cancelled') {
+            throw makeDomException(
+              typeof nativeRes.errorMessage === 'string' && nativeRes.errorMessage
+                ? nativeRes.errorMessage
+                : 'The passkey request was cancelled.',
+              typeof nativeRes.errorName === 'string' && nativeRes.errorName
+                ? nativeRes.errorName
+                : 'NotAllowedError',
+            );
+          }
+          const shouldFallbackToHybrid =
+            attachment !== 'platform' &&
+            nativeRes &&
+            (nativeRes.code === 'no-credentials' ||
+              (nativeRes.code === 'denied' && nativeRes.fallbackToHybrid === true));
+          if (shouldFallbackToHybrid) {
+            const hybridOutcome = await runHybridCeremony('get', options, false, attachment, false);
+            return hybridOutcome.credential;
+          }
+          throw makeDomException(
+            nativeRes && typeof nativeRes.errorMessage === 'string' && nativeRes.errorMessage
+              ? nativeRes.errorMessage
+              : 'The passkey request was not allowed.',
+            nativeRes && typeof nativeRes.errorName === 'string' && nativeRes.errorName
+              ? nativeRes.errorName
+              : 'NotAllowedError',
+          );
+        }
 
         if (touchIdConfigured && attachment !== 'cross-platform') {
           try {
@@ -1489,6 +1687,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
         if (options.signal && options.signal.aborted) {
           throw makeDomException('The operation was aborted.', 'AbortError');
         }
+        const icloudKeychainEntitled = Boolean(cap && cap.icloudKeychainEntitled === true);
         const touchIdConfigured = Boolean(cap && cap.touchIdConfigured);
         const sel = options.publicKey.authenticatorSelection;
         const attachment =
@@ -1497,6 +1696,33 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             sel.authenticatorAttachment === 'cross-platform')
             ? sel.authenticatorAttachment
             : undefined;
+
+        if (icloudKeychainEntitled && attachment !== 'cross-platform') {
+          const nativeRes = await runNativePlatformCeremony('create', options);
+          if (nativeRes && nativeRes.ok === true && nativeRes.credential) {
+            return nativeRes.credential;
+          }
+          if (options.signal && options.signal.aborted) {
+            throw makeDomException('The operation was aborted.', 'AbortError');
+          }
+          if (
+            attachment !== 'platform' &&
+            nativeRes &&
+            nativeRes.code === 'denied' &&
+            nativeRes.fallbackToHybrid === true
+          ) {
+            const hybridOutcome = await runHybridCeremony('create', options, false, undefined, false);
+            return hybridOutcome.credential;
+          }
+          throw makeDomException(
+            nativeRes && typeof nativeRes.errorMessage === 'string' && nativeRes.errorMessage
+              ? nativeRes.errorMessage
+              : 'The passkey creation was not allowed.',
+            nativeRes && typeof nativeRes.errorName === 'string' && nativeRes.errorName
+              ? nativeRes.errorName
+              : 'NotAllowedError',
+          );
+        }
 
         if (attachment === 'platform') {
           if (touchIdConfigured) {
@@ -1555,6 +1781,12 @@ function installWebAuthnHybridBridgeIfAllowed(): void {
         return ipcRenderer.invoke(CH_WEBAUTHN_START_HYBRID, args[0]);
       case 'cancelHybridCeremony':
         return ipcRenderer.invoke(CH_WEBAUTHN_CANCEL_HYBRID, args[0]);
+      case 'performNativePlatformGet':
+        return ipcRenderer.invoke(CH_WEBAUTHN_PERFORM_NATIVE_GET, args[0]);
+      case 'performNativePlatformCreate':
+        return ipcRenderer.invoke(CH_WEBAUTHN_PERFORM_NATIVE_CREATE, args[0]);
+      case 'cancelNativePlatformCeremony':
+        return ipcRenderer.invoke(CH_WEBAUTHN_CANCEL_NATIVE, args[0]);
       default:
         throw new Error(`Unsupported WebAuthn bridge method: ${method}`);
     }

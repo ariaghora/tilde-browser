@@ -90,6 +90,20 @@ import {
   type HybridWebAuthnResult,
   type HybridWebAuthnSessionOptions,
 } from './webauthn-hybrid';
+import {
+  buildWebAuthnAssertionPayload,
+  buildWebAuthnRegistrationPayload,
+  createMacOsPasskeyNativeAdapter,
+  normalizeMacOsPasskeyError,
+  type MacOsPasskeyAttachment,
+  type MacOsPasskeyAttestationConveyance,
+  type MacOsPasskeyAuthorizationState,
+  type MacOsPasskeyCapability,
+  type MacOsPasskeyNativeAdapter,
+  type MacOsPasskeyUserVerification,
+  type WebAuthnNativeAssertionPayload,
+  type WebAuthnNativeRegistrationPayload,
+} from './webauthn-macos-native';
 
 const GOOGLE_PASSKEY_CHALLENGE_PATH_RE =
   /\/(?:(?:v\d+\/)?signin\/(?:v\d+\/)?)?challenge\/(?:pk|sk)(?:\/|$)/i;
@@ -200,7 +214,72 @@ export interface WebAuthnRendererCapabilitySnapshot {
   readonly hybridSupported: boolean;
   readonly reason: WebAuthnCapabilityStatus['reason'];
   readonly accountPromptCancelledSeq: number;
+  readonly nativeAddonLoaded?: boolean;
+  readonly icloudKeychainEntitled?: boolean;
+  readonly icloudKeychainAuthorizationState?: MacOsPasskeyAuthorizationState;
 }
+
+export type ResolveNativeWindowHandleFn = (
+  windowId: number | null,
+) => Buffer | Uint8Array | null | undefined;
+
+export interface NativePlatformCeremonyContext {
+  readonly windowId: number | null;
+  readonly paneId: string | null;
+  readonly senderWebContentsId?: number | null;
+  readonly senderUrl?: string | null;
+  readonly nativeWindowHandle?: Buffer | Uint8Array | null;
+}
+
+export type NativePlatformErrorCode =
+  | 'cancelled'
+  | 'no-credentials'
+  | 'excluded'
+  | 'denied'
+  | 'unsupported'
+  | 'failed';
+
+export type NativePlatformGetOutcome =
+  | {
+      readonly ok: true;
+      readonly operation: 'get';
+      readonly credential: WebAuthnNativeAssertionPayload;
+      readonly rawId: string;
+      readonly clientDataJSON: string;
+      readonly authenticatorData: string;
+      readonly signature: string;
+      readonly userHandle: string | null;
+      readonly attachment: MacOsPasskeyAttachment;
+    }
+  | {
+      readonly ok: false;
+      readonly code: NativePlatformErrorCode;
+      readonly errorName: string;
+      readonly errorMessage: string;
+      readonly fallbackToHybrid?: boolean;
+    };
+
+export type NativePlatformCreateOutcome =
+  | {
+      readonly ok: true;
+      readonly operation: 'create';
+      readonly credential: WebAuthnNativeRegistrationPayload;
+      readonly rawId: string;
+      readonly clientDataJSON: string;
+      readonly authenticatorData: string;
+      readonly attestationObject: string;
+      readonly publicKeyDer: string | null;
+      readonly publicKeyAlgorithm: number | null;
+      readonly transports: readonly string[];
+      readonly attachment: MacOsPasskeyAttachment;
+    }
+  | {
+      readonly ok: false;
+      readonly code: NativePlatformErrorCode;
+      readonly errorName: string;
+      readonly errorMessage: string;
+      readonly fallbackToHybrid?: boolean;
+    };
 
 export interface StartHybridCeremonyParams {
   readonly clientRequestId?: string;
@@ -277,6 +356,8 @@ export interface WebAuthnManagerOptions {
   readonly hybridTimeoutMs?: number;
   readonly scannerBinaryPath?: string;
   readonly hybridSessionFactory?: HybridSessionFactory;
+  readonly nativePasskeyAdapter?: MacOsPasskeyNativeAdapter;
+  readonly resolveNativeWindowHandle?: ResolveNativeWindowHandleFn;
   readonly detectRoamingSecurityKey?: () => boolean;
   /**
    * Optional predicate for URLs where the unprovisioned main-world WebAuthn
@@ -317,6 +398,16 @@ interface PendingHybridRequest {
     readonly errorCode?: string;
   } | null;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingNativePlatformRequest {
+  readonly requestId: string;
+  readonly clientRequestId: string | null;
+  readonly windowId: number | null;
+  readonly paneId: string | null;
+  readonly senderWebContentsId: number | null;
+  readonly operation: WebAuthnOperationKind;
+  cancelled: boolean;
 }
 
 function defaultLog(message: string): void {
@@ -1222,6 +1313,125 @@ function cloneHybridPromptSnapshot(
   };
 }
 
+function decodeNativeBinaryInput(value: unknown): Buffer | null {
+  if (Buffer.isBuffer(value)) {
+    return value.length > 0 ? value : null;
+  }
+  if (value instanceof Uint8Array) {
+    const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    return buf.length > 0 ? buf : null;
+  }
+  if (value instanceof ArrayBuffer) {
+    const buf = Buffer.from(new Uint8Array(value));
+    return buf.length > 0 ? buf : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const normalized = trimmed.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (!normalized) return null;
+    try {
+      const buf = Buffer.from(normalized, 'base64url');
+      return buf.length > 0 ? buf : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractNativeCredentialIds(
+  pk: Record<string, unknown>,
+  descriptorListKey: 'allowCredentials' | 'excludeCredentials',
+  rawIdsKey: 'allowCredentialIds' | 'excludeCredentialIds',
+): Buffer[] | undefined {
+  const out: Buffer[] = [];
+  const descriptors = pk[descriptorListKey];
+  if (Array.isArray(descriptors)) {
+    for (const item of descriptors) {
+      if (!item || typeof item !== 'object') continue;
+      const buf = decodeNativeBinaryInput((item as Record<string, unknown>).id);
+      if (buf) out.push(buf);
+    }
+  } else if (Array.isArray(pk[rawIdsKey])) {
+    for (const item of pk[rawIdsKey] as unknown[]) {
+      const buf = decodeNativeBinaryInput(item);
+      if (buf) out.push(buf);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeNativeWindowHandle(
+  raw: Buffer | Uint8Array | null | undefined,
+): Buffer | null {
+  if (!raw) return null;
+  if (Buffer.isBuffer(raw)) {
+    return raw.length > 0 ? raw : null;
+  }
+  if (raw instanceof Uint8Array) {
+    const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    return buf.length > 0 ? buf : null;
+  }
+  return null;
+}
+
+function mapNativePasskeyErrorToOutcome(error: unknown): {
+  readonly ok: false;
+  readonly code: NativePlatformErrorCode;
+  readonly errorName: string;
+  readonly errorMessage: string;
+  readonly fallbackToHybrid?: boolean;
+} {
+  const normalized = normalizeMacOsPasskeyError(error);
+  switch (normalized.code) {
+    case 'not-supported':
+      return {
+        ok: false,
+        code: 'unsupported',
+        errorName: 'NotSupportedError',
+        errorMessage: normalized.message,
+      };
+    case 'cancelled':
+      return {
+        ok: false,
+        code: 'cancelled',
+        errorName: 'NotAllowedError',
+        errorMessage: normalized.message,
+      };
+    case 'no-credentials':
+      return {
+        ok: false,
+        code: 'no-credentials',
+        errorName: 'NotAllowedError',
+        errorMessage: normalized.message,
+        fallbackToHybrid: true,
+      };
+    case 'excluded':
+      return {
+        ok: false,
+        code: 'excluded',
+        errorName: 'InvalidStateError',
+        errorMessage: normalized.message,
+      };
+    case 'invalid-argument':
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'TypeError',
+        errorMessage: normalized.message,
+      };
+    case 'failed':
+    default:
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: normalized.domExceptionName || 'NotAllowedError',
+        errorMessage: normalized.message,
+      };
+  }
+}
+
 /**
  * Coordinates per-profile Electron `select-webauthn-account` account pickers,
  * FIDO2 CTAP 2.2 Hybrid Passkey (QR Code / caBLEv2) ceremonies,
@@ -1234,6 +1444,9 @@ export class WebAuthnManager {
   private readonly hybridTimeoutMs: number;
   private readonly scannerBinaryPath?: string;
   private hybridSessionFactory: HybridSessionFactory | null;
+  private readonly nativePasskeyAdapter: MacOsPasskeyNativeAdapter;
+  private readonly resolveNativeWindowHandle: ResolveNativeWindowHandleFn | null;
+  private nativeCapability: MacOsPasskeyCapability;
   private readonly detectRoamingSecurityKey: () => boolean;
   private readonly shouldSkipGuardUrl: (url: string) => boolean;
   private readonly log: (message: string) => void;
@@ -1242,6 +1455,7 @@ export class WebAuthnManager {
   private readonly subscribers = new Set<WebAuthnPromptsChangeListener>();
   private readonly pendingHybrid = new Map<string, PendingHybridRequest>();
   private readonly hybridSubscribers = new Set<WebAuthnHybridPromptsChangeListener>();
+  private readonly pendingNative = new Map<string, PendingNativePlatformRequest>();
   private readonly accountPromptCancelledSeqByPane = new Map<string, number>();
   private accountPromptCancelledSeqGlobal = 0;
   private readonly attachedSessions = new Map<WebAuthnSessionLike, () => void>();
@@ -1262,14 +1476,48 @@ export class WebAuthnManager {
     this.hybridTimeoutMs = options.hybridTimeoutMs ?? DEFAULT_HYBRID_TIMEOUT_MS;
     this.scannerBinaryPath = options.scannerBinaryPath;
     this.hybridSessionFactory = options.hybridSessionFactory ?? null;
+    this.nativePasskeyAdapter =
+      options.nativePasskeyAdapter ?? createMacOsPasskeyNativeAdapter();
+    this.resolveNativeWindowHandle = options.resolveNativeWindowHandle ?? null;
     this.detectRoamingSecurityKey =
       options.detectRoamingSecurityKey ?? (() => detectRoamingFido2SecurityKey());
     this.shouldSkipGuardUrl = options.shouldSkipGuardUrl ?? isGoogleAuthHost;
     this.log = options.log ?? defaultLog;
+    this.nativeCapability = this.probeNativeCapability();
+  }
+
+  private probeNativeCapability(): MacOsPasskeyCapability {
+    try {
+      const cap = this.nativePasskeyAdapter.getCapability();
+      this.nativeCapability = cap;
+      return cap;
+    } catch {
+      const fallback: MacOsPasskeyCapability = {
+        loaded: false,
+        macosSupported: process.platform === 'darwin',
+        entitled: false,
+        authorizationState: 'unsupported',
+      };
+      this.nativeCapability = fallback;
+      return fallback;
+    }
+  }
+
+  private isIcloudKeychainEntitled(): boolean {
+    return Boolean(
+      this.nativeCapability.loaded &&
+        this.nativeCapability.macosSupported &&
+        this.nativeCapability.entitled,
+    );
   }
 
   getCapabilityStatus(): WebAuthnCapabilityStatus {
-    return { ...this.capabilityStatus };
+    return {
+      ...this.capabilityStatus,
+      nativeAddonLoaded: this.nativeCapability.loaded,
+      icloudKeychainEntitled: this.isIcloudKeychainEntitled(),
+      icloudKeychainAuthorizationState: this.nativeCapability.authorizationState,
+    };
   }
 
   setCapabilityStatus(status: WebAuthnCapabilityStatus): void {
@@ -1298,6 +1546,9 @@ export class WebAuthnManager {
       hybridSupported: true,
       reason: this.capabilityStatus.reason,
       accountPromptCancelledSeq: this.getAccountPromptCancelledSeq(paneId),
+      nativeAddonLoaded: this.nativeCapability.loaded,
+      icloudKeychainEntitled: this.isIcloudKeychainEntitled(),
+      icloudKeychainAuthorizationState: this.nativeCapability.authorizationState,
     };
   }
 
@@ -1364,7 +1615,7 @@ export class WebAuthnManager {
     readonly roamingSecurityKeyPresent?: boolean;
     readonly roamingTimeoutMs?: number;
   } = {}): string | null {
-    if (this.capabilityStatus.touchIdConfigured) {
+    if (this.capabilityStatus.touchIdConfigured || this.isIcloudKeychainEntitled()) {
       return null;
     }
     const roamingSecurityKeyPresent =
@@ -1392,7 +1643,11 @@ export class WebAuthnManager {
   attachToWebContents(
     webContents: WebContents | WebAuthnWebContentsLike,
   ): () => void {
-    if (this.disposed || this.capabilityStatus.touchIdConfigured) {
+    if (
+      this.disposed ||
+      this.capabilityStatus.touchIdConfigured ||
+      this.isIcloudKeychainEntitled()
+    ) {
       return () => {};
     }
 
@@ -1409,7 +1664,11 @@ export class WebAuthnManager {
     };
 
     const injectGuard = (navigatedUrl?: string) => {
-      if (this.disposed || this.capabilityStatus.touchIdConfigured) return;
+      if (
+        this.disposed ||
+        this.capabilityStatus.touchIdConfigured ||
+        this.isIcloudKeychainEntitled()
+      ) return;
       try {
         if (wc.isDestroyed?.()) return;
         const currentUrl = wc.getURL?.();
@@ -1717,11 +1976,511 @@ export class WebAuthnManager {
   }
 
   /**
+   * Performs a native macOS `ASAuthorizationController` passkey assertion
+   * (`navigator.credentials.get`) backed by iCloud Keychain / Apple Passwords.
+   *
+   * Immediately returns `{ ok: false, code: 'unsupported' }` when the build
+   * lacks Apple's `com.apple.developer.web-browser.public-key-credential`
+   * entitlement, leaving local Touch ID + Hybrid Phone QR flows untouched.
+   */
+  async performNativePlatformGet(
+    context: NativePlatformCeremonyContext,
+    rawPayload: unknown,
+  ): Promise<NativePlatformGetOutcome> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'WebAuthn manager has been disposed.',
+      };
+    }
+
+    this.probeNativeCapability();
+    if (!this.isIcloudKeychainEntitled()) {
+      return {
+        ok: false,
+        code: 'unsupported',
+        errorName: 'NotSupportedError',
+        errorMessage: 'Native macOS iCloud Keychain passkeys are not entitled in this build.',
+      };
+    }
+
+    const record =
+      rawPayload && typeof rawPayload === 'object'
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+    const pk =
+      record.publicKey && typeof record.publicKey === 'object'
+        ? (record.publicKey as Record<string, unknown>)
+        : record;
+
+    const rawOrigin = typeof record.origin === 'string' ? record.origin : '';
+    const rawRpId = typeof pk.rpId === 'string' ? pk.rpId : '';
+    const validated = validateHybridOriginAndRpId(rawOrigin, rawRpId, context.senderUrl);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: validated.errorName,
+        errorMessage: validated.errorMessage,
+      };
+    }
+
+    const challenge = decodeNativeBinaryInput(pk.challenge);
+    if (!challenge) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'TypeError',
+        errorMessage: 'Missing publicKey.challenge.',
+      };
+    }
+
+    const rawHandle = this.resolveNativeWindowHandle
+      ? this.resolveNativeWindowHandle(context.windowId)
+      : context.nativeWindowHandle;
+    const nativeWindowHandle = normalizeNativeWindowHandle(rawHandle);
+    if (!nativeWindowHandle) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'NotAllowedError',
+        errorMessage: 'Unable to resolve native macOS window handle for passkey sheet.',
+        fallbackToHybrid: true,
+      };
+    }
+
+    const allowCredentialIds = extractNativeCredentialIds(
+      pk,
+      'allowCredentials',
+      'allowCredentialIds',
+    );
+    const userVerification: MacOsPasskeyUserVerification | undefined =
+      pk.userVerification === 'required' ||
+      pk.userVerification === 'preferred' ||
+      pk.userVerification === 'discouraged'
+        ? pk.userVerification
+        : undefined;
+    const crossOrigin = record.crossOrigin === true;
+    const topOrigin =
+      typeof record.topOrigin === 'string' && record.topOrigin.trim()
+        ? record.topOrigin.trim()
+        : undefined;
+    const clientRequestId =
+      typeof record.clientRequestId === 'string' && record.clientRequestId.trim()
+        ? record.clientRequestId.trim()
+        : null;
+
+    const entry = this.registerPendingNativeRequest({
+      clientRequestId,
+      windowId: context.windowId,
+      paneId: context.paneId,
+      senderWebContentsId: context.senderWebContentsId ?? null,
+      operation: 'get',
+    });
+
+    try {
+      const authError = await this.ensureNativeAuthorization(entry);
+      if (authError) {
+        return authError;
+      }
+
+      const result = await this.nativePasskeyAdapter.performAssertion({
+        requestId: entry.requestId,
+        rpId: validated.rpId,
+        origin: validated.origin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(crossOrigin ? { crossOrigin: true } : {}),
+        challenge,
+        ...(allowCredentialIds ? { allowCredentialIds } : {}),
+        ...(userVerification ? { userVerification } : {}),
+        nativeWindowHandle,
+      });
+
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
+      }
+
+      const credential = buildWebAuthnAssertionPayload(result);
+      return {
+        ok: true,
+        operation: 'get',
+        credential,
+        rawId: credential.rawId,
+        clientDataJSON: credential.response.clientDataJSON,
+        authenticatorData: credential.response.authenticatorData,
+        signature: credential.response.signature,
+        userHandle: credential.response.userHandle,
+        attachment: credential.authenticatorAttachment,
+      };
+    } catch (error) {
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
+      }
+      return mapNativePasskeyErrorToOutcome(error);
+    } finally {
+      this.pendingNative.delete(entry.requestId);
+    }
+  }
+
+  /**
+   * Performs a native macOS `ASAuthorizationController` passkey registration
+   * (`navigator.credentials.create`) backed by iCloud Keychain / Apple Passwords.
+   *
+   * Immediately returns `{ ok: false, code: 'unsupported' }` when unentitled.
+   */
+  async performNativePlatformCreate(
+    context: NativePlatformCeremonyContext,
+    rawPayload: unknown,
+  ): Promise<NativePlatformCreateOutcome> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        code: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'WebAuthn manager has been disposed.',
+      };
+    }
+
+    this.probeNativeCapability();
+    if (!this.isIcloudKeychainEntitled()) {
+      return {
+        ok: false,
+        code: 'unsupported',
+        errorName: 'NotSupportedError',
+        errorMessage: 'Native macOS iCloud Keychain passkeys are not entitled in this build.',
+      };
+    }
+
+    const record =
+      rawPayload && typeof rawPayload === 'object'
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+    const pk =
+      record.publicKey && typeof record.publicKey === 'object'
+        ? (record.publicKey as Record<string, unknown>)
+        : record;
+
+    const rpObj =
+      pk.rp && typeof pk.rp === 'object' ? (pk.rp as Record<string, unknown>) : null;
+    const userObj =
+      pk.user && typeof pk.user === 'object' ? (pk.user as Record<string, unknown>) : null;
+
+    const rawOrigin = typeof record.origin === 'string' ? record.origin : '';
+    const rawRpId =
+      typeof rpObj?.id === 'string'
+        ? rpObj.id
+        : typeof pk.rpId === 'string'
+          ? pk.rpId
+          : '';
+    const validated = validateHybridOriginAndRpId(rawOrigin, rawRpId, context.senderUrl);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: validated.errorName,
+        errorMessage: validated.errorMessage,
+      };
+    }
+
+    const challenge = decodeNativeBinaryInput(pk.challenge);
+    if (!challenge) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'TypeError',
+        errorMessage: 'Missing publicKey.challenge.',
+      };
+    }
+
+    const userId = decodeNativeBinaryInput(userObj?.id ?? pk.userId);
+    if (!userId) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'TypeError',
+        errorMessage: 'Missing publicKey.user.id.',
+      };
+    }
+
+    const userName =
+      (typeof userObj?.name === 'string' && userObj.name.trim()) ||
+      (typeof pk.userName === 'string' && pk.userName.trim()) ||
+      (typeof userObj?.displayName === 'string' && userObj.displayName.trim()) ||
+      validated.rpId;
+    const userDisplayName =
+      (typeof userObj?.displayName === 'string' && userObj.displayName.trim()) ||
+      (typeof pk.userDisplayName === 'string' && pk.userDisplayName.trim()) ||
+      undefined;
+
+    const rawHandle = this.resolveNativeWindowHandle
+      ? this.resolveNativeWindowHandle(context.windowId)
+      : context.nativeWindowHandle;
+    const nativeWindowHandle = normalizeNativeWindowHandle(rawHandle);
+    if (!nativeWindowHandle) {
+      return {
+        ok: false,
+        code: 'failed',
+        errorName: 'NotAllowedError',
+        errorMessage: 'Unable to resolve native macOS window handle for passkey sheet.',
+        fallbackToHybrid: true,
+      };
+    }
+
+    const excludeCredentialIds = extractNativeCredentialIds(
+      pk,
+      'excludeCredentials',
+      'excludeCredentialIds',
+    );
+    const selObj =
+      pk.authenticatorSelection && typeof pk.authenticatorSelection === 'object'
+        ? (pk.authenticatorSelection as Record<string, unknown>)
+        : null;
+    const rawUv = selObj?.userVerification ?? pk.userVerification;
+    const userVerification: MacOsPasskeyUserVerification | undefined =
+      rawUv === 'required' || rawUv === 'preferred' || rawUv === 'discouraged'
+        ? rawUv
+        : undefined;
+    const attestation: MacOsPasskeyAttestationConveyance | undefined =
+      pk.attestation === 'none' ||
+      pk.attestation === 'indirect' ||
+      pk.attestation === 'direct' ||
+      pk.attestation === 'enterprise'
+        ? pk.attestation
+        : undefined;
+    const extensions =
+      pk.extensions && typeof pk.extensions === 'object'
+        ? (pk.extensions as Record<string, unknown>)
+        : undefined;
+    const credPropsRequested = Boolean(extensions?.credProps);
+    const crossOrigin = record.crossOrigin === true;
+    const topOrigin =
+      typeof record.topOrigin === 'string' && record.topOrigin.trim()
+        ? record.topOrigin.trim()
+        : undefined;
+    const clientRequestId =
+      typeof record.clientRequestId === 'string' && record.clientRequestId.trim()
+        ? record.clientRequestId.trim()
+        : null;
+
+    const entry = this.registerPendingNativeRequest({
+      clientRequestId,
+      windowId: context.windowId,
+      paneId: context.paneId,
+      senderWebContentsId: context.senderWebContentsId ?? null,
+      operation: 'create',
+    });
+
+    try {
+      const authError = await this.ensureNativeAuthorization(entry);
+      if (authError) {
+        return authError;
+      }
+
+      const result = await this.nativePasskeyAdapter.performRegistration({
+        requestId: entry.requestId,
+        rpId: validated.rpId,
+        origin: validated.origin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(crossOrigin ? { crossOrigin: true } : {}),
+        challenge,
+        userName,
+        ...(userDisplayName ? { userDisplayName } : {}),
+        userId,
+        ...(excludeCredentialIds ? { excludeCredentialIds } : {}),
+        ...(attestation ? { attestation } : {}),
+        ...(userVerification ? { userVerification } : {}),
+        nativeWindowHandle,
+      });
+
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
+      }
+
+      const credential = buildWebAuthnRegistrationPayload(result, {
+        credPropsRequested,
+      });
+      return {
+        ok: true,
+        operation: 'create',
+        credential,
+        rawId: credential.rawId,
+        clientDataJSON: credential.response.clientDataJSON,
+        authenticatorData: credential.response.authenticatorData,
+        attestationObject: credential.response.attestationObject,
+        publicKeyDer: credential.response.publicKey,
+        publicKeyAlgorithm: credential.response.publicKeyAlgorithm,
+        transports: credential.response.transports,
+        attachment: credential.authenticatorAttachment,
+      };
+    } catch (error) {
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
+      }
+      return mapNativePasskeyErrorToOutcome(error);
+    } finally {
+      this.pendingNative.delete(entry.requestId);
+    }
+  }
+
+  /**
+   * Cancels an active native macOS `ASAuthorizationController` passkey ceremony
+   * by its main-process `requestId` or renderer-generated `clientRequestId`.
+   */
+  cancelNativePlatformCeremony(
+    requestIdOrClientId: string,
+    filter?: { readonly windowId?: number | null; readonly paneId?: string | null },
+  ): boolean {
+    const cleanId = typeof requestIdOrClientId === 'string' ? requestIdOrClientId.trim() : '';
+    if (!cleanId) return false;
+    for (const entry of [...this.pendingNative.values()]) {
+      if (entry.cancelled) continue;
+      if (entry.requestId !== cleanId && entry.clientRequestId !== cleanId) continue;
+      if (filter?.windowId !== undefined && entry.windowId !== filter.windowId) {
+        continue;
+      }
+      if (filter?.paneId !== undefined && entry.paneId !== filter.paneId) {
+        continue;
+      }
+      return this.cancelNativeEntry(entry);
+    }
+    return false;
+  }
+
+  private registerPendingNativeRequest(info: {
+    readonly clientRequestId: string | null;
+    readonly windowId: number | null;
+    readonly paneId: string | null;
+    readonly senderWebContentsId: number | null;
+    readonly operation: WebAuthnOperationKind;
+  }): PendingNativePlatformRequest {
+    if (info.paneId) {
+      for (const existing of [...this.pendingNative.values()]) {
+        if (existing.paneId === info.paneId && !existing.cancelled) {
+          this.cancelNativeEntry(existing);
+        }
+      }
+    }
+    const requestId = `webauthn-native-${++this.seq}`;
+    const entry: PendingNativePlatformRequest = {
+      requestId,
+      clientRequestId: info.clientRequestId,
+      windowId: info.windowId,
+      paneId: info.paneId,
+      senderWebContentsId: info.senderWebContentsId,
+      operation: info.operation,
+      cancelled: false,
+    };
+    this.pendingNative.set(requestId, entry);
+    return entry;
+  }
+
+  private cancelNativeEntry(entry: PendingNativePlatformRequest): boolean {
+    if (entry.cancelled) return false;
+    entry.cancelled = true;
+    this.pendingNative.delete(entry.requestId);
+    try {
+      this.nativePasskeyAdapter.cancel(entry.requestId);
+    } catch {
+      // ignore native cancel errors
+    }
+    return true;
+  }
+
+  private async ensureNativeAuthorization(
+    entry: PendingNativePlatformRequest,
+  ): Promise<{
+    readonly ok: false;
+    readonly code: NativePlatformErrorCode;
+    readonly errorName: string;
+    readonly errorMessage: string;
+    readonly fallbackToHybrid?: boolean;
+  } | null> {
+    const state = this.nativeCapability.authorizationState;
+    if (state === 'authorized') {
+      return null;
+    }
+    if (state === 'denied') {
+      return {
+        ok: false,
+        code: 'denied',
+        errorName: 'NotAllowedError',
+        errorMessage:
+          'iCloud Keychain passkey access is denied in macOS Privacy & Security settings.',
+        fallbackToHybrid: true,
+      };
+    }
+    if (state === 'unsupported') {
+      return {
+        ok: false,
+        code: 'unsupported',
+        errorName: 'NotSupportedError',
+        errorMessage: 'Native macOS iCloud Keychain passkeys are unsupported.',
+      };
+    }
+
+    // state === 'notDetermined': automatically prompt macOS authorization first.
+    const resolved = await this.nativePasskeyAdapter.requestAuthorization();
+    this.nativeCapability = {
+      ...this.nativeCapability,
+      authorizationState: resolved,
+    };
+    if (entry.cancelled || this.disposed) {
+      return {
+        ok: false,
+        code: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'The operation was aborted.',
+      };
+    }
+    if (resolved === 'authorized') {
+      return null;
+    }
+    if (resolved === 'denied') {
+      return {
+        ok: false,
+        code: 'denied',
+        errorName: 'NotAllowedError',
+        errorMessage: 'iCloud Keychain passkey authorization was denied.',
+        fallbackToHybrid: true,
+      };
+    }
+    return {
+      ok: false,
+      code: 'cancelled',
+      errorName: 'NotAllowedError',
+      errorMessage: 'iCloud Keychain passkey authorization was not granted.',
+    };
+  }
+
+  /**
    * Cancels all pending hybrid ceremonies initiated by a specific sender
    * `WebContents` ID (e.g., when an OAuth popup closes).
    */
   cancelHybridForSenderWebContents(webContentsId: number): number {
     let cancelled = 0;
+    let cancelledNative = 0;
     for (const entry of [...this.pendingHybrid.values()]) {
       if (entry.senderWebContentsId === webContentsId && !entry.settled) {
         if (
@@ -1739,10 +2498,17 @@ export class WebAuthnManager {
         }
       }
     }
+    for (const entry of [...this.pendingNative.values()]) {
+      if (entry.senderWebContentsId === webContentsId && !entry.cancelled) {
+        if (this.cancelNativeEntry(entry)) {
+          cancelledNative += 1;
+        }
+      }
+    }
     if (cancelled > 0) {
       this.emitHybridPromptsChange();
     }
-    return cancelled;
+    return cancelled + cancelledNative;
   }
 
   /**
@@ -1810,6 +2576,7 @@ export class WebAuthnManager {
   cancelForPane(paneId: string): number {
     let cancelled = 0;
     let cancelledHybrid = 0;
+    let cancelledNative = 0;
     for (const entry of [...this.pending.values()]) {
       if (entry.snapshot.paneId === paneId && !entry.settled) {
         if (this.settlePendingEntry(entry, null, false)) {
@@ -1834,18 +2601,26 @@ export class WebAuthnManager {
         }
       }
     }
+    for (const entry of [...this.pendingNative.values()]) {
+      if (entry.paneId === paneId && !entry.cancelled) {
+        if (this.cancelNativeEntry(entry)) {
+          cancelledNative += 1;
+        }
+      }
+    }
     if (cancelled > 0) {
       this.emitPromptsChange();
     }
     if (cancelledHybrid > 0) {
       this.emitHybridPromptsChange();
     }
-    return cancelled + cancelledHybrid;
+    return cancelled + cancelledHybrid + cancelledNative;
   }
 
   cancelForWindow(windowId: number): number {
     let cancelled = 0;
     let cancelledHybrid = 0;
+    let cancelledNative = 0;
     for (const entry of [...this.pending.values()]) {
       if (entry.windowId === windowId && !entry.settled) {
         if (this.settlePendingEntry(entry, null, false)) {
@@ -1870,13 +2645,20 @@ export class WebAuthnManager {
         }
       }
     }
+    for (const entry of [...this.pendingNative.values()]) {
+      if (entry.windowId === windowId && !entry.cancelled) {
+        if (this.cancelNativeEntry(entry)) {
+          cancelledNative += 1;
+        }
+      }
+    }
     if (cancelled > 0) {
       this.emitPromptsChange();
     }
     if (cancelledHybrid > 0) {
       this.emitHybridPromptsChange();
     }
-    return cancelled + cancelledHybrid;
+    return cancelled + cancelledHybrid + cancelledNative;
   }
 
   dispose(): void {
@@ -1917,6 +2699,11 @@ export class WebAuthnManager {
         ) {
           cancelledAnyHybrid = true;
         }
+      }
+    }
+    for (const entry of [...this.pendingNative.values()]) {
+      if (!entry.cancelled) {
+        this.cancelNativeEntry(entry);
       }
     }
     if (cancelledAny) {
