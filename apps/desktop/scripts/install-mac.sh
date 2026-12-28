@@ -28,6 +28,7 @@ EXPLICIT_UNSIGNED=0
 NOTARIZE=0
 CREDENTIALS_FILE=""
 KEYCHAIN_PROFILE=""
+PROVISIONING_PROFILE=""
 SKIP_BUILD=0
 SKIP_EVS=0
 SKIP_VERIFY=0
@@ -63,6 +64,10 @@ Options:
                                  (incompatible with --unsigned; file must have 0600/0400 perms)
   --keychain-profile <name>      Forward --keychain-profile <name> to release-mac.sh
                                  (incompatible with --unsigned)
+  --provisioning-profile <path>  Forward --provisioning-profile <path> to release-mac.sh to enable
+                                 Touch ID WebAuthn passkeys (incompatible with --unsigned;
+                                 release-mac.sh also checks $TILDE_PROVISIONING_PROFILE and
+                                 ~/.config/tilde/embedded.provisionprofile)
   --skip-evs                     Forward --skip-evs to release-mac.sh
   --skip-verify                  Forward --skip-verify to release-mac.sh
   --skip-build                   Forward --skip-build to package-mac.sh / release-mac.sh
@@ -158,6 +163,20 @@ while [[ $# -gt 0 ]]; do
       KEYCHAIN_PROFILE="${1#--keychain-profile=}"
       shift
       ;;
+    --provisioning-profile)
+      require_arg "$1" "${2:-}"
+      PROVISIONING_PROFILE="$2"
+      shift 2
+      ;;
+    --provisioning-profile=*)
+      PROVISIONING_PROFILE="${1#--provisioning-profile=}"
+      if [[ -z "${PROVISIONING_PROFILE}" ]]; then
+        echo "error: --provisioning-profile requires a value" >&2
+        usage >&2
+        exit 2
+      fi
+      shift
+      ;;
     --skip-build)
       SKIP_BUILD=1
       shift
@@ -230,6 +249,10 @@ if [[ -n "${KEYCHAIN_PROFILE}" && "${SIGNED}" -eq 0 ]]; then
   echo "error: --keychain-profile cannot be combined with --unsigned" >&2
   exit 2
 fi
+if [[ -n "${PROVISIONING_PROFILE}" && "${SIGNED}" -eq 0 ]]; then
+  echo "error: --provisioning-profile cannot be combined with --unsigned" >&2
+  exit 2
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: install-mac.sh must run on macOS (Darwin)" >&2
@@ -240,6 +263,9 @@ DEST_DIR="$(strip_trailing_slash "$(expand_tilde "${DEST_DIR}")")"
 OUT_DIR="$(strip_trailing_slash "$(expand_tilde "${OUT_DIR}")")"
 if [[ -n "${CREDENTIALS_FILE}" ]]; then
   CREDENTIALS_FILE="$(expand_tilde "${CREDENTIALS_FILE}")"
+fi
+if [[ -n "${PROVISIONING_PROFILE}" ]]; then
+  PROVISIONING_PROFILE="$(expand_tilde "${PROVISIONING_PROFILE}")"
 fi
 if [[ -n "${APP_OVERRIDE}" ]]; then
   APP_OVERRIDE="$(strip_trailing_slash "$(expand_tilde "${APP_OVERRIDE}")")"
@@ -450,6 +476,9 @@ if [[ -z "${APP_OVERRIDE}" ]]; then
     fi
     if [[ -n "${KEYCHAIN_PROFILE}" ]]; then
       RELEASE_ARGS+=(--keychain-profile "${KEYCHAIN_PROFILE}")
+    fi
+    if [[ -n "${PROVISIONING_PROFILE}" ]]; then
+      RELEASE_ARGS+=(--provisioning-profile "${PROVISIONING_PROFILE}")
     fi
     if [[ "${SKIP_EVS}" -eq 1 ]]; then
       RELEASE_ARGS+=(--skip-evs)

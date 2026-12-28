@@ -30,6 +30,9 @@
 #                                  falling back to ${XDG_CONFIG_HOME:-$HOME/.config}/apple-credentials)
 #   --keychain <path>              Explicit macOS signing keychain path (default: $APPLE_KEYCHAIN_PATH)
 #   --keychain-profile <name>      Use an `xcrun notarytool store-credentials` keychain profile
+#   --provisioning-profile <path>  Optional macOS Developer ID .provisionprofile enabling Touch ID
+#                                  WebAuthn passkeys (default: $TILDE_PROVISIONING_PROFILE, or
+#                                  auto-discovered at ${XDG_CONFIG_HOME:-$HOME/.config}/tilde/embedded.provisionprofile)
 #   --skip-build                   Pass --skip-build to package-mac.sh
 #   --skip-evs                     Skip EVS VMP signing (warning: streaming DRM requires VMP!)
 #   --skip-notarize                Sign locally with Developer ID but skip Apple notarization
@@ -113,6 +116,17 @@ if [[ -n "${CREDENTIALS_FILE}" ]]; then
 fi
 KEYCHAIN_PATH="${APPLE_KEYCHAIN_PATH:-}"
 KEYCHAIN_PROFILE_ARG=""
+PROVISIONING_PROFILE="${TILDE_PROVISIONING_PROFILE:-}"
+PROVISIONING_PROFILE_CLI=0
+PROVISIONING_PROFILE_EXPLICIT=0
+if [[ -n "${PROVISIONING_PROFILE}" ]]; then
+  PROVISIONING_PROFILE_EXPLICIT=1
+fi
+PROVISIONING_PROFILE_SOURCE=""
+WEBAUTHN_TOUCH_ID_ENABLED=0
+PROFILE_TEAM_ID=""
+PROFILE_APP_ID=""
+WEBAUTHN_KEYCHAIN_GROUP=""
 ARM64_APP_OVERRIDE="${CASTLABS_ELECTRON_ARM64_APP:-}"
 X64_APP_OVERRIDE="${CASTLABS_ELECTRON_X64_APP:-}"
 
@@ -186,6 +200,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keychain-profile=*)
       KEYCHAIN_PROFILE_ARG="${1#--keychain-profile=}"
+      shift
+      ;;
+    --provisioning-profile)
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+        echo "error: --provisioning-profile requires a .provisionprofile file path" >&2
+        exit 2
+      fi
+      PROVISIONING_PROFILE="$2"
+      PROVISIONING_PROFILE_CLI=1
+      PROVISIONING_PROFILE_EXPLICIT=1
+      shift 2
+      ;;
+    --provisioning-profile=*)
+      PROVISIONING_PROFILE="${1#--provisioning-profile=}"
+      if [[ -z "${PROVISIONING_PROFILE}" ]]; then
+        echo "error: --provisioning-profile requires a .provisionprofile file path" >&2
+        exit 2
+      fi
+      PROVISIONING_PROFILE_CLI=1
+      PROVISIONING_PROFILE_EXPLICIT=1
       shift
       ;;
     --skip-build)
@@ -325,6 +359,10 @@ if [[ "${UPDATE_ASSETS_ONLY}" -eq 1 && "${EXPLICIT_NO_UPDATE_ASSETS}" -eq 1 ]]; 
 fi
 if [[ "${RELEASE_NOTES_EXPLICIT}" -eq 1 && -n "${RELEASE_NOTES_FILE}" ]]; then
   echo "error: --release-notes cannot be combined with --release-notes-file" >&2
+  exit 2
+fi
+if [[ "${PROVISIONING_PROFILE_CLI}" -eq 1 && "${UNSIGNED}" -eq 1 ]]; then
+  echo "error: --provisioning-profile cannot be combined with --unsigned" >&2
   exit 2
 fi
 if [[ ! "${UPDATE_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -535,6 +573,176 @@ if [[ -n "${NOTARY_PROFILE}" ]]; then
   esac
 fi
 
+validate_provisioning_profile() {
+  local profile_path="$1"
+  local expected_bundle_id="$2"
+  local expected_team_id="$3"
+
+  if [[ ! -f "${profile_path}" ]]; then
+    echo "error: provisioning profile not found: ${profile_path}" >&2
+    exit 1
+  fi
+
+  local decoded_plist=""
+  if ! decoded_plist="$(security cms -D -i "${profile_path}" 2>/dev/null)"; then
+    echo "error: failed to decode provisioning profile via 'security cms -D -i': ${profile_path}" >&2
+    exit 1
+  fi
+
+  local parsed=""
+  if ! parsed="$(
+    PROFILE_BUNDLE_ID="${expected_bundle_id}" \
+    PROFILE_EXPECTED_TEAM_ID="${expected_team_id}" \
+    node -e '
+      const fs = require("node:fs");
+      const xml = fs.readFileSync(0, "utf8");
+      const expectedBundleId = (process.env.PROFILE_BUNDLE_ID || "").trim();
+      const expectedTeamId = (process.env.PROFILE_EXPECTED_TEAM_ID || "").trim();
+
+      const unescape = (s) =>
+        s
+          .replace(/&amp;/g, "&")
+          .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
+          .replace(/&quot;/g, "\"")
+          .replace(/&apos;/g, "\x27");
+
+      const entMatch = /<key>\s*Entitlements\s*<\/key>\s*<dict>([\s\S]*?)<\/dict>/i.exec(xml);
+      const entXml = entMatch ? entMatch[1] : xml;
+
+      const appIdMatch =
+        /<key>\s*(?:com\.apple\.)?application-identifier\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(entXml);
+      const appId = appIdMatch ? unescape(appIdMatch[1]).trim() : "";
+      if (!appId || !appId.includes(".")) {
+        console.error("error: provisioning profile is missing Entitlements.com.apple.application-identifier");
+        process.exit(1);
+      }
+
+      const teamArrMatch = /<key>\s*TeamIdentifier\s*<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(xml);
+      let teamId = "";
+      if (teamArrMatch) {
+        const firstTeam = /<string>([^<]+)<\/string>/i.exec(teamArrMatch[1]);
+        if (firstTeam) teamId = unescape(firstTeam[1]).trim();
+      }
+      if (!teamId) {
+        teamId = appId.slice(0, appId.indexOf("."));
+      }
+
+      const profileBundleSuffix = appId.slice(appId.indexOf(".") + 1);
+      if (profileBundleSuffix !== "*" && profileBundleSuffix !== expectedBundleId) {
+        console.error(
+          `error: provisioning profile application-identifier (${appId}) does not match bundle ID (${expectedBundleId})`,
+        );
+        process.exit(1);
+      }
+
+      if (expectedTeamId && teamId !== expectedTeamId) {
+        console.error(
+          `error: provisioning profile Team ID (${teamId}) does not match APPLE_TEAM_ID (${expectedTeamId})`,
+        );
+        process.exit(1);
+      }
+
+      const resolvedAppId = `${teamId}.${expectedBundleId}`;
+      const webauthnGroup = `${teamId}.${expectedBundleId}.webauthn`;
+
+      const kagMatch = /<key>\s*keychain-access-groups\s*<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(entXml);
+      const profileGroups = [];
+      if (kagMatch) {
+        const strRe = /<string>([^<]*)<\/string>/gi;
+        let m;
+        while ((m = strRe.exec(kagMatch[1])) !== null) {
+          const g = unescape(m[1]).trim();
+          if (g) profileGroups.push(g);
+        }
+      }
+
+      const authorized = profileGroups.some((pattern) => {
+        if (pattern === webauthnGroup) return true;
+        if (pattern.endsWith(".*")) {
+          const prefix = pattern.slice(0, -1);
+          return webauthnGroup.startsWith(prefix) && webauthnGroup.length > prefix.length;
+        }
+        return false;
+      });
+
+      if (!authorized) {
+        console.error(
+          `error: provisioning profile keychain-access-groups (${profileGroups.join(", ") || "none"}) does not authorize ${webauthnGroup}`,
+        );
+        process.exit(1);
+      }
+
+      process.stdout.write(`${teamId}\t${resolvedAppId}\t${webauthnGroup}`);
+    ' <<< "${decoded_plist}"
+  )"; then
+    exit 1
+  fi
+
+  IFS=$'\t' read -r PROFILE_TEAM_ID PROFILE_APP_ID WEBAUTHN_KEYCHAIN_GROUP <<< "${parsed}"
+  WEBAUTHN_TOUCH_ID_ENABLED=1
+}
+
+generate_merged_webauthn_entitlements() {
+  local base_plist="$1"
+  local out_plist="$2"
+  local app_id="$3"
+  local keychain_group="$4"
+
+  node -e '
+    const fs = require("node:fs");
+    const [basePath, outPath, appId, keychainGroup] = process.argv.slice(1);
+    const escapeXml = (s) =>
+      s
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/\x27/g, "&apos;");
+
+    const baseXml = fs.readFileSync(basePath, "utf8");
+    const closeIdx = baseXml.lastIndexOf("</dict>");
+    if (closeIdx === -1) {
+      console.error(`error: invalid base entitlements plist (missing </dict>): ${basePath}`);
+      process.exit(1);
+    }
+    if (baseXml.includes("<key>keychain-access-groups</key>") || baseXml.includes("<key>com.apple.application-identifier</key>")) {
+      console.error(`error: base entitlements plist must not pre-declare keychain-access-groups or com.apple.application-identifier: ${basePath}`);
+      process.exit(1);
+    }
+    const injected = [
+      "  <!-- Provisioning-profile-backed Touch ID WebAuthn entitlements (injected conditionally by release-mac.sh). -->",
+      "  <key>com.apple.application-identifier</key>",
+      `  <string>${escapeXml(appId)}</string>`,
+      "  <key>keychain-access-groups</key>",
+      "  <array>",
+      `    <string>${escapeXml(keychainGroup)}</string>`,
+      "  </array>",
+    ].join("\n") + "\n";
+    const merged = baseXml.slice(0, closeIdx) + injected + baseXml.slice(closeIdx);
+    fs.writeFileSync(outPath, merged, "utf8");
+  ' "${base_plist}" "${out_plist}" "${app_id}" "${keychain_group}"
+
+  plutil -lint "${out_plist}" >/dev/null
+}
+
+if [[ "${UNSIGNED}" -eq 0 && "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
+  if [[ -z "${PROVISIONING_PROFILE}" ]]; then
+    XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
+    if [[ -f "${XDG_CONFIG_DIR}/tilde/embedded.provisionprofile" ]]; then
+      PROVISIONING_PROFILE="${XDG_CONFIG_DIR}/tilde/embedded.provisionprofile"
+      PROVISIONING_PROFILE_SOURCE="auto-discovered"
+    fi
+  else
+    PROVISIONING_PROFILE_SOURCE="explicit"
+  fi
+
+  if [[ -n "${PROVISIONING_PROFILE}" ]]; then
+    PROVISIONING_PROFILE="$(expand_tilde "${PROVISIONING_PROFILE}")"
+    validate_provisioning_profile "${PROVISIONING_PROFILE}" "${BUNDLE_ID}" "${TEAM_ID}"
+  fi
+fi
+
 has_evs_cli() {
   if [[ -n "${CASTLABS_EVS_PYTHON:-}" ]]; then
     if command -v "${CASTLABS_EVS_PYTHON}" >/dev/null 2>&1 && "${CASTLABS_EVS_PYTHON}" -c "import castlabs_evs" >/dev/null 2>&1; then
@@ -653,6 +861,13 @@ echo "  Version:      ${VERSION} (build ${BUILD_NUMBER})"
 echo "  Arch:         ${ARCH}"
 echo "  Bundle ID:    ${BUNDLE_ID}"
 echo "  App Output:   ${APP_PATH}"
+if [[ "${UNSIGNED}" -eq 1 ]]; then
+  echo "  Touch ID Passkeys: disabled (--unsigned mode; requires signed build + --provisioning-profile)"
+elif [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
+  echo "  Touch ID Passkeys: enabled (${WEBAUTHN_KEYCHAIN_GROUP}; profile ${PROVISIONING_PROFILE_SOURCE}: ${PROVISIONING_PROFILE})"
+elif [[ "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
+  echo "  Touch ID Passkeys: disabled (no provisioning profile; pass --provisioning-profile <path> to enable)"
+fi
 if [[ "${NO_DMG}" -eq 0 ]]; then
   echo "  DMG Output:   ${DMG_PATH}"
 fi
@@ -809,8 +1024,19 @@ echo ">>> Stage 3/7: Apple Hardened Runtime Codesigning"
 sign_apple_bundle() {
   local app="$1"
   local identity="$2"
+  local main_entitlements="${ENTITLEMENTS_MAIN}"
+  local temp_entitlements=""
+  trap 'if [[ -n "${temp_entitlements:-}" ]]; then rm -f "${temp_entitlements}"; fi' RETURN
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
+      echo "[dry-run] # 0. Embed Developer ID provisioning profile & generate merged Touch ID WebAuthn entitlements"
+      echo "[dry-run] cp -f \"${PROVISIONING_PROFILE}\" \"${app}/Contents/embedded.provisionprofile\""
+      echo "[dry-run] # Merge ${ENTITLEMENTS_MAIN} + com.apple.application-identifier=${PROFILE_APP_ID} + keychain-access-groups=[${WEBAUTHN_KEYCHAIN_GROUP}] -> <temp-merged-entitlements.plist>"
+      main_entitlements="<temp-merged-entitlements.plist>"
+    else
+      echo "[dry-run] # Note: Touch ID WebAuthn passkeys disabled (no --provisioning-profile supplied; using base ${ENTITLEMENTS_MAIN} without keychain-access-groups)"
+    fi
     echo "[dry-run] xattr -cr \"${app}\""
     echo "[dry-run] # 1. Sign nested .dylib libraries inside Contents/Frameworks with --options runtime --timestamp"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
@@ -827,10 +1053,25 @@ sign_apple_bundle() {
     echo "[dry-run] # 4. Sign Helper .app bundles with Chromium/Widevine hardened runtime entitlements"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_INHERIT}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/${PRODUCT_NAME} Helper\"*.app"
     echo "[dry-run] # 5. Sign main ${PRODUCT_NAME}.app with hardened runtime entitlements"
-    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --entitlements \"${ENTITLEMENTS_MAIN}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --entitlements \"${main_entitlements}\" --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}\""
     echo "[dry-run] # 6. Strict deep signature verification"
     echo "[dry-run] codesign --verify --deep --strict --verbose=2 \"${app}\""
     return 0
+  fi
+
+  if [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
+    echo "==> Embedding provisioning profile for Touch ID WebAuthn (${WEBAUTHN_KEYCHAIN_GROUP})"
+    cp -f "${PROVISIONING_PROFILE}" "${app}/Contents/embedded.provisionprofile"
+    temp_entitlements="$(mktemp "${TMPDIR:-/tmp}/tilde-entitlements-webauthn.XXXXXX.plist")"
+    generate_merged_webauthn_entitlements \
+      "${ENTITLEMENTS_MAIN}" \
+      "${temp_entitlements}" \
+      "${PROFILE_APP_ID}" \
+      "${WEBAUTHN_KEYCHAIN_GROUP}"
+    main_entitlements="${temp_entitlements}"
+  else
+    rm -f "${app}/Contents/embedded.provisionprofile"
+    echo "==> Touch ID WebAuthn passkeys disabled in this build (pass --provisioning-profile <path> to enable)"
   fi
 
   # Strip extended attributes (quarantine / Finder metadata) without touching VMP .sig files.
@@ -874,13 +1115,17 @@ sign_apple_bundle() {
 
   # 5. Sign main app bundle with hardened runtime entitlements
   codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime \
-    --entitlements "${ENTITLEMENTS_MAIN}" \
+    --entitlements "${main_entitlements}" \
     --sign "${identity}" \
     "${app}"
 
   # 6. Verify entire bundle tree strictly
   echo "==> Verifying Apple code signature (--verify --deep --strict)"
   codesign --verify --deep --strict --verbose=2 "${app}"
+
+  if [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
+    echo "==> Touch ID WebAuthn passkeys enabled in signed bundle (${WEBAUTHN_KEYCHAIN_GROUP})"
+  fi
 }
 
 if [[ "${UNSIGNED}" -eq 1 ]]; then

@@ -169,6 +169,7 @@ jobs:
           APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APP_STORE_CONNECT_API_KEY_P8_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_B64 }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
           EVS_CONFIG_B64: ${{ secrets.EVS_CONFIG_B64 }}
         run: |
           set -euo pipefail
@@ -176,6 +177,7 @@ jobs:
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
           P12_PATH="${RUNNER_TEMP}/tilde-signing.p12"
           P8_PATH="${RUNNER_TEMP}/AuthKey.p8"
+          PROVISIONING_PROFILE_PATH="${RUNNER_TEMP}/embedded.provisionprofile"
           EVS_CONFIG_PATH="${RUNNER_TEMP}/evs-config.json"
 
           trap 'rm -f "${P12_PATH}"' EXIT
@@ -221,6 +223,15 @@ jobs:
             echo "Restored castLabs EVS config to temporary runner directory."
           fi
 
+          if [[ -n "${APPLE_PROVISIONING_PROFILE_BASE64:-}" ]]; then
+            printf '%s' "${APPLE_PROVISIONING_PROFILE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${PROVISIONING_PROFILE_PATH}"
+            chmod 600 "${PROVISIONING_PROFILE_PATH}"
+            echo "TILDE_PROVISIONING_PROFILE=${PROVISIONING_PROFILE_PATH}" >> "${GITHUB_ENV}"
+            echo "Restored macOS Developer ID provisioning profile for Touch ID WebAuthn passkeys."
+          else
+            echo "APPLE_PROVISIONING_PROFILE_BASE64 not configured; building without Touch ID WebAuthn provisioning profile."
+          fi
+
       - name: Ensure Rosetta 2 for x64 runtime verification on Apple Silicon
         if: steps.meta.outputs.arch == 'x64'
         shell: bash
@@ -241,11 +252,16 @@ jobs:
           EVS_PASSWD: ${{ secrets.EVS_PASSWD }}
         run: |
           set -euo pipefail
-          bash apps/desktop/scripts/release-mac.sh \
+          RELEASE_ARGS=(
             --arch "${{ steps.meta.outputs.arch }}" \
             --version "${{ steps.meta.outputs.version }}" \
             --update-repo "${{ github.repository }}" \
             --no-sandbox
+          )
+          if [[ -n "${TILDE_PROVISIONING_PROFILE:-}" ]]; then
+            RELEASE_ARGS+=(--provisioning-profile "${TILDE_PROVISIONING_PROFILE}")
+          fi
+          bash apps/desktop/scripts/release-mac.sh "${RELEASE_ARGS[@]}"
 
       - name: Generate SHA256SUMS
         shell: bash
@@ -332,6 +348,7 @@ jobs:
             "${KEYCHAIN_PATH}" \
             "${RUNNER_TEMP}/tilde-signing.p12" \
             "${RUNNER_TEMP}/AuthKey.p8" \
+            "${RUNNER_TEMP}/embedded.provisionprofile" \
             "${RUNNER_TEMP}/evs-config.json" \
             "${HOME}/.config/evs/config.json"
           rm -rf "${RUNNER_TEMP}/evs-venv"

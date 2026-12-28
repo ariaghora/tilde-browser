@@ -380,6 +380,7 @@ rename_helper " (Renderer)" ".helper.Renderer"
 # Replace Electron icon and remove default Electron placeholder app.
 rm -f "${APP_PATH}/Contents/Resources/electron.icns"
 rm -f "${APP_PATH}/Contents/Resources/default_app.asar"
+rm -f "${APP_PATH}/Contents/embedded.provisionprofile"
 cp -f "${REPO_ROOT}/assets/icons/Tilde.icns" "${APP_PATH}/Contents/Resources/Tilde.icns"
 
 # ---------------------------------------------------------------------------
@@ -517,6 +518,7 @@ fi
 if [[ "${ADHOC_SIGN}" -eq 1 ]]; then
   echo "==> Applying ad-hoc signature for local execution (unsigned mode)"
   codesign --force --deep --sign - "${APP_PATH}" >/dev/null
+  echo "    Note: ad-hoc unsigned builds omit keychain-access-groups; Touch ID WebAuthn passkeys require a signed release with --provisioning-profile."
 fi
 
 FINAL_ARCHS="$(lipo -archs "${APP_PATH}/Contents/MacOS/${PRODUCT_NAME}")"
