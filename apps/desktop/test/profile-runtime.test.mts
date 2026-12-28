@@ -1197,10 +1197,12 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
       if (change?.reason) personalChanges.push(change.reason);
     });
 
-    await bridgeRegistry.dispatchRpc(workSession, 'action.setBadgeText', [{ text: '7' }], {
-      extensionId: workExtId,
-      currentWindowId: null,
-    });
+    await bridgeRegistry.dispatchRpc(
+      workSession,
+      { extensionId: workExtId, currentWindowId: null },
+      'action.setBadgeText',
+      [{ text: '7' }],
+    );
     assert.deepEqual(workChanges, ['action-state']);
     assert.deepEqual(personalChanges, []);
     assert.equal(work.extensionManager.getExtension(workExtId)?.badge?.text, '7');
@@ -1211,9 +1213,9 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
     // 2. Context menus stay strictly isolated per profile.
     await bridgeRegistry.dispatchRpc(
       workSession,
+      { extensionId: workExtId, currentWindowId: null },
       'contextMenus.create',
       [{ id: 'work-item', title: 'Send to Work', contexts: ['page'] }],
-      { extensionId: workExtId, currentWindowId: null },
     );
     assert.equal(
       work.extensionContextMenus.getMenuItemsForContext({ pageUrl: 'https://example.com' }).length,
@@ -1227,21 +1229,21 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
     // 3. Cookies bridge stays strictly isolated per profile & reports profile-scoped tab IDs.
     await bridgeRegistry.dispatchRpc(
       workSession,
+      { extensionId: workExtId, currentWindowId: null },
       'cookies.set',
       [{ url: 'https://work.example/', name: 'sid', value: 'work-token' }],
-      { extensionId: workExtId, currentWindowId: null },
     );
     const workCookies = (await bridgeRegistry.dispatchRpc(
       workSession,
+      { extensionId: workExtId, currentWindowId: null },
       'cookies.getAll',
       [{ url: 'https://work.example/' }],
-      { extensionId: workExtId, currentWindowId: null },
     )) as Array<{ name: string; value: string }>;
     const personalCookies = (await bridgeRegistry.dispatchRpc(
       defaultSession,
+      { extensionId: personalExtId, currentWindowId: null },
       'cookies.getAll',
       [{ url: 'https://work.example/' }],
-      { extensionId: personalExtId, currentWindowId: null },
     )) as Array<{ name: string; value: string }>;
     assert.equal(workCookies.length, 1);
     assert.equal(workCookies[0]!.value, 'work-token');
@@ -1249,9 +1251,9 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
 
     const workStores = (await bridgeRegistry.dispatchRpc(
       workSession,
+      { extensionId: workExtId, currentWindowId: null },
       'cookies.getAllCookieStores',
       [],
-      { extensionId: workExtId, currentWindowId: null },
     )) as Array<{ id: string; tabIds: number[] }>;
     assert.deepEqual(workStores[0]?.tabIds, [201, 202]);
 
@@ -1270,9 +1272,9 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
     // 5. Notifications bridge stays strictly isolated per profile.
     await bridgeRegistry.dispatchRpc(
       workSession,
+      { extensionId: workExtId, currentWindowId: null },
       'notifications.create',
       ['work-notif-1', { type: 'basic', title: 'Work Alert', message: 'Build green' }],
-      { extensionId: workExtId, currentWindowId: null },
     );
     assert.deepEqual(work.extensionNotifications.getAll(workExtId), { 'work-notif-1': true });
     assert.deepEqual(personal.extensionNotifications.getAll(workExtId), {});
