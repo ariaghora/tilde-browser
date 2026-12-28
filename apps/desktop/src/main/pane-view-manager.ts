@@ -54,7 +54,7 @@ import {
 import {
   chromeExtensionBridgeRegistry,
   isChromeWebStoreOrigin,
-  SHELL_SESSION_PARTITION,
+  isIsolatedShellSession,
   type ChromeTabInfo,
   type WebStoreManagementEventPayload,
 } from './extensions';
@@ -3494,7 +3494,7 @@ export class PaneViewManager {
     wc.on('destroyed', () => {
       if (!this.callbacks.onWebNavigationEvent && webContentsTabId !== null) {
         const ses = this.browsingSession ?? wc.session;
-        if (ses && !this.isShellPartitionSession(ses)) {
+        if (ses && !isIsolatedShellSession(ses)) {
           chromeExtensionBridgeRegistry.clearTabState(ses, webContentsTabId);
         }
       }
@@ -3538,37 +3538,6 @@ export class PaneViewManager {
     });
   }
 
-  private isShellPartitionSession(targetSession: unknown): boolean {
-    if (!targetSession || typeof targetSession !== 'object') return false;
-    const candidate = targetSession as {
-      partition?: unknown;
-      getStoragePath?: () => string | null;
-    };
-    if (typeof candidate.partition === 'string') {
-      const normalized = candidate.partition.trim().toLowerCase();
-      if (
-        normalized === SHELL_SESSION_PARTITION ||
-        normalized === `persist:${SHELL_SESSION_PARTITION}`
-      ) {
-        return true;
-      }
-    }
-    if (typeof candidate.getStoragePath === 'function') {
-      try {
-        const storagePath = candidate.getStoragePath();
-        if (storagePath) {
-          const lowered = storagePath.replace(/\\/g, '/').toLowerCase();
-          if (lowered.endsWith(`/partitions/${SHELL_SESSION_PARTITION}`)) {
-            return true;
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return false;
-  }
-
   private emitWebNavigationHook(
     record: PaneViewRecord,
     wc: WebContents,
@@ -3583,7 +3552,7 @@ export class PaneViewManager {
     const tabId = typeof wc.id === 'number' && Number.isInteger(wc.id) && wc.id > 0 ? wc.id : -1;
     if (tabId <= 0) return;
     const targetSession = this.browsingSession ?? wc.session;
-    if (targetSession && this.isShellPartitionSession(targetSession)) return;
+    if (targetSession && isIsolatedShellSession(targetSession)) return;
 
     let processId = -1;
     try {
@@ -3623,7 +3592,7 @@ export class PaneViewManager {
     const isZoomed = this.lastSyncedSnapshot?.zoomedPaneId === paneId;
     const targetSession = this.browsingSession ?? wc.session;
     const contextMenus =
-      !record.isDevToolsHost && targetSession && !this.isShellPartitionSession(targetSession)
+      !record.isDevToolsHost && targetSession && !isIsolatedShellSession(targetSession)
         ? chromeExtensionBridgeRegistry.getContextMenusRegistry(targetSession)
         : null;
     const pageUrl = params.pageURL || safeWebContentsUrl(wc) || record.requestedUrl || '';

@@ -767,6 +767,19 @@ function isShellSessionObject(targetSession: unknown): boolean {
   return false;
 }
 
+/** Returns true when `targetSession` belongs to Tilde's isolated shell partition. */
+export function isIsolatedShellSession(targetSession: unknown): boolean {
+  if (!targetSession || typeof targetSession !== 'object') return false;
+  const candidate = targetSession as { partition?: unknown };
+  if (typeof candidate.partition === 'string') {
+    const normalized = candidate.partition.trim().toLowerCase();
+    if (normalized === SHELL_PARTITION_NAME || normalized === `persist:${SHELL_PARTITION_NAME}`) {
+      return true;
+    }
+  }
+  return isShellSessionObject(targetSession);
+}
+
 // ---------------------------------------------------------------------------
 // Per-session & multi-window Chrome Extension API Bridge Registry
 // ---------------------------------------------------------------------------
