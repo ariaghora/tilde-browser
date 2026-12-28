@@ -7,6 +7,7 @@
  */
 
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { cborDecode, cborDecodeFirst, type CborMap, type CborValue } from './webauthn-cbor';
 import { cosePublicKeyToSpkiDer } from './webauthn-hybrid';
@@ -377,9 +378,14 @@ export function resolveMacOsPasskeyAddonPath(
     );
   }
 
+  const moduleDir = typeof __dirname === 'string' && __dirname.length > 0 ? __dirname : null;
+  if (moduleDir) {
+    candidates.push(
+      path.resolve(moduleDir, '../native', MACOS_PASSKEY_ADDON_FILENAME),
+      path.resolve(moduleDir, '../../dist/native', MACOS_PASSKEY_ADDON_FILENAME),
+    );
+  }
   candidates.push(
-    path.resolve(__dirname, '../native', MACOS_PASSKEY_ADDON_FILENAME),
-    path.resolve(__dirname, '../../dist/native', MACOS_PASSKEY_ADDON_FILENAME),
     path.resolve(process.cwd(), 'apps/desktop/dist/native', MACOS_PASSKEY_ADDON_FILENAME),
     path.resolve(process.cwd(), 'dist/native', MACOS_PASSKEY_ADDON_FILENAME),
   );
@@ -393,8 +399,12 @@ export function resolveMacOsPasskeyAddonPath(
 }
 
 function defaultLoadAddon(resolvedPath: string): RawMacOsPasskeyAddon {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  return require(resolvedPath) as RawMacOsPasskeyAddon;
+  if (typeof require === 'function') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require(resolvedPath) as RawMacOsPasskeyAddon;
+  }
+  const esmRequire = createRequire(resolvedPath);
+  return esmRequire(resolvedPath) as RawMacOsPasskeyAddon;
 }
 
 function isValidAddonShape(candidate: unknown): candidate is RawMacOsPasskeyAddon {
