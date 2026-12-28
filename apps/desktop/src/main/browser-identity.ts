@@ -140,6 +140,7 @@ interface SessionIdentityTracker {
 const GOOGLE_AUTH_POPUP_TTL_MS = 5_000;
 const UA_HANDOFF_DEDUPE_WINDOW_MS = 2_000;
 const UA_HANDOFF_MAX_PER_WINDOW = 4;
+const UA_HANDOFF_REJECTION_GRACE_MS = 1_000;
 
 /** Desktop macOS Safari UA used strictly on Google sign-in/auth flows. */
 export const GOOGLE_AUTH_SAFARI_USER_AGENT =
@@ -163,6 +164,7 @@ const BRAND_ORDERS: readonly (readonly [number, number, number])[] = [
 
 const sessionTrackers = new WeakMap<object, SessionIdentityTracker>();
 const trackedWebContents = new WeakSet<object>();
+const recentUaHandoffUntil = new WeakMap<object, number>();
 let webContentsCreatedHookInstalled = false;
 
 function defaultLog(message: string): void {
@@ -727,6 +729,7 @@ function handoffWebContentsUserAgentIfNeeded(
   state.lastAt = now;
   state.recentTimestamps.push(now);
 
+  recentUaHandoffUntil.set(wc as unknown as object, now + UA_HANDOFF_REJECTION_GRACE_MS);
   const preventable = event as { preventDefault?: () => void } | null | undefined;
   preventable?.preventDefault?.();
 
@@ -746,6 +749,17 @@ function handoffWebContentsUserAgentIfNeeded(
   });
 
   return true;
+}
+
+/**
+ * True shortly after `browser-identity` intentionally cancelled an in-flight
+ * cross-boundary redirect/navigation to perform a one-shot User-Agent handoff.
+ * Callers awaiting `wc.loadURL(...)` use this to suppress the resulting
+ * `ERR_FAILED (-2)` / `ERR_ABORTED (-3)` promise rejection without hiding real errors.
+ */
+export function hasRecentUserAgentHandoff(wc: WebContents): boolean {
+  const until = recentUaHandoffUntil.get(wc as unknown as object);
+  return typeof until === 'number' && Date.now() <= until;
 }
 
 function isMainFrameDocumentNavigation(

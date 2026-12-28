@@ -642,6 +642,7 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
     );
   }
   assert.equal(authRedirectPrevented, true);
+  assert.equal(identity.hasRecentUserAgentHandoff(fakeWc as never), true);
   // Must NOT call setUserAgent synchronously inside will-redirect.
   assert.equal(setUserAgentCalls.length, 0);
   await new Promise((r) => setImmediate(r));

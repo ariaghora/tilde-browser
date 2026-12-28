@@ -30,6 +30,7 @@ import {
   buildBrowserIdentityProfile,
   configureBrowserIdentitySession,
   GOOGLE_AUTH_SAFARI_USER_AGENT,
+  hasRecentUserAgentHandoff,
   isGoogleAuthHost,
   normalizeRequestHeaders,
   notifyGoogleAuthPopupOpening,
@@ -3947,7 +3948,14 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           prepareWebContentsForUrl(authFlowWc, startUrl);
           await authFlowWc.loadURL(startUrl).catch((error: unknown) => {
             const errLike = error as { code?: unknown; errno?: unknown } | null;
-            if (errLike?.code === 'ERR_ABORTED' || errLike?.errno === -3) return;
+            if (
+              errLike?.code === 'ERR_ABORTED' ||
+              errLike?.errno === -3 ||
+              ((errLike?.code === 'ERR_FAILED' || errLike?.errno === -2) &&
+                hasRecentUserAgentHandoff(authFlowWc))
+            ) {
+              return;
+            }
             throw error;
           });
           const signinSettled = await waitForAsync(async () => {

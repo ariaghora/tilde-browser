@@ -97,6 +97,7 @@ import {
   type WindowOpenDecision,
 } from './browsing-helpers';
 import {
+  hasRecentUserAgentHandoff,
   notifyGoogleAuthPopupOpening,
   prepareWebContentsForUrl,
 } from './browser-identity';
@@ -2630,11 +2631,15 @@ export class PaneViewManager {
         promise.catch((error: unknown) => {
           const errLike = error as { code?: unknown; errno?: unknown } | null;
           const message = error instanceof Error ? error.message : String(error);
+          const isHandoffCancel =
+            (errLike?.code === 'ERR_FAILED' || errLike?.errno === -2) &&
+            hasRecentUserAgentHandoff(wc);
           if (
             errLike?.code === 'ERR_ABORTED' ||
             errLike?.errno === -3 ||
             message.includes('ERR_ABORTED') ||
-            /\(-3\)/.test(message)
+            /\(-3\)/.test(message) ||
+            isHandoffCancel
           ) {
             return; // superseded navigation
           }
