@@ -453,6 +453,13 @@ export interface WebAuthnCapabilityStatus {
     | 'missing-entitlement'
     | 'unsupported-platform'
     | 'not-packaged';
+  readonly nativeAddonLoaded?: boolean;
+  readonly icloudKeychainEntitled?: boolean;
+  readonly icloudKeychainAuthorizationState?:
+    | 'authorized'
+    | 'denied'
+    | 'notDetermined'
+    | 'unsupported';
 }
 
 export type WebAuthnOperationKind = 'get' | 'create';
@@ -1157,5 +1164,8 @@ export const IPC_CHANNELS = {
     startHybridCeremony: 'tilde:webauthn:start-hybrid-ceremony',
     cancelHybridCeremony: 'tilde:webauthn:cancel-hybrid-ceremony',
     getCapability: 'tilde:webauthn:get-capability',
+    performNativePlatformGet: 'tilde:webauthn:perform-native-platform-get',
+    performNativePlatformCreate: 'tilde:webauthn:perform-native-platform-create',
+    cancelNativePlatformCeremony: 'tilde:webauthn:cancel-native-platform-ceremony',
   },
 } as const;

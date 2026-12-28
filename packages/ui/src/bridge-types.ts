@@ -427,6 +427,13 @@ export interface WebAuthnCapabilityStatus {
     | 'missing-entitlement'
     | 'unsupported-platform'
     | 'not-packaged';
+  readonly nativeAddonLoaded?: boolean;
+  readonly icloudKeychainEntitled?: boolean;
+  readonly icloudKeychainAuthorizationState?:
+    | 'authorized'
+    | 'denied'
+    | 'notDetermined'
+    | 'unsupported';
 }
 
 export type WebAuthnOperationKind = 'get' | 'create';
