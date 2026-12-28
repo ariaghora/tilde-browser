@@ -1101,8 +1101,7 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
   try {
     const { provider, defaultSession, shellSession, partitions } = createMockSessionProvider(rootDir);
     const settingsStore = createSettingsStore({ dataDir: rootDir });
-    const { ChromeExtensionBridgeRegistry } = extensionsMod;
-    const bridgeRegistry = new ChromeExtensionBridgeRegistry();
+    const bridgeRegistry = extensionsMod.chromeExtensionBridgeRegistry;
 
     const createdNotifications: Array<{ title: string; body: string }> = [];
     class MockNotification {
