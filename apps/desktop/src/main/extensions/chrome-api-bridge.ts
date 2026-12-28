@@ -63,6 +63,10 @@ import {
   type ChromeNotificationOptions,
   type ElectronNotificationConstructor,
 } from './chrome-notifications';
+import {
+  ChromeNativeMessagingManager,
+  type NativeMessagingOwnerKey,
+} from './chrome-native-messaging';
 import { ChromeWebNavigationTracker } from './chrome-web-navigation';
 import { resolvePathInsideExtension } from './manifest';
 
@@ -321,6 +325,9 @@ export interface ChromeExtensionRpcCaller {
   currentWindowId: number | null;
   profileId?: string;
   senderTabId?: number | null;
+  senderWebContentsId?: number | null;
+  senderWebContents?: WebContents | null;
+  senderServiceWorkerVersionId?: number | null;
 }
 
 export interface AttachExtensionBridgeSessionOptions {
@@ -335,6 +342,7 @@ export interface AttachExtensionBridgeSessionOptions {
   webNavigation?: ChromeWebNavigationTracker;
   notifications?: ChromeNotificationsBridge;
   NotificationCtor?: ElectronNotificationConstructor | null;
+  nativeMessaging?: ChromeNativeMessagingManager;
   log?: (message: string) => void;
 }
 
@@ -784,6 +792,16 @@ export function isIsolatedShellSession(targetSession: unknown): boolean {
 // Per-session & multi-window Chrome Extension API Bridge Registry
 // ---------------------------------------------------------------------------
 
+interface TrackedNativePort {
+  readonly portId: string;
+  readonly hostName: string;
+  readonly extensionId: string;
+  readonly ownerKey?: NativeMessagingOwnerKey;
+  readonly senderWebContentsId: number | null;
+  readonly senderWebContents: WebContents | null;
+  readonly senderServiceWorkerVersionId: number | null;
+}
+
 interface SessionBridgeAttachment {
   readonly session: unknown;
   profileId?: string;
@@ -805,6 +823,10 @@ interface SessionBridgeAttachment {
   ownsWebNavigation: boolean;
   notifications: ChromeNotificationsBridge;
   ownsNotifications: boolean;
+  nativeMessaging: ChromeNativeMessagingManager;
+  ownsNativeMessaging: boolean;
+  readonly nativePorts: Map<string, TrackedNativePort>;
+  readonly trackedDestroySenders: WeakSet<object>;
   unsubCookiesChanged: (() => void) | null;
   unsubWebNavigation: (() => void) | null;
   unsubNotifications: (() => void) | null;
@@ -874,9 +896,13 @@ export class ChromeExtensionBridgeRegistry {
     if (attachment) {
       attachment.extensionFrames.add(webContents);
     }
+    let cleaned = false;
     const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
       if (attachment) {
         attachment.extensionFrames.delete(webContents);
+        this.cleanupNativePortsForWebContents(attachment, webContents);
       }
     };
     try {
@@ -902,7 +928,7 @@ export class ChromeExtensionBridgeRegistry {
       return () => undefined;
     }
     const log = options.log ?? ((msg: string) => console.log(`[tilde:ext-bridge] ${msg}`));
-    if (isShellSessionObject(targetSession)) {
+    if (isIsolatedShellSession(targetSession)) {
       log('refusing to attach Chrome extension API bridge to isolated shell session');
       return () => undefined;
     }
@@ -956,6 +982,11 @@ export class ChromeExtensionBridgeRegistry {
           NotificationCtor: options.NotificationCtor,
           resolveExtensionDir: (extId) => resolveExtInfo(extId)?.path,
         });
+      const nativeMessaging =
+        options.nativeMessaging ??
+        new ChromeNativeMessagingManager({
+          log,
+        });
 
       let cookiesBridge: ChromeCookiesBridge | null = null;
       let ownsCookiesBridge = false;
@@ -1002,6 +1033,10 @@ export class ChromeExtensionBridgeRegistry {
         ownsWebNavigation: !options.webNavigation,
         notifications,
         ownsNotifications: !options.notifications,
+        nativeMessaging,
+        ownsNativeMessaging: !options.nativeMessaging,
+        nativePorts: new Map(),
+        trackedDestroySenders: new WeakSet(),
         unsubCookiesChanged: null,
         unsubWebNavigation: null,
         unsubNotifications: null,
@@ -1064,6 +1099,21 @@ export class ChromeExtensionBridgeRegistry {
           this.broadcastEvent(attachment!.session, 'cookies.onChanged', [changeInfo]);
         });
       }
+      if (options.nativeMessaging && attachment.nativeMessaging !== options.nativeMessaging) {
+        for (const portId of Array.from(attachment.nativePorts.keys())) {
+          try {
+            attachment.nativeMessaging.disconnectPort(portId, { notify: false });
+          } catch {
+            // ignore
+          }
+        }
+        attachment.nativePorts.clear();
+        if (attachment.ownsNativeMessaging) {
+          void attachment.nativeMessaging.dispose().catch(() => undefined);
+        }
+        attachment.nativeMessaging = options.nativeMessaging;
+        attachment.ownsNativeMessaging = false;
+      }
     }
 
     attachment.refCount += 1;
@@ -1119,6 +1169,11 @@ export class ChromeExtensionBridgeRegistry {
     return this.sessions.get(targetSession)?.notifications ?? null;
   }
 
+  /** Returns the per-session `ChromeNativeMessagingManager`, or `null` if session is not attached. */
+  getNativeMessagingManager(targetSession: unknown): ChromeNativeMessagingManager | null {
+    return this.sessions.get(targetSession)?.nativeMessaging ?? null;
+  }
+
   /** Looks up a live `ChromeTabInfo` by numeric tab/WebContents ID within `targetSession`. */
   findTabById(targetSession: unknown, tabId: number): ChromeTabInfo | null {
     if (!targetSession || typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId <= 0) {
@@ -1150,6 +1205,16 @@ export class ChromeExtensionBridgeRegistry {
     }
     try {
       attachment.notifications.clearExtension(normalized);
+    } catch {
+      // ignore
+    }
+    for (const [portId, tracked] of Array.from(attachment.nativePorts.entries())) {
+      if (tracked.extensionId === normalized) {
+        attachment.nativePorts.delete(portId);
+      }
+    }
+    try {
+      attachment.nativeMessaging.disconnectForExtension(normalized);
     } catch {
       // ignore
     }
@@ -1509,6 +1574,126 @@ export class ChromeExtensionBridgeRegistry {
 
       case 'runtime.getPlatformInfo':
         return getChromePlatformInfo();
+
+      case 'runtime.sendNativeMessage': {
+        const extId = requireExtensionId();
+        const att = requireAttachment();
+        this.assertNativeMessagingPermission(att, extId);
+        const application = args[0] as string;
+        const message = args[1];
+        const { ownerKey, senderWebContents } = this.resolveNativePortSenderContext(att, caller);
+        if (senderWebContents) {
+          this.trackSenderDestroy(att, senderWebContents);
+        }
+        return att.nativeMessaging.sendNativeMessage({
+          extensionId: extId,
+          hostName: application,
+          message,
+          ...(ownerKey !== undefined ? { ownerKey } : {}),
+        });
+      }
+
+      case 'runtime.connectNative': {
+        const extId = requireExtensionId();
+        const att = requireAttachment();
+        this.assertNativeMessagingPermission(att, extId);
+        const application = args[0] as string;
+        const {
+          ownerKey,
+          senderWebContentsId,
+          senderWebContents,
+          senderServiceWorkerVersionId,
+        } = this.resolveNativePortSenderContext(att, caller);
+        if (senderWebContents) {
+          this.trackSenderDestroy(att, senderWebContents);
+        }
+        let portId = '';
+        let tracked: TrackedNativePort | null = null;
+        const handle = att.nativeMessaging.connectNative({
+          extensionId: extId,
+          hostName: application,
+          ...(ownerKey !== undefined ? { ownerKey } : {}),
+          onMessage: (message) => {
+            if (!portId) return;
+            this.sendNativePortEvent(att, extId, tracked, 'runtime.nativePort.onMessage', [
+              { portId, message },
+            ]);
+          },
+          onDisconnect: (error) => {
+            if (!portId) return;
+            att.nativePorts.delete(portId);
+            this.sendNativePortEvent(att, extId, tracked, 'runtime.nativePort.onDisconnect', [
+              { portId, ...(error ? { error } : {}) },
+            ]);
+          },
+        });
+        portId = handle.portId;
+        tracked = {
+          portId: handle.portId,
+          hostName: handle.hostName,
+          extensionId: extId,
+          ...(ownerKey !== undefined ? { ownerKey } : {}),
+          senderWebContentsId,
+          senderWebContents,
+          senderServiceWorkerVersionId,
+        };
+        att.nativePorts.set(handle.portId, tracked);
+        return {
+          portId: handle.portId,
+          name: handle.hostName,
+        };
+      }
+
+      case 'runtime.nativePort.postMessage': {
+        const extId = requireExtensionId();
+        const att = requireAttachment();
+        const portId = typeof args[0] === 'string' ? args[0] : '';
+        const tracked = att.nativePorts.get(portId);
+        if (!tracked) {
+          throw new Error('Attempting to use a disconnected port object.');
+        }
+        if (tracked.extensionId !== extId) {
+          throw new Error(
+            `Native messaging port "${portId}" does not belong to extension "${extId}".`,
+          );
+        }
+        const callerWcId = this.resolveCallerWebContentsId(caller);
+        if (
+          tracked.senderWebContentsId !== null &&
+          callerWcId !== null &&
+          tracked.senderWebContentsId !== callerWcId
+        ) {
+          throw new Error(`Native messaging port "${portId}" does not belong to this sender.`);
+        }
+        att.nativeMessaging.postMessage(portId, args[1]);
+        return undefined;
+      }
+
+      case 'runtime.nativePort.disconnect': {
+        const extId = requireExtensionId();
+        const att = requireAttachment();
+        const portId = typeof args[0] === 'string' ? args[0] : '';
+        const tracked = att.nativePorts.get(portId);
+        if (!tracked) {
+          return undefined;
+        }
+        if (tracked.extensionId !== extId) {
+          throw new Error(
+            `Native messaging port "${portId}" does not belong to extension "${extId}".`,
+          );
+        }
+        const callerWcId = this.resolveCallerWebContentsId(caller);
+        if (
+          tracked.senderWebContentsId !== null &&
+          callerWcId !== null &&
+          tracked.senderWebContentsId !== callerWcId
+        ) {
+          throw new Error(`Native messaging port "${portId}" does not belong to this sender.`);
+        }
+        att.nativePorts.delete(portId);
+        att.nativeMessaging.disconnectPort(portId, { notify: false });
+        return undefined;
+      }
 
       case 'runtime.openOptionsPage': {
         const extId = requireExtensionId();
@@ -2361,6 +2546,205 @@ export class ChromeExtensionBridgeRegistry {
     return null;
   }
 
+  private assertNativeMessagingPermission(
+    attachment: SessionBridgeAttachment,
+    extId: string,
+  ): void {
+    const meta = this.resolveExtensionMetadata(attachment, extId);
+    let permissions: string[] | null = null;
+    if (meta) {
+      permissions = Array.isArray(meta.permissions) ? meta.permissions : [];
+    } else {
+      const ses = attachment.session as {
+        extensions?: {
+          getExtension?: (id: string) => { manifest?: { permissions?: unknown } } | null | undefined;
+        };
+      };
+      try {
+        const loaded = ses.extensions?.getExtension?.(extId);
+        const rawPerms = loaded?.manifest?.permissions;
+        if (Array.isArray(rawPerms)) {
+          permissions = rawPerms.filter((p): p is string => typeof p === 'string');
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!permissions || !permissions.includes('nativeMessaging')) {
+      throw new Error(
+        `Extension "${extId}" does not have permission to use native messaging ("nativeMessaging" permission is required in manifest).`,
+      );
+    }
+  }
+
+  private resolveCallerWebContentsId(caller: ChromeExtensionRpcCaller): number | null {
+    if (typeof caller.senderWebContentsId === 'number' && Number.isInteger(caller.senderWebContentsId)) {
+      return caller.senderWebContentsId;
+    }
+    if (
+      caller.senderWebContents &&
+      typeof caller.senderWebContents.id === 'number' &&
+      Number.isInteger(caller.senderWebContents.id)
+    ) {
+      return caller.senderWebContents.id;
+    }
+    if (typeof caller.senderTabId === 'number' && Number.isInteger(caller.senderTabId)) {
+      return caller.senderTabId;
+    }
+    return null;
+  }
+
+  private resolveNativePortSenderContext(
+    attachment: SessionBridgeAttachment,
+    caller: ChromeExtensionRpcCaller,
+  ): {
+    ownerKey?: NativeMessagingOwnerKey;
+    senderWebContentsId: number | null;
+    senderWebContents: WebContents | null;
+    senderServiceWorkerVersionId: number | null;
+  } {
+    const senderServiceWorkerVersionId =
+      typeof caller.senderServiceWorkerVersionId === 'number' &&
+      Number.isInteger(caller.senderServiceWorkerVersionId)
+        ? caller.senderServiceWorkerVersionId
+        : null;
+    const senderWebContentsId = this.resolveCallerWebContentsId(caller);
+    let senderWebContents: WebContents | null = caller.senderWebContents ?? null;
+    if (!senderWebContents && senderWebContentsId !== null) {
+      for (const wc of attachment.extensionFrames) {
+        if (typeof wc.id === 'number' && wc.id === senderWebContentsId) {
+          senderWebContents = wc;
+          break;
+        }
+      }
+    }
+    const ownerKey: NativeMessagingOwnerKey | undefined =
+      senderWebContentsId !== null
+        ? `wc:${senderWebContentsId}`
+        : senderServiceWorkerVersionId !== null
+          ? `sw:${senderServiceWorkerVersionId}`
+          : undefined;
+    return {
+      ...(ownerKey !== undefined ? { ownerKey } : {}),
+      senderWebContentsId,
+      senderWebContents,
+      senderServiceWorkerVersionId,
+    };
+  }
+
+  private trackSenderDestroy(attachment: SessionBridgeAttachment, sender: WebContents): void {
+    if (attachment.trackedDestroySenders.has(sender)) return;
+    attachment.trackedDestroySenders.add(sender);
+    try {
+      sender.once('destroyed', () => {
+        attachment.extensionFrames.delete(sender);
+        this.cleanupNativePortsForWebContents(attachment, sender);
+      });
+    } catch {
+      // ignore in mock environments
+    }
+  }
+
+  private cleanupNativePortsForOwner(
+    attachment: SessionBridgeAttachment,
+    ownerKey: NativeMessagingOwnerKey,
+  ): void {
+    for (const [portId, tracked] of Array.from(attachment.nativePorts.entries())) {
+      if (tracked.ownerKey === ownerKey) {
+        attachment.nativePorts.delete(portId);
+      }
+    }
+    try {
+      attachment.nativeMessaging.disconnectForOwner(ownerKey);
+    } catch {
+      // ignore
+    }
+  }
+
+  private cleanupNativePortsForWebContents(
+    attachment: SessionBridgeAttachment,
+    webContents: WebContents,
+  ): void {
+    const wcId =
+      typeof webContents.id === 'number' && Number.isInteger(webContents.id)
+        ? webContents.id
+        : null;
+    const portIdsToClose = new Set<string>();
+    for (const [portId, tracked] of Array.from(attachment.nativePorts.entries())) {
+      if (
+        tracked.senderWebContents === webContents ||
+        (wcId !== null && tracked.senderWebContentsId === wcId)
+      ) {
+        portIdsToClose.add(portId);
+        attachment.nativePorts.delete(portId);
+      }
+    }
+    if (wcId !== null) {
+      try {
+        attachment.nativeMessaging.disconnectForOwner(`wc:${wcId}`);
+      } catch {
+        // ignore
+      }
+    }
+    for (const portId of portIdsToClose) {
+      try {
+        attachment.nativeMessaging.disconnectPort(portId, { notify: false });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private sendNativePortEvent(
+    attachment: SessionBridgeAttachment,
+    extensionId: string,
+    tracked: TrackedNativePort | null,
+    event: string,
+    args: unknown[],
+  ): void {
+    const payload: ChromeExtensionBridgeEvent = { event, args };
+
+    if (tracked && typeof tracked.senderServiceWorkerVersionId === 'number') {
+      const sw = attachment.activeServiceWorkers.get(tracked.senderServiceWorkerVersionId);
+      if (sw) {
+        try {
+          if (!sw.isDestroyed()) {
+            sw.send(CHROME_EXT_EVENT_CHANNEL, payload);
+            return;
+          }
+          return;
+        } catch {
+          attachment.activeServiceWorkers.delete(tracked.senderServiceWorkerVersionId);
+          return;
+        }
+      }
+    }
+
+    let targetWc: WebContents | null = tracked?.senderWebContents ?? null;
+    if (!targetWc && tracked && typeof tracked.senderWebContentsId === 'number') {
+      for (const wc of attachment.extensionFrames) {
+        if (typeof wc.id === 'number' && wc.id === tracked.senderWebContentsId) {
+          targetWc = wc;
+          break;
+        }
+      }
+    }
+    if (targetWc) {
+      try {
+        if (!targetWc.isDestroyed()) {
+          targetWc.send(CHROME_EXT_EVENT_CHANNEL, payload);
+          return;
+        }
+        return;
+      } catch {
+        attachment.extensionFrames.delete(targetWc);
+        return;
+      }
+    }
+
+    this.sendEventToExtension(attachment.session, extensionId, event, args);
+  }
+
   private resolveActiveTabForSession(targetSession: unknown): ChromeTabInfo | null {
     const sessionHosts = this.getHostsForSession(targetSession);
     for (const host of sessionHosts) {
@@ -2654,6 +3038,7 @@ export class ChromeExtensionBridgeRegistry {
                 extensionId: extId,
                 currentWindowId: null,
                 profileId: attachment.profileId,
+                senderServiceWorkerVersionId: versionId,
               },
               method,
               args,
@@ -2667,6 +3052,7 @@ export class ChromeExtensionBridgeRegistry {
       const onStatusChanged = (details: { versionId: number; runningStatus: string }): void => {
         if (details.runningStatus === 'stopped') {
           attachment.activeServiceWorkers.delete(details.versionId);
+          this.cleanupNativePortsForOwner(attachment, `sw:${details.versionId}`);
           return;
         }
         bindWorker(details.versionId);
@@ -2762,6 +3148,21 @@ export class ChromeExtensionBridgeRegistry {
         // ignore
       }
     }
+    for (const portId of Array.from(attachment.nativePorts.keys())) {
+      try {
+        attachment.nativeMessaging.disconnectPort(portId, { notify: false });
+      } catch {
+        // ignore
+      }
+    }
+    attachment.nativePorts.clear();
+    if (attachment.ownsNativeMessaging) {
+      try {
+        void attachment.nativeMessaging.dispose().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+    }
 
     const ses = attachment.session as Partial<Session>;
     if (typeof ses.unregisterPreloadScript === 'function') {
@@ -2795,15 +3196,13 @@ export class ChromeExtensionBridgeRegistry {
           throw new Error('Extension API bridge is restricted to chrome-extension:// origins.');
         }
         const senderSession = sender.session;
-        if (!senderSession || isShellSessionObject(senderSession)) {
+        if (!senderSession || isIsolatedShellSession(senderSession)) {
           throw new Error('Extension API bridge is unavailable for this session.');
         }
         const attachment = this.sessions.get(senderSession);
         if (attachment) {
           attachment.extensionFrames.add(sender);
-          sender.once('destroyed', () => {
-            attachment.extensionFrames.delete(sender);
-          });
+          this.trackSenderDestroy(attachment, sender);
         }
         const currentWindowId = this.resolveParentWindowIdForFrame(sender);
         return this.dispatchRpc(
@@ -2813,6 +3212,8 @@ export class ChromeExtensionBridgeRegistry {
             currentWindowId,
             profileId: attachment?.profileId,
             senderTabId: typeof sender.id === 'number' ? sender.id : null,
+            senderWebContentsId: typeof sender.id === 'number' ? sender.id : null,
+            senderWebContents: sender,
           },
           method,
           args,

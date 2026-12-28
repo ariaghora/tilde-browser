@@ -8,8 +8,9 @@
  * (`chrome.action`, MV2 `chrome.browserAction` / `chrome.pageAction`,
  * `chrome.extension`, expanded `chrome.tabs`, `chrome.windows`, `chrome.commands`,
  * `chrome.fontSettings`, `chrome.contextMenus`, `chrome.cookies`,
- * `chrome.webNavigation`, `chrome.notifications`, and `chrome.runtime.openOptionsPage`
- * / `chrome.runtime.getPlatformInfo`) to Tilde's per-profile main-process runtime
+ * `chrome.webNavigation`, `chrome.notifications`, `chrome.runtime.openOptionsPage`,
+ * `chrome.runtime.getPlatformInfo`, `chrome.runtime.sendNativeMessage`, and
+ * `chrome.runtime.connectNative`) to Tilde's per-profile main-process runtime
  * while preserving Chromium's native `chrome.runtime`, `chrome.storage`,
  * `chrome.scripting`, `chrome.alarms`, `chrome.permissions`, `chrome.i18n`, and
  * `chrome.tabs.sendMessage` / `chrome.tabs.connect`.
@@ -298,6 +299,96 @@ if (isExtensionContext) {
           };
         };
 
+        const ELECTRON_IPC_ERROR_PREFIX =
+          /^Error invoking remote method '[^']+':\s*(?:[A-Za-z_$][\w$]*Error:\s*)?/;
+
+        const normalizeBridgeErrorMessage = (err: unknown): string => {
+          const raw = err instanceof Error ? err.message : String(err);
+          return raw.replace(ELECTRON_IPC_ERROR_PREFIX, '');
+        };
+
+        const withRuntimeLastError = (
+          errorMessage: string | undefined,
+          fn: () => void,
+        ): void => {
+          const runtime = chromeObj.runtime as Record<string, unknown> | undefined;
+          if (!runtime || !errorMessage) {
+            fn();
+            return;
+          }
+          const hadOwn = Object.prototype.hasOwnProperty.call(runtime, 'lastError');
+          const prevDesc = hadOwn
+            ? Object.getOwnPropertyDescriptor(runtime, 'lastError')
+            : undefined;
+          const prevValue = runtime.lastError;
+          try {
+            defineOrAssign(runtime, 'lastError', { message: errorMessage });
+          } catch {
+            // ignore
+          }
+          try {
+            fn();
+          } finally {
+            try {
+              if (prevDesc) {
+                Object.defineProperty(runtime, 'lastError', prevDesc);
+              } else if (!hadOwn) {
+                delete runtime.lastError;
+              } else {
+                defineOrAssign(runtime, 'lastError', prevValue);
+              }
+            } catch {
+              try {
+                defineOrAssign(runtime, 'lastError', prevValue);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        };
+
+        const createLocalChromeEvent = <TArgs extends unknown[]>() => {
+          const listeners = new Set<(...args: TArgs) => void>();
+          return {
+            event: {
+              addListener(listener: (...args: TArgs) => void) {
+                if (typeof listener === 'function') {
+                  listeners.add(listener);
+                }
+              },
+              removeListener(listener: (...args: TArgs) => void) {
+                listeners.delete(listener);
+              },
+              hasListener(listener: (...args: TArgs) => void) {
+                return listeners.has(listener);
+              },
+              hasListeners() {
+                return listeners.size > 0;
+              },
+              addRules(_rules: unknown, cb?: (rules: unknown[]) => void) {
+                if (typeof cb === 'function') queueMicrotask(() => cb([]));
+              },
+              getRules(_ruleIdsOrCb?: unknown, cb?: (rules: unknown[]) => void) {
+                const callback = typeof _ruleIdsOrCb === 'function' ? _ruleIdsOrCb : cb;
+                if (typeof callback === 'function') queueMicrotask(() => callback([]));
+              },
+              removeRules(_ruleIdsOrCb?: unknown, cb?: () => void) {
+                const callback = typeof _ruleIdsOrCb === 'function' ? _ruleIdsOrCb : cb;
+                if (typeof callback === 'function') queueMicrotask(() => callback());
+              },
+            },
+            emit(...args: TArgs) {
+              for (const listener of Array.from(listeners)) {
+                try {
+                  listener(...args);
+                } catch {
+                  // Isolate individual extension listener errors.
+                }
+              }
+            },
+          };
+        };
+
         // Helper supporting both MV2 callback style and MV3 Promise style.
         const invokeChromeMethod = <T = unknown>(
           method: string,
@@ -320,29 +411,14 @@ if (isExtensionContext) {
                 }
               },
               (err) => {
-                const runtime = chromeObj.runtime as Record<string, unknown> | undefined;
-                const message = err instanceof Error ? err.message : String(err);
-                const prevLastError = runtime ? runtime.lastError : undefined;
-                if (runtime) {
+                const message = normalizeBridgeErrorMessage(err);
+                withRuntimeLastError(message, () => {
                   try {
-                    defineOrAssign(runtime, 'lastError', { message });
+                    callback(undefined as unknown as T);
                   } catch {
-                    // ignore
+                    // ignore callback errors
                   }
-                }
-                try {
-                  callback(undefined as unknown as T);
-                } catch {
-                  // ignore callback errors
-                } finally {
-                  if (runtime) {
-                    try {
-                      defineOrAssign(runtime, 'lastError', prevLastError);
-                    } catch {
-                      // ignore
-                    }
-                  }
-                }
+                });
               },
             );
             return undefined;
@@ -441,6 +517,171 @@ if (isExtensionContext) {
           (callback?: (platformInfo: unknown) => void) =>
             invokeChromeMethod('runtime.getPlatformInfo', [], callback),
         );
+
+        interface NativePortController {
+          handleIncomingMessage(message: unknown): void;
+          handleIncomingDisconnect(error?: string): void;
+        }
+
+        const nativePortsById = new Map<string, NativePortController>();
+
+        bridge.subscribe((msg) => {
+          if (msg.event === 'runtime.nativePort.onMessage') {
+            const payload = msg.args[0] as { portId?: unknown; message?: unknown } | undefined;
+            if (!payload || typeof payload.portId !== 'string') return;
+            nativePortsById.get(payload.portId)?.handleIncomingMessage(payload.message);
+            return;
+          }
+          if (msg.event === 'runtime.nativePort.onDisconnect') {
+            const payload = msg.args[0] as { portId?: unknown; error?: unknown } | undefined;
+            if (!payload || typeof payload.portId !== 'string') return;
+            const errorMessage =
+              typeof payload.error === 'string' && payload.error.length > 0
+                ? payload.error
+                : undefined;
+            nativePortsById.get(payload.portId)?.handleIncomingDisconnect(errorMessage);
+          }
+        });
+
+        defineOrAssign(
+          runtimeNs,
+          'sendNativeMessage',
+          (
+            application: string,
+            message: unknown,
+            callback?: (response: unknown) => void,
+          ) => {
+            if (typeof callback === 'function') {
+              return invokeChromeMethod(
+                'runtime.sendNativeMessage',
+                [application, message],
+                callback,
+              );
+            }
+            return bridge
+              .invoke('runtime.sendNativeMessage', [application, message])
+              .catch((err) => {
+                const raw = err instanceof Error ? err.message : String(err);
+                const cleaned = normalizeBridgeErrorMessage(err);
+                if (cleaned !== raw) {
+                  throw new Error(cleaned);
+                }
+                throw err;
+              });
+          },
+        );
+
+        defineOrAssign(runtimeNs, 'connectNative', (application: string) => {
+          const portName = typeof application === 'string' ? application : '';
+          const onMessageBus = createLocalChromeEvent<[unknown, unknown]>();
+          const onDisconnectBus = createLocalChromeEvent<[unknown]>();
+
+          let state: 'connecting' | 'connected' | 'disconnected' = 'connecting';
+          let remotePortId: string | null = null;
+          let disconnectRequested = false;
+          let disconnectNotified = false;
+          const pendingMessages: unknown[] = [];
+
+          const notifyRemoteDisconnect = (errorMessage?: string): void => {
+            if (disconnectNotified) return;
+            disconnectNotified = true;
+            state = 'disconnected';
+            pendingMessages.length = 0;
+            if (remotePortId) {
+              nativePortsById.delete(remotePortId);
+            }
+            withRuntimeLastError(errorMessage, () => {
+              onDisconnectBus.emit(port);
+            });
+          };
+
+          const sendOverRemotePort = (portId: string, msg: unknown): void => {
+            bridge.invoke('runtime.nativePort.postMessage', [portId, msg]).catch((err) => {
+              if (state === 'disconnected' || disconnectRequested) return;
+              notifyRemoteDisconnect(normalizeBridgeErrorMessage(err));
+            });
+          };
+
+          const port = {
+            name: portName,
+            onMessage: onMessageBus.event,
+            onDisconnect: onDisconnectBus.event,
+            postMessage(message: unknown): void {
+              if (state === 'disconnected') {
+                throw new Error('Attempting to use a disconnected port object.');
+              }
+              if (state === 'connecting' || !remotePortId) {
+                pendingMessages.push(message);
+                return;
+              }
+              sendOverRemotePort(remotePortId, message);
+            },
+            disconnect(): void {
+              if (state === 'disconnected') return;
+              state = 'disconnected';
+              disconnectRequested = true;
+              pendingMessages.length = 0;
+              if (remotePortId) {
+                const idToDisconnect = remotePortId;
+                nativePortsById.delete(idToDisconnect);
+                bridge
+                  .invoke('runtime.nativePort.disconnect', [idToDisconnect])
+                  .catch(() => undefined);
+              }
+            },
+          };
+
+          const controller: NativePortController = {
+            handleIncomingMessage(message: unknown): void {
+              if (state === 'disconnected') return;
+              onMessageBus.emit(message, port);
+            },
+            handleIncomingDisconnect(error?: string): void {
+              if (disconnectRequested) {
+                if (remotePortId) {
+                  nativePortsById.delete(remotePortId);
+                }
+                state = 'disconnected';
+                return;
+              }
+              notifyRemoteDisconnect(error);
+            },
+          };
+
+          bridge.invoke('runtime.connectNative', [application]).then(
+            (rawResult) => {
+              const result = rawResult as { portId?: unknown; name?: unknown } | undefined;
+              const assignedPortId =
+                result && typeof result.portId === 'string' ? result.portId : '';
+              if (!assignedPortId) {
+                if (!disconnectRequested) {
+                  notifyRemoteDisconnect('Failed to connect to native messaging host.');
+                }
+                return;
+              }
+              if (disconnectRequested || state === 'disconnected') {
+                bridge
+                  .invoke('runtime.nativePort.disconnect', [assignedPortId])
+                  .catch(() => undefined);
+                return;
+              }
+              remotePortId = assignedPortId;
+              state = 'connected';
+              nativePortsById.set(assignedPortId, controller);
+              const queued = pendingMessages.splice(0, pendingMessages.length);
+              for (const queuedMessage of queued) {
+                if (state !== 'connected') break;
+                sendOverRemotePort(assignedPortId, queuedMessage);
+              }
+            },
+            (err) => {
+              if (disconnectRequested) return;
+              notifyRemoteDisconnect(normalizeBridgeErrorMessage(err));
+            },
+          );
+
+          return port;
+        });
 
         // ------------------------------------------------------------------
         // 1. chrome.extension (missing isAllowedFileSchemeAccess, etc.)
