@@ -23,6 +23,7 @@ import {
   CablePayloadType,
   CtapCommand,
   CtapStatus,
+  buildCableTunnelUrl,
   createHybridWebAuthnSession,
   decodeFidoQrUri,
   decodeTunnelServerDomain,
@@ -547,8 +548,8 @@ export async function startLoopbackCablePhoneServer(options: {
     const derivedPsk = deriveCableKey(qrSecret, decryptedEid, CABLE_KEY_PURPOSE_PSK, 32);
     const tunnelId = deriveCableKey(qrSecret, null, CABLE_KEY_PURPOSE_TUNNEL_ID, 16);
     const domain = decodeTunnelServerDomain(encodedDomain) ?? 'cable.auth.com';
-    const routePath = `/cable/connect/${routingId.toString('hex')}/${tunnelId.toString('hex')}`;
-    const expectedTunnelUrl = `wss://${domain}${routePath}`;
+    const expectedTunnelUrl = buildCableTunnelUrl(domain, routingId, tunnelId);
+    const routePath = new URL(expectedTunnelUrl).pathname;
 
     const tracked: TrackedMockHybridSession = {
       session,

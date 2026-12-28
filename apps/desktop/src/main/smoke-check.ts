@@ -12298,7 +12298,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
             const protoSymbolCount =
               typeof CredentialsContainer === 'function'
-                ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).length
+                ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).filter((s) => s !== Symbol.toStringTag).length
                 : -1;
             const uvpaa =
               hasPublicKeyCredential &&
@@ -12362,8 +12362,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               `({
                 ua: navigator.userAgent,
                 protoSymbolCount:
-                  typeof CredentialsContainer === 'function' &&
-                  Object.getOwnPropertySymbols(CredentialsContainer.prototype).length,
+                  typeof CredentialsContainer === 'function'
+                    ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).filter((s) => s !== Symbol.toStringTag).length
+                    : -1,
                 getNative:
                   typeof CredentialsContainer === 'function' &&
                   Function.prototype.toString.call(CredentialsContainer.prototype.get).includes('[native code]'),
@@ -12402,7 +12403,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 ua: navigator.userAgent,
                 protoSymbolCount:
                   typeof CredentialsContainer === 'function'
-                    ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).length
+                    ? Object.getOwnPropertySymbols(CredentialsContainer.prototype).filter((s) => s !== Symbol.toStringTag).length
                     : -1,
                 hasTildeGlobal: 'tilde' in window,
               })`,
