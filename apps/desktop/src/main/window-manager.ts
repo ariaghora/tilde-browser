@@ -6060,7 +6060,24 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (!wc || wc.isDestroyed() || typeof wc.capturePage !== 'function') {
       throw new Error('No active visible browsing pane available to capture.');
     }
-    const image = await wc.capturePage();
+    let image: Electron.NativeImage;
+    try {
+      image = await wc.capturePage();
+    } catch (firstError) {
+      // Retry once after nudging Chromium's Viz compositor (handles hidden or freshly painted panes).
+      if (wc.isDestroyed()) throw firstError;
+      try {
+        wc.invalidate();
+      } catch {
+        // ignore
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 90));
+      if (wc.isDestroyed()) throw firstError;
+      image = await wc.capturePage();
+    }
+    if (image.isEmpty()) {
+      throw new Error('Captured pane frame was empty.');
+    }
     const format = options?.format === 'jpeg' ? 'jpeg' : 'png';
     const quality =
       typeof options?.quality === 'number' && Number.isFinite(options.quality)

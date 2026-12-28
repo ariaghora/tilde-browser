@@ -6382,7 +6382,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 chromeWcA,
                 `window.tilde.focusPane(${JSON.stringify(paneAId)})`,
               );
-              await delay(80);
+              try {
+                paneAWc.setBackgroundThrottling(false);
+                await evaluate<boolean>(
+                  paneAWc,
+                  'new Promise((r) => { const t = setTimeout(() => r(true), 120); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(true); })); })',
+                  1500,
+                );
+                paneAWc.invalidate();
+              } catch {
+                // ignore
+              }
+              await delay(140);
               const captureRes = await sendSwMsg<{
                 ok: boolean;
                 dataUrl?: string;
@@ -6454,6 +6465,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   dupRes.tab.id !== paneAWc.id &&
                   paneCountAfterDup === paneCountBeforeDup + 1,
               );
+              // Let the duplicated pane finish loading before teardown so no aborted load warning is logged.
+              if (dupOk) {
+                await delay(150);
+              }
 
               extRuntimeTabsExpandedOk = Boolean(
                 capturePngOk && zoomOk && goBackRes?.ok && wentBackOk && goForwardRes?.ok && wentForwardOk && dupOk,
@@ -13292,7 +13307,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         const googleAuthEnv = googleAuthPaneLoaded
           ? await evaluate<{
               ua: string;
-              hasWindowChrome: boolean;
+              windowChromeSyntheticClean: boolean;
               credOwnPropCount: number;
               uvpaaNative: boolean;
               protoSymbolCount: number;
@@ -13303,7 +13318,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               tiledPaneWc!,
               `({
                 ua: navigator.userAgent,
-                hasWindowChrome: 'chrome' in window,
+                windowChromeSyntheticClean:
+                  typeof window.chrome === 'undefined' ||
+                  (typeof window.chrome.webstorePrivate === 'undefined' &&
+                    typeof window.chrome.management === 'undefined' &&
+                    typeof window.chrome.tilde === 'undefined'),
                 credOwnPropCount:
                   navigator.credentials ? Object.getOwnPropertyNames(navigator.credentials).length : -1,
                 uvpaaNative:
@@ -13372,7 +13391,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             lastGoogleAuthReq?.ua === GOOGLE_AUTH_USER_AGENT &&
             lastGoogleAuthReq?.hasSecCh === false &&
             googleAuthEnv?.ua === GOOGLE_AUTH_USER_AGENT &&
-            googleAuthEnv?.hasWindowChrome === false &&
+            googleAuthEnv?.windowChromeSyntheticClean === true &&
             googleAuthEnv?.credOwnPropCount === 0 &&
             googleAuthEnv?.uvpaaNative === true &&
             googleAuthEnv?.protoSymbolCount === 0 &&

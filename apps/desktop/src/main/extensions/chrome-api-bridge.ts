@@ -1017,28 +1017,36 @@ export class ChromeExtensionBridgeRegistry {
       if (options.profileId && !attachment.profileId) {
         attachment.profileId = options.profileId;
       }
-      if (options.actionStore && attachment.ownsActionStore && attachment.actionStore !== options.actionStore) {
-        attachment.actionStore.dispose();
+      if (options.actionStore && attachment.actionStore !== options.actionStore) {
+        if (attachment.ownsActionStore) {
+          attachment.actionStore.dispose();
+        }
         attachment.actionStore = options.actionStore;
         attachment.ownsActionStore = false;
       }
-      if (options.contextMenus && attachment.ownsContextMenus && attachment.contextMenus !== options.contextMenus) {
-        attachment.contextMenus.dispose();
+      if (options.contextMenus && attachment.contextMenus !== options.contextMenus) {
+        if (attachment.ownsContextMenus) {
+          attachment.contextMenus.dispose();
+        }
         attachment.contextMenus = options.contextMenus;
         attachment.ownsContextMenus = false;
       }
-      if (options.webNavigation && attachment.ownsWebNavigation && attachment.webNavigation !== options.webNavigation) {
+      if (options.webNavigation && attachment.webNavigation !== options.webNavigation) {
         attachment.unsubWebNavigation?.();
-        attachment.webNavigation.dispose();
+        if (attachment.ownsWebNavigation) {
+          attachment.webNavigation.dispose();
+        }
         attachment.webNavigation = options.webNavigation;
         attachment.ownsWebNavigation = false;
         attachment.unsubWebNavigation = attachment.webNavigation.subscribe((ev) => {
           this.broadcastEvent(attachment!.session, ev.event, [ev.details]);
         });
       }
-      if (options.notifications && attachment.ownsNotifications && attachment.notifications !== options.notifications) {
+      if (options.notifications && attachment.notifications !== options.notifications) {
         attachment.unsubNotifications?.();
-        attachment.notifications.dispose();
+        if (attachment.ownsNotifications) {
+          attachment.notifications.dispose();
+        }
         attachment.notifications = options.notifications;
         attachment.ownsNotifications = false;
         attachment.unsubNotifications = attachment.notifications.subscribe((ev) => {
