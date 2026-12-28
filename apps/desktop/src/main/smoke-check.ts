@@ -1025,6 +1025,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     loadFailures: [],
   };
   let webAuthnStatusIpcOk = false;
+  let webAuthnProvisionedTouchId = false;
+  let webAuthnTouchIdAvailableOk = false;
   let webAuthnUnprovisionedNoHangOk = false;
   let webAuthnPickerZOrderAndSelectOk = false;
   let webAuthnPickerCancelAndCloseOk = false;
@@ -12157,17 +12159,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           'window.tilde.getWebAuthnStatus()',
         );
         const expectedStatus = webAuthnMgr.getCapabilityStatus();
+        webAuthnProvisionedTouchId = expectedStatus.touchIdConfigured === true;
         webAuthnStatusIpcOk = Boolean(
           shellAttachRejected &&
             bridgeStatus &&
             bridgeStatus.touchIdConfigured === expectedStatus.touchIdConfigured &&
             bridgeStatus.keychainAccessGroup === expectedStatus.keychainAccessGroup &&
             bridgeStatus.reason === expectedStatus.reason &&
+            initialSnap.webAuthnStatus?.touchIdConfigured === expectedStatus.touchIdConfigured &&
             initialSnap.webAuthnStatus?.reason === expectedStatus.reason &&
-            bridgeStatus.touchIdConfigured === false,
+            (webAuthnProvisionedTouchId
+              ? bridgeStatus.reason === 'configured' && Boolean(bridgeStatus.keychainAccessGroup)
+              : bridgeStatus.touchIdConfigured === false),
         );
 
-        // 2. Non-hanging unprovisioned WebAuthn guard on real `http://localhost:<port>` pane.
+        // 2. Real `http://localhost:<port>` pane WebAuthn capability / fallback check.
         const tiledPaneWc = await waitForPaneWebContents(webAuthnWindow, tiledPaneId, 6000);
         await waitForAsync(
           async () =>
@@ -12180,86 +12186,142 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           8000,
           50,
         );
-        // Allow guard injection microtask / executeJavaScript to settle on did-commit/dom-ready.
-        await waitForAsync(
-          async () =>
-            Boolean(
-              tiledPaneWc &&
-                (await evaluate<boolean>(
-                  tiledPaneWc,
-                  "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
-                )),
-            ),
-          4000,
-          40,
-        );
 
-        const ceremonyOutcome = await evaluate<{
+        let ceremonyOutcome: {
           secureContext: boolean;
           hasPublicKeyCredential: boolean;
+          guardInstalled: boolean;
+          uvpaa: boolean;
           conditionalAvailable: boolean;
-          getName: string;
-          getElapsedMs: number;
-          createName: string;
-          createElapsedMs: number;
-        }>(
-          tiledPaneWc!,
-          `(async () => {
-            const secureContext = Boolean(window.isSecureContext);
-            const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
-            const conditionalAvailable = hasPublicKeyCredential && typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
-              ? await PublicKeyCredential.isConditionalMediationAvailable()
-              : false;
-            const t0 = performance.now();
-            let getName = 'resolved';
-            try {
-              await navigator.credentials.get({
-                publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
-              });
-            } catch (err) {
-              getName = err && err.name ? String(err.name) : String(err);
-            }
-            const getElapsedMs = Math.round(performance.now() - t0);
-            const t1 = performance.now();
-            let createName = 'resolved';
-            try {
-              await navigator.credentials.create({
-                publicKey: {
-                  challenge: new Uint8Array(16),
-                  rp: { name: 'Tilde Smoke', id: 'localhost' },
-                  user: {
-                    id: new Uint8Array(8),
-                    name: 'alice@tilde.dev',
-                    displayName: 'Alice',
-                  },
-                  pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-                },
-              });
-            } catch (err) {
-              createName = err && err.name ? String(err.name) : String(err);
-            }
-            const createElapsedMs = Math.round(performance.now() - t1);
-            return {
-              secureContext,
-              hasPublicKeyCredential,
-              conditionalAvailable,
-              getName,
-              getElapsedMs,
-              createName,
-              createElapsedMs,
-            };
-          })()`,
-        );
+          getName?: string;
+          getElapsedMs?: number;
+          createName?: string;
+          createElapsedMs?: number;
+        };
 
-        webAuthnUnprovisionedNoHangOk = Boolean(
-          ceremonyOutcome.secureContext === true &&
-            ceremonyOutcome.hasPublicKeyCredential === true &&
-            ceremonyOutcome.conditionalAvailable === false &&
-            ceremonyOutcome.getName === 'NotAllowedError' &&
-            ceremonyOutcome.getElapsedMs < 3000 &&
-            ceremonyOutcome.createName === 'NotAllowedError' &&
-            ceremonyOutcome.createElapsedMs < 3000,
-        );
+        if (webAuthnProvisionedTouchId) {
+          // Provisioned Touch ID bundle: verify the unprovisioned fallback guard is NOT
+          // injected and `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()`
+          // resolves to `true` silently (without invoking get/create, which would show Touch ID).
+          await delay(250);
+          ceremonyOutcome = await evaluate<typeof ceremonyOutcome>(
+            tiledPaneWc!,
+            `(async () => {
+              const secureContext = Boolean(window.isSecureContext);
+              const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
+              const guardInstalled =
+                typeof CredentialsContainer === 'function' &&
+                Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]);
+              const uvpaa =
+                hasPublicKeyCredential &&
+                typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
+                  ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+                  : false;
+              const conditionalAvailable =
+                hasPublicKeyCredential &&
+                typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
+                  ? await PublicKeyCredential.isConditionalMediationAvailable()
+                  : false;
+              return {
+                secureContext,
+                hasPublicKeyCredential,
+                guardInstalled,
+                uvpaa,
+                conditionalAvailable,
+              };
+            })()`,
+          );
+          webAuthnTouchIdAvailableOk = Boolean(
+            ceremonyOutcome.secureContext === true &&
+              ceremonyOutcome.hasPublicKeyCredential === true &&
+              ceremonyOutcome.guardInstalled === false &&
+              ceremonyOutcome.uvpaa === true,
+          );
+        } else {
+          // Allow guard injection microtask / executeJavaScript to settle on did-commit/dom-ready.
+          await waitForAsync(
+            async () =>
+              Boolean(
+                tiledPaneWc &&
+                  (await evaluate<boolean>(
+                    tiledPaneWc,
+                    "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
+                  )),
+              ),
+            4000,
+            40,
+          );
+
+          ceremonyOutcome = await evaluate<typeof ceremonyOutcome>(
+            tiledPaneWc!,
+            `(async () => {
+              const secureContext = Boolean(window.isSecureContext);
+              const hasPublicKeyCredential = typeof PublicKeyCredential === 'function';
+              const guardInstalled =
+                typeof CredentialsContainer === 'function' &&
+                Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]);
+              const uvpaa =
+                hasPublicKeyCredential &&
+                typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
+                  ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+                  : false;
+              const conditionalAvailable = hasPublicKeyCredential && typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
+                ? await PublicKeyCredential.isConditionalMediationAvailable()
+                : false;
+              const t0 = performance.now();
+              let getName = 'resolved';
+              try {
+                await navigator.credentials.get({
+                  publicKey: { challenge: new Uint8Array(16), rpId: 'localhost' },
+                });
+              } catch (err) {
+                getName = err && err.name ? String(err.name) : String(err);
+              }
+              const getElapsedMs = Math.round(performance.now() - t0);
+              const t1 = performance.now();
+              let createName = 'resolved';
+              try {
+                await navigator.credentials.create({
+                  publicKey: {
+                    challenge: new Uint8Array(16),
+                    rp: { name: 'Tilde Smoke', id: 'localhost' },
+                    user: {
+                      id: new Uint8Array(8),
+                      name: 'alice@tilde.dev',
+                      displayName: 'Alice',
+                    },
+                    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                  },
+                });
+              } catch (err) {
+                createName = err && err.name ? String(err.name) : String(err);
+              }
+              const createElapsedMs = Math.round(performance.now() - t1);
+              return {
+                secureContext,
+                hasPublicKeyCredential,
+                guardInstalled,
+                uvpaa,
+                conditionalAvailable,
+                getName,
+                getElapsedMs,
+                createName,
+                createElapsedMs,
+              };
+            })()`,
+          );
+
+          webAuthnUnprovisionedNoHangOk = Boolean(
+            ceremonyOutcome.secureContext === true &&
+              ceremonyOutcome.hasPublicKeyCredential === true &&
+              ceremonyOutcome.guardInstalled === true &&
+              ceremonyOutcome.conditionalAvailable === false &&
+              ceremonyOutcome.getName === 'NotAllowedError' &&
+              (ceremonyOutcome.getElapsedMs ?? Infinity) < 3000 &&
+              ceremonyOutcome.createName === 'NotAllowedError' &&
+              (ceremonyOutcome.createElapsedMs ?? Infinity) < 3000,
+          );
+        }
 
         // Create a floating pane + an extra tiled pane so we prove `#top-popover` mounts
         // strictly above BOTH tiled and floating panes, and also verify pane-close cancellation.
@@ -13474,7 +13536,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     activeDiagEntries.push(['webAuthnE2e', webAuthnE2eDiagnostics]);
     Object.assign(checks, {
       webAuthnStatusIpcOk,
-      webAuthnUnprovisionedNoHangOk,
+      ...(webAuthnProvisionedTouchId
+        ? { webAuthnTouchIdAvailableOk }
+        : { webAuthnUnprovisionedNoHangOk }),
       webAuthnPickerZOrderAndSelectOk,
       webAuthnPickerCancelAndCloseOk,
       webAuthnE2eConsoleClean: webAuthnE2eDiagnostics.consoleErrors.length === 0,
