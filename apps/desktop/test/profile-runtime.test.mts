@@ -1182,10 +1182,10 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
     const workExtDir = createUnpackedExtensionFixture(path.join(rootDir, 'ext-w'), 'Work Ext');
     const personalLoaded = await personal.extensionManager.loadExtension(personalExtDir);
     const workLoaded = await work.extensionManager.loadExtension(workExtDir);
-    assert.equal(personalLoaded.ok, true);
-    assert.equal(workLoaded.ok, true);
-    const personalExtId = personalLoaded.extension!.id;
-    const workExtId = workLoaded.extension!.id;
+    assert.ok(personalLoaded.id);
+    assert.ok(workLoaded.id);
+    const personalExtId = personalLoaded.id;
+    const workExtId = workLoaded.id;
 
     // 1. Dynamic chrome.action badge mutation updates Work's ExtensionManager immediately without crossing into Personal.
     const workChanges: string[] = [];

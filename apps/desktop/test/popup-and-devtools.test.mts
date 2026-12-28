@@ -189,8 +189,8 @@ test('resolveExtensionToolbarClick honors dynamic chrome.action.setPopup, disabl
       log: () => undefined,
     });
     const loaded = await manager.loadExtension(extNoPopupDir);
-    assert.equal(loaded.ok, true);
-    const extId = loaded.extension!.id;
+    assert.ok(loaded.id);
+    const extId = loaded.id;
     const actionStore = manager.getActionStore();
 
     // 1. Extension without popup dispatches chrome.action.onClicked.
