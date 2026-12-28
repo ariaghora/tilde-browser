@@ -42,10 +42,13 @@ import {
   ChromeContextMenusRegistry,
   ChromeCookiesBridge,
   chromeExtensionBridgeRegistry,
+  createChromeNativeMessagingManager,
   ChromeNotificationsBridge,
   ChromeWebNavigationTracker,
   createExtensionManager,
   SHELL_SESSION_PARTITION,
+  type ChromeNativeMessagingManager,
+  type ChromeNativeMessagingManagerOptions,
   type ChromeExtensionBridgeRegistry,
   type ElectronCookieSessionLike,
   type ElectronNotificationConstructor,
@@ -53,6 +56,13 @@ import {
   type ExtensionManager,
   type ExtensionSessionLike,
 } from './extensions';
+import {
+  createPasswordManager,
+  type ClipboardWriter,
+  type PasswordManager,
+  type PasswordManagerConfig,
+  type TouchIdPrompter,
+} from './password-manager';
 import {
   createPermissionManager,
   type PermissionManager,
@@ -69,8 +79,10 @@ import {
   assertSafeProfileId,
   createBrowsingStore,
   createPermissionsStore,
+  createPasswordStore,
   createWorkspaceStore,
   DEFAULT_PROFILE_ID,
+  PASSWORDS_FILE_NAME,
   PROFILES_DIR_NAME,
   resolveDataDir,
   resolveProfileDataDir,
@@ -78,8 +90,10 @@ import {
   type BeforeQuitHost,
   type BrowsingStore,
   type DataDirOptions,
+  type PasswordStore,
   type PermissionsStore,
   type SettingsStore,
+  type VaultKeyProtector,
   type WorkspaceStore,
 } from './storage';
 import type {
@@ -136,6 +150,10 @@ export interface ProfileRuntime {
   readonly browsingStore: BrowsingStore;
   /** Profile-scoped site permissions store (`<dataDir>/permissions.json`). */
   readonly permissionsStore: PermissionsStore;
+  /** Profile-scoped encrypted password vault store (`<dataDir>/passwords.json`). */
+  readonly passwordStore: PasswordStore;
+  /** Profile-scoped built-in password manager coordinator. */
+  readonly passwordManager: PasswordManager;
   /** Profile-scoped permission manager attached to `session`. */
   readonly permissionManager: PermissionManager;
   /** Profile-scoped site data manager guarded against `SHELL_SESSION_PARTITION`. */
@@ -154,6 +172,8 @@ export interface ProfileRuntime {
   readonly extensionWebNavigation: ChromeWebNavigationTracker;
   /** Profile-scoped `chrome.notifications` bridge isolated to this profile. */
   readonly extensionNotifications: ChromeNotificationsBridge;
+  /** Profile-scoped Chrome Native Messaging host manager attached to `session`. */
+  readonly nativeMessagingManager: ChromeNativeMessagingManager;
   /** Idempotently initializes persisted Chrome extensions for this profile's session. */
   initializeExtensions(): Promise<ExtensionSnapshot[]>;
 }
@@ -208,6 +228,14 @@ export interface ProfileRuntimeManagerOptions extends DataDirOptions {
   resolveProfileTabIds?: (profileId: string) => number[];
   /** Optional Electron `Notification` constructor override forwarded to each profile's `ChromeNotificationsBridge`. */
   extensionNotificationCtor?: ElectronNotificationConstructor | null;
+  /** Optional injectable vault key protector forwarded to each profile's `PasswordStore`. */
+  passwordKeyProtector?: VaultKeyProtector;
+  /** Optional injectable Touch ID prompter forwarded to each profile's `PasswordManager`. */
+  passwordTouchIdPrompter?: TouchIdPrompter;
+  /** Optional injectable clipboard writer forwarded to each profile's `PasswordManager`. */
+  passwordClipboard?: ClipboardWriter;
+  /** Optional options forwarded to each profile's `ChromeNativeMessagingManager`. */
+  nativeMessagingOptions?: ChromeNativeMessagingManagerOptions;
 }
 
 export interface DeleteProfileRuntimeResult {
@@ -337,6 +365,10 @@ export class ProfileRuntimeManager {
   private readonly extensionBridgeRegistry: ChromeExtensionBridgeRegistry;
   private readonly resolveProfileTabIds?: (profileId: string) => number[];
   private readonly extensionNotificationCtor: ElectronNotificationConstructor | null | undefined;
+  private readonly passwordKeyProtector?: VaultKeyProtector;
+  private readonly passwordTouchIdPrompter?: TouchIdPrompter;
+  private readonly passwordClipboard?: ClipboardWriter;
+  private readonly nativeMessagingOptions?: ChromeNativeMessagingManagerOptions;
 
   private readonly runtimes = new Map<string, InternalProfileRuntimeEntry>();
   private cachedShellSession: SiteDataSessionLike | null | undefined;
@@ -373,6 +405,10 @@ export class ProfileRuntimeManager {
     this.extensionBridgeRegistry = options.extensionBridgeRegistry ?? chromeExtensionBridgeRegistry;
     this.resolveProfileTabIds = options.resolveProfileTabIds;
     this.extensionNotificationCtor = options.extensionNotificationCtor;
+    this.passwordKeyProtector = options.passwordKeyProtector;
+    this.passwordTouchIdPrompter = options.passwordTouchIdPrompter;
+    this.passwordClipboard = options.passwordClipboard;
+    this.nativeMessagingOptions = options.nativeMessagingOptions;
   }
 
   /** Returns `true` when `profileId` has an instantiated runtime currently cached. */
@@ -444,6 +480,8 @@ export class ProfileRuntimeManager {
     let workspaceStore: WorkspaceStore | null = null;
     let browsingStore: BrowsingStore | null = null;
     let permissionsStore: PermissionsStore | null = null;
+    let passwordStore: PasswordStore | null = null;
+    let passwordManager: PasswordManager | null = null;
     let permissionManager: PermissionManager | null = null;
     let detachPermissions: (() => void) | null = null;
     let detachWebAuthn: (() => void) | null = null;
@@ -454,6 +492,7 @@ export class ProfileRuntimeManager {
     let extensionCookiesBridge: ChromeCookiesBridge | null = null;
     let extensionWebNavigation: ChromeWebNavigationTracker | null = null;
     let extensionNotifications: ChromeNotificationsBridge | null = null;
+    let nativeMessagingManager: ChromeNativeMessagingManager | null = null;
     let detachChromeExtensionBridge: (() => void) | null = null;
 
     try {
@@ -481,6 +520,24 @@ export class ProfileRuntimeManager {
         dataDir,
         ...(this.now ? { now: this.now } : {}),
         log: scopedLog('permissions-store'),
+      });
+
+      passwordStore = createPasswordStore({
+        dataDir,
+        ...(this.passwordKeyProtector ? { keyProtector: this.passwordKeyProtector } : {}),
+        ...(this.now ? { now: this.now } : {}),
+        log: scopedLog('password-store'),
+      });
+
+      const initialPasswordConfig = this.readInitialPasswordConfig();
+      passwordManager = createPasswordManager({
+        store: passwordStore,
+        disposeStore: false,
+        ...(initialPasswordConfig ? { config: initialPasswordConfig } : {}),
+        ...(this.passwordTouchIdPrompter ? { touchIdPrompter: this.passwordTouchIdPrompter } : {}),
+        ...(this.passwordClipboard ? { clipboard: this.passwordClipboard } : {}),
+        ...(this.now ? { now: this.now } : {}),
+        log: scopedLog('passwords'),
       });
 
       permissionManager = createPermissionManager({
@@ -561,6 +618,11 @@ export class ProfileRuntimeManager {
         resolveExtensionDir: (extId) => extensionManager?.getBridgeExtensionMetadata(extId)?.path,
       });
 
+      nativeMessagingManager = createChromeNativeMessagingManager({
+        ...this.nativeMessagingOptions,
+        log: this.nativeMessagingOptions?.log ?? scopedLog('native-messaging'),
+      });
+
       const cookiesCandidate = (profileSession as unknown as Partial<ElectronCookieSessionLike>).cookies;
       if (
         cookiesCandidate &&
@@ -594,6 +656,7 @@ export class ProfileRuntimeManager {
         cookiesBridge: extensionCookiesBridge,
         webNavigation: extensionWebNavigation,
         notifications: extensionNotifications,
+        nativeMessaging: nativeMessagingManager,
         getExtensionCommands: (extensionId) => extensionManager!.getExtensionCommands(extensionId),
         getExtensionInfo: (extensionId) => extensionManager!.getBridgeExtensionMetadata(extensionId),
         log: scopedLog('ext-bridge'),
@@ -611,6 +674,8 @@ export class ProfileRuntimeManager {
         workspaceStore,
         browsingStore,
         permissionsStore,
+        passwordStore,
+        passwordManager,
         permissionManager,
         siteDataManager,
         downloadManager,
@@ -620,6 +685,7 @@ export class ProfileRuntimeManager {
         extensionCookiesBridge,
         extensionWebNavigation,
         extensionNotifications,
+        nativeMessagingManager,
         initializeExtensions: () => {
           const activeEntry = entryRef.current;
           if (!activeEntry || activeEntry.disposed) {
@@ -653,6 +719,11 @@ export class ProfileRuntimeManager {
     } catch (error) {
       this.safeRun('rollback extensionManager.dispose', () => extensionManager?.dispose());
       this.safeRun('rollback detachChromeExtensionBridge', () => detachChromeExtensionBridge?.());
+      this.safeRun('rollback nativeMessagingManager.dispose', () => {
+        void nativeMessagingManager?.dispose().catch(() => {
+          // ignore rollback error
+        });
+      });
       this.safeRun('rollback extensionNotifications.dispose', () =>
         extensionNotifications?.dispose(),
       );
@@ -668,6 +739,8 @@ export class ProfileRuntimeManager {
       this.safeRun('rollback detachWebAuthn', () => detachWebAuthn?.());
       this.safeRun('rollback detachPermissions', () => detachPermissions?.());
       this.safeRun('rollback permissionManager.dispose', () => permissionManager?.dispose());
+      this.safeRun('rollback passwordManager.dispose', () => passwordManager?.dispose());
+      this.safeRun('rollback passwordStore.dispose', () => passwordStore?.dispose());
       this.safeRun('rollback permissionsStore.dispose', () => permissionsStore?.dispose());
       this.safeRun('rollback browsingStore.dispose', () => browsingStore?.dispose({ flush: false }));
       this.safeRun('rollback workspaceStore.dispose', () =>
@@ -754,6 +827,11 @@ export class ProfileRuntimeManager {
     if (entry) {
       this.runtimes.delete(safeId);
       this.teardownRuntimeEntry(entry, { flush: true });
+      try {
+        await entry.runtime.nativeMessagingManager.waitForPendingExits();
+      } catch (error) {
+        this.log(`waitForPendingExits (${safeId}) failed: ${String(error)}`);
+      }
     }
 
     const provider = this.resolveSessionProvider();
@@ -791,6 +869,14 @@ export class ProfileRuntimeManager {
 
     let dataDirRemoved = false;
     assertSafeRemovableProfileDir(this.rootDataDir, dataDir, safeId);
+    const passwordsFilePath = path.join(dataDir, PASSWORDS_FILE_NAME);
+    if (fs.existsSync(passwordsFilePath)) {
+      try {
+        fs.rmSync(passwordsFilePath, { force: true });
+      } catch (error) {
+        this.log(`failed removing passwords file for "${safeId}": ${String(error)}`);
+      }
+    }
     if (fs.existsSync(dataDir)) {
       fs.rmSync(dataDir, { recursive: true, force: true });
       dataDirRemoved = !fs.existsSync(dataDir);
@@ -839,6 +925,9 @@ export class ProfileRuntimeManager {
     // 1. Detach session hooks and dispose service managers.
     this.safeRun(`detachWebAuthn (${profileId})`, () => entry.detachWebAuthn?.());
     this.safeRun(`detachPermissions (${profileId})`, () => entry.detachPermissions());
+    this.safeRun(`passwordManager.dispose (${profileId})`, () =>
+      entry.runtime.passwordManager.dispose(),
+    );
     this.safeRun(`permissionManager.dispose (${profileId})`, () =>
       entry.runtime.permissionManager.dispose(),
     );
@@ -851,6 +940,11 @@ export class ProfileRuntimeManager {
     this.safeRun(`detachChromeExtensionBridge (${profileId})`, () =>
       entry.detachChromeExtensionBridge(),
     );
+    this.safeRun(`nativeMessagingManager.dispose (${profileId})`, () => {
+      void entry.runtime.nativeMessagingManager.dispose().catch((error) => {
+        this.log(`nativeMessagingManager.dispose (${profileId}) failed: ${String(error)}`);
+      });
+    });
     this.safeRun(`extensionNotifications.dispose (${profileId})`, () =>
       entry.runtime.extensionNotifications.dispose(),
     );
@@ -878,6 +972,23 @@ export class ProfileRuntimeManager {
     this.safeRun(`permissionsStore.dispose (${profileId})`, () =>
       entry.runtime.permissionsStore.dispose(),
     );
+    this.safeRun(`passwordStore.dispose (${profileId})`, () =>
+      entry.runtime.passwordStore.dispose(),
+    );
+  }
+
+  private readInitialPasswordConfig(): Partial<PasswordManagerConfig> | undefined {
+    const maybeStore = this.settingsStore as Partial<SettingsStore>;
+    const stored = typeof maybeStore.get === 'function' ? maybeStore.get() : null;
+    const pw = stored?.passwords;
+    if (!pw || typeof pw !== 'object') {
+      return undefined;
+    }
+    const config: Partial<PasswordManagerConfig> = {};
+    if (typeof pw.enabled === 'boolean') config.enabled = pw.enabled;
+    if (typeof pw.autoOfferSave === 'boolean') config.autoOfferSave = pw.autoOfferSave;
+    if (typeof pw.requireTouchId === 'boolean') config.requireTouchId = pw.requireTouchId;
+    return config;
   }
 
   private resolveSessionProvider(): ProfileSessionProvider | null {

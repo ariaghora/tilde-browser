@@ -1347,3 +1347,9 @@ export class ChromeNativeMessagingManager {
     }
   }
 }
+
+export function createChromeNativeMessagingManager(
+  options?: ChromeNativeMessagingManagerOptions,
+): ChromeNativeMessagingManager {
+  return new ChromeNativeMessagingManager(options);
+}

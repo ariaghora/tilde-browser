@@ -1307,3 +1307,182 @@ test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runti
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test('per-profile password vault and Chrome native messaging are strictly isolated and torn down cleanly', async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-profile-pw-nm-'));
+  try {
+    const settingsStore = createSettingsStore({ dataDir: rootDir, log: () => {} });
+    const { provider, defaultSession, shellSession, getPartitionSession } = createMockProvider(rootDir);
+    const bridgeRegistry = new extensionsMod.ChromeExtensionBridgeRegistry();
+
+    // Deterministic in-memory VaultKeyProtector for pure-Node testing.
+    const keyProtector: StorageModule.VaultKeyProtector = {
+      isAvailable: () => true,
+      encryptString: (plaintext: string) => Buffer.from(`wrapped:${plaintext}`, 'utf8'),
+      decryptString: (encrypted: Buffer) => {
+        const raw = encrypted.toString('utf8');
+        if (!raw.startsWith('wrapped:')) throw new Error('Invalid mock wrapped key');
+        return raw.slice('wrapped:'.length);
+      },
+    };
+    const touchIdPrompter = {
+      canPrompt: () => true,
+      prompt: async () => {},
+    };
+    const clipboardLog: string[] = [];
+    const clipboardWriter = {
+      writeText: (text: string) => {
+        clipboardLog.push(text);
+      },
+      readText: () => clipboardLog[clipboardLog.length - 1] ?? '',
+      clear: () => {
+        clipboardLog.push('');
+      },
+    };
+
+    // Create a minimal executable native messaging host script & manifest for testing child termination.
+    const nmDir = path.join(rootDir, 'native-hosts');
+    fs.mkdirSync(nmDir, { recursive: true });
+    const hostScriptPath = path.join(nmDir, 'mock-host.sh');
+    fs.writeFileSync(
+      hostScriptPath,
+      '#!/bin/sh\nwhile IFS= read -r _; do :; done\n',
+      { mode: 0o755 },
+    );
+    const hostName = 'com.tilde.test_host';
+    const extId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    fs.writeFileSync(
+      path.join(nmDir, `${hostName}.json`),
+      JSON.stringify({
+        name: hostName,
+        description: 'Tilde test native host',
+        path: hostScriptPath,
+        type: 'stdio',
+        allowed_origins: [`chrome-extension://${extId}/`],
+      }),
+    );
+
+    const manager = createProfileRuntimeManager({
+      dataDir: rootDir,
+      settingsStore,
+      sessionProvider: provider,
+      shellSession,
+      extensionBridgeRegistry: bridgeRegistry,
+      passwordKeyProtector: keyProtector,
+      passwordTouchIdPrompter: touchIdPrompter,
+      passwordClipboard: clipboardWriter,
+      nativeMessagingOptions: {
+        searchDirs: [nmDir],
+        gracefulShutdownMs: 50,
+        forceKillMs: 100,
+      },
+      log: () => {},
+    });
+
+    const personal = manager.getOrCreateRuntime(DEFAULT_PROFILE_ID);
+    const work = manager.getOrCreateRuntime('work');
+    const workSession = getPartitionSession('persist:profile-work');
+    assert.ok(workSession);
+
+    // Distinct instances per profile, attached to each browsing session, never to shellSession.
+    assert.notEqual(personal.passwordStore, work.passwordStore);
+    assert.notEqual(personal.passwordManager, work.passwordManager);
+    assert.notEqual(personal.nativeMessagingManager, work.nativeMessagingManager);
+    assert.equal(bridgeRegistry.getNativeMessagingManager(defaultSession), personal.nativeMessagingManager);
+    assert.equal(bridgeRegistry.getNativeMessagingManager(workSession), work.nativeMessagingManager);
+    assert.equal(bridgeRegistry.getNativeMessagingManager(shellSession), null);
+    assert.deepEqual(shellSession.mutationLog, []);
+
+    // Passwords saved in Personal and Work remain completely isolated on disk and in memory.
+    const personalSaved = personal.passwordManager.savePassword({
+      origin: 'https://personal.example.com',
+      username: 'alice@personal.example',
+      password: 'PersonalSecret!123',
+    });
+    const workSaved = work.passwordManager.savePassword({
+      origin: 'https://work.example.com',
+      username: 'alice@work.example',
+      password: 'WorkSecret!456',
+    });
+    assert.equal(personal.passwordManager.listPasswords().length, 1);
+    assert.equal(work.passwordManager.listPasswords().length, 1);
+    assert.equal(personal.passwordManager.listPasswords()[0]!.id, personalSaved.id);
+    assert.equal(work.passwordManager.listPasswords()[0]!.id, workSaved.id);
+    assert.equal(
+      fs.existsSync(path.join(rootDir, storageMod.PASSWORDS_FILE_NAME)),
+      true,
+      'default profile vault should persist at <rootDir>/passwords.json',
+    );
+    assert.equal(
+      fs.existsSync(path.join(work.dataDir, storageMod.PASSWORDS_FILE_NAME)),
+      true,
+      'work profile vault should persist at <workDataDir>/passwords.json',
+    );
+
+    // Spawn an active native messaging host child process in Work & Personal.
+    const workPort = work.nativeMessagingManager.connectNative({
+      hostName,
+      extensionId: extId,
+      ownerKey: 'work-owner',
+    });
+    const personalPort = personal.nativeMessagingManager.connectNative({
+      hostName,
+      extensionId: extId,
+      ownerKey: 'personal-owner',
+    });
+    assert.equal(work.nativeMessagingManager.getActivePortCount(), 1);
+    assert.equal(personal.nativeMessagingManager.getActivePortCount(), 1);
+    assert.ok(workPort.portId);
+    assert.ok(personalPort.portId);
+
+    // Disposing Work runtime terminates Work's native messaging host and disposes Work's PasswordManager,
+    // while leaving Personal's active host and password vault untouched.
+    assert.equal(manager.disposeProfileRuntime('work'), true);
+    await work.nativeMessagingManager.waitForPendingExits();
+    assert.equal(work.nativeMessagingManager.getActivePortCount(), 0);
+    assert.equal(bridgeRegistry.getNativeMessagingManager(workSession), null);
+    const disposedReveal = await work.passwordManager.revealPassword(workSaved.id);
+    assert.equal(disposedReveal.ok, false);
+    assert.equal(personal.nativeMessagingManager.getActivePortCount(), 1);
+    const personalReveal = await personal.passwordManager.revealPassword(personalSaved.id);
+    assert.equal(personalReveal.ok, true);
+    assert.equal(personalReveal.password, 'PersonalSecret!123');
+
+    // Recreate Work, spawn another native host, and delete the Work profile:
+    // verifies child termination + wiping <workDataDir>/passwords.json while keeping Personal intact.
+    const work2 = manager.getOrCreateRuntime('work');
+    assert.equal(work2.passwordManager.listPasswords().length, 1);
+    work2.nativeMessagingManager.connectNative({
+      hostName,
+      extensionId: extId,
+      ownerKey: 'work-owner-2',
+    });
+    assert.equal(work2.nativeMessagingManager.getActivePortCount(), 1);
+    const deleteResult = await manager.deleteProfileRuntime('work');
+    assert.equal(deleteResult.dataDirRemoved, true);
+    assert.equal(work2.nativeMessagingManager.getActivePortCount(), 0);
+    assert.equal(
+      fs.existsSync(path.join(work2.dataDir, storageMod.PASSWORDS_FILE_NAME)),
+      false,
+      'deleteProfileRuntime must wipe <profileDataDir>/passwords.json',
+    );
+    assert.equal(
+      fs.existsSync(path.join(rootDir, storageMod.PASSWORDS_FILE_NAME)),
+      true,
+      'deleting work profile must never affect default profile passwords.json',
+    );
+
+    // Manager dispose() on quit tears down Personal's remaining native host & password manager cleanly.
+    manager.dispose();
+    await personal.nativeMessagingManager.waitForPendingExits();
+    assert.equal(personal.nativeMessagingManager.getActivePortCount(), 0);
+    assert.equal(bridgeRegistry.getNativeMessagingManager(defaultSession), null);
+    const afterQuitReveal = await personal.passwordManager.revealPassword(personalSaved.id);
+    assert.equal(afterQuitReveal.ok, false);
+    assert.deepEqual(shellSession.mutationLog, []);
+
+    settingsStore.dispose();
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
