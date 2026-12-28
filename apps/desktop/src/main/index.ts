@@ -52,6 +52,7 @@ import {
   type WebAuthnManager,
   type WebAuthnResolvedTarget,
 } from './webauthn';
+import { resolveBleScannerBinaryPath } from './webauthn-hybrid';
 import type {
   CreateProfileInput,
   ProfileSummary,
@@ -331,8 +332,15 @@ function initializeWebAuthnManager(): WebAuthnManager {
     execPath: process.execPath,
     log: (message) => console.log(`[tilde:webauthn] ${message}`),
   });
+  const scannerBinaryPath = resolveBleScannerBinaryPath();
+  console.log(
+    scannerBinaryPath
+      ? `[tilde:webauthn] Hybrid passkey BLE scanner ready (${scannerBinaryPath}).`
+      : '[tilde:webauthn] Hybrid passkey BLE scanner binary not found; QR Bluetooth scanning will report unavailable.',
+  );
   webAuthnManager = createWebAuthnManager({
     capabilityStatus,
+    ...(scannerBinaryPath ? { scannerBinaryPath } : {}),
     log: (message) => console.log(`[tilde:webauthn] ${message}`),
   });
   return webAuthnManager;

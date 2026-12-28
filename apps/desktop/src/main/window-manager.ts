@@ -74,6 +74,8 @@ import {
   type UrlSuggestion,
   type WebAuthnAccountPromptSnapshot,
   type WebAuthnCapabilityStatus,
+  type WebAuthnHybridPromptSnapshot,
+  type WebAuthnMethodChoice,
   type WebStoreInstallPromptSnapshot,
   type WebStoreInstallResult,
   type WebStoreInstallSource,
@@ -177,7 +179,16 @@ import {
   type TildeSettings as StoreTildeSettings,
   type TildeSettingsPatch as StoreTildeSettingsPatch,
 } from './storage';
-import type { WebAuthnFrameLike, WebAuthnManager } from './webauthn';
+import {
+  validateHybridOriginAndRpId,
+  type WebAuthnFrameLike,
+  type WebAuthnManager,
+} from './webauthn';
+import type {
+  HybridCredentialDescriptor,
+  HybridGetAssertionOptions,
+  HybridMakeCredentialOptions,
+} from './webauthn-hybrid';
 import {
   attachRendererDiagnostics,
   createRendererDiagnostics,
@@ -671,6 +682,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribeSettings: () => void = () => undefined;
   private unsubscribePermissions: () => void = () => undefined;
   private unsubscribeWebAuthn: () => void = () => undefined;
+  private unsubscribeWebAuthnHybrid: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
   private dragActive = false;
   private fullScreenState: HtmlFullScreenState = createHtmlFullScreenState(false);
@@ -690,6 +702,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly memorySaver?: MemorySaverScheduler;
   private readonly webAuthnManager?: WebAuthnManager;
   private activeWebAuthnPromptId: string | null = null;
+  private activeWebAuthnHybridPromptId: string | null = null;
   private readonly getProfilesSnapshot?: () => ProfileSummary[];
   private readonly updateCallbacks?: MainWindowUpdateCallbacks;
   private readonly onWindowBoundsChange?: (bounds: Rect) => void;
@@ -1203,6 +1216,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.webAuthnManager) {
       this.unsubscribeWebAuthn = this.webAuthnManager.onPromptsChange(() => {
         this.handleWebAuthnPromptsChange();
+      });
+      this.unsubscribeWebAuthnHybrid = this.webAuthnManager.onHybridPromptsChange(() => {
+        this.handleWebAuthnHybridPromptsChange();
       });
     }
 
@@ -1960,6 +1976,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
   getPaneIdForSender(sender: WebContents): string | null {
     return this.paneViews.getPaneIdForWebContents(sender);
+  }
+
+  getWebAuthnPaneIdForSender(sender: WebContents): string | null {
+    if (this.disposed) return null;
+    return this.paneViews.getWebAuthnPaneIdForWebContents(sender);
+  }
+
+  getWebAuthnManager(): WebAuthnManager | undefined {
+    return this.webAuthnManager;
   }
 
   /** Returns true when `frame` belongs to any non-browsing shell / overlay view of this window. */
@@ -2851,6 +2876,37 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.webAuthnManager.respondAccountSelection(requestId, credentialId);
   }
 
+  private hybridPromptBelongsToWindow(requestId: string): boolean {
+    if (!this.webAuthnManager || !requestId) return false;
+    const activePrompt = this.getActiveWebAuthnHybridPrompt();
+    return (
+      this.webAuthnManager
+        .getPendingHybridPrompts({ windowId: this.windowId })
+        .some((prompt) => prompt.requestId === requestId) ||
+      activePrompt?.requestId === requestId
+    );
+  }
+
+  chooseWebAuthnMethod(requestId: string, choice: WebAuthnMethodChoice): boolean {
+    if (this.disposed || !this.webAuthnManager || !requestId) return false;
+    if (!this.hybridPromptBelongsToWindow(requestId)) return false;
+    return this.webAuthnManager.chooseMethod(requestId, choice);
+  }
+
+  cancelWebAuthnHybrid(requestId: string): boolean {
+    if (this.disposed || !this.webAuthnManager || !requestId) return false;
+    if (!this.hybridPromptBelongsToWindow(requestId)) return false;
+    return this.webAuthnManager.cancelHybrid(requestId, {
+      reason: 'The user cancelled the passkey request.',
+    });
+  }
+
+  retryWebAuthnHybrid(requestId: string): boolean {
+    if (this.disposed || !this.webAuthnManager || !requestId) return false;
+    if (!this.hybridPromptBelongsToWindow(requestId)) return false;
+    return this.webAuthnManager.retryHybrid(requestId);
+  }
+
   getHoveredLinkUrl(): string | null {
     return this.hoveredLinkUrl;
   }
@@ -3141,6 +3197,78 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const nextPrompt = this.getActiveWebAuthnAccountPrompt();
     const nextRequestId = nextPrompt?.requestId ?? null;
     this.activeWebAuthnPromptId = nextRequestId;
+
+    const openedNewPrompt = nextRequestId !== null && nextRequestId !== prevRequestId;
+    const closedPrompt = prevRequestId !== null && nextRequestId === null;
+
+    if (openedNewPrompt) {
+      if (this.commandBar.isOpen()) {
+        this.commandBar.close({ immediate: true, restoreFocus: false });
+      }
+      if (this.extensionsManagerState?.open) {
+        this.extensionsManagerState = null;
+      }
+      if (this.extensionPopup.isOpen()) {
+        this.extensionPopup.close({ restoreFocus: false });
+      }
+      if (this.topPopoverState.kind !== 'none') {
+        this.topPopoverState = { kind: 'none' };
+      }
+      this.paneViews.clearPendingFocus();
+      this.setHoveredLinkUrl(null);
+    }
+
+    this.refresh(false);
+
+    if (openedNewPrompt) {
+      this.topPopoverOverlay.focus();
+    } else if (
+      closedPrompt &&
+      this.isWindowFocused() &&
+      !this.isModalOverlayBlockingNavigation() &&
+      this.topPopoverState.kind === 'none'
+    ) {
+      const targetPaneId = this.controller.getSnapshot().activePaneId;
+      if (targetPaneId) {
+        this.paneViews.focusPaneView(targetPaneId);
+      }
+    }
+  }
+
+  private getActiveWebAuthnHybridPrompt(
+    snapshot?: WorkspaceSnapshot,
+  ): WebAuthnHybridPromptSnapshot | null {
+    if (!this.webAuthnManager) return null;
+    const openIds = new Set(this.controller.getAllPaneIds());
+    const windowPrompts = this.webAuthnManager.getPendingHybridPrompts({
+      windowId: this.windowId,
+    });
+    const windowPrompt = windowPrompts.find(
+      (prompt) => !prompt.paneId || openIds.has(prompt.paneId),
+    );
+    if (windowPrompt) {
+      return windowPrompt;
+    }
+    const unattributed = this.webAuthnManager.getPendingHybridPrompts({ windowId: null });
+    if (unattributed.length === 0) return null;
+    const isFocusedWin = mainWindowRegistry.getFocusedWindow() === this;
+    const match = unattributed.find((prompt) =>
+      prompt.paneId ? openIds.has(prompt.paneId) : isFocusedWin,
+    );
+    if (!match) return null;
+    const snap = snapshot ?? this.controller.getSnapshot();
+    return {
+      ...match,
+      paneId: match.paneId ?? snap.activePaneId ?? null,
+    };
+  }
+
+  private handleWebAuthnHybridPromptsChange(): void {
+    if (this.disposed) return;
+    const prevRequestId = this.activeWebAuthnHybridPromptId;
+    const nextPrompt = this.getActiveWebAuthnHybridPrompt();
+    const nextRequestId = nextPrompt?.requestId ?? null;
+    this.activeWebAuthnHybridPromptId = nextRequestId;
 
     const openedNewPrompt = nextRequestId !== null && nextRequestId !== prevRequestId;
     const closedPrompt = prevRequestId !== null && nextRequestId === null;
@@ -5782,6 +5910,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const pendingWebAuthnAccountPrompt = htmlFsActive
       ? null
       : this.getActiveWebAuthnAccountPrompt(target);
+    const pendingWebAuthnHybridPrompt = htmlFsActive
+      ? null
+      : this.getActiveWebAuthnHybridPrompt(target);
     const snapshot: WorkspaceSnapshot = {
       ...target,
       windowId: this.windowId,
@@ -5816,6 +5947,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       pendingPermission: htmlFsActive ? null : this.getActivePermissionPrompt(target),
       pendingHttpAuth: htmlFsActive ? null : this.getActiveHttpAuthPrompt(target),
       pendingWebAuthnAccountPrompt,
+      pendingWebAuthnHybridPrompt,
       webAuthnStatus: this.getWebAuthnStatus(),
       toasts: htmlFsActive ? [] : [...this.toasts],
       activeProfile,
@@ -5839,6 +5971,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     snapshot.pendingWebAuthnAccountPrompt = htmlFsActive
       ? null
       : this.getActiveWebAuthnAccountPrompt(target);
+    snapshot.pendingWebAuthnHybridPrompt = htmlFsActive
+      ? null
+      : this.getActiveWebAuthnHybridPrompt(target);
     this.findBar.sync(snapshot);
     this.topPopoverOverlay.syncActiveState(snapshot);
     this.extensionsManagerOverlay.sync(snapshot);
@@ -5877,6 +6012,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.topPopoverState.kind === 'none' &&
       !this.pendingExtensionInstall &&
       !pendingWebAuthnAccountPrompt &&
+      !pendingWebAuthnHybridPrompt &&
       !urlFocusJustRequested
     ) {
       this.paneViews.focusPaneView(activePaneId);
@@ -5922,6 +6058,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.topPopoverState.kind !== 'none' ||
         Boolean(this.pendingExtensionInstall) ||
         Boolean(this.getActiveWebAuthnAccountPrompt()) ||
+        Boolean(this.getActiveWebAuthnHybridPrompt()) ||
         this.topPopoverOverlay.isMounted(),
     );
   }
@@ -6093,6 +6230,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       !this.extensionsManagerState?.open &&
       !this.pendingExtensionInstall &&
       !snapshot.pendingWebAuthnAccountPrompt &&
+      !snapshot.pendingWebAuthnHybridPrompt &&
       !this.isPaneHeaderFocused() &&
       !this.isFloatingChromeFocused()
     ) {
@@ -6166,7 +6304,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.extensionPopup.isOpen() ||
         Boolean(this.pendingExtensionInstall) ||
         this.getActiveHttpAuthPrompt() ||
-        this.getActiveWebAuthnAccountPrompt(),
+        this.getActiveWebAuthnAccountPrompt() ||
+        this.getActiveWebAuthnHybridPrompt(),
     );
   }
 
@@ -6611,6 +6750,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           }
           return;
         }
+        const activeWebAuthnHybridPrompt = this.getActiveWebAuthnHybridPrompt();
+        if (activeWebAuthnHybridPrompt) {
+          event.preventDefault();
+          this.cancelWebAuthnHybrid(activeWebAuthnHybridPrompt.requestId);
+          return;
+        }
         const activeWebAuthnPrompt = this.getActiveWebAuthnAccountPrompt();
         if (activeWebAuthnPrompt) {
           event.preventDefault();
@@ -6776,6 +6921,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     try {
       this.unsubscribeWebAuthn();
+    } catch {
+      // ignore
+    }
+    try {
+      this.unsubscribeWebAuthnHybrid();
     } catch {
       // ignore
     }
@@ -8070,6 +8220,30 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  ipcMain.handle(
+    S.chooseWebAuthnMethod,
+    shellHandler((win, requestId: unknown, choice: unknown) => {
+      if (choice !== 'touch-id' && choice !== 'hybrid-qr') {
+        return false;
+      }
+      return win.chooseWebAuthnMethod(asString(requestId), choice);
+    }),
+  );
+
+  ipcMain.handle(
+    S.cancelWebAuthnHybrid,
+    shellHandler((win, requestId: unknown) => {
+      return win.cancelWebAuthnHybrid(asString(requestId));
+    }),
+  );
+
+  ipcMain.handle(
+    S.retryWebAuthnHybrid,
+    shellHandler((win, requestId: unknown) => {
+      return win.retryWebAuthnHybrid(asString(requestId));
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     if (mainWindowRegistry.size === 0) return null;
     const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
@@ -8338,6 +8512,272 @@ export function registerShellIpcHandlers(): void {
       return { ok: true };
     }),
   );
+
+  // Live web pane WebAuthn Hybrid Passkey (QR / caBLEv2) + Touch ID IPC handlers.
+  // Strictly validates sender is a registered browsing pane/popup and rejects SHELL_SESSION_PARTITION.
+  const WA = IPC_CHANNELS.webauthn;
+  const resolveTrustedWebAuthnPane = (
+    event: IpcMainInvokeEvent,
+  ): { win: MainWindow; paneId: string; manager: WebAuthnManager } => {
+    const sender = event.sender;
+    if (!sender || sender.isDestroyed()) {
+      throw new Error('Rejected WebAuthn IPC from destroyed sender');
+    }
+    const shellSession = session.fromPartition(SHELL_SESSION_PARTITION);
+    if (sender.session === shellSession) {
+      throw new Error('Rejected WebAuthn IPC from isolated shell partition');
+    }
+    for (const win of mainWindowRegistry.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      if (win.isShellSender(sender) || win.isShellFrame(event.senderFrame)) {
+        throw new Error('Rejected WebAuthn IPC from shell view');
+      }
+    }
+    for (const win of mainWindowRegistry.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      const paneId = win.getWebAuthnPaneIdForSender(sender);
+      if (paneId) {
+        const manager = win.getWebAuthnManager();
+        if (!manager) {
+          throw new Error('WebAuthn manager is not initialized');
+        }
+        return { win, paneId, manager };
+      }
+    }
+    throw new Error('Rejected WebAuthn IPC from unregistered browsing sender');
+  };
+
+  const sanitizeHybridDescriptors = (raw: unknown): HybridCredentialDescriptor[] | undefined => {
+    if (!Array.isArray(raw)) return undefined;
+    const out: HybridCredentialDescriptor[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = asString(rec.id);
+      if (!id) continue;
+      const transports = Array.isArray(rec.transports)
+        ? rec.transports.filter((t): t is string => typeof t === 'string' && t.length > 0)
+        : undefined;
+      out.push({
+        type: asOptionalString(rec.type) || 'public-key',
+        id,
+        ...(transports && transports.length > 0 ? { transports } : {}),
+      });
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  ipcMain.handle(WA.getCapability, (event) => {
+    const { paneId, manager } = resolveTrustedWebAuthnPane(event);
+    return manager.getRendererCapability(paneId);
+  });
+
+  ipcMain.handle(WA.startHybridCeremony, async (event, rawPayload: unknown) => {
+    const { win, paneId, manager } = resolveTrustedWebAuthnPane(event);
+    const record =
+      rawPayload && typeof rawPayload === 'object'
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+    const operation = record.operation === 'create' ? 'create' : record.operation === 'get' ? 'get' : null;
+    if (!operation) {
+      return {
+        ok: false,
+        errorName: 'TypeError',
+        errorMessage: 'Invalid WebAuthn hybrid operation.',
+      };
+    }
+
+    const pkRaw =
+      record.publicKey && typeof record.publicKey === 'object'
+        ? (record.publicKey as Record<string, unknown>)
+        : null;
+    if (!pkRaw) {
+      return {
+        ok: false,
+        errorName: 'TypeError',
+        errorMessage: 'Missing publicKey options.',
+      };
+    }
+
+    const challenge = asString(pkRaw.challenge);
+    if (!challenge) {
+      return {
+        ok: false,
+        errorName: 'TypeError',
+        errorMessage: 'Missing publicKey.challenge.',
+      };
+    }
+
+    const rawOrigin = asString(record.origin);
+    const senderFrameUrl =
+      (typeof event.senderFrame?.url === 'string' && event.senderFrame.url) ||
+      (!event.sender.isDestroyed() ? event.sender.getURL() : '');
+    const rawRpId =
+      operation === 'create'
+        ? asString((pkRaw.rp as Record<string, unknown> | undefined)?.id)
+        : asString(pkRaw.rpId);
+    const validated = validateHybridOriginAndRpId(rawOrigin, rawRpId, senderFrameUrl);
+    if (!validated.ok) {
+      return validated;
+    }
+
+    const crossOrigin = record.crossOrigin === true;
+    const topOrigin = asOptionalString(record.topOrigin);
+    const clientRequestId = asOptionalString(record.clientRequestId);
+    const allowMethodChoice = record.allowMethodChoice === true;
+    const attachment =
+      record.authenticatorAttachment === 'platform' ||
+      record.authenticatorAttachment === 'cross-platform'
+        ? record.authenticatorAttachment
+        : undefined;
+    const timeoutMs =
+      typeof record.timeoutMs === 'number' && Number.isFinite(record.timeoutMs) && record.timeoutMs > 0
+        ? Math.min(Math.max(Math.floor(record.timeoutMs), 5_000), 600_000)
+        : undefined;
+    const extensions =
+      pkRaw.extensions && typeof pkRaw.extensions === 'object'
+        ? (pkRaw.extensions as Record<string, unknown>)
+        : undefined;
+
+    if (operation === 'create') {
+      const rpObj =
+        pkRaw.rp && typeof pkRaw.rp === 'object' ? (pkRaw.rp as Record<string, unknown>) : {};
+      const userObj =
+        pkRaw.user && typeof pkRaw.user === 'object' ? (pkRaw.user as Record<string, unknown>) : null;
+      const userId = userObj ? asString(userObj.id) : '';
+      if (!userId) {
+        return {
+          ok: false,
+          errorName: 'TypeError',
+          errorMessage: 'Missing publicKey.user.id.',
+        };
+      }
+      const pubKeyCredParams = Array.isArray(pkRaw.pubKeyCredParams)
+        ? pkRaw.pubKeyCredParams
+            .filter(
+              (item): item is Record<string, unknown> =>
+                Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).alg === 'number'),
+            )
+            .map((item) => ({
+              type: asOptionalString(item.type) || 'public-key',
+              alg: item.alg as number,
+            }))
+        : undefined;
+      const selRaw =
+        pkRaw.authenticatorSelection && typeof pkRaw.authenticatorSelection === 'object'
+          ? (pkRaw.authenticatorSelection as Record<string, unknown>)
+          : undefined;
+      const authenticatorSelection: HybridMakeCredentialOptions['authenticatorSelection'] = selRaw
+        ? {
+            ...(selRaw.authenticatorAttachment === 'platform' ||
+            selRaw.authenticatorAttachment === 'cross-platform'
+              ? { authenticatorAttachment: selRaw.authenticatorAttachment as 'platform' | 'cross-platform' }
+              : {}),
+            ...(selRaw.residentKey === 'discouraged' ||
+            selRaw.residentKey === 'preferred' ||
+            selRaw.residentKey === 'required'
+              ? { residentKey: selRaw.residentKey as 'discouraged' | 'preferred' | 'required' }
+              : {}),
+            ...(typeof selRaw.requireResidentKey === 'boolean'
+              ? { requireResidentKey: selRaw.requireResidentKey }
+              : {}),
+            ...(selRaw.userVerification === 'required' ||
+            selRaw.userVerification === 'preferred' ||
+            selRaw.userVerification === 'discouraged'
+              ? { userVerification: selRaw.userVerification as 'required' | 'preferred' | 'discouraged' }
+              : {}),
+          }
+        : undefined;
+      const attestation =
+        pkRaw.attestation === 'none' ||
+        pkRaw.attestation === 'indirect' ||
+        pkRaw.attestation === 'direct' ||
+        pkRaw.attestation === 'enterprise'
+          ? pkRaw.attestation
+          : undefined;
+      const request: HybridMakeCredentialOptions = {
+        rp: { id: validated.rpId, ...(asOptionalString(rpObj.name) ? { name: asOptionalString(rpObj.name) } : {}) },
+        user: {
+          id: userId,
+          ...(asOptionalString(userObj?.name) ? { name: asOptionalString(userObj?.name) } : {}),
+          ...(asOptionalString(userObj?.displayName) ? { displayName: asOptionalString(userObj?.displayName) } : {}),
+        },
+        challenge,
+        origin: validated.origin,
+        crossOrigin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(pubKeyCredParams && pubKeyCredParams.length > 0 ? { pubKeyCredParams } : {}),
+        ...(sanitizeHybridDescriptors(pkRaw.excludeCredentials)
+          ? { excludeCredentials: sanitizeHybridDescriptors(pkRaw.excludeCredentials) }
+          : {}),
+        ...(authenticatorSelection ? { authenticatorSelection } : {}),
+        ...(attestation ? { attestation } : {}),
+        ...(extensions ? { extensions } : {}),
+      };
+      return await manager.startHybridCeremony({
+        clientRequestId,
+        windowId: win.windowId,
+        paneId,
+        senderWebContentsId: event.sender.id,
+        operation: 'create',
+        allowMethodChoice,
+        touchIdAllowed: attachment !== 'cross-platform',
+        origin: validated.origin,
+        crossOrigin,
+        ...(topOrigin ? { topOrigin } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        request,
+      });
+    }
+
+    const userVerification =
+      pkRaw.userVerification === 'required' ||
+      pkRaw.userVerification === 'preferred' ||
+      pkRaw.userVerification === 'discouraged'
+        ? pkRaw.userVerification
+        : undefined;
+    const request: HybridGetAssertionOptions = {
+      rpId: validated.rpId,
+      challenge,
+      origin: validated.origin,
+      crossOrigin,
+      ...(topOrigin ? { topOrigin } : {}),
+      ...(sanitizeHybridDescriptors(pkRaw.allowCredentials)
+        ? { allowCredentials: sanitizeHybridDescriptors(pkRaw.allowCredentials) }
+        : {}),
+      ...(userVerification ? { userVerification } : {}),
+      ...(extensions ? { extensions } : {}),
+    };
+    return await manager.startHybridCeremony({
+      clientRequestId,
+      windowId: win.windowId,
+      paneId,
+      senderWebContentsId: event.sender.id,
+      operation: 'get',
+      allowMethodChoice: false,
+      touchIdAllowed: attachment !== 'cross-platform',
+      origin: validated.origin,
+      crossOrigin,
+      ...(topOrigin ? { topOrigin } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      request,
+    });
+  });
+
+  ipcMain.handle(WA.cancelHybridCeremony, (event, rawClientRequestId: unknown) => {
+    const { win, paneId, manager } = resolveTrustedWebAuthnPane(event);
+    const clientRequestId =
+      typeof rawClientRequestId === 'string'
+        ? rawClientRequestId
+        : rawClientRequestId && typeof rawClientRequestId === 'object'
+          ? asString((rawClientRequestId as Record<string, unknown>).clientRequestId)
+          : '';
+    if (!clientRequestId) return false;
+    return manager.cancelHybridByClientRequestId(clientRequestId, {
+      windowId: win.windowId,
+      paneId,
+    });
+  });
 
   // Command Bar (`⌘K`) IPC handlers.
   ipcMain.handle(IPC_CHANNELS.command.getState, (event) => {

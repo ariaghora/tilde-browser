@@ -89,6 +89,9 @@ export function requiresFullWindowTopLayerSurface(snapshot: WorkspaceSnapshot): 
   if (snapshot.pendingWebAuthnAccountPrompt) {
     return true;
   }
+  if (snapshot.pendingWebAuthnHybridPrompt) {
+    return true;
+  }
   return false;
 }
 

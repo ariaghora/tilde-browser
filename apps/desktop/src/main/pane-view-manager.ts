@@ -104,7 +104,13 @@ import {
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
 import { resolvePanePresentation } from './html-fullscreen';
 import { hostnameOf } from './url';
-import type { WebAuthnFrameLike, WebAuthnManager } from './webauthn';
+import {
+  isGooglePasskeyChallengeUrl,
+  type WebAuthnFrameLike,
+  type WebAuthnManager,
+} from './webauthn';
+
+const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
 
 export {
   applyPaneVisualZoomLimits,
@@ -1182,6 +1188,22 @@ export class PaneViewManager {
   getPaneIdForWebContents(wc: WebContents): string | null {
     for (const [paneId, record] of this.records.entries()) {
       if (record.view.webContents === wc) return paneId;
+    }
+    return null;
+  }
+
+  /**
+   * Resolves the owning browsing `paneId` for a WebAuthn IPC sender (live web
+   * pane or allowed OAuth popup), strictly excluding DevTools panes and shell views.
+   */
+  getWebAuthnPaneIdForWebContents(wc: WebContents): string | null {
+    for (const [paneId, record] of this.records.entries()) {
+      if (record.isDevToolsHost || this.targetByCompanion.has(paneId)) continue;
+      if (record.view.webContents === wc) return paneId;
+    }
+    const popupOpener = this.popupOpenerPaneByWebContents.get(wc);
+    if (popupOpener) {
+      return popupOpener;
     }
     return null;
   }
@@ -2661,7 +2683,9 @@ export class PaneViewManager {
     } else {
       this.attachWebContentsEvents(record);
       this.watchPageBackground(record);
-      this.webAuthnManager?.attachToWebContents(wc);
+      if (!this.panePreloadPath) {
+        this.webAuthnManager?.attachToWebContents(wc);
+      }
     }
     this.callbacks.onWebContentsCreated?.(paneId, wc);
 
@@ -2822,6 +2846,7 @@ export class PaneViewManager {
             autoHideMenuBar: true,
             webPreferences: {
               ...(this.browsingSession ? { session: this.browsingSession } : {}),
+              ...(this.panePreloadPath ? { preload: this.panePreloadPath } : {}),
               contextIsolation: true,
               sandbox: true,
               nodeIntegration: false,
@@ -2845,10 +2870,24 @@ export class PaneViewManager {
       const popupWc = childWindow?.webContents;
       if (!popupWc || popupWc.isDestroyed()) return;
       applyPaneVisualZoomLimits(popupWc, false);
-      this.webAuthnManager?.attachToWebContents(popupWc);
+      if (!this.panePreloadPath) {
+        this.webAuthnManager?.attachToWebContents(popupWc);
+      }
+      const popupWcId = popupWc.id;
       this.popupOpenerPaneByWebContents.set(popupWc, paneId);
       popupWc.once('destroyed', () => {
         this.popupOpenerPaneByWebContents.delete(popupWc);
+        this.webAuthnManager?.cancelHybridForSenderWebContents(popupWcId);
+      });
+      popupWc.on('did-navigate-in-page', (_ev, navUrl, isMainFrame) => {
+        if (!isMainFrame || !navUrl || popupWc.isDestroyed()) return;
+        if (isGooglePasskeyChallengeUrl(navUrl)) {
+          try {
+            popupWc.send(CH_WEBAUTHN_RECHECK);
+          } catch {
+            // ignore
+          }
+        }
       });
       popupWc.on('did-navigate', () => {
         applyPaneVisualZoomLimits(popupWc, false);
@@ -3039,6 +3078,13 @@ export class PaneViewManager {
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (!isMainFrame) return;
       record.requestedUrl = url;
+      if (url && isGooglePasskeyChallengeUrl(url) && !wc.isDestroyed()) {
+        try {
+          wc.send(CH_WEBAUTHN_RECHECK);
+        } catch {
+          // ignore
+        }
+      }
       const certError = sameOrigin(record.lastCertificateErrorUrl, url)
         ? record.lastCertificateError
         : null;
