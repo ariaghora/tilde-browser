@@ -149,15 +149,15 @@ Optional packaging overrides:
 
 <!-- dowel:claim key=doc-pipeline-signing-order kind=rationale supports=entity-59869e07506869c4,entity-c051325c3b2badb7,entity-b14c7ceb4f895e57,entity-64a004a98a9f4682,entity-09d23e5911f59e74,entity-51d8fb783919d47a -->
 1. **Assemble `Tilde.app` (`apps/desktop/scripts/package-mac.sh --no-dmg --no-adhoc`)**:
-   - Builds `@tilde/tiling-core`, `@tilde/ui`, and `@tilde/desktop`.
+   - Builds `@tilde/tiling-core`, `@tilde/ui`, and `@tilde/desktop`, plus the target-architecture native helpers (`dist/native/tilde-ble-scanner` via `build-ble-scanner.sh` and `dist/native/tilde-passkey-macos.node` via `build-passkey-addon.sh`).
    - Copies castLabs ECS `Electron.app` (or merges `arm64` + `x64` Mach-O binaries via `lipo -create` and bundles both V8 context snapshots for `--arch universal`).
    - Renames the main executable and all four Helper bundles (`Tilde Helper`, `GPU`, `Plugin`, `Renderer`), embeds `assets/icons/Tilde.icns`, removes `default_app.asar` and `ElectronAsarIntegrity`, and writes `Contents/Info.plist` (`CFBundleDisplayName=Tilde`, `com.tilde.browser`, `http`/`https` URL schemes, `NSRequiresAquaSystemAppearance=false`, `NSAppearanceName=NSAppearanceNameDarkAqua`, `NSHighResolutionCapable=true`).
-   - Bundles only production runtime files into `Contents/Resources/app/` (`dist/`, `packages/ui/dist/`, `node_modules/@tilde/tiling-core/{package.json,dist/}`, `assets/icons/icon-512.png`, and a stripped production `package.json`), excluding `*.map`, `*.d.ts`, `*.tsbuildinfo`, `test/`, `src/`, and `devDependencies`.
+   - Bundles only production runtime files into `Contents/Resources/app/` (`dist/`, including `dist/native/tilde-ble-scanner` and `dist/native/tilde-passkey-macos.node`, `packages/ui/dist/`, `node_modules/@tilde/tiling-core/{package.json,dist/}`, `assets/icons/icon-512.png`, and a stripped production `package.json`), excluding `*.map`, `*.d.ts`, `*.tsbuildinfo`, `test/`, `src/`, and `devDependencies`.
 2. **castLabs EVS VMP Signing (`apps/desktop/scripts/evs-sign.sh`) — MUST Run Before Apple Codesign**:
    - Runs `castlabs_evs.vmp sign-pkg` and `verify-pkg` (via `CASTLABS_EVS_PYTHON`, `python3`, or `uv run --with castlabs-evs python`) with `-H Tilde <parent_dir>`.
    - VMP writes `.sig` sidecars into the bundle and hashes Mach-O code segments independent of Apple's `LC_CODE_SIGNATURE`. Running EVS *before* Apple `codesign` ensures Apple seals the `.sig` files into `CodeResources`; running EVS afterward would invalidate the Apple signature.
 3. **Apple Hardened Runtime Codesigning (`codesign --options runtime --timestamp`)**:
-   - Strips extended attributes (`xattr -cr`) without touching VMP `.sig` files, then signs bottom-up inside-out: nested `.dylib` libraries (`libffmpeg.dylib`, `libvk_swiftshader.dylib`) → helper binaries (`chrome_crashpad_handler`, `app_shim_loader`, `Squirrel.framework/.../ShipIt`) → frameworks → `Tilde Helper*.app` (with `apps/desktop/build/entitlements.mac.inherit.plist`) → `Tilde.app` (with `apps/desktop/build/entitlements.mac.plist`).
+   - Strips extended attributes (`xattr -cr`) without touching VMP `.sig` files, then signs bottom-up inside-out: nested `.dylib` libraries (`libffmpeg.dylib`, `libvk_swiftshader.dylib`) → helper binaries & native addons (`chrome_crashpad_handler`, `app_shim_loader`, `Squirrel.framework/.../ShipIt`, `dist/native/tilde-ble-scanner`, `dist/native/tilde-passkey-macos.node`) → frameworks → `Tilde Helper*.app` (with `apps/desktop/build/entitlements.mac.inherit.plist`) → `Tilde.app` (with `apps/desktop/build/entitlements.mac.plist`, or a temporary merged entitlements plist when a provisioning profile is embedded).
    - Verifies the entire bundle with `codesign --verify --deep --strict --verbose=2`.
 4. **Compressed DMG Creation & DMG Signing**:
    - Packages the signed `Tilde.app` and an `/Applications` symlink into `Tilde-<version>-<arch>.dmg` (`hdiutil create -format UDZO`), then signs the `.dmg` with `APPLE_SIGNING_IDENTITY`.
@@ -244,6 +244,15 @@ macOS enforces that `keychain-access-groups` is a **provisioning-profile-backed*
    ```
 
 When no provisioning profile is configured, signed and unsigned releases still build, launch, and pass Gatekeeper cleanly without crashing, and Tilde's WebAuthn guard rejects unprovisioned platform passkey prompts cleanly with `NotAllowedError` so sites fall back to password/2FA instead of hanging.
+
+**Managed Web Browser Passkey Entitlement (`com.apple.developer.web-browser.public-key-credential`) & Native Passkey Addon**
+
+`com.apple.developer.web-browser.public-key-credential` is an Apple-managed entitlement required for macOS `ASAuthorizationController` browser passkeys backed by iCloud Keychain Touch ID. Because AMFI/`taskgated` immediately terminates (`SIGKILL`) any build signed with this entitlement unless its embedded provisioning profile authorizes it, `apps/desktop/build/entitlements.mac.plist` never declares it statically. Instead, `release-mac.sh` inspects the decoded `embedded.provisionprofile`'s `Entitlements` dictionary during provisioning-profile validation:
+
+- **When `<key>com.apple.developer.web-browser.public-key-credential</key><true/>` is present** in the provisioning profile, `release-mac.sh` automatically merges it into the temporary signing entitlements plist for `Tilde.app` and logs `Web Browser Passkey entitlement (iCloud Keychain Touch ID): ENABLED from provisioning profile`.
+- **When absent (or `<false/>`)**, `release-mac.sh` strictly omits it from the signing entitlements plist and logs that local Touch ID + Hybrid QR mode is active, ensuring existing provisioning profiles continue to build and launch cleanly without AMFI rejection.
+
+The in-process macOS `AuthenticationServices` N-API addon (`apps/desktop/native/tilde-passkey-macos.mm`) is compiled via `apps/desktop/scripts/build-passkey-addon.sh` during `apps/desktop` `build`/`start`/`smoke` scripts and during `package-mac.sh` for the target `--arch` (`arm64`, `x64`, or `universal`), bundled into `Tilde.app/Contents/Resources/app/dist/native/tilde-passkey-macos.node`, ad-hoc signed in `--unsigned` builds, and Developer ID Hardened Runtime signed (`--options runtime --timestamp`) inside-out alongside `tilde-ble-scanner` before signing `Tilde.app` in `release-mac.sh`.
 
 ## Standalone Verification Commands
 

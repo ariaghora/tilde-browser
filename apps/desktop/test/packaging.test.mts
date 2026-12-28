@@ -46,6 +46,7 @@ test('Hardened Runtime entitlements plists are valid XML and include Chromium/Wi
 test('macOS packaging, EVS signing, release, and DRM verification scripts pass bash syntax checks', () => {
   const scripts = [
     'build-ble-scanner.sh',
+    'build-passkey-addon.sh',
     'package-mac.sh',
     'install-mac.sh',
     'evs-sign.sh',
@@ -1478,6 +1479,7 @@ function createSignedTestProvisioningProfile(
     teamId: string;
     applicationIdentifier: string;
     keychainAccessGroups: string[];
+    webBrowserPublicKeyCredential?: boolean;
   },
 ): string {
   const keyPath = path.join(dir, `${fileName}.key.pem`);
@@ -1488,6 +1490,10 @@ function createSignedTestProvisioningProfile(
   const kagEntries = options.keychainAccessGroups
     .map((group) => `      <string>${group}</string>`)
     .join('\n');
+  const webBrowserPasskeyXml =
+    options.webBrowserPublicKeyCredential === undefined
+      ? ''
+      : `\n    <key>com.apple.developer.web-browser.public-key-credential</key>\n    <${options.webBrowserPublicKeyCredential ? 'true' : 'false'}/>`;
 
   writeFileSync(
     plistPath,
@@ -1504,7 +1510,7 @@ function createSignedTestProvisioningProfile(
     <key>keychain-access-groups</key>
     <array>
 ${kagEntries}
-    </array>
+    </array>${webBrowserPasskeyXml}
   </dict>
 </dict>
 </plist>
@@ -1567,6 +1573,11 @@ test('base entitlements.mac.plist and entitlements.mac.inherit.plist NEVER decla
       content.includes('com.apple.application-identifier'),
       false,
       `${fileName} must NEVER unconditionally declare com.apple.application-identifier`,
+    );
+    assert.equal(
+      content.includes('com.apple.developer.web-browser.public-key-credential'),
+      false,
+      `${fileName} must NEVER unconditionally declare com.apple.developer.web-browser.public-key-credential (AMFI SIGKILL without Apple-approved provisioning profile)`,
     );
   }
 });
@@ -1885,4 +1896,248 @@ test('release-mac.sh explicitly signs tilde-ble-scanner with hardened runtime be
   assert.ok(bleSignLine?.includes('--timestamp'), 'tilde-ble-scanner codesign must include --timestamp');
   assert.ok(bleSignIdx < mainSignIdx, 'tilde-ble-scanner must be signed before Tilde.app');
   assert.ok(mainSignIdx < verifyIdx, 'Tilde.app must be signed before deep verification');
+});
+
+test('apps/desktop/package.json wires build-passkey-addon.sh into build, start, and smoke scripts', () => {
+  const pkg = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8')) as {
+    scripts?: Record<string, string>;
+  };
+  for (const scriptName of ['build', 'start', 'smoke']) {
+    const cmd = pkg.scripts?.[scriptName] ?? '';
+    assert.ok(
+      cmd.includes('bash scripts/build-passkey-addon.sh'),
+      `apps/desktop/package.json "${scriptName}" script must run bash scripts/build-passkey-addon.sh`,
+    );
+    assert.ok(
+      cmd.includes('bash scripts/build-ble-scanner.sh'),
+      `apps/desktop/package.json "${scriptName}" script must keep bash scripts/build-ble-scanner.sh alongside build-passkey-addon.sh`,
+    );
+  }
+});
+
+test('package-mac.sh builds, verifies, bundles, and ad-hoc signs tilde-passkey-macos.node', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'package-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('build-passkey-addon.sh" --arch "${ARCH}"'),
+    'package-mac.sh must build tilde-passkey-macos.node for the target --arch',
+  );
+  assert.ok(
+    scriptContent.includes('"${DESKTOP_DIR}/dist/native/tilde-passkey-macos.node"'),
+    'package-mac.sh must verify dist/native/tilde-passkey-macos.node exists before bundling',
+  );
+  assert.ok(
+    scriptContent.includes('cp -f "${DESKTOP_DIR}/dist/native/tilde-passkey-macos.node" "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node"'),
+    'package-mac.sh must copy tilde-passkey-macos.node into Contents/Resources/app/dist/native/tilde-passkey-macos.node',
+  );
+  assert.ok(
+    scriptContent.includes('chmod 0755 "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node"'),
+    'package-mac.sh must set executable permissions (0755) on bundled tilde-passkey-macos.node',
+  );
+  assert.ok(
+    scriptContent.includes('codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node"'),
+    'package-mac.sh must ad-hoc sign tilde-passkey-macos.node in unsigned mode',
+  );
+});
+
+test('release-mac.sh explicitly signs tilde-passkey-macos.node with hardened runtime before signing Tilde.app', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'release-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('${app}/Contents/Resources/app/dist/native/tilde-passkey-macos.node'),
+    'release-mac.sh must include Contents/Resources/app/dist/native/tilde-passkey-macos.node in nested binary signing',
+  );
+
+  if (process.platform !== 'darwin') return;
+
+  const dryRunOut = execFileSync('bash', [path.join(scriptsDir, 'release-mac.sh'), '--dry-run'], {
+    encoding: 'utf8',
+    env: { ...process.env },
+  });
+  const passkeySignIdx = dryRunOut.indexOf(
+    'Contents/Resources/app/dist/native/tilde-passkey-macos.node',
+  );
+  const mainSignIdx = dryRunOut.indexOf('--entitlements "');
+  const verifyIdx = dryRunOut.indexOf('codesign --verify --deep --strict');
+
+  assert.ok(
+    passkeySignIdx >= 0,
+    'release-mac.sh --dry-run must show codesign for tilde-passkey-macos.node',
+  );
+  const passkeySignLine = dryRunOut
+    .split('\n')
+    .find((line) => line.includes('Contents/Resources/app/dist/native/tilde-passkey-macos.node'));
+  assert.ok(
+    passkeySignLine?.includes('--options runtime'),
+    'tilde-passkey-macos.node codesign must enable hardened runtime',
+  );
+  assert.ok(
+    passkeySignLine?.includes('--timestamp'),
+    'tilde-passkey-macos.node codesign must include --timestamp',
+  );
+  assert.ok(
+    passkeySignIdx < mainSignIdx,
+    'tilde-passkey-macos.node must be signed before Tilde.app',
+  );
+  assert.ok(mainSignIdx < verifyIdx, 'Tilde.app must be signed before deep verification');
+});
+
+test('release-mac.sh auto-detects com.apple.developer.web-browser.public-key-credential ONLY when true in provisioning profile', () => {
+  if (process.platform !== 'darwin') return;
+
+  const releaseScript = path.join(scriptsDir, 'release-mac.sh');
+  const baseEntitlements = path.join(buildDir, 'entitlements.mac.plist');
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-web-browser-passkey-entitlement-test-'));
+  const cleanEnv = {
+    ...process.env,
+    XDG_CONFIG_HOME: path.join(tempRoot, 'empty-xdg'),
+    TILDE_PROVISIONING_PROFILE: '',
+    APPLE_TEAM_ID: '',
+  };
+
+  try {
+    const profileWithout = createSignedTestProvisioningProfile(tempRoot, 'without-passkey.provisionprofile', {
+      teamId: 'ABCDE12345',
+      applicationIdentifier: 'ABCDE12345.com.tilde.browser',
+      keychainAccessGroups: ['ABCDE12345.*'],
+    });
+    const profileWithFalse = createSignedTestProvisioningProfile(tempRoot, 'false-passkey.provisionprofile', {
+      teamId: 'ABCDE12345',
+      applicationIdentifier: 'ABCDE12345.com.tilde.browser',
+      keychainAccessGroups: ['ABCDE12345.*'],
+      webBrowserPublicKeyCredential: false,
+    });
+    const profileWithTrue = createSignedTestProvisioningProfile(tempRoot, 'with-passkey.provisionprofile', {
+      teamId: 'ABCDE12345',
+      applicationIdentifier: 'ABCDE12345.com.tilde.browser',
+      keychainAccessGroups: ['ABCDE12345.*'],
+      webBrowserPublicKeyCredential: true,
+    });
+
+    // 1. Dry-run with profile lacking the managed entitlement -> strictly omitted, local Touch ID + Hybrid QR active
+    const outWithout = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--provisioning-profile', profileWithout],
+      { encoding: 'utf8', env: cleanEnv },
+    );
+    assert.ok(
+      outWithout.includes('local Touch ID + Hybrid QR mode active'),
+      'dry-run without managed passkey entitlement must log local Touch ID + Hybrid QR mode active',
+    );
+    assert.equal(
+      outWithout.includes('ENABLED from provisioning profile'),
+      false,
+      'dry-run without managed passkey entitlement must not report it as enabled',
+    );
+    assert.equal(
+      outWithout.includes('com.apple.developer.web-browser.public-key-credential=true'),
+      false,
+      'dry-run without managed passkey entitlement must not plan to inject it',
+    );
+
+    // 2. Dry-run with profile setting <false/> -> strictly omitted
+    const outWithFalse = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--provisioning-profile', profileWithFalse],
+      { encoding: 'utf8', env: cleanEnv },
+    );
+    assert.ok(
+      outWithFalse.includes('local Touch ID + Hybrid QR mode active'),
+      'dry-run with <false/> managed passkey entitlement must fall back to local Touch ID + Hybrid QR mode',
+    );
+    assert.equal(
+      outWithFalse.includes('ENABLED from provisioning profile'),
+      false,
+      'dry-run with <false/> managed passkey entitlement must not enable it',
+    );
+    assert.equal(
+      outWithFalse.includes('com.apple.developer.web-browser.public-key-credential=true'),
+      false,
+      'dry-run with <false/> managed passkey entitlement must not plan to inject it',
+    );
+
+    // 3. Dry-run with profile setting <true/> -> enabled and merged
+    const outWithTrue = execFileSync(
+      'bash',
+      [releaseScript, '--dry-run', '--provisioning-profile', profileWithTrue],
+      { encoding: 'utf8', env: cleanEnv },
+    );
+    assert.ok(
+      outWithTrue.includes('Web Browser Passkey entitlement (iCloud Keychain Touch ID): ENABLED from provisioning profile'),
+      'dry-run with <true/> managed passkey entitlement must log ENABLED from provisioning profile',
+    );
+    assert.ok(
+      outWithTrue.includes('com.apple.developer.web-browser.public-key-credential=true'),
+      'dry-run with <true/> managed passkey entitlement must include it in merged entitlements plan',
+    );
+
+    // 4. Directly exercise validate_provisioning_profile + generate_merged_webauthn_entitlements from release-mac.sh
+    //    to verify the actual generated signing entitlements XML plists.
+    const releaseScriptSource = readFileSync(releaseScript, 'utf8');
+    const extractBashFn = (name: string): string => {
+      const start = releaseScriptSource.indexOf(`${name}() {`);
+      assert.ok(start !== -1, `release-mac.sh must define ${name}()`);
+      const end = releaseScriptSource.indexOf('\n}\n', start);
+      assert.ok(end !== -1, `release-mac.sh must close ${name}()`);
+      return releaseScriptSource.slice(start, end + 2);
+    };
+
+    const harnessScript = path.join(tempRoot, 'entitlements-harness.sh');
+    writeFileSync(
+      harnessScript,
+      `#!/usr/bin/env bash
+set -euo pipefail
+WEBAUTHN_TOUCH_ID_ENABLED=0
+PROFILE_TEAM_ID=""
+PROFILE_APP_ID=""
+WEBAUTHN_KEYCHAIN_GROUP=""
+WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED=0
+${extractBashFn('validate_provisioning_profile')}
+${extractBashFn('generate_merged_webauthn_entitlements')}
+validate_provisioning_profile "$1" "com.tilde.browser" ""
+generate_merged_webauthn_entitlements "$2" "$3" "\${PROFILE_APP_ID}" "\${WEBAUTHN_KEYCHAIN_GROUP}" "\${WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED}"
+`,
+      'utf8',
+    );
+
+    const mergedWithout = path.join(tempRoot, 'merged-without.plist');
+    execFileSync('bash', [harnessScript, profileWithout, baseEntitlements, mergedWithout], {
+      stdio: 'pipe',
+    });
+    const xmlWithout = readFileSync(mergedWithout, 'utf8');
+    assert.ok(xmlWithout.includes('<key>com.apple.application-identifier</key>'));
+    assert.ok(xmlWithout.includes('<string>ABCDE12345.com.tilde.browser</string>'));
+    assert.ok(xmlWithout.includes('<key>keychain-access-groups</key>'));
+    assert.ok(xmlWithout.includes('<string>ABCDE12345.com.tilde.browser.webauthn</string>'));
+    assert.equal(
+      xmlWithout.includes('com.apple.developer.web-browser.public-key-credential'),
+      false,
+      'merged entitlements plist must strictly OMIT com.apple.developer.web-browser.public-key-credential when absent from profile',
+    );
+
+    const mergedFalse = path.join(tempRoot, 'merged-false.plist');
+    execFileSync('bash', [harnessScript, profileWithFalse, baseEntitlements, mergedFalse], {
+      stdio: 'pipe',
+    });
+    const xmlFalse = readFileSync(mergedFalse, 'utf8');
+    assert.equal(
+      xmlFalse.includes('com.apple.developer.web-browser.public-key-credential'),
+      false,
+      'merged entitlements plist must strictly OMIT com.apple.developer.web-browser.public-key-credential when profile sets <false/>',
+    );
+
+    const mergedTrue = path.join(tempRoot, 'merged-true.plist');
+    execFileSync('bash', [harnessScript, profileWithTrue, baseEntitlements, mergedTrue], {
+      stdio: 'pipe',
+    });
+    const xmlTrue = readFileSync(mergedTrue, 'utf8');
+    assert.ok(xmlTrue.includes('<key>com.apple.application-identifier</key>'));
+    assert.ok(xmlTrue.includes('<key>keychain-access-groups</key>'));
+    assert.match(
+      xmlTrue,
+      /<key>com\.apple\.developer\.web-browser\.public-key-credential<\/key>\s*<true\/>/,
+      'merged entitlements plist must include com.apple.developer.web-browser.public-key-credential = <true/> when profile sets <true/>',
+    );
+    execFileSync('plutil', ['-lint', mergedTrue], { stdio: 'pipe' });
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

@@ -127,6 +127,7 @@ WEBAUTHN_TOUCH_ID_ENABLED=0
 PROFILE_TEAM_ID=""
 PROFILE_APP_ID=""
 WEBAUTHN_KEYCHAIN_GROUP=""
+WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED=0
 ARM64_APP_OVERRIDE="${CASTLABS_ELECTRON_ARM64_APP:-}"
 X64_APP_OVERRIDE="${CASTLABS_ELECTRON_X64_APP:-}"
 
@@ -607,8 +608,30 @@ validate_provisioning_profile() {
           .replace(/&quot;/g, "\"")
           .replace(/&apos;/g, "\x27");
 
-      const entMatch = /<key>\s*Entitlements\s*<\/key>\s*<dict>([\s\S]*?)<\/dict>/i.exec(xml);
-      const entXml = entMatch ? entMatch[1] : xml;
+      const extractDictBody = (source, keyName) => {
+        const startRe = new RegExp(`<key>\\s*${keyName}\\s*</key>\\s*<dict>`, "i");
+        const startMatch = startRe.exec(source);
+        if (!startMatch) return null;
+        const startIdx = startMatch.index + startMatch[0].length;
+        let depth = 1;
+        const tagRe = /<\/?dict\b[^>]*>/gi;
+        tagRe.lastIndex = startIdx;
+        let m;
+        while ((m = tagRe.exec(source)) !== null) {
+          if (m[0].startsWith("</")) {
+            depth -= 1;
+            if (depth === 0) {
+              return source.slice(startIdx, m.index);
+            }
+          } else if (!m[0].endsWith("/>")) {
+            depth += 1;
+          }
+        }
+        return null;
+      };
+
+      const entitlementsDict = extractDictBody(xml, "Entitlements");
+      const entXml = entitlementsDict !== null ? entitlementsDict : xml;
 
       const appIdMatch =
         /<key>\s*(?:com\.apple\.)?application-identifier\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(entXml);
@@ -673,13 +696,20 @@ validate_provisioning_profile() {
         process.exit(1);
       }
 
-      process.stdout.write(`${teamId}\t${resolvedAppId}\t${webauthnGroup}`);
+      const hasWebBrowserPasskey = Boolean(
+        entitlementsDict !== null &&
+          /<key>\s*com\.apple\.developer\.web-browser\.public-key-credential\s*<\/key>\s*<true\s*\/>/i.test(
+            entitlementsDict,
+          ),
+      );
+
+      process.stdout.write(`${teamId}\t${resolvedAppId}\t${webauthnGroup}\t${hasWebBrowserPasskey ? "1" : "0"}`);
     ' <<< "${decoded_plist}"
   )"; then
     exit 1
   fi
 
-  IFS=$'\t' read -r PROFILE_TEAM_ID PROFILE_APP_ID WEBAUTHN_KEYCHAIN_GROUP <<< "${parsed}"
+  IFS=$'\t' read -r PROFILE_TEAM_ID PROFILE_APP_ID WEBAUTHN_KEYCHAIN_GROUP WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED <<< "${parsed}"
   WEBAUTHN_TOUCH_ID_ENABLED=1
 }
 
@@ -688,10 +718,11 @@ generate_merged_webauthn_entitlements() {
   local out_plist="$2"
   local app_id="$3"
   local keychain_group="$4"
+  local web_browser_passkey_enabled="${5:-0}"
 
   node -e '
     const fs = require("node:fs");
-    const [basePath, outPath, appId, keychainGroup] = process.argv.slice(1);
+    const [basePath, outPath, appId, keychainGroup, webBrowserPasskeyEnabled] = process.argv.slice(1);
     const escapeXml = (s) =>
       s
         .replace(/&/g, "&amp;")
@@ -706,11 +737,15 @@ generate_merged_webauthn_entitlements() {
       console.error(`error: invalid base entitlements plist (missing </dict>): ${basePath}`);
       process.exit(1);
     }
-    if (baseXml.includes("<key>keychain-access-groups</key>") || baseXml.includes("<key>com.apple.application-identifier</key>")) {
-      console.error(`error: base entitlements plist must not pre-declare keychain-access-groups or com.apple.application-identifier: ${basePath}`);
+    if (
+      baseXml.includes("<key>keychain-access-groups</key>") ||
+      baseXml.includes("<key>com.apple.application-identifier</key>") ||
+      baseXml.includes("<key>com.apple.developer.web-browser.public-key-credential</key>")
+    ) {
+      console.error(`error: base entitlements plist must not pre-declare keychain-access-groups, com.apple.application-identifier, or com.apple.developer.web-browser.public-key-credential: ${basePath}`);
       process.exit(1);
     }
-    const injected = [
+    const injectedLines = [
       "  <!-- Provisioning-profile-backed Touch ID WebAuthn entitlements (injected conditionally by release-mac.sh). -->",
       "  <key>com.apple.application-identifier</key>",
       `  <string>${escapeXml(appId)}</string>`,
@@ -718,10 +753,18 @@ generate_merged_webauthn_entitlements() {
       "  <array>",
       `    <string>${escapeXml(keychainGroup)}</string>`,
       "  </array>",
-    ].join("\n") + "\n";
+    ];
+    if (webBrowserPasskeyEnabled === "1") {
+      injectedLines.push(
+        "  <!-- Managed Web Browser Passkey entitlement (auto-detected from embedded.provisionprofile). -->",
+        "  <key>com.apple.developer.web-browser.public-key-credential</key>",
+        "  <true/>",
+      );
+    }
+    const injected = injectedLines.join("\n") + "\n";
     const merged = baseXml.slice(0, closeIdx) + injected + baseXml.slice(closeIdx);
     fs.writeFileSync(outPath, merged, "utf8");
-  ' "${base_plist}" "${out_plist}" "${app_id}" "${keychain_group}"
+  ' "${base_plist}" "${out_plist}" "${app_id}" "${keychain_group}" "${web_browser_passkey_enabled}"
 
   plutil -lint "${out_plist}" >/dev/null
 }
@@ -865,6 +908,11 @@ if [[ "${UNSIGNED}" -eq 1 ]]; then
   echo "  Touch ID Passkeys: disabled (--unsigned mode; requires signed build + --provisioning-profile)"
 elif [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
   echo "  Touch ID Passkeys: enabled (${WEBAUTHN_KEYCHAIN_GROUP}; profile ${PROVISIONING_PROFILE_SOURCE}: ${PROVISIONING_PROFILE})"
+  if [[ "${WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED}" -eq 1 ]]; then
+    echo "  Web Browser Passkey entitlement (iCloud Keychain Touch ID): ENABLED from provisioning profile"
+  else
+    echo "  Web Browser Passkey entitlement (iCloud Keychain Touch ID): omitted (not in provisioning profile; local Touch ID + Hybrid QR mode active)"
+  fi
 elif [[ "${UPDATE_ASSETS_ONLY}" -eq 0 ]]; then
   echo "  Touch ID Passkeys: disabled (no provisioning profile; pass --provisioning-profile <path> to enable)"
 fi
@@ -1032,7 +1080,12 @@ sign_apple_bundle() {
     if [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
       echo "[dry-run] # 0. Embed Developer ID provisioning profile & generate merged Touch ID WebAuthn entitlements"
       echo "[dry-run] cp -f \"${PROVISIONING_PROFILE}\" \"${app}/Contents/embedded.provisionprofile\""
-      echo "[dry-run] # Merge ${ENTITLEMENTS_MAIN} + com.apple.application-identifier=${PROFILE_APP_ID} + keychain-access-groups=[${WEBAUTHN_KEYCHAIN_GROUP}] -> <temp-merged-entitlements.plist>"
+      if [[ "${WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED}" -eq 1 ]]; then
+        echo "[dry-run] # Merge ${ENTITLEMENTS_MAIN} + com.apple.application-identifier=${PROFILE_APP_ID} + keychain-access-groups=[${WEBAUTHN_KEYCHAIN_GROUP}] + com.apple.developer.web-browser.public-key-credential=true -> <temp-merged-entitlements.plist>"
+      else
+        echo "[dry-run] # Merge ${ENTITLEMENTS_MAIN} + com.apple.application-identifier=${PROFILE_APP_ID} + keychain-access-groups=[${WEBAUTHN_KEYCHAIN_GROUP}] -> <temp-merged-entitlements.plist>"
+        echo "[dry-run] # Note: com.apple.developer.web-browser.public-key-credential omitted (not in provisioning profile; local Touch ID + Hybrid QR mode active)"
+      fi
       main_entitlements="<temp-merged-entitlements.plist>"
     else
       echo "[dry-run] # Note: Touch ID WebAuthn passkeys disabled (no --provisioning-profile supplied; using base ${ENTITLEMENTS_MAIN} without keychain-access-groups)"
@@ -1041,11 +1094,12 @@ sign_apple_bundle() {
     echo "[dry-run] # 1. Sign nested .dylib libraries inside Contents/Frameworks with --options runtime --timestamp"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
-    echo "[dry-run] # 2. Sign nested helper executables (chrome_crashpad_handler, app_shim_loader, ShipIt, tilde-ble-scanner)"
+    echo "[dry-run] # 2. Sign nested helper executables & native addons (chrome_crashpad_handler, app_shim_loader, ShipIt, tilde-ble-scanner, tilde-passkey-macos.node)"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Resources/app/dist/native/tilde-ble-scanner\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Resources/app/dist/native/tilde-passkey-macos.node\""
     echo "[dry-run] # 3. Sign embedded frameworks"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Mantle.framework\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
@@ -1062,13 +1116,19 @@ sign_apple_bundle() {
 
   if [[ "${WEBAUTHN_TOUCH_ID_ENABLED}" -eq 1 ]]; then
     echo "==> Embedding provisioning profile for Touch ID WebAuthn (${WEBAUTHN_KEYCHAIN_GROUP})"
+    if [[ "${WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED}" -eq 1 ]]; then
+      echo "==> Web Browser Passkey entitlement (iCloud Keychain Touch ID): ENABLED from provisioning profile"
+    else
+      echo "==> Web Browser Passkey entitlement (iCloud Keychain Touch ID): omitted (not in provisioning profile; local Touch ID + Hybrid QR mode active)"
+    fi
     cp -f "${PROVISIONING_PROFILE}" "${app}/Contents/embedded.provisionprofile"
     temp_entitlements="$(mktemp "${TMPDIR:-/tmp}/tilde-entitlements-webauthn.XXXXXX.plist")"
     generate_merged_webauthn_entitlements \
       "${ENTITLEMENTS_MAIN}" \
       "${temp_entitlements}" \
       "${PROFILE_APP_ID}" \
-      "${WEBAUTHN_KEYCHAIN_GROUP}"
+      "${WEBAUTHN_KEYCHAIN_GROUP}" \
+      "${WEB_BROWSER_PASSKEY_ENTITLEMENT_ENABLED}"
     main_entitlements="${temp_entitlements}"
   else
     rm -f "${app}/Contents/embedded.provisionprofile"
@@ -1083,12 +1143,13 @@ sign_apple_bundle() {
     codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${dylib}"
   done < <(find "${app}/Contents/Frameworks" -type f -name '*.dylib' -print0)
 
-  # 2. Sign nested helper binaries (crashpad, app_shim_loader, Squirrel ShipIt, native BLE scanner)
+  # 2. Sign nested helper binaries & native addons (crashpad, app_shim_loader, Squirrel ShipIt, native BLE scanner, native passkey addon)
   for helper_bin in \
     "${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler" \
     "${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader" \
     "${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt" \
-    "${app}/Contents/Resources/app/dist/native/tilde-ble-scanner"; do
+    "${app}/Contents/Resources/app/dist/native/tilde-ble-scanner" \
+    "${app}/Contents/Resources/app/dist/native/tilde-passkey-macos.node"; do
     if [[ -f "${helper_bin}" ]]; then
       codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${helper_bin}"
     fi
