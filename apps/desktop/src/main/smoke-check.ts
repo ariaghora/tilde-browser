@@ -12557,12 +12557,24 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 let toJsonOk = false;
                 let toJsonId = null;
                 let toJsonError = null;
+                let toJsonWritableStrict = false;
                 try {
                   const j = cred.toJSON();
                   toJsonOk = Boolean(j && typeof j === 'object');
                   toJsonId = j && j.id ? String(j.id) : null;
                 } catch (e) {
                   toJsonError = String(e);
+                }
+                try {
+                  'use strict';
+                  const custom = () => ({ id: cred.id, overridden: true });
+                  cred.toJSON = custom;
+                  const overridden = cred.toJSON();
+                  toJsonWritableStrict = Boolean(
+                    cred.toJSON === custom && overridden && overridden.overridden === true,
+                  );
+                } catch (e) {
+                  toJsonError = toJsonError || String(e);
                 }
                 let clientDataParsed = null;
                 try {
@@ -12588,6 +12600,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   toJsonIsFn: typeof cred.toJSON === 'function',
                   toJsonOk,
                   toJsonMatchesId: toJsonId === cred.id,
+                  toJsonWritableStrict,
                   toJsonError,
                 };
               })
@@ -12685,6 +12698,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             hybridGetPageResult?.toJsonIsFn === true &&
             hybridGetPageResult?.toJsonOk === true &&
             hybridGetPageResult?.toJsonMatchesId === true &&
+            hybridGetPageResult?.toJsonWritableStrict === true &&
             !hybridGetPageResult?.toJsonError &&
             !webAuthnWindow.topPopoverOverlay.isMounted(),
         );
@@ -12728,12 +12742,24 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                   let toJsonOk = false;
                   let toJsonId = null;
                   let toJsonError = null;
+                  let toJsonWritableStrict = false;
                   try {
                     const j = cred.toJSON();
                     toJsonOk = Boolean(j && typeof j === 'object');
                     toJsonId = j && j.id ? String(j.id) : null;
                   } catch (e) {
                     toJsonError = String(e);
+                  }
+                  try {
+                    'use strict';
+                    const custom = () => ({ id: cred.id, overridden: true });
+                    cred.toJSON = custom;
+                    const overridden = cred.toJSON();
+                    toJsonWritableStrict = Boolean(
+                      cred.toJSON === custom && overridden && overridden.overridden === true,
+                    );
+                  } catch (e) {
+                    toJsonError = toJsonError || String(e);
                   }
                   const authData = cred.response.getAuthenticatorData();
                   const pubKey = cred.response.getPublicKey();
@@ -12766,6 +12792,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                     toJsonIsFn: typeof cred.toJSON === 'function',
                     toJsonOk,
                     toJsonMatchesId: toJsonId === cred.id,
+                    toJsonWritableStrict,
                     toJsonError,
                   };
                 })
@@ -12890,6 +12917,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               hybridCreatePageResult?.toJsonIsFn === true &&
               hybridCreatePageResult?.toJsonOk === true &&
               hybridCreatePageResult?.toJsonMatchesId === true &&
+              hybridCreatePageResult?.toJsonWritableStrict === true &&
               !hybridCreatePageResult?.toJsonError &&
               !webAuthnWindow.topPopoverOverlay.isMounted(),
           );

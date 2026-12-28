@@ -1121,7 +1121,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             },
             enumerable: true,
             configurable: true,
-            writable: false,
+            writable: true,
           },
           getAuthenticatorData: {
             value: function getAuthenticatorData() {
@@ -1129,7 +1129,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             },
             enumerable: true,
             configurable: true,
-            writable: false,
+            writable: true,
           },
           getPublicKey: {
             value: function getPublicKey() {
@@ -1137,7 +1137,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             },
             enumerable: true,
             configurable: true,
-            writable: false,
+            writable: true,
           },
           getPublicKeyAlgorithm: {
             value: function getPublicKeyAlgorithm() {
@@ -1145,7 +1145,7 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
             },
             enumerable: true,
             configurable: true,
-            writable: false,
+            writable: true,
           },
         });
 
@@ -1227,13 +1227,13 @@ function buildWebAuthnHybridMainWorldScript(handshakeNonce: string): string {
           },
           enumerable: true,
           configurable: true,
-          writable: false,
+          writable: true,
         },
         toJSON: {
           value: toJsonFn,
           enumerable: true,
           configurable: true,
-          writable: false,
+          writable: true,
         },
       });
 
