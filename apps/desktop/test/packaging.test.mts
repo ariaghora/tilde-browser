@@ -819,6 +819,7 @@ test('GitHub Actions macOS release workflow triggers, cleans up, and uses only d
     'APP_STORE_CONNECT_API_KEY_ID',
     'APP_STORE_CONNECT_API_ISSUER_ID',
     'APP_STORE_CONNECT_API_KEY_P8_B64',
+    'APPLE_PROVISIONING_PROFILE_BASE64',
     'EVS_CONFIG_B64',
     'EVS_ACCOUNT_NAME',
     'EVS_PASSWD',
