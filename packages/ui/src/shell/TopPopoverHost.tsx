@@ -18,6 +18,7 @@ import type {
   ToastSnapshot,
   TopPopoverState,
   UrlSuggestion,
+  WebAuthnAccountPromptSnapshot,
   WebStoreInstallPromptSnapshot,
   WorkspaceSnapshot,
 } from '../bridge-types';
@@ -49,6 +50,7 @@ import {
   FolderIcon,
   GlobeIcon,
   HistoryIcon,
+  KeyRoundIcon,
   LayersIcon,
   LayoutGridIcon,
   Maximize2Icon,
@@ -2237,6 +2239,273 @@ function TopExtensionInstallSheet({
   );
 }
 
+interface TopWebAuthnAccountSheetProps {
+  prompt: WebAuthnAccountPromptSnapshot;
+  onRespond: (requestId: string, credentialId: string | null) => Promise<void> | void;
+}
+
+function TopWebAuthnAccountSheet({ prompt, onRespond }: TopWebAuthnAccountSheetProps) {
+  const titleId = useId();
+  const descId = useId();
+  const listId = useId();
+  const accounts = prompt.accounts ?? [];
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(prompt.requestId);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    requestIdRef.current = prompt.requestId;
+    submittingRef.current = false;
+    setSubmitting(false);
+    setSelectedIndex(0);
+    const frame = window.requestAnimationFrame(() => {
+      const firstOption = optionRefs.current[0];
+      if (firstOption) {
+        firstOption.focus();
+      } else {
+        sheetRef.current?.focus();
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+    };
+  }, [prompt.requestId]);
+
+  const clampedIndex =
+    accounts.length > 0 ? clamp(selectedIndex, 0, accounts.length - 1) : -1;
+  const selectedAccount = clampedIndex >= 0 ? accounts[clampedIndex] : null;
+
+  useEffect(() => {
+    if (clampedIndex >= 0) {
+      optionRefs.current[clampedIndex]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [clampedIndex]);
+
+  const submitChoice = useCallback(
+    async (credentialId: string | null): Promise<void> => {
+      if (submittingRef.current) {
+        return;
+      }
+      submittingRef.current = true;
+      setSubmitting(true);
+      const activeRequestId = prompt.requestId;
+      try {
+        await onRespond(activeRequestId, credentialId);
+      } catch (error) {
+        console.error('[tilde] respondWebAuthnAccount failed', error);
+        if (mountedRef.current && requestIdRef.current === activeRequestId) {
+          submittingRef.current = false;
+          setSubmitting(false);
+        }
+      }
+    },
+    [onRespond, prompt.requestId],
+  );
+
+  const handleCancel = useCallback((): void => {
+    void submitChoice(null);
+  }, [submitChoice]);
+
+  const handleConfirm = useCallback(
+    (credentialId?: string): void => {
+      const resolvedId = credentialId ?? selectedAccount?.credentialId ?? null;
+      if (!resolvedId) {
+        return;
+      }
+      void submitChoice(resolvedId);
+    },
+    [selectedAccount, submitChoice],
+  );
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (submittingRef.current) {
+        if (
+          event.key === 'Escape' ||
+          event.key === 'Enter' ||
+          event.key === 'ArrowDown' ||
+          event.key === 'ArrowUp'
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        handleCancel();
+        return;
+      }
+
+      if (event.key === 'ArrowDown') {
+        if (accounts.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          setSelectedIndex((prev) => clamp(prev + 1, 0, accounts.length - 1));
+        }
+        return;
+      }
+
+      if (event.key === 'ArrowUp') {
+        if (accounts.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          setSelectedIndex((prev) => clamp(prev - 1, 0, accounts.length - 1));
+        }
+        return;
+      }
+
+      if (event.key === 'Enter') {
+        const target = event.target instanceof HTMLElement ? event.target : null;
+        if (target?.closest('[data-webauthn-cancel="true"]')) {
+          return;
+        }
+        if (selectedAccount) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleConfirm(selectedAccount.credentialId);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [accounts.length, handleCancel, handleConfirm, selectedAccount]);
+
+  const activeOptionId =
+    clampedIndex >= 0 ? `${listId}-option-${clampedIndex}` : undefined;
+
+  return (
+    <div
+      className="tilde-scrim tilde-webauthn-backdrop"
+      data-no-drag
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && !submittingRef.current) {
+          handleCancel();
+        }
+      }}
+    >
+      <SheetSurface
+        ref={sheetRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        className="tilde-webauthn-sheet"
+      >
+        <div className="tilde-webauthn-header">
+          <div className="tilde-webauthn-icon" aria-hidden="true">
+            <KeyRoundIcon size={18} strokeWidth={1.6} />
+          </div>
+          <div className="tilde-webauthn-heading">
+            <h2 id={titleId} className="tilde-webauthn-title">
+              Choose a Passkey
+            </h2>
+            <p id={descId} className="tilde-webauthn-subtitle">
+              Sign in to <span className="tilde-webauthn-rp">{prompt.relyingPartyId}</span>
+            </p>
+          </div>
+          <IconButton
+            label="Cancel Passkey Sign-In"
+            title="Cancel (Esc)"
+            data-webauthn-cancel="true"
+            disabled={submitting}
+            onClick={handleCancel}
+          >
+            <XIcon size={14} />
+          </IconButton>
+        </div>
+
+        {accounts.length > 0 ? (
+          <div
+            id={listId}
+            className="tilde-webauthn-list"
+            role="listbox"
+            aria-label="Passkeys"
+            aria-activedescendant={activeOptionId}
+          >
+            {accounts.map((account, index) => {
+              const isSelected = index === clampedIndex;
+              const trimmedDisplay = account.displayName?.trim() ?? '';
+              const primaryLabel = trimmedDisplay || account.name;
+              const secondaryLabel =
+                trimmedDisplay && account.name && trimmedDisplay !== account.name
+                  ? account.name
+                  : null;
+              return (
+                <button
+                  key={account.credentialId}
+                  ref={(node) => {
+                    optionRefs.current[index] = node;
+                  }}
+                  id={`${listId}-option-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  disabled={submitting}
+                  className={`tilde-webauthn-option${isSelected ? ' is-selected' : ''}`}
+                  onClick={() => setSelectedIndex(index)}
+                  onDoubleClick={() => handleConfirm(account.credentialId)}
+                >
+                  <span className="tilde-webauthn-option__icon" aria-hidden="true">
+                    <KeyRoundIcon size={15} strokeWidth={1.6} />
+                  </span>
+                  <span className="tilde-webauthn-option__text">
+                    <span className="tilde-webauthn-option__primary">{primaryLabel}</span>
+                    {secondaryLabel ? (
+                      <span className="tilde-webauthn-option__secondary">{secondaryLabel}</span>
+                    ) : null}
+                  </span>
+                  <span className="tilde-webauthn-option__check" aria-hidden="true">
+                    {isSelected ? <CheckIcon size={14} /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="tilde-webauthn-empty">No passkeys available for this site.</div>
+        )}
+
+        <div className="tilde-webauthn-actions">
+          <Button
+            variant="secondary"
+            data-webauthn-cancel="true"
+            disabled={submitting}
+            onClick={handleCancel}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="default"
+            disabled={submitting || !selectedAccount}
+            onClick={() => handleConfirm()}
+          >
+            {submitting ? 'Continuing…' : 'Continue'}
+          </Button>
+        </div>
+      </SheetSurface>
+    </div>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -2405,7 +2674,12 @@ export function TopPopoverHost({
       popoverKind === 'pane-overflow-menu' ||
       popoverKind === 'tabbar-overflow-menu' ||
       popoverKind === 'profile-switcher';
-    if (!handlesGlobalEsc || state?.pendingHttpAuth || state?.pendingExtensionInstall) {
+    if (
+      !handlesGlobalEsc ||
+      state?.pendingHttpAuth ||
+      state?.pendingExtensionInstall ||
+      state?.pendingWebAuthnAccountPrompt
+    ) {
       return undefined;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -2419,7 +2693,13 @@ export function TopPopoverHost({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [popoverKind, state?.pendingHttpAuth, state?.pendingExtensionInstall, handleCloseTopPopover]);
+  }, [
+    popoverKind,
+    state?.pendingHttpAuth,
+    state?.pendingExtensionInstall,
+    state?.pendingWebAuthnAccountPrompt,
+    handleCloseTopPopover,
+  ]);
 
   const resolvedSiteInfo: UiSiteInfoSnapshot | null = useMemo(() => {
     if (popoverKind !== 'site-info') {
@@ -2549,6 +2829,13 @@ export function TopPopoverHost({
     [bridge],
   );
 
+  const handleRespondWebAuthnAccount = useCallback(
+    async (requestId: string, credentialId: string | null): Promise<void> => {
+      await bridge.respondWebAuthnAccount?.(requestId, credentialId);
+    },
+    [bridge],
+  );
+
   const toastItems: ToastItem[] = useMemo(
     () =>
       (state?.toasts ?? []).map((toast) => ({
@@ -2613,7 +2900,11 @@ export function TopPopoverHost({
           viewport={effectiveViewport}
           bridge={bridge}
           keyboardDisabled={
-            Boolean(state.pendingHttpAuth || state.pendingExtensionInstall) || !standalone
+            Boolean(
+              state.pendingHttpAuth ||
+                state.pendingExtensionInstall ||
+                state.pendingWebAuthnAccountPrompt,
+            ) || !standalone
           }
           onClose={handleCloseTopPopover}
         />
@@ -2704,6 +2995,13 @@ export function TopPopoverHost({
           activeProfileName={state.activeProfile?.name}
           onConfirm={handleConfirmWebStoreInstall}
           onCancel={handleCancelWebStoreInstall}
+        />
+      ) : null}
+
+      {state?.pendingWebAuthnAccountPrompt ? (
+        <TopWebAuthnAccountSheet
+          prompt={state.pendingWebAuthnAccountPrompt}
+          onRespond={handleRespondWebAuthnAccount}
         />
       ) : null}
 

@@ -44,6 +44,8 @@ import type {
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebAuthnAccountPromptSnapshot,
+  WebAuthnCapabilityStatus,
   WebStoreInstallPromptSnapshot,
   WebStoreInstallResult,
   WebStoreInstallSource,
@@ -161,6 +163,8 @@ interface MockStore {
   siteCookieCounts: Record<string, number>;
   pendingPermission: PendingPermissionPrompt | null;
   pendingHttpAuth: HttpAuthPromptSnapshot | null;
+  pendingWebAuthnAccountPrompt: WebAuthnAccountPromptSnapshot | null;
+  webAuthnStatus: WebAuthnCapabilityStatus;
   toasts: ToastSnapshot[];
   profiles: ProfileSummary[];
   activeProfileId: string;
@@ -862,6 +866,12 @@ function createInitialStore(): MockStore {
     siteCookieCounts,
     pendingPermission: null,
     pendingHttpAuth: null,
+    pendingWebAuthnAccountPrompt: null,
+    webAuthnStatus: {
+      touchIdConfigured: false,
+      keychainAccessGroup: null,
+      reason: 'not-packaged',
+    },
     toasts: [],
     profiles: [
       {
@@ -1483,6 +1493,13 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
     hoveredLinkUrl: store.hoveredLinkUrl,
     pendingPermission: store.pendingPermission ? { ...store.pendingPermission } : null,
     pendingHttpAuth: store.pendingHttpAuth ? { ...store.pendingHttpAuth } : null,
+    pendingWebAuthnAccountPrompt: store.pendingWebAuthnAccountPrompt
+      ? {
+          ...store.pendingWebAuthnAccountPrompt,
+          accounts: store.pendingWebAuthnAccountPrompt.accounts.map((account) => ({ ...account })),
+        }
+      : null,
+    webAuthnStatus: { ...store.webAuthnStatus },
     toasts: store.toasts.map((toast) => ({ ...toast })),
     activeProfile: (() => {
       const found =
@@ -2956,7 +2973,8 @@ export function createMockShellBridge(): TildeShellBridge {
         store.commandBarOpen ||
         store.settingsOpen ||
         Boolean(store.pendingHttpAuth) ||
-        Boolean(store.pendingExtensionInstall);
+        Boolean(store.pendingExtensionInstall) ||
+        Boolean(store.pendingWebAuthnAccountPrompt);
       if (!modalBlocking && event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'Tab' || event.code === 'Tab')) {
         event.preventDefault();
         void bridge.cycleTab?.(event.shiftKey ? -1 : 1);
@@ -5121,6 +5139,30 @@ export function createMockShellBridge(): TildeShellBridge {
       pushToast(`Tilde updated to v${installedVersion}`, 'success');
       emit();
       return true;
+    },
+
+    async respondWebAuthnAccount(
+      requestId: string,
+      credentialId: string | null,
+    ): Promise<boolean> {
+      const prompt = store.pendingWebAuthnAccountPrompt;
+      if (!prompt || prompt.requestId !== requestId) {
+        return false;
+      }
+      store.pendingWebAuthnAccountPrompt = null;
+      if (credentialId) {
+        const picked = prompt.accounts.find((account) => account.credentialId === credentialId);
+        const label = picked?.displayName?.trim() || picked?.name || 'passkey';
+        pushToast(`Signed in to ${prompt.relyingPartyId} with ${label}`, 'success');
+      } else {
+        pushToast('Passkey sign-in cancelled', 'neutral');
+      }
+      emit();
+      return true;
+    },
+
+    async getWebAuthnStatus(): Promise<WebAuthnCapabilityStatus> {
+      return { ...store.webAuthnStatus };
     },
   };
 

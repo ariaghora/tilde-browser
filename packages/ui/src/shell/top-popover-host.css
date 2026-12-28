@@ -36,7 +36,8 @@
 .tilde-top-popover-host .tilde-site-info-card,
 .tilde-top-popover-host .tilde-permission-pill,
 .tilde-top-popover-host .tilde-http-auth-backdrop,
-.tilde-top-popover-host .tilde-ext-install-backdrop {
+.tilde-top-popover-host .tilde-ext-install-backdrop,
+.tilde-top-popover-host .tilde-webauthn-backdrop {
   pointer-events: auto;
 }
 
@@ -1157,6 +1158,201 @@
 }
 
 .tilde-ext-install-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Top-Layer WebAuthn / Passkey Account Picker Sheet (.tilde-webauthn-*)      */
+/* -------------------------------------------------------------------------- */
+
+.tilde-webauthn-backdrop {
+  z-index: 126;
+  padding: 20px;
+}
+
+.tilde-webauthn-sheet {
+  position: relative;
+  isolation: isolate;
+  width: min(396px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  outline: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tilde-webauthn-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.tilde-webauthn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-group);
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+  color: var(--color-accent);
+}
+
+.tilde-webauthn-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-webauthn-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  color: var(--color-text);
+}
+
+.tilde-webauthn-subtitle {
+  margin: 3px 0 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.tilde-webauthn-rp {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.tilde-webauthn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+}
+
+.tilde-webauthn-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tilde-webauthn-list::-webkit-scrollbar-thumb {
+  background: var(--color-scrollbar-thumb);
+  border-radius: var(--radius-pill);
+}
+
+.tilde-webauthn-option {
+  appearance: none;
+  border: 0;
+  width: 100%;
+  min-height: var(--size-settings-row);
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  font-family: var(--font-sans);
+  cursor: default;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    box-shadow var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-webauthn-option:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.tilde-webauthn-option:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -1px;
+}
+
+.tilde-webauthn-option.is-selected {
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.tilde-webauthn-option:disabled {
+  opacity: 0.6;
+}
+
+.tilde-webauthn-option__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--color-text-secondary);
+}
+
+.tilde-webauthn-option.is-selected .tilde-webauthn-option__icon {
+  color: var(--color-accent);
+}
+
+.tilde-webauthn-option__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tilde-webauthn-option__primary {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.25;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-webauthn-option__secondary {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-regular);
+  line-height: 1.25;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-webauthn-option__check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--color-accent);
+}
+
+.tilde-webauthn-empty {
+  padding: 16px 12px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
+.tilde-webauthn-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
