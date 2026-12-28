@@ -25,6 +25,7 @@ const browsingHelpersMod = require('../dist/main/browsing-helpers.js') as typeof
 
 const {
   ChromeExtensionBridgeRegistry,
+  ChromeNativeMessagingManager,
   ExtensionManager,
   CHROME_WINDOW_ID_CURRENT,
   CHROME_EXT_EVENT_CHANNEL,
@@ -1262,6 +1263,563 @@ test('extension-api-preload exposes full MV3/MV2 APIs with callback+Promise supp
     assert.equal(typeof chromeAny.tabs.executeScript, 'function');
     assert.equal(typeof chromeAny.runtime.openOptionsPage, 'function');
     assert.ok(invokedRpcs.some((r) => r.method === 'contextMenus.create'));
+  } finally {
+    moduleInternals._load = originalLoad;
+    if (prevChrome === undefined) delete g.chrome;
+    else g.chrome = prevChrome;
+    if (prevBridge === undefined) delete g.__tildeChromeExtBridge__;
+    else g.__tildeChromeExtBridge__ = prevBridge;
+  }
+});
+
+function createBridgeNativeHostExecutable(dir: string, baseName: string): string {
+  const hostSource = `'use strict';
+const origin = process.argv[2] || '';
+let buf = Buffer.alloc(0);
+function send(obj) {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32LE(body.length, 0);
+  process.stdout.write(Buffer.concat([header, body]));
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (buf.length >= 4) {
+    const len = buf.readUInt32LE(0);
+    if (buf.length < 4 + len) break;
+    const payload = buf.subarray(4, 4 + len).toString('utf8');
+    buf = buf.subarray(4 + len);
+    const msg = JSON.parse(payload);
+    if (msg && typeof msg.exitCode === 'number') {
+      process.exit(msg.exitCode);
+      return;
+    }
+    send({ echo: msg, origin });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`;
+  const scriptPath = path.join(dir, `${baseName}.cjs`);
+  const launcherPath = path.join(dir, `${baseName}.sh`);
+  fs.writeFileSync(scriptPath, hostSource, { mode: 0o644 });
+  const escapeSh = (v: string): string => `'${v.replace(/'/g, `'\\''`)}'`;
+  fs.writeFileSync(
+    launcherPath,
+    `#!/bin/sh\nexec ${escapeSh(process.execPath)} ${escapeSh(scriptPath)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  fs.chmodSync(launcherPath, 0o755);
+  return launcherPath;
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+  intervalMs = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  assert.ok(predicate(), `Condition did not become true within ${timeoutMs}ms`);
+}
+
+test('ChromeExtensionBridgeRegistry enforces nativeMessaging permission and rejects shell session', () => {
+  const registry = new ChromeExtensionBridgeRegistry();
+
+  // Strictly rejects SHELL_SESSION_PARTITION
+  const shellSession = { partition: 'tilde-shell' };
+  const detachShell = registry.attachSession(shellSession);
+  assert.equal(registry.getNativeMessagingManager(shellSession), null);
+  detachShell();
+
+  // Owns a default ChromeNativeMessagingManager when not explicitly supplied
+  const session = { id: 'profile-nm-perms' };
+  const detach = registry.attachSession(session, {
+    profileId: 'profile-nm-perms',
+    getExtensionInfo: (extId) => {
+      if (extId === 'ext-denied') {
+        return { id: 'ext-denied', name: 'Denied', permissions: ['tabs', 'storage'] };
+      }
+      return null;
+    },
+  });
+  try {
+    assert.ok(registry.getNativeMessagingManager(session) instanceof ChromeNativeMessagingManager);
+
+    // Missing nativeMessaging permission -> rejected
+    assert.throws(
+      () =>
+        registry.dispatchRpc(
+          session,
+          { extensionId: 'ext-denied', currentWindowId: null },
+          'runtime.sendNativeMessage',
+          ['com.tilde.test', { hello: 1 }],
+        ),
+      /nativeMessaging/,
+    );
+    assert.throws(
+      () =>
+        registry.dispatchRpc(
+          session,
+          { extensionId: 'ext-denied', currentWindowId: null },
+          'runtime.connectNative',
+          ['com.tilde.test'],
+        ),
+      /nativeMessaging/,
+    );
+
+    // Unknown extension without metadata -> rejected (fail-closed)
+    assert.throws(
+      () =>
+        registry.dispatchRpc(
+          session,
+          { extensionId: 'ext-unknown', currentWindowId: null },
+          'runtime.connectNative',
+          ['com.tilde.test'],
+        ),
+      /nativeMessaging/,
+    );
+  } finally {
+    detach();
+  }
+});
+
+test('ChromeExtensionBridgeRegistry native messaging lifecycle: sendNativeMessage, connectNative, ownership, and cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-bridge-nm-'));
+  const hostName = 'com.tilde.bridge_test_host';
+  const extAlpha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const extBeta = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const nativeMessaging = new ChromeNativeMessagingManager({
+    searchDirs: [tmpDir],
+    gracefulShutdownMs: 80,
+    forceKillMs: 200,
+  });
+
+  const registry = new ChromeExtensionBridgeRegistry();
+  const session = { id: 'profile-nm-live' };
+
+  const makeMockFrame = (id: number, extId: string) => {
+    let destroyed = false;
+    const destroyListeners: Array<() => void> = [];
+    const events: Array<{ event: string; args: unknown[] }> = [];
+    const wc = {
+      id,
+      isDestroyed: () => destroyed,
+      getURL: () => `chrome-extension://${extId}/background.html`,
+      send: (_channel: string, payload: { event: string; args: unknown[] }) => {
+        events.push(payload);
+      },
+      once: (eventName: string, listener: () => void) => {
+        if (eventName === 'destroyed') {
+          destroyListeners.push(listener);
+        }
+      },
+    } as unknown as import('electron').WebContents;
+    const destroy = () => {
+      if (destroyed) return;
+      destroyed = true;
+      for (const fn of destroyListeners.splice(0)) fn();
+    };
+    return { wc, events, destroy };
+  };
+
+  try {
+    const hostBin = createBridgeNativeHostExecutable(tmpDir, 'echo-host');
+    fs.writeFileSync(
+      path.join(tmpDir, `${hostName}.json`),
+      JSON.stringify({
+        name: hostName,
+        description: 'Bridge test host',
+        path: hostBin,
+        type: 'stdio',
+        allowed_origins: [
+          `chrome-extension://${extAlpha}/`,
+          `chrome-extension://${extBeta}/`,
+        ],
+      }),
+      'utf8',
+    );
+
+    const detach = registry.attachSession(session, {
+      profileId: 'profile-nm-live',
+      nativeMessaging,
+      getExtensionInfo: (extId) => {
+        if (extId === extAlpha || extId === extBeta) {
+          return { id: extId, name: extId, permissions: ['nativeMessaging'] };
+        }
+        return null;
+      },
+    });
+
+    assert.equal(registry.getNativeMessagingManager(session), nativeMessaging);
+
+    const frame1 = makeMockFrame(401, extAlpha);
+    const frame2 = makeMockFrame(402, extAlpha);
+    const unreg1 = registry.registerExtensionFrame(session, frame1.wc, 1);
+    const unreg2 = registry.registerExtensionFrame(session, frame2.wc, 1);
+
+    const caller1 = {
+      extensionId: extAlpha,
+      currentWindowId: 1,
+      senderWebContentsId: 401,
+      senderWebContents: frame1.wc,
+    };
+    const caller2 = {
+      extensionId: extAlpha,
+      currentWindowId: 1,
+      senderWebContentsId: 402,
+      senderWebContents: frame2.wc,
+    };
+    const callerBeta = {
+      extensionId: extBeta,
+      currentWindowId: 1,
+      senderWebContentsId: 501,
+    };
+
+    // 1. One-shot runtime.sendNativeMessage
+    const reply = (await registry.dispatchRpc(session, caller1, 'runtime.sendNativeMessage', [
+      hostName,
+      { cmd: 'ping', value: 42 },
+    ])) as { echo: { cmd: string; value: number }; origin: string };
+    assert.deepEqual(reply, {
+      echo: { cmd: 'ping', value: 42 },
+      origin: `chrome-extension://${extAlpha}/`,
+    });
+    await nativeMessaging.waitForPendingExits();
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+
+    // 2. Long-lived runtime.connectNative + targeted delivery + postMessage + ownership + disconnect
+    const connected = registry.dispatchRpc(session, caller1, 'runtime.connectNative', [
+      hostName,
+    ]) as { portId: string; name: string };
+    assert.equal(connected.name, hostName);
+    assert.equal(typeof connected.portId, 'string');
+    assert.equal(nativeMessaging.getActivePortCount(), 1);
+
+    // Ownership check: another extension or another frame cannot use/disconnect caller1's port
+    assert.throws(
+      () =>
+        registry.dispatchRpc(session, callerBeta, 'runtime.nativePort.postMessage', [
+          connected.portId,
+          { hijack: true },
+        ]),
+      /does not belong/,
+    );
+    assert.throws(
+      () =>
+        registry.dispatchRpc(session, callerBeta, 'runtime.nativePort.disconnect', [
+          connected.portId,
+        ]),
+      /does not belong/,
+    );
+    assert.throws(
+      () =>
+        registry.dispatchRpc(session, caller2, 'runtime.nativePort.postMessage', [
+          connected.portId,
+          { wrongFrame: true },
+        ]),
+      /does not belong/,
+    );
+
+    // Valid postMessage delivers reply ONLY to frame1 (not frame2)
+    registry.dispatchRpc(session, caller1, 'runtime.nativePort.postMessage', [
+      connected.portId,
+      { seq: 1 },
+    ]);
+    await waitForCondition(() =>
+      frame1.events.some((e) => e.event === 'runtime.nativePort.onMessage'),
+    );
+    assert.equal(frame2.events.length, 0);
+    const msgPayload = frame1.events.find((e) => e.event === 'runtime.nativePort.onMessage')!
+      .args[0] as { portId: string; message: { echo: { seq: number }; origin: string } };
+    assert.equal(msgPayload.portId, connected.portId);
+    assert.deepEqual(msgPayload.message.echo, { seq: 1 });
+
+    // Explicit disconnect terminates host cleanly
+    registry.dispatchRpc(session, caller1, 'runtime.nativePort.disconnect', [connected.portId]);
+    await nativeMessaging.waitForPendingExits();
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+    assert.throws(
+      () =>
+        registry.dispatchRpc(session, caller1, 'runtime.nativePort.postMessage', [
+          connected.portId,
+          { afterClose: true },
+        ]),
+      /disconnected port/i,
+    );
+
+    // 3. Host-initiated error exit forwards runtime.nativePort.onDisconnect with error
+    frame1.events.length = 0;
+    const crashPort = registry.dispatchRpc(session, caller1, 'runtime.connectNative', [
+      hostName,
+    ]) as { portId: string; name: string };
+    registry.dispatchRpc(session, caller1, 'runtime.nativePort.postMessage', [
+      crashPort.portId,
+      { exitCode: 5 },
+    ]);
+    await waitForCondition(() =>
+      frame1.events.some((e) => e.event === 'runtime.nativePort.onDisconnect'),
+    );
+    const discPayload = frame1.events.find((e) => e.event === 'runtime.nativePort.onDisconnect')!
+      .args[0] as { portId: string; error?: string };
+    assert.equal(discPayload.portId, crashPort.portId);
+    assert.match(discPayload.error ?? '', /status 5/);
+    await nativeMessaging.waitForPendingExits();
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+
+    // 4. Sender WebContents `destroyed` cleans up all active native ports for that sender
+    const destroyFrame = makeMockFrame(403, extAlpha);
+    registry.registerExtensionFrame(session, destroyFrame.wc, 1);
+    registry.dispatchRpc(
+      session,
+      {
+        extensionId: extAlpha,
+        currentWindowId: 1,
+        senderWebContentsId: 403,
+        senderWebContents: destroyFrame.wc,
+      },
+      'runtime.connectNative',
+      [hostName],
+    );
+    assert.equal(nativeMessaging.getActivePortCount(), 1);
+    destroyFrame.destroy();
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+    await nativeMessaging.waitForPendingExits();
+
+    // 5. Extension unload (clearExtensionState) cleans up active native ports
+    registry.dispatchRpc(session, caller1, 'runtime.connectNative', [hostName]);
+    assert.equal(nativeMessaging.getActivePortCount(), 1);
+    registry.clearExtensionState(session, extAlpha);
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+    await nativeMessaging.waitForPendingExits();
+
+    // 6. Session detach cleans up active native ports
+    registry.dispatchRpc(session, caller1, 'runtime.connectNative', [hostName]);
+    assert.equal(nativeMessaging.getActivePortCount(), 1);
+    unreg1();
+    unreg2();
+    detach();
+    assert.equal(nativeMessaging.getActivePortCount(), 0);
+    await nativeMessaging.waitForPendingExits();
+  } finally {
+    await nativeMessaging.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extension-api-preload supports chrome.runtime.sendNativeMessage and chrome.runtime.connectNative with buffering & lastError', async () => {
+  const moduleInternals = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const originalLoad = moduleInternals._load;
+
+  const invokedRpcs: Array<{ method: string; args: unknown[] }> = [];
+  let eventHandler: ((ev: unknown, payload: unknown) => void) | null = null;
+
+  let resolveDelayedConnect!: (value: { portId: string; name: string }) => void;
+  let resolveEarlyDisconnectConnect!: (value: { portId: string; name: string }) => void;
+
+  const nativeSendMessage = () => 'native-runtime-sendMessage';
+  const fakeChrome: Record<string, unknown> = {
+    runtime: {
+      id: 'nativetestext',
+      getURL: (p: string) => `chrome-extension://nativetestext/${p}`,
+      sendMessage: nativeSendMessage,
+    },
+  };
+
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevChrome = g.chrome;
+  const prevBridge = g.__tildeChromeExtBridge__;
+  g.chrome = fakeChrome;
+
+  moduleInternals._load = (request: string, parent: unknown, isMain: boolean) => {
+    if (request === 'electron') {
+      return {
+        contextBridge: {
+          executeInMainWorld: ({ func }: { func: () => unknown }) => func(),
+          exposeInMainWorld: (key: string, value: unknown) => {
+            g[key] = value;
+          },
+        },
+        ipcRenderer: {
+          on: (_channel: string, listener: (ev: unknown, payload: unknown) => void) => {
+            eventHandler = listener;
+          },
+          invoke: async (_channel: string, method: string, args: unknown[]) => {
+            invokedRpcs.push({ method, args });
+            if (method === 'runtime.sendNativeMessage') {
+              if (args[0] === 'com.tilde.fail') {
+                throw new Error(
+                  "Error invoking remote method 'tilde:ext-api:rpc': NativeMessagingError: Specified native messaging host not found.",
+                );
+              }
+              return { ok: true, echoed: args[1] };
+            }
+            if (method === 'runtime.connectNative') {
+              if (args[0] === 'com.tilde.delayed') {
+                return new Promise((resolve) => {
+                  resolveDelayedConnect = resolve;
+                });
+              }
+              if (args[0] === 'com.tilde.cancel_early') {
+                return new Promise((resolve) => {
+                  resolveEarlyDisconnectConnect = resolve;
+                });
+              }
+              if (args[0] === 'com.tilde.missing') {
+                throw new Error(
+                  "Error invoking remote method 'tilde:ext-api:rpc': NativeMessagingError: Specified native messaging host not found.",
+                );
+              }
+            }
+            return undefined;
+          },
+        },
+      };
+    }
+    return originalLoad(request, parent, isMain);
+  };
+
+  try {
+    const preloadPath = require.resolve('../dist/preload/extension-api-preload.js');
+    delete require.cache[preloadPath];
+    require(preloadPath);
+
+    const runtime = fakeChrome.runtime as {
+      sendMessage: unknown;
+      lastError?: { message?: string };
+      sendNativeMessage: (
+        app: string,
+        msg: unknown,
+        cb?: (reply: unknown) => void,
+      ) => Promise<unknown> | undefined;
+      connectNative: (app: string) => {
+        name: string;
+        postMessage: (msg: unknown) => void;
+        disconnect: () => void;
+        onMessage: { addListener: (fn: (msg: unknown, port: unknown) => void) => void };
+        onDisconnect: { addListener: (fn: (port: unknown) => void) => void };
+      };
+    };
+
+    // Preserves native chrome.runtime APIs
+    assert.equal(runtime.sendMessage, nativeSendMessage);
+
+    // 1. sendNativeMessage: MV3 Promise success & clean error rejection
+    const promiseReply = await runtime.sendNativeMessage('com.tilde.ok', { action: 'hello' });
+    assert.deepEqual(promiseReply, { ok: true, echoed: { action: 'hello' } });
+    await assert.rejects(
+      () => runtime.sendNativeMessage('com.tilde.fail', { action: 'bad' }) as Promise<unknown>,
+      /^Error: Specified native messaging host not found\.$/,
+    );
+
+    // 2. sendNativeMessage: MV2 callback success & chrome.runtime.lastError on failure
+    const cbReply = await new Promise<unknown>((resolve) => {
+      const ret = runtime.sendNativeMessage('com.tilde.ok', { via: 'cb' }, (res) => resolve(res));
+      assert.equal(ret, undefined);
+    });
+    assert.deepEqual(cbReply, { ok: true, echoed: { via: 'cb' } });
+
+    const cbError = await new Promise<string | undefined>((resolve) => {
+      runtime.sendNativeMessage('com.tilde.fail', { via: 'cb' }, () => {
+        resolve(runtime.lastError?.message);
+      });
+    });
+    assert.equal(cbError, 'Specified native messaging host not found.');
+    assert.equal(runtime.lastError, undefined);
+
+    // 3. connectNative: synchronous Port, early postMessage buffering, onMessage, onDisconnect + lastError
+    const port = runtime.connectNative('com.tilde.delayed');
+    assert.equal(port.name, 'com.tilde.delayed');
+    const receivedMessages: Array<{ msg: unknown; samePort: boolean }> = [];
+    let disconnectLastError: string | undefined;
+    let disconnectCount = 0;
+    port.onMessage.addListener((msg, p) => {
+      receivedMessages.push({ msg, samePort: p === port });
+    });
+    port.onDisconnect.addListener((p) => {
+      disconnectCount += 1;
+      assert.equal(p, port);
+      disconnectLastError = runtime.lastError?.message;
+    });
+
+    // Queue two messages before handshake resolves
+    port.postMessage({ step: 1 });
+    port.postMessage({ step: 2 });
+    assert.equal(
+      invokedRpcs.filter((r) => r.method === 'runtime.nativePort.postMessage').length,
+      0,
+    );
+
+    // Complete handshake -> queued messages flush in order
+    resolveDelayedConnect({ portId: 'nm-port-1', name: 'com.tilde.delayed' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const postCalls = invokedRpcs.filter((r) => r.method === 'runtime.nativePort.postMessage');
+    assert.deepEqual(
+      postCalls.map((c) => c.args),
+      [
+        ['nm-port-1', { step: 1 }],
+        ['nm-port-1', { step: 2 }],
+      ],
+    );
+
+    // Deliver incoming message to port
+    eventHandler?.({}, {
+      event: 'runtime.nativePort.onMessage',
+      args: [{ portId: 'nm-port-1', message: { pong: true } }],
+    });
+    assert.deepEqual(receivedMessages, [{ msg: { pong: true }, samePort: true }]);
+
+    // Deliver host error disconnect -> fires onDisconnect with runtime.lastError set then cleared
+    eventHandler?.({}, {
+      event: 'runtime.nativePort.onDisconnect',
+      args: [{ portId: 'nm-port-1', error: 'Native host has exited with status 9.' }],
+    });
+    assert.equal(disconnectCount, 1);
+    assert.equal(disconnectLastError, 'Native host has exited with status 9.');
+    assert.equal(runtime.lastError, undefined);
+
+    // PostMessage on disconnected port throws
+    assert.throws(() => port.postMessage({ after: true }), /disconnected port/i);
+
+    // 4. connectNative failure drops early queued messages and fires onDisconnect with lastError
+    const failedPort = runtime.connectNative('com.tilde.missing');
+    failedPort.postMessage({ dropped: true });
+    const failedLastError = await new Promise<string | undefined>((resolve) => {
+      failedPort.onDisconnect.addListener(() => {
+        resolve(runtime.lastError?.message);
+      });
+    });
+    assert.equal(failedLastError, 'Specified native messaging host not found.');
+    assert.equal(runtime.lastError, undefined);
+    assert.equal(
+      invokedRpcs.filter(
+        (r) =>
+          r.method === 'runtime.nativePort.postMessage' &&
+          JSON.stringify(r.args).includes('dropped'),
+      ).length,
+      0,
+    );
+
+    // 5. disconnect() called before handshake resolves disconnects remote port cleanly without firing onDisconnect
+    const earlyPort = runtime.connectNative('com.tilde.cancel_early');
+    let earlyDisconnectFired = false;
+    earlyPort.onDisconnect.addListener(() => {
+      earlyDisconnectFired = true;
+    });
+    earlyPort.postMessage({ cancelled: true });
+    earlyPort.disconnect();
+    resolveEarlyDisconnectConnect({ portId: 'nm-port-early', name: 'com.tilde.cancel_early' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(earlyDisconnectFired, false);
+    assert.ok(
+      invokedRpcs.some(
+        (r) => r.method === 'runtime.nativePort.disconnect' && r.args[0] === 'nm-port-early',
+      ),
+    );
   } finally {
     moduleInternals._load = originalLoad;
     if (prevChrome === undefined) delete g.chrome;
