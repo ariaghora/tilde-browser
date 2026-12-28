@@ -528,6 +528,15 @@ process.stdin.on('data', (chunk) => {
       process.exit(0);
     }
 
+    if (msg && msg.cmd === 'reply_and_exit') {
+      process.stdout.write(encode({ fastReply: true, seq: msg.seq, pid: process.pid }));
+      process.exit(0);
+    }
+
+    if (msg && msg.cmd === 'exit_nonzero') {
+      process.exit(7);
+    }
+
     if (msg && msg.cmd === 'hang_silent') {
       continue;
     }
@@ -726,6 +735,54 @@ test('sendNativeMessage: one-shot request/reply, silent exit rejection, timeout 
     assert.equal(manager.getActivePortCount(), 0);
     await manager.waitForPendingExits();
     assert.equal(isPidAlive(reply.pid), false);
+
+    // 1b. Fast host that writes reply and immediately calls process.exit(0) never loses final frame
+    for (let i = 0; i < 5; i += 1) {
+      const fast = (await manager.sendNativeMessage({
+        extensionId: EXT_ALLOWED,
+        hostName,
+        message: { cmd: 'reply_and_exit', seq: i },
+      })) as { fastReply: boolean; seq: number; pid: number };
+      assert.equal(fast.fastReply, true);
+      assert.equal(fast.seq, i);
+      await manager.waitForPendingExits();
+      assert.equal(isPidAlive(fast.pid), false);
+    }
+
+    // 1c. connectNative receives onDisconnect with Chrome error when host exits on its own
+    let cleanExitMsg: string | undefined;
+    const cleanExitPort = manager.connectNative({
+      extensionId: EXT_ALLOWED,
+      hostName,
+      onMessage: () => undefined,
+      onDisconnect: (err) => {
+        cleanExitMsg = err;
+      },
+    });
+    const cleanPid = cleanExitPort.pid!;
+    cleanExitPort.postMessage({ cmd: 'exit_silent' });
+    await waitUntil(() => cleanExitMsg !== undefined);
+    assert.equal(cleanExitMsg, 'Native host has exited.');
+    assert.equal(cleanExitPort.isDisconnected(), true);
+    await manager.waitForPendingExits();
+    assert.equal(isPidAlive(cleanPid), false);
+
+    let nonZeroExitMsg: string | undefined;
+    const nonZeroPort = manager.connectNative({
+      extensionId: EXT_ALLOWED,
+      hostName,
+      onMessage: () => undefined,
+      onDisconnect: (err) => {
+        nonZeroExitMsg = err;
+      },
+    });
+    const nonZeroPid = nonZeroPort.pid!;
+    nonZeroPort.postMessage({ cmd: 'exit_nonzero' });
+    await waitUntil(() => nonZeroExitMsg !== undefined);
+    assert.equal(nonZeroExitMsg, 'Native host has exited with status 7.');
+    assert.equal(nonZeroPort.isDisconnected(), true);
+    await manager.waitForPendingExits();
+    assert.equal(isPidAlive(nonZeroPid), false);
 
     // 2. Host exits cleanly without sending a response
     await assert.rejects(

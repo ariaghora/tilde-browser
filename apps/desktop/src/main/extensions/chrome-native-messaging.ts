@@ -683,6 +683,8 @@ interface InternalNativePort {
   readonly onMessage: (message: unknown) => void;
   readonly onDisconnect?: (error?: string) => void;
   readonly exitPromise: Promise<void>;
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
   stderrTail: string;
   closed: boolean;
   disconnectNotified: boolean;
@@ -801,6 +803,8 @@ export class ChromeNativeMessagingManager {
       onMessage: options.onMessage,
       onDisconnect: options.onDisconnect,
       exitPromise,
+      exitCode: null,
+      exitSignal: null,
       stderrTail: '',
       closed: false,
       disconnectNotified: false,
@@ -892,15 +896,25 @@ export class ChromeNativeMessagingManager {
     });
 
     child.on('exit', (code, signal) => {
+      port.exitCode = code;
+      port.exitSignal = signal;
+      markExited();
+    });
+
+    // Wait for 'close' (after stdout/stderr have completely drained) before notifying
+    // disconnect so fast hosts that write a reply and immediately exit never lose their last frame.
+    child.on('close', (code, signal) => {
       markExited();
       if (port.closed) return;
+      const finalCode = code ?? port.exitCode;
+      const finalSignal = signal ?? port.exitSignal;
       let reason: string;
       if (port.decoder.hasPartialFrame()) {
         reason = 'Error when communicating with the native messaging host: truncated message frame.';
-      } else if (signal) {
-        reason = `Native host has exited due to signal ${signal}.`;
-      } else if (typeof code === 'number' && code !== 0) {
-        reason = `Native host has exited with status ${code}.`;
+      } else if (finalSignal) {
+        reason = `Native host has exited due to signal ${finalSignal}.`;
+      } else if (typeof finalCode === 'number' && finalCode !== 0) {
+        reason = `Native host has exited with status ${finalCode}.`;
       } else {
         reason = 'Native host has exited.';
       }
