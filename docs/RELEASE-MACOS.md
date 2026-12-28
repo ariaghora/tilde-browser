@@ -139,6 +139,7 @@ Optional packaging overrides:
 | --- | --- | --- |
 | `TILDE_BUNDLE_ID` | `com.tilde.browser` | `CFBundleIdentifier` in `Contents/Info.plist`. |
 | `TILDE_BUILD_NUMBER` | `apps/desktop/package.json` version | `CFBundleVersion` build string. |
+| `TILDE_PROVISIONING_PROFILE` | Auto-discovered `~/.config/tilde/embedded.provisionprofile` (if present) | Optional macOS Developer ID `.provisionprofile` path (also passable via `--provisioning-profile <path>` on `release-mac.sh` and `install-mac.sh`) to enable Touch ID WebAuthn passkeys. |
 | `CASTLABS_ELECTRON_ARM64_APP` | Workspace `node_modules/electron` | Pre-fetched arm64 castLabs `Electron.app` path. |
 | `CASTLABS_ELECTRON_X64_APP` | Auto-downloaded for `--arch x64\|universal` | Pre-fetched x64 castLabs `Electron.app` path. |
 
@@ -223,6 +224,26 @@ Both `apps/desktop/build/entitlements.mac.plist` and `apps/desktop/build/entitle
 - `com.apple.security.cs.disable-library-validation`: Required so castLabs ECS can `dlopen` the Google-signed Widevine CDM (`libwidevinecdm.dylib`) downloaded at runtime by `components`.
 - `com.apple.security.network.client`, `com.apple.security.device.audio-input`, `com.apple.security.device.camera`: Standard web browser network and WebRTC capabilities.
 
+macOS enforces that `keychain-access-groups` is a **provisioning-profile-backed** entitlement for Developer ID applications. Adding `keychain-access-groups` unconditionally to `apps/desktop/build/entitlements.mac.plist` without an embedded `Contents/embedded.provisionprofile` causes macOS `taskgated` / AMFI to terminate the app at launch (`SIGKILL` / `Code Signature Invalid`). For this reason, `entitlements.mac.plist` never declares `keychain-access-groups`; instead, `release-mac.sh` injects `com.apple.application-identifier` and `keychain-access-groups` (`<TEAM_ID>.<BUNDLE_ID>.webauthn`) into a temporary merged entitlements plist **only** when a valid Developer ID `.provisionprofile` is supplied.
+
+1-minute Apple Developer Portal setup to enable Touch ID WebAuthn passkeys in signed builds:
+
+1. Open **Apple Developer Portal → Certificates, Identifiers & Profiles → Identifiers**, select (or create) the **App ID** for `com.tilde.browser` (Explicit Bundle ID).
+2. Go to **Profiles → +**, choose **Distribution → Developer ID** (macOS), select the `com.tilde.browser` App ID and your **Developer ID Application** certificate, name the profile (e.g. `Tilde Developer ID`), and download the `.provisionprofile` file.
+3. For local signed releases & installs (`pnpm release:mac` / `pnpm install:mac`), save the profile to the auto-discovered path or pass it explicitly:
+   ```bash
+   mkdir -p ~/.config/tilde
+   cp ~/Downloads/Tilde_Developer_ID.provisionprofile ~/.config/tilde/embedded.provisionprofile
+   # Or pass explicitly:
+   bash apps/desktop/scripts/release-mac.sh --provisioning-profile /path/to/Tilde_Developer_ID.provisionprofile
+   ```
+4. For automated GitHub Actions releases, upload the base64-encoded profile to the optional `APPLE_PROVISIONING_PROFILE_BASE64` repository secret:
+   ```bash
+   base64 -i ~/.config/tilde/embedded.provisionprofile | tr -d '\n' | gh secret set APPLE_PROVISIONING_PROFILE_BASE64
+   ```
+
+When no provisioning profile is configured, signed and unsigned releases still build, launch, and pass Gatekeeper cleanly without crashing, and Tilde's WebAuthn guard rejects unprovisioned platform passkey prompts cleanly with `NotAllowedError` so sites fall back to password/2FA instead of hanging.
+
 ## Standalone Verification Commands
 
 ```bash
@@ -297,6 +318,7 @@ All signing keys, API keys, and EVS credentials are decoded into `$RUNNER_TEMP` 
 | `EVS_CONFIG_B64` | Yes (or account/password below) | Single-line base64-encoded `~/.config/evs/config.json` containing the castLabs EVS account and Cognito refresh token (`EVS_CONFIG_FILE`). |
 | `EVS_ACCOUNT_NAME` | Optional fallback | castLabs EVS account name used if `EVS_CONFIG_B64` is absent or its refresh token expires. |
 | `EVS_PASSWD` | Optional fallback | castLabs EVS account password paired with `EVS_ACCOUNT_NAME`. |
+| `APPLE_PROVISIONING_PROFILE_BASE64` | Optional (enables Touch ID Passkeys) | Single-line base64-encoded macOS Developer ID `.provisionprofile` for `com.tilde.browser`. When configured, CI decodes it to `$RUNNER_TEMP/embedded.provisionprofile` and passes `--provisioning-profile` to `release-mac.sh`; when unset, CI builds cleanly without Touch ID WebAuthn. |
 
 ### Rotating Secrets
 
@@ -320,4 +342,7 @@ printf '%s' "<ISSUER_UUID>" | gh secret set APP_STORE_CONNECT_API_ISSUER_ID
 # 3. Refresh castLabs EVS config token (or configure username/password fallback)
 uv run --with castlabs-evs python -m castlabs_evs.account login
 base64 -i ~/.config/evs/config.json | tr -d '\n' | gh secret set EVS_CONFIG_B64
+
+# 4. Refresh macOS Developer ID provisioning profile for Touch ID WebAuthn passkeys (optional)
+base64 -i ~/.config/tilde/embedded.provisionprofile | tr -d '\n' | gh secret set APPLE_PROVISIONING_PROFILE_BASE64
 ```
