@@ -247,11 +247,13 @@ When no provisioning profile is configured, signed and unsigned releases still b
 
 **Managed Web Browser Passkey Entitlement (`com.apple.developer.web-browser.public-key-credential`) & Native Passkey Addon**
 
+<!-- rabbet:claim key=doc-web-browser-passkey-entitlement kind=rationale supports=entity-39ef13a2b6b9f777,entity-59869e07506869c4 -->
 `com.apple.developer.web-browser.public-key-credential` is an Apple-managed entitlement required for macOS `ASAuthorizationController` browser passkeys backed by iCloud Keychain Touch ID. Because AMFI/`taskgated` immediately terminates (`SIGKILL`) any build signed with this entitlement unless its embedded provisioning profile authorizes it, `apps/desktop/build/entitlements.mac.plist` never declares it statically. Instead, `release-mac.sh` inspects the decoded `embedded.provisionprofile`'s `Entitlements` dictionary during provisioning-profile validation:
 
 - **When `<key>com.apple.developer.web-browser.public-key-credential</key><true/>` is present** in the provisioning profile, `release-mac.sh` automatically merges it into the temporary signing entitlements plist for `Tilde.app` and logs `Web Browser Passkey entitlement (iCloud Keychain Touch ID): ENABLED from provisioning profile`.
 - **When absent (or `<false/>`)**, `release-mac.sh` strictly omits it from the signing entitlements plist and logs that local Touch ID + Hybrid QR mode is active, ensuring existing provisioning profiles continue to build and launch cleanly without AMFI rejection.
 
+<!-- rabbet:claim key=doc-native-passkey-addon-packaging kind=derived_fact supports=entity-c96738c227bf55c1,entity-658d47060e2e4727,entity-b14c7ceb4f895e57,entity-59869e07506869c4 -->
 The in-process macOS `AuthenticationServices` N-API addon (`apps/desktop/native/tilde-passkey-macos.mm`) is compiled via `apps/desktop/scripts/build-passkey-addon.sh` during `apps/desktop` `build`/`start`/`smoke` scripts and during `package-mac.sh` for the target `--arch` (`arm64`, `x64`, or `universal`), bundled into `Tilde.app/Contents/Resources/app/dist/native/tilde-passkey-macos.node`, ad-hoc signed in `--unsigned` builds, and Developer ID Hardened Runtime signed (`--options runtime --timestamp`) inside-out alongside `tilde-ble-scanner` before signing `Tilde.app` in `release-mac.sh`.
 
 ## Standalone Verification Commands
