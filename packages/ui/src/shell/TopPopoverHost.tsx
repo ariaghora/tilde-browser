@@ -5,6 +5,10 @@ import type {
   DownloadItemSnapshot,
   HttpAuthPromptSnapshot as BridgeHttpAuthPromptSnapshot,
   PaneSnapshot,
+  PasswordAutofillOption,
+  PasswordAutofillPopoverData,
+  PasswordSavePromptDecision,
+  PasswordSavePromptSnapshot,
   PendingPermissionPrompt,
   PermissionDecision as BridgePermissionDecision,
   ProfileAvatarIcon,
@@ -79,6 +83,7 @@ import {
   SearchIcon,
   SettingsIcon,
   SmartphoneIcon,
+  SparklesIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
@@ -2946,6 +2951,493 @@ function TopWebAuthnHybridSheet({
   );
 }
 
+function computePasswordAutofillStyle(
+  anchorRect: Rect | undefined,
+  viewport: ViewportSize,
+  estimatedRowCount: number,
+): CSSProperties {
+  const maxAllowedWidth = Math.max(220, viewport.width - EDGE_MARGIN * 2);
+  const preferredWidth = Math.max(264, Math.round(anchorRect?.width ?? 284));
+  const width = Math.min(340, Math.min(preferredWidth, maxAllowedWidth));
+  const estimatedHeight = Math.min(320, Math.max(88, estimatedRowCount * 42 + 40));
+  const anchorGap = 4;
+
+  if (!anchorRect) {
+    const left = clamp(
+      Math.round((viewport.width - width) / 2),
+      EDGE_MARGIN,
+      Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+    );
+    const top = clamp(72, EDGE_MARGIN, Math.max(EDGE_MARGIN, viewport.height - estimatedHeight - EDGE_MARGIN));
+    return {
+      left,
+      top,
+      width,
+      maxHeight: Math.round(Math.max(120, Math.min(340, viewport.height - top - EDGE_MARGIN))),
+    };
+  }
+
+  const left = clamp(
+    Math.round(anchorRect.x),
+    EDGE_MARGIN,
+    Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+  );
+  const belowTop = Math.round(anchorRect.y + anchorRect.height + anchorGap);
+  const spaceBelow = viewport.height - belowTop - EDGE_MARGIN;
+  const spaceAbove = Math.round(anchorRect.y - anchorGap - EDGE_MARGIN);
+
+  if (spaceBelow >= estimatedHeight || spaceBelow >= spaceAbove) {
+    const top = clamp(belowTop, EDGE_MARGIN, Math.max(EDGE_MARGIN, viewport.height - 96));
+    return {
+      left,
+      top,
+      width,
+      maxHeight: Math.round(Math.max(120, Math.min(340, viewport.height - top - EDGE_MARGIN))),
+    };
+  }
+
+  const bottom = Math.max(EDGE_MARGIN, Math.round(viewport.height - anchorRect.y + anchorGap));
+  return {
+    left,
+    bottom,
+    width,
+    maxHeight: Math.round(Math.max(120, Math.min(340, viewport.height - bottom - EDGE_MARGIN))),
+  };
+}
+
+function computePasswordSavePromptStyle(
+  pane: PaneSnapshot | null,
+  workspaceRect: Rect | undefined,
+  viewport: ViewportSize,
+): CSSProperties {
+  const width = Math.min(336, Math.max(256, viewport.width - EDGE_MARGIN * 2));
+  const inset = 12;
+  const hostRect = pane ? (pane.contentRect ?? pane.rect) : workspaceRect;
+
+  if (hostRect) {
+    const preferredLeft = Math.round(hostRect.x + hostRect.width - width - inset);
+    const left = clamp(
+      preferredLeft,
+      EDGE_MARGIN,
+      Math.max(EDGE_MARGIN, viewport.width - width - EDGE_MARGIN),
+    );
+    const top = clamp(
+      Math.round(hostRect.y + inset),
+      EDGE_MARGIN,
+      Math.max(EDGE_MARGIN, viewport.height - 220),
+    );
+    return { left, top, width };
+  }
+
+  return {
+    left: Math.max(EDGE_MARGIN, Math.round(viewport.width - width - inset)),
+    top: Math.max(EDGE_MARGIN, 48),
+    width,
+  };
+}
+
+type PasswordAutofillRow =
+  | { kind: 'credential'; key: string; option: PasswordAutofillOption }
+  | { kind: 'generate'; key: string }
+  | { kind: 'manage'; key: string };
+
+interface TopPasswordAutofillPopoverProps {
+  data: PasswordAutofillPopoverData;
+  anchorRect?: Rect;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  keyboardDisabled: boolean;
+  onClose: () => void;
+}
+
+function TopPasswordAutofillPopover({
+  data,
+  anchorRect,
+  viewport,
+  bridge,
+  keyboardDisabled,
+  onClose,
+}: TopPasswordAutofillPopoverProps) {
+  const rows = useMemo<PasswordAutofillRow[]>(() => {
+    const list: PasswordAutofillRow[] = data.options.map((option) => ({
+      kind: 'credential',
+      key: `cred-${option.id}`,
+      option,
+    }));
+    if (data.canGeneratePassword) {
+      list.push({ kind: 'generate', key: 'generate-strong-password' });
+    }
+    list.push({ kind: 'manage', key: 'manage-passwords' });
+    return list;
+  }, [data.options, data.canGeneratePassword]);
+
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activatedByPointerRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [data.paneId, data.origin, data.fieldKind, data.options.length, data.canGeneratePassword]);
+
+  useEffect(() => {
+    if (rows.length === 0) {
+      return;
+    }
+    setSelectedIndex((prev) => clamp(prev, 0, rows.length - 1));
+  }, [rows.length]);
+
+  useEffect(() => {
+    if (selectedIndex >= 0 && selectedIndex < rows.length) {
+      itemRefs.current[selectedIndex]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [selectedIndex, rows.length]);
+
+  const activateRow = useCallback(
+    (row: PasswordAutofillRow): void => {
+      if (row.kind === 'credential') {
+        void bridge.selectPasswordAutofill?.(data.paneId, row.option.id)?.catch((error) => {
+          console.error('[tilde] selectPasswordAutofill failed', error);
+        });
+      } else if (row.kind === 'generate') {
+        void bridge.fillGeneratedPassword?.(data.paneId)?.catch((error) => {
+          console.error('[tilde] fillGeneratedPassword failed', error);
+        });
+      } else {
+        invoke(bridge.openSettings?.('passwords'));
+      }
+      onClose();
+    },
+    [bridge, data.paneId, onClose],
+  );
+
+  useEffect(() => {
+    if (keyboardDisabled) {
+      return undefined;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'ArrowDown') {
+        if (rows.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setSelectedIndex((prev) => (prev < 0 ? 0 : (prev + 1) % rows.length));
+      } else if (event.key === 'ArrowUp') {
+        if (rows.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setSelectedIndex((prev) => (prev <= 0 ? rows.length - 1 : prev - 1));
+      } else if (event.key === 'Enter') {
+        const active = rows[clamp(selectedIndex, 0, Math.max(0, rows.length - 1))];
+        if (active) {
+          event.preventDefault();
+          event.stopPropagation();
+          activateRow(active);
+        }
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [keyboardDisabled, rows, selectedIndex, activateRow, onClose]);
+
+  const style = useMemo(
+    () =>
+      computePasswordAutofillStyle(
+        anchorRect,
+        viewport,
+        data.options.length + (data.canGeneratePassword ? 1 : 0),
+      ),
+    [anchorRect, viewport, data.options.length, data.canGeneratePassword],
+  );
+
+  const primaryRows = rows.filter((row) => row.kind !== 'manage');
+  const manageRowIndex = rows.length - 1;
+  const manageRow = rows[manageRowIndex];
+
+  return (
+    <PopoverSurface
+      className="tilde-top-popover-pw-autofill"
+      style={style}
+      role="listbox"
+      aria-label="Password autofill suggestions"
+      data-no-drag
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <div className="tilde-pw-autofill__list">
+        {primaryRows.length === 0 ? (
+          <div className="tilde-pw-autofill__empty">
+            No saved passwords for {data.hostname}
+          </div>
+        ) : (
+          primaryRows.map((row, index) => {
+            const isSelected = index === selectedIndex;
+            const isGenerate = row.kind === 'generate';
+            const primaryLabel = isGenerate
+              ? 'Suggest Strong Password'
+              : row.option.username || row.option.displayName || 'Saved login';
+            const secondaryLabel = isGenerate
+              ? 'Generate and fill strong password'
+              : row.option.hostname;
+            return (
+              <button
+                key={row.key}
+                ref={(node) => {
+                  itemRefs.current[index] = node;
+                }}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                className={`tilde-pw-autofill__item${isSelected ? ' is-selected' : ''}${
+                  isGenerate ? ' tilde-pw-autofill__item--generate' : ''
+                }`}
+                onMouseEnter={() => setSelectedIndex(index)}
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  activatedByPointerRef.current = row.key;
+                  activateRow(row);
+                }}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (activatedByPointerRef.current === row.key) {
+                    activatedByPointerRef.current = null;
+                    return;
+                  }
+                  activateRow(row);
+                }}
+              >
+                <span className="tilde-pw-autofill__icon" aria-hidden="true">
+                  {isGenerate ? <SparklesIcon size={15} /> : <KeyRoundIcon size={15} />}
+                </span>
+                <span className="tilde-pw-autofill__text">
+                  <span className="tilde-pw-autofill__primary">{primaryLabel}</span>
+                  <span className="tilde-pw-autofill__secondary">{secondaryLabel}</span>
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {manageRow ? (
+        <div className="tilde-pw-autofill__footer">
+          <button
+            ref={(node) => {
+              itemRefs.current[manageRowIndex] = node;
+            }}
+            type="button"
+            role="option"
+            aria-selected={selectedIndex === manageRowIndex}
+            className={`tilde-pw-autofill__manage${
+              selectedIndex === manageRowIndex ? ' is-selected' : ''
+            }`}
+            onMouseEnter={() => setSelectedIndex(manageRowIndex)}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              event.stopPropagation();
+              activatedByPointerRef.current = manageRow.key;
+              activateRow(manageRow);
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (activatedByPointerRef.current === manageRow.key) {
+                activatedByPointerRef.current = null;
+                return;
+              }
+              activateRow(manageRow);
+            }}
+          >
+            <SettingsIcon size={14} />
+            <span>Manage Passwords…</span>
+          </button>
+        </div>
+      ) : null}
+    </PopoverSurface>
+  );
+}
+
+interface TopPasswordSavePromptProps {
+  prompt: PasswordSavePromptSnapshot;
+  pane: PaneSnapshot | null;
+  workspaceRect?: Rect;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  keyboardDisabled: boolean;
+}
+
+function TopPasswordSavePrompt({
+  prompt,
+  pane,
+  workspaceRect,
+  viewport,
+  bridge,
+  keyboardDisabled,
+}: TopPasswordSavePromptProps) {
+  const titleId = useId();
+  const usernameInputId = useId();
+  const [usernameDraft, setUsernameDraft] = useState(prompt.username);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    setUsernameDraft(prompt.username);
+    setSubmitting(false);
+    submittingRef.current = false;
+  }, [prompt.promptId, prompt.username]);
+
+  const handleRespond = useCallback(
+    async (decision: PasswordSavePromptDecision): Promise<void> => {
+      if (submittingRef.current) {
+        return;
+      }
+      submittingRef.current = true;
+      setSubmitting(true);
+      try {
+        const options =
+          decision === 'save' || decision === 'update'
+            ? { username: usernameDraft.trim() }
+            : undefined;
+        await bridge.respondPasswordSavePrompt?.(prompt.promptId, decision, options);
+      } catch (error) {
+        console.error('[tilde] respondPasswordSavePrompt failed', error);
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+    },
+    [bridge, prompt.promptId, usernameDraft],
+  );
+
+  useEffect(() => {
+    if (keyboardDisabled) {
+      return undefined;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !submittingRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        void handleRespond('dismiss');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [keyboardDisabled, handleRespond]);
+
+  const style = useMemo(
+    () => computePasswordSavePromptStyle(pane, workspaceRect, viewport),
+    [pane, workspaceRect, viewport],
+  );
+
+  const isUpdate = prompt.mode === 'update';
+  const maskedBullets = '•'.repeat(clamp(Math.round(prompt.passwordLength || 8), 6, 20));
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    void handleRespond(isUpdate ? 'update' : 'save');
+  };
+
+  return (
+    <PopoverSurface
+      className="tilde-pw-save-prompt"
+      style={style}
+      role="dialog"
+      aria-labelledby={titleId}
+      data-no-drag
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="tilde-pw-save-prompt__header">
+        <span className="tilde-pw-save-prompt__icon" aria-hidden="true">
+          <KeyRoundIcon size={16} />
+        </span>
+        <div className="tilde-pw-save-prompt__heading">
+          <h2 id={titleId} className="tilde-pw-save-prompt__title">
+            {isUpdate ? 'Update Password?' : 'Save Password?'}
+          </h2>
+          <p className="tilde-pw-save-prompt__host" title={prompt.hostname}>
+            {prompt.hostname}
+          </p>
+        </div>
+        <IconButton
+          label="Not Now"
+          title="Not Now (Esc)"
+          disabled={submitting}
+          onClick={() => void handleRespond('dismiss')}
+        >
+          <XIcon size={14} />
+        </IconButton>
+      </div>
+
+      <form className="tilde-pw-save-prompt__form" onSubmit={handleSubmit}>
+        <div className="tilde-pw-save-prompt__field">
+          <label className="tilde-pw-save-prompt__label" htmlFor={usernameInputId}>
+            Username
+          </label>
+          <TextField
+            id={usernameInputId}
+            type="text"
+            value={usernameDraft}
+            placeholder="Username or email"
+            autoComplete="off"
+            disabled={submitting}
+            onValueChange={setUsernameDraft}
+          />
+        </div>
+
+        <div className="tilde-pw-save-prompt__field">
+          <span className="tilde-pw-save-prompt__label">Password</span>
+          <div
+            className="tilde-pw-save-prompt__masked"
+            aria-label={`Password with ${prompt.passwordLength} characters`}
+          >
+            {maskedBullets}
+          </div>
+        </div>
+
+        <div className="tilde-pw-save-prompt__actions">
+          <Button
+            variant="quiet"
+            size="sm"
+            disabled={submitting}
+            onClick={() => void handleRespond('never')}
+          >
+            Never for This Site
+          </Button>
+          <div className="tilde-pw-save-prompt__primary-actions">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={submitting}
+              onClick={() => void handleRespond('dismiss')}
+            >
+              Not Now
+            </Button>
+            <Button
+              type="submit"
+              variant="default"
+              size="sm"
+              disabled={submitting}
+            >
+              {isUpdate ? 'Update' : 'Save'}
+            </Button>
+          </div>
+        </div>
+      </form>
+    </PopoverSurface>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -3035,7 +3527,8 @@ export function TopPopoverHost({
     popoverKind === 'pane-devtools-menu' ||
     popoverKind === 'pane-overflow-menu' ||
     popoverKind === 'tabbar-overflow-menu' ||
-    popoverKind === 'profile-switcher';
+    popoverKind === 'profile-switcher' ||
+    popoverKind === 'password-autofill';
 
   const contextMenuTab =
     popoverKind === 'tab-context-menu' && topPopover?.tabId
@@ -3435,6 +3928,38 @@ export function TopPopoverHost({
           viewport={effectiveViewport}
           bridge={bridge}
           onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'password-autofill' && topPopover?.passwordAutofill ? (
+        <TopPasswordAutofillPopover
+          data={topPopover.passwordAutofill}
+          anchorRect={topPopover.anchorRect}
+          viewport={effectiveViewport}
+          bridge={bridge}
+          keyboardDisabled={Boolean(
+            state?.pendingHttpAuth ||
+              state?.pendingExtensionInstall ||
+              state?.pendingWebAuthnAccountPrompt ||
+              state?.pendingWebAuthnHybridPrompt,
+          )}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {state?.pendingPasswordSavePrompt ? (
+        <TopPasswordSavePrompt
+          prompt={state.pendingPasswordSavePrompt}
+          pane={findPaneById(state, state.pendingPasswordSavePrompt.paneId)}
+          workspaceRect={state.workspaceRect}
+          viewport={effectiveViewport}
+          bridge={bridge}
+          keyboardDisabled={Boolean(
+            state.pendingHttpAuth ||
+              state.pendingExtensionInstall ||
+              state.pendingWebAuthnAccountPrompt ||
+              state.pendingWebAuthnHybridPrompt,
+          )}
         />
       ) : null}
 
