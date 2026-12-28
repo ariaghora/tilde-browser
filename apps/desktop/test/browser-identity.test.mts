@@ -245,17 +245,34 @@ test('isGoogleAuthHost and normalizeRequestHeaders scope Safari UA and strip all
   // Positive Google auth hosts
   assert.equal(identity.isGoogleAuthHost('https://accounts.google.com/v3/signin/identifier'), true);
   assert.equal(identity.isGoogleAuthHost('https://sub.accounts.google.com/ServiceLogin'), true);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.co.jp/ServiceLogin'), true);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.co.uk/v3/signin/identifier'), true);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.de/ServiceLogin'), true);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.com.au/ServiceLogin'), true);
+  assert.equal(identity.isGoogleAuthHost('https://sub.accounts.google.co.jp/ServiceLogin'), true);
   assert.equal(identity.isGoogleAuthHost('https://accounts.youtube.com/accounts/SetSID'), true);
+  assert.equal(identity.isGoogleAuthHost('https://sub.accounts.youtube.com/accounts/SetSID'), true);
   assert.equal(identity.isGoogleAuthHost('https://myaccount.google.com/security'), true);
 
   // Non-auth hosts (normal browsing, DRM, lookalike hosts, non-HTTP schemes)
   assert.equal(identity.isGoogleAuthHost('https://www.google.com/search?q=tilde'), false);
+  assert.equal(identity.isGoogleAuthHost('https://www.google.co.jp/search?q=tilde'), false);
   assert.equal(identity.isGoogleAuthHost('https://mail.google.com/mail/u/0/'), false);
+  assert.equal(identity.isGoogleAuthHost('https://meet.google.com/new'), false);
   assert.equal(identity.isGoogleAuthHost('https://www.youtube.com/watch?v=123'), false);
   assert.equal(identity.isGoogleAuthHost('https://www.netflix.com/watch/123'), false);
   assert.equal(identity.isGoogleAuthHost('https://evil-accounts.google.com/'), false);
+  assert.equal(identity.isGoogleAuthHost('https://evil-accounts.google.co.jp/'), false);
   assert.equal(identity.isGoogleAuthHost('https://accounts.google.com.evil.com/'), false);
+  assert.equal(identity.isGoogleAuthHost('https://accounts.google.co.evil.com/'), false);
   assert.equal(identity.isGoogleAuthHost('chrome-extension://abcdefghijklmnop/popup.html'), false);
+
+  // Scoped Google Auth UA uses Blink's AppleWebKit/537.36 + Safari/537.36 without Chrome/ or Version/ tokens
+  assert.equal(identity.GOOGLE_AUTH_USER_AGENT, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.match(identity.GOOGLE_AUTH_USER_AGENT, /AppleWebKit\/537\.36 \(KHTML, like Gecko\) Safari\/537\.36$/);
+  assert.equal(/Chrome\//i.test(identity.GOOGLE_AUTH_USER_AGENT), false);
+  assert.equal(/Version\//i.test(identity.GOOGLE_AUTH_USER_AGENT), false);
+  assert.equal(/Electron\//i.test(identity.GOOGLE_AUTH_USER_AGENT), false);
 
   assert.equal(
     identity.resolveUserAgentForUrl('https://accounts.google.com/ServiceLogin', profile),

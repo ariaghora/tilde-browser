@@ -622,6 +622,38 @@ test('unprovisioned WebAuthn guard prevents hangs, preserves extensions, and is 
   unprovisionedWc.url = 'devtools://devtools/bundled/inspector.html';
   unprovisionedWc.emit('dom-ready');
   assert.equal(unprovisionedWc.executedScripts.length, 1, 'must skip non-http(s) URLs');
+
+  // Must NEVER inject main-world prototype guard on Google Auth hosts (prevents BotGuard rrk=46)
+  for (const googleAuthUrl of [
+    'https://accounts.google.com/v3/signin/identifier',
+    'https://accounts.google.co.jp/ServiceLogin',
+    'https://accounts.youtube.com/accounts/SetSID',
+    'https://myaccount.google.com/security',
+  ]) {
+    unprovisionedWc.url = googleAuthUrl;
+    unprovisionedWc.emit('did-commit-navigation', {}, googleAuthUrl);
+    unprovisionedWc.emit('dom-ready');
+    assert.equal(
+      unprovisionedWc.executedScripts.length,
+      1,
+      `must skip unprovisioned WebAuthn prototype guard on ${googleAuthUrl}`,
+    );
+  }
+  const freshGoogleAuthWc = new FakeWebContents(
+    3,
+    'https://accounts.google.com/v3/signin/identifier',
+  );
+  const detachGoogleWc = unprovisionedManager.attachToWebContents(freshGoogleAuthWc);
+  assert.equal(freshGoogleAuthWc.executedScripts.length, 0);
+  freshGoogleAuthWc.url = 'https://github.com/login';
+  freshGoogleAuthWc.emit('dom-ready');
+  assert.equal(
+    freshGoogleAuthWc.executedScripts.length,
+    1,
+    'must re-engage guard after navigating off Google Auth to a normal site',
+  );
+  detachGoogleWc();
+
   detachWc();
   unprovisionedManager.dispose();
 

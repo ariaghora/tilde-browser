@@ -72,6 +72,7 @@ import type {
   WebAuthnAccountPromptSnapshot,
   WebAuthnCapabilityStatus,
 } from '../shared/contract';
+import { isGoogleAuthHost } from './browser-identity';
 import { SHELL_SESSION_PARTITION } from './extensions/extension-manager';
 
 export const DEFAULT_WEBAUTHN_PROMPT_REASON = 'verify your identity on $1';
@@ -198,6 +199,13 @@ export interface WebAuthnManagerOptions {
   readonly accountSelectionTimeoutMs?: number;
   readonly roamingFallbackTimeoutMs?: number;
   readonly detectRoamingSecurityKey?: () => boolean;
+  /**
+   * Optional predicate for URLs where the unprovisioned main-world WebAuthn
+   * prototype guard MUST NOT be injected (defaults to `isGoogleAuthHost` so
+   * Google BotGuard never observes non-native `CredentialsContainer.prototype`
+   * or `PublicKeyCredential` overrides).
+   */
+  readonly shouldSkipGuardUrl?: (url: string) => boolean;
   readonly log?: (message: string) => void;
 }
 
@@ -1001,6 +1009,7 @@ export class WebAuthnManager {
   private readonly accountSelectionTimeoutMs: number;
   private readonly roamingFallbackTimeoutMs: number;
   private readonly detectRoamingSecurityKey: () => boolean;
+  private readonly shouldSkipGuardUrl: (url: string) => boolean;
   private readonly log: (message: string) => void;
 
   private readonly pending = new Map<string, PendingAccountRequest>();
@@ -1022,6 +1031,7 @@ export class WebAuthnManager {
       options.roamingFallbackTimeoutMs ?? DEFAULT_ROAMING_FALLBACK_TIMEOUT_MS;
     this.detectRoamingSecurityKey =
       options.detectRoamingSecurityKey ?? (() => detectRoamingFido2SecurityKey());
+    this.shouldSkipGuardUrl = options.shouldSkipGuardUrl ?? isGoogleAuthHost;
     this.log = options.log ?? defaultLog;
   }
 
@@ -1134,12 +1144,23 @@ export class WebAuthnManager {
       existingDetach();
     }
 
-    const injectGuard = () => {
+    const shouldSkipUrl = (url: string | undefined): boolean => {
+      if (url === undefined) return false;
+      if (!isHttpOrHttpsUrl(url)) return true;
+      return this.shouldSkipGuardUrl(url);
+    };
+
+    const injectGuard = (navigatedUrl?: string) => {
       if (this.disposed || this.capabilityStatus.touchIdConfigured) return;
       try {
         if (wc.isDestroyed?.()) return;
         const currentUrl = wc.getURL?.();
-        if (currentUrl !== undefined && !isHttpOrHttpsUrl(currentUrl)) return;
+        const effectiveUrl =
+          typeof navigatedUrl === 'string' && navigatedUrl.length > 0
+            ? navigatedUrl
+            : currentUrl;
+        if (shouldSkipUrl(effectiveUrl)) return;
+        if (currentUrl !== effectiveUrl && shouldSkipUrl(currentUrl)) return;
         const script = this.getUnprovisionedGuardScript();
         if (!script) return;
         void wc.executeJavaScript(script, false).catch(() => {
@@ -1151,7 +1172,9 @@ export class WebAuthnManager {
     };
 
     const onDomReady = () => injectGuard();
-    const onDidCommitNavigation = () => injectGuard();
+    const onDidCommitNavigation = (_event?: unknown, url?: unknown) => {
+      injectGuard(typeof url === 'string' ? url : undefined);
+    };
     const onDestroyed = () => detach();
 
     let detached = false;
@@ -1182,8 +1205,8 @@ export class WebAuthnManager {
 
     // Inject immediately if already loaded on an HTTP(S) page.
     const initialUrl = wc.getURL?.();
-    if (isHttpOrHttpsUrl(initialUrl)) {
-      injectGuard();
+    if (isHttpOrHttpsUrl(initialUrl) && !this.shouldSkipGuardUrl(initialUrl!)) {
+      injectGuard(initialUrl);
     }
 
     return detach;

@@ -9,15 +9,20 @@
  *  3. Performs ZERO JS prototype tampering (`Function.prototype.toString` and
  *     `NavigatorUAData.prototype` stay native and untouched).
  *
- * Scoped Google Auth hosts (`accounts.google.com`, `accounts.youtube.com`,
+ * Scoped Google Auth hosts (`accounts.google.*`, `accounts.youtube.com`,
  * `myaccount.google.com`):
  *  - Google's `accounts.google.com` rejects embedded Chromium/Electron (and
- *    Chrome/Edge/Firefox-spoofed Chromium) with `/v3/signin/rejected?rrk=46`.
- *  - Identifying as desktop macOS Safari (`Version/18.4 Safari/605.1.15`) AND
- *    stripping all `Sec-CH-UA*` headers across the entire auth `WebContents`
- *    (including all subresources/iframes like `gstatic.com`, `play.google.com`,
- *    and OAuth popups) advances past the email step, then seamlessly restores
- *    desktop Chrome identity when navigating off Google auth hosts.
+ *    specific browser-branded UAs like `Chrome/<ver>`, `Firefox/<ver>`, or
+ *    `Version/18.4 Safari/605.1.15`, which fail BotGuard cross-engine checks
+ *    against Blink's `navigator.vendor`, `window.chrome`, and
+ *    `navigator.userAgentData`) with `/v3/signin/rejected?rrk=46`.
+ *  - Using a generic desktop macOS WebKit/Chromium UA (`AppleWebKit/537.36
+ *    (KHTML, like Gecko) Safari/537.36` — omitting both `Chrome/<ver>` and
+ *    Safari `Version/<ver>` tokens) AND stripping all `Sec-CH-UA*` headers
+ *    across the entire auth `WebContents` (including subresources/iframes like
+ *    `gstatic.com`, `play.google.com`, and OAuth popups) avoids cross-engine
+ *    BotGuard rejection, then seamlessly restores desktop Chrome identity when
+ *    navigating off Google auth hosts.
  *
  * This module is kept free of top-level `electron` value imports so pure Node
  * unit tests can verify every formatting and header-rewriting rule directly.
@@ -142,9 +147,17 @@ const UA_HANDOFF_DEDUPE_WINDOW_MS = 2_000;
 const UA_HANDOFF_MAX_PER_WINDOW = 4;
 const UA_HANDOFF_REJECTION_GRACE_MS = 1_000;
 
-/** Desktop macOS Safari UA used strictly on Google sign-in/auth flows. */
-export const GOOGLE_AUTH_SAFARI_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+/**
+ * Generic desktop macOS WebKit/Chromium UA used strictly on Google sign-in/auth
+ * flows. Matches Blink's `AppleWebKit/537.36` while omitting both `Chrome/<ver>`
+ * (unbranded Chromium check) and Safari `Version/<ver>` (WebKit-vs-Blink
+ * cross-engine check) so Google BotGuard does not reject sign-in with `rrk=46`.
+ */
+export const GOOGLE_AUTH_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36';
+
+/** Backward-compatible alias for `GOOGLE_AUTH_USER_AGENT`. */
+export const GOOGLE_AUTH_SAFARI_USER_AGENT = GOOGLE_AUTH_USER_AGENT;
 
 const DEFAULT_CHROME_VERSION = '138.0.0.0';
 const MAX_TRACKED_ACCEPT_CH_ORIGINS = 256;
@@ -368,6 +381,9 @@ export function isHttpOrHttpsUrl(rawUrl: string): boolean {
   return /^https?:\/\//i.test(rawUrl);
 }
 
+const REGIONAL_GOOGLE_AUTH_HOST_RE =
+  /^(?:[a-z0-9-]+\.)*accounts\.google\.(?:com?\.[a-z]{2}|[a-z]{2,3})$/;
+
 /**
  * True when `url` targets a Google interactive authentication host where
  * Chromium/Electron identity is rejected with `/v3/signin/rejected?rrk=46`.
@@ -379,7 +395,9 @@ export function isGoogleAuthHost(rawUrl: string | undefined | null): boolean {
     return (
       host === 'accounts.google.com' ||
       host.endsWith('.accounts.google.com') ||
+      REGIONAL_GOOGLE_AUTH_HOST_RE.test(host) ||
       host === 'accounts.youtube.com' ||
+      host.endsWith('.accounts.youtube.com') ||
       host === 'myaccount.google.com'
     );
   } catch {

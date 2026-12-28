@@ -29,7 +29,9 @@ import * as zlib from 'node:zlib';
 import {
   buildBrowserIdentityProfile,
   configureBrowserIdentitySession,
+  detachBrowserIdentitySession,
   GOOGLE_AUTH_SAFARI_USER_AGENT,
+  GOOGLE_AUTH_USER_AGENT,
   hasRecentUserAgentHandoff,
   isGoogleAuthHost,
   normalizeRequestHeaders,
@@ -1028,6 +1030,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let webAuthnProvisionedTouchId = false;
   let webAuthnTouchIdAvailableOk = false;
   let webAuthnUnprovisionedNoHangOk = false;
+  let webAuthnGoogleAuthCoexistenceOk = false;
   let webAuthnPickerZOrderAndSelectOk = false;
   let webAuthnPickerCancelAndCloseOk = false;
   let webAuthnReport: Record<string, unknown> = {};
@@ -12042,11 +12045,23 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       try {
         log('e2e: WebAuthn capability IPC, unprovisioned non-hanging guard on localhost, and top-layer Passkey Account Picker');
 
+        const webAuthnServerRequests: Array<{ path: string; ua: string; hasSecCh: boolean }> = [];
         const startedLocalhost = await new Promise<{ server: http.Server; port: number }>(
           (resolve, reject) => {
             const srv = http.createServer((req, res) => {
               const reqPath = (req.url ?? '/').split('?', 1)[0];
+              const reqUa = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+              const hasSecCh = Object.keys(req.headers).some((k) =>
+                k.toLowerCase().startsWith('sec-ch-ua'),
+              );
+              webAuthnServerRequests.push({ path: reqPath, ua: reqUa, hasSecCh });
               res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              if (reqPath === '/mock-google-auth/signin') {
+                res.end(
+                  '<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Auth Sign-In</title></head><body><h1>Mock Google Auth</h1></body></html>',
+                );
+                return;
+              }
               if (reqPath === '/webauthn-close-pane') {
                 res.end(
                   '<!doctype html><html><head><meta charset="utf-8"><title>WebAuthn Close Pane</title></head><body><h1>Close Target</h1></body></html>',
@@ -12070,7 +12085,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         );
         webAuthnServer = startedLocalhost.server;
         const webAuthnLabUrl = `http://localhost:${startedLocalhost.port}/webauthn-lab`;
+        const webAuthnGoogleAuthUrl = `http://localhost:${startedLocalhost.port}/mock-google-auth/signin`;
         const webAuthnClosePaneUrl = `http://localhost:${startedLocalhost.port}/webauthn-close-pane`;
+        const isWebAuthnMockGoogleAuthUrl = (rawUrl: string | undefined | null): boolean => {
+          if (isGoogleAuthHost(rawUrl)) return true;
+          if (typeof rawUrl !== 'string') return false;
+          try {
+            return new URL(rawUrl).pathname.startsWith('/mock-google-auth/');
+          } catch {
+            return false;
+          }
+        };
 
         const capabilityStatus = configureMacTouchIdWebAuthn({
           app,
@@ -12081,11 +12106,18 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         webAuthnMgr = createWebAuthnManager({
           capabilityStatus,
           detectRoamingSecurityKey: () => false,
+          shouldSkipGuardUrl: isWebAuthnMockGoogleAuthUrl,
           log,
         });
 
         const webAuthnPartition = `persist:smoke-webauthn-${process.pid}-${Date.now()}`;
         webAuthnSession = session.fromPartition(webAuthnPartition);
+        const webAuthnIdentityProfile = buildBrowserIdentityProfile();
+        configureBrowserIdentitySession(webAuthnSession, {
+          profile: webAuthnIdentityProfile,
+          log: () => {},
+          isGoogleAuthUrl: isWebAuthnMockGoogleAuthUrl,
+        });
         const shellPartitionSession = session.fromPartition(SHELL_SESSION_PARTITION);
         let shellAttachRejected = false;
         try {
@@ -12323,6 +12355,112 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           );
         }
 
+        // 2b. Combined `browser-identity` + `webAuthnManager` live MainWindow/PaneViewManager
+        // coexistence check: navigating the real pane to a Google Auth route must apply the
+        // generic WebKit/Chromium Google Auth UA with zero Sec-CH-UA* headers AND zero
+        // WebAuthn prototype tampering (`[native code]`), then cleanly restore Chrome UA +
+        // WebAuthn fallback guard on return to a normal origin.
+        await evaluate<void>(
+          webAuthnChromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(tiledPaneId)}, ${JSON.stringify(webAuthnGoogleAuthUrl)})`,
+        );
+        const googleAuthPaneLoaded = await waitForAsync(
+          async () =>
+            Boolean(
+              tiledPaneWc &&
+                !tiledPaneWc.isDestroyed() &&
+                !tiledPaneWc.isLoading() &&
+                tiledPaneWc.getURL().startsWith(webAuthnGoogleAuthUrl) &&
+                (await evaluate<boolean>(tiledPaneWc, "document.readyState === 'complete'")),
+            ),
+          6000,
+          40,
+        );
+        await delay(150);
+        const googleAuthEnv = googleAuthPaneLoaded
+          ? await evaluate<{
+              ua: string;
+              guardInstalled: boolean;
+              getNative: boolean;
+              createNative: boolean;
+              condNative: boolean;
+            }>(
+              tiledPaneWc!,
+              `({
+                ua: navigator.userAgent,
+                guardInstalled:
+                  typeof CredentialsContainer === 'function' &&
+                  Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]),
+                getNative:
+                  typeof CredentialsContainer === 'function' &&
+                  Function.prototype.toString.call(CredentialsContainer.prototype.get).includes('[native code]'),
+                createNative:
+                  typeof CredentialsContainer === 'function' &&
+                  Function.prototype.toString.call(CredentialsContainer.prototype.create).includes('[native code]'),
+                condNative:
+                  typeof PublicKeyCredential === 'function' &&
+                  typeof PublicKeyCredential.isConditionalMediationAvailable === 'function' &&
+                  Function.prototype.toString.call(PublicKeyCredential.isConditionalMediationAvailable).includes('[native code]'),
+              })`,
+            )
+          : null;
+
+        await evaluate<void>(
+          webAuthnChromeWc,
+          `window.tilde.navigatePane(${JSON.stringify(tiledPaneId)}, ${JSON.stringify(webAuthnLabUrl)})`,
+        );
+        const returnedToLabLoaded = await waitForAsync(
+          async () =>
+            Boolean(
+              tiledPaneWc &&
+                !tiledPaneWc.isDestroyed() &&
+                !tiledPaneWc.isLoading() &&
+                tiledPaneWc.getURL().startsWith(webAuthnLabUrl) &&
+                (await evaluate<boolean>(tiledPaneWc, "document.readyState === 'complete'")) &&
+                (webAuthnProvisionedTouchId ||
+                  (await evaluate<boolean>(
+                    tiledPaneWc,
+                    "typeof CredentialsContainer === 'function' && Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')])",
+                  ))),
+            ),
+          6000,
+          40,
+        );
+        const returnedLabEnv = returnedToLabLoaded
+          ? await evaluate<{ ua: string; guardInstalled: boolean }>(
+              tiledPaneWc!,
+              `({
+                ua: navigator.userAgent,
+                guardInstalled:
+                  typeof CredentialsContainer === 'function' &&
+                  Boolean(CredentialsContainer.prototype[Symbol.for('__tilde_webauthn_guard_v1__')]),
+              })`,
+            )
+          : null;
+
+        const lastGoogleAuthReq = [...webAuthnServerRequests]
+          .reverse()
+          .find((entry) => entry.path === '/mock-google-auth/signin');
+        const lastReturnedLabReq = [...webAuthnServerRequests]
+          .reverse()
+          .find((entry) => entry.path === '/webauthn-lab');
+
+        webAuthnGoogleAuthCoexistenceOk = Boolean(
+          googleAuthPaneLoaded &&
+            returnedToLabLoaded &&
+            lastGoogleAuthReq?.ua === GOOGLE_AUTH_USER_AGENT &&
+            lastGoogleAuthReq?.hasSecCh === false &&
+            googleAuthEnv?.ua === GOOGLE_AUTH_USER_AGENT &&
+            googleAuthEnv?.guardInstalled === false &&
+            googleAuthEnv?.getNative === true &&
+            googleAuthEnv?.createNative === true &&
+            googleAuthEnv?.condNative === true &&
+            lastReturnedLabReq?.ua === webAuthnIdentityProfile.userAgent &&
+            lastReturnedLabReq?.hasSecCh === true &&
+            returnedLabEnv?.ua === webAuthnIdentityProfile.userAgent &&
+            returnedLabEnv?.guardInstalled === !webAuthnProvisionedTouchId,
+        );
+
         // Create a floating pane + an extra tiled pane so we prove `#top-popover` mounts
         // strictly above BOTH tiled and floating panes, and also verify pane-close cancellation.
         const floatingCandidateId = webAuthnController.splitPane(
@@ -12559,6 +12697,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           bridgeStatus,
           shellAttachRejected,
           ceremonyOutcome,
+          googleAuthCoexistence: {
+            ok: webAuthnGoogleAuthCoexistenceOk,
+            googleAuthEnv,
+            returnedLabEnv,
+            lastGoogleAuthReq,
+            lastReturnedLabReq,
+          },
           picker1,
           prompt1Calls: prompt1.calls,
           cancelCenter,
@@ -12588,6 +12733,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         }
         try {
           detachWebAuthnSession?.();
+        } catch {
+          // ignore
+        }
+        try {
+          detachBrowserIdentitySession(webAuthnSession);
         } catch {
           // ignore
         }
@@ -13539,6 +13689,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       ...(webAuthnProvisionedTouchId
         ? { webAuthnTouchIdAvailableOk }
         : { webAuthnUnprovisionedNoHangOk }),
+      webAuthnGoogleAuthCoexistenceOk,
       webAuthnPickerZOrderAndSelectOk,
       webAuthnPickerCancelAndCloseOk,
       webAuthnE2eConsoleClean: webAuthnE2eDiagnostics.consoleErrors.length === 0,
