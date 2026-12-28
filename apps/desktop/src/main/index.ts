@@ -432,6 +432,11 @@ function ensureStores(): SharedServices {
         if (!match || match.window.profileId !== profileId) return null;
         return match.paneId;
       },
+      resolveProfileTabIds: (profileId) =>
+        mainWindowRegistry
+          .getWindowsByProfile(profileId)
+          .filter((win) => !win.isDestroyed())
+          .flatMap((win) => win.getChromeTabs().map((tab) => tab.id)),
       getParentWindow: (profileId) => {
         const focused =
           mainWindowRegistry.getFocusedWindowForProfile(profileId) ??
@@ -768,6 +773,9 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     browsingSession: runtime.session as ElectronSession,
     browsingStore: runtime.browsingStore,
     extensionManager: runtime.extensionManager,
+    extensionActionStore: runtime.extensionActionStore,
+    extensionContextMenus: runtime.extensionContextMenus,
+    extensionWebNavigation: runtime.extensionWebNavigation,
     downloadManager: runtime.downloadManager,
     settingsStore: settings,
     siteDataManager: runtime.siteDataManager,

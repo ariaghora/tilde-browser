@@ -107,6 +107,7 @@ import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from
 import {
   assertChromeWebStoreIpcEvent,
   CHROME_WEBSTORE_ORIGIN,
+  CHROME_WINDOW_ID_CURRENT,
   chromeExtensionBridgeRegistry,
   ExtensionPopupHost,
   isChromeWebStoreOrigin,
@@ -117,9 +118,15 @@ import {
   WebStoreInstallCoordinator,
   type ActiveTabTarget,
   type BeginWebStoreApiInstallInput,
+  type ChromeActionStateStore,
+  type ChromeCommandInfo,
+  type ChromeContextMenusRegistry,
   type ChromeTabInfo,
+  type ChromeTabsCaptureVisibleTabOptions,
   type ChromeTabsCreateProperties,
+  type ChromeTabsMoveProperties,
   type ChromeTabsUpdateProperties,
+  type ChromeWebNavigationTracker,
   type ChromeWindowInfo,
   type ChromeWindowsUpdateInfo,
   type ExtensionLifecycleEvent,
@@ -143,6 +150,7 @@ import {
   mapHttpAuthPromptToContract,
   matchesWebContentsFrame,
   PaneViewManager,
+  type PaneWebNavigationEvent,
 } from './pane-view-manager';
 import {
   applyNativeFullScreenChange,
@@ -228,6 +236,12 @@ export interface MainWindowOptions {
   browsingStore?: BrowsingStore;
   /** Optional Chrome extension registry & loader (shared across windows). */
   extensionManager?: ExtensionManager;
+  /** Optional per-profile `ChromeActionStateStore` for dynamic `chrome.action` state. */
+  extensionActionStore?: ChromeActionStateStore;
+  /** Optional per-profile `ChromeContextMenusRegistry` isolated to this window's profile. */
+  extensionContextMenus?: ChromeContextMenusRegistry;
+  /** Optional per-profile `ChromeWebNavigationTracker` isolated to this window's profile. */
+  extensionWebNavigation?: ChromeWebNavigationTracker;
   /** Optional injectable Omaha CRX downloader options (for deterministic offline tests). */
   webStoreDownloadOptions?: WebStoreInjectableDownloadOptions | null;
   /** Optional shared download manager (when omitted, window creates its own). */
@@ -639,6 +653,302 @@ function sanitizeClearBrowsingDataRequest(raw: unknown): ClearBrowsingDataReques
   };
 }
 
+export interface ChromeCommandKeyboardInput {
+  type: string;
+  key: string;
+  code?: string;
+  meta?: boolean;
+  control?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  isAutoRepeat?: boolean;
+}
+
+export interface ParsedChromeCommandShortcut {
+  meta: boolean;
+  control: boolean;
+  alt: boolean;
+  shift: boolean;
+  key: string;
+  code?: string;
+}
+
+const CHROME_COMMAND_SPECIAL_KEYS: Readonly<Record<string, { key: string; code?: string }>> =
+  Object.freeze({
+    comma: { key: ',', code: 'Comma' },
+    ',': { key: ',', code: 'Comma' },
+    period: { key: '.', code: 'Period' },
+    '.': { key: '.', code: 'Period' },
+    slash: { key: '/', code: 'Slash' },
+    '/': { key: '/', code: 'Slash' },
+    backslash: { key: '\\', code: 'Backslash' },
+    '\\': { key: '\\', code: 'Backslash' },
+    minus: { key: '-', code: 'Minus' },
+    '-': { key: '-', code: 'Minus' },
+    equal: { key: '=', code: 'Equal' },
+    '=': { key: '=', code: 'Equal' },
+    plus: { key: '+', code: 'Equal' },
+    bracketleft: { key: '[', code: 'BracketLeft' },
+    '[': { key: '[', code: 'BracketLeft' },
+    bracketright: { key: ']', code: 'BracketRight' },
+    ']': { key: ']', code: 'BracketRight' },
+    semicolon: { key: ';', code: 'Semicolon' },
+    ';': { key: ';', code: 'Semicolon' },
+    quote: { key: "'", code: 'Quote' },
+    "'": { key: "'", code: 'Quote' },
+    backquote: { key: '`', code: 'Backquote' },
+    '`': { key: '`', code: 'Backquote' },
+    space: { key: ' ', code: 'Space' },
+    tab: { key: 'tab', code: 'Tab' },
+    enter: { key: 'enter', code: 'Enter' },
+    return: { key: 'enter', code: 'Enter' },
+    escape: { key: 'escape', code: 'Escape' },
+    esc: { key: 'escape', code: 'Escape' },
+    backspace: { key: 'backspace', code: 'Backspace' },
+    delete: { key: 'delete', code: 'Delete' },
+    insert: { key: 'insert', code: 'Insert' },
+    home: { key: 'home', code: 'Home' },
+    end: { key: 'end', code: 'End' },
+    pageup: { key: 'pageup', code: 'PageUp' },
+    pagedown: { key: 'pagedown', code: 'PageDown' },
+    up: { key: 'arrowup', code: 'ArrowUp' },
+    arrowup: { key: 'arrowup', code: 'ArrowUp' },
+    down: { key: 'arrowdown', code: 'ArrowDown' },
+    arrowdown: { key: 'arrowdown', code: 'ArrowDown' },
+    left: { key: 'arrowleft', code: 'ArrowLeft' },
+    arrowleft: { key: 'arrowleft', code: 'ArrowLeft' },
+    right: { key: 'arrowright', code: 'ArrowRight' },
+    arrowright: { key: 'arrowright', code: 'ArrowRight' },
+    medianexttrack: { key: 'mediatracknext', code: 'MediaTrackNext' },
+    mediaprevtrack: { key: 'mediatrackprevious', code: 'MediaTrackPrevious' },
+    mediaplaypause: { key: 'mediaplaypause', code: 'MediaPlayPause' },
+    mediastop: { key: 'mediastop', code: 'MediaStop' },
+  });
+
+/**
+ * Parses a Chrome manifest `commands` shortcut string (e.g. `"Command+Shift+Y"`,
+ * `"Ctrl+Shift+U"`, `"MacCtrl+Shift+L"`, `"Alt+Shift+P"`) into modifier flags +
+ * normalized key/code matcher. Follows Chrome's macOS convention where `"Ctrl"`
+ * maps to Command (`meta`) and `"MacCtrl"` maps to physical Control (`control`).
+ */
+export function parseChromeCommandAccelerator(
+  shortcut: string,
+  platform: NodeJS.Platform = process.platform,
+): ParsedChromeCommandShortcut | null {
+  if (typeof shortcut !== 'string') return null;
+  const trimmed = shortcut.trim();
+  if (!trimmed) return null;
+  const parts = trimmed
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const isMac = platform === 'darwin';
+  let meta = false;
+  let control = false;
+  let alt = false;
+  let shift = false;
+  let keyToken: string | null = null;
+
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === 'command' || lower === 'cmd' || lower === 'meta') {
+      meta = true;
+    } else if (lower === 'commandorcontrol' || lower === 'cmdorctrl') {
+      if (isMac) meta = true;
+      else control = true;
+    } else if (lower === 'ctrl' || lower === 'control') {
+      if (isMac) meta = true;
+      else control = true;
+    } else if (lower === 'macctrl') {
+      control = true;
+    } else if (lower === 'alt' || lower === 'option' || lower === 'opt') {
+      alt = true;
+    } else if (lower === 'shift') {
+      shift = true;
+    } else if (keyToken === null) {
+      keyToken = part;
+    } else {
+      return null;
+    }
+  }
+
+  if (!keyToken) return null;
+  const lowerKey = keyToken.toLowerCase();
+  const isFunctionOrMedia =
+    /^f([1-9]|1\d|2[0-4])$/.test(lowerKey) || lowerKey.startsWith('media');
+  if (!isFunctionOrMedia && !meta && !control && !alt) {
+    return null;
+  }
+
+  if (/^[a-z]$/i.test(keyToken)) {
+    const upper = keyToken.toUpperCase();
+    return { meta, control, alt, shift, key: lowerKey, code: `Key${upper}` };
+  }
+  if (/^[0-9]$/.test(keyToken)) {
+    return { meta, control, alt, shift, key: keyToken, code: `Digit${keyToken}` };
+  }
+  if (/^f([1-9]|1\d|2[0-4])$/.test(lowerKey)) {
+    return { meta, control, alt, shift, key: lowerKey, code: keyToken.toUpperCase() };
+  }
+  const special = CHROME_COMMAND_SPECIAL_KEYS[lowerKey];
+  if (special) {
+    return { meta, control, alt, shift, key: special.key, code: special.code };
+  }
+  return { meta, control, alt, shift, key: lowerKey };
+}
+
+export function matchesChromeCommandShortcut(
+  input: ChromeCommandKeyboardInput,
+  shortcut: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (input.type !== 'keyDown' || input.isAutoRepeat) return false;
+  const parsed = parseChromeCommandAccelerator(shortcut, platform);
+  if (!parsed) return false;
+  if (
+    Boolean(input.meta) !== parsed.meta ||
+    Boolean(input.control) !== parsed.control ||
+    Boolean(input.alt) !== parsed.alt ||
+    Boolean(input.shift) !== parsed.shift
+  ) {
+    return false;
+  }
+  if (parsed.code && input.code && input.code === parsed.code) {
+    return true;
+  }
+  return (input.key || '').toLowerCase() === parsed.key;
+}
+
+const RESERVED_TILDE_CORE_SHORTCUTS: readonly string[] = Object.freeze([
+  // Standard macOS / app / editing shortcuts
+  'CommandOrControl+Q',
+  'CommandOrControl+H',
+  'CommandOrControl+Alt+H',
+  'CommandOrControl+M',
+  'CommandOrControl+W',
+  'CommandOrControl+A',
+  'CommandOrControl+C',
+  'CommandOrControl+V',
+  'CommandOrControl+X',
+  'CommandOrControl+Z',
+  'CommandOrControl+Shift+Z',
+  // Tilde core window, tab, pane, navigation, and DevTools shortcuts
+  'CommandOrControl+N',
+  'CommandOrControl+T',
+  'CommandOrControl+Shift+T',
+  'CommandOrControl+D',
+  'CommandOrControl+Shift+D',
+  'CommandOrControl+L',
+  'CommandOrControl+Shift+W',
+  'CommandOrControl+K',
+  'CommandOrControl+,',
+  'CommandOrControl+Shift+Backspace',
+  'CommandOrControl+P',
+  'CommandOrControl+Alt+U',
+  'CommandOrControl+Shift+C',
+  'CommandOrControl+Shift+Enter',
+  'CommandOrControl+Shift+=',
+  'CommandOrControl+R',
+  'CommandOrControl+Alt+R',
+  'CommandOrControl+Alt+M',
+  'CommandOrControl+/',
+  'CommandOrControl+Alt+/',
+  'CommandOrControl+Shift+H',
+  'CommandOrControl+[',
+  'CommandOrControl+]',
+  'CommandOrControl+B',
+  'CommandOrControl+F',
+  'CommandOrControl+Shift+F',
+  'CommandOrControl+G',
+  'CommandOrControl+Shift+G',
+  'CommandOrControl+Alt+I',
+  'CommandOrControl+Shift+Alt+I',
+  'CommandOrControl+=',
+  'CommandOrControl+-',
+  'CommandOrControl+0',
+  'CommandOrControl+1',
+  'CommandOrControl+2',
+  'CommandOrControl+3',
+  'CommandOrControl+4',
+  'CommandOrControl+5',
+  'CommandOrControl+6',
+  'CommandOrControl+7',
+  'CommandOrControl+8',
+  'CommandOrControl+9',
+  'MacCtrl+Tab',
+  'MacCtrl+Shift+Tab',
+  'CommandOrControl+Alt+Left',
+  'CommandOrControl+Alt+Right',
+  'CommandOrControl+Alt+Up',
+  'CommandOrControl+Alt+Down',
+  'CommandOrControl+Shift+Alt+Left',
+  'CommandOrControl+Shift+Alt+Right',
+  'CommandOrControl+Shift+Alt+Up',
+  'CommandOrControl+Shift+Alt+Down',
+]);
+
+export function isReservedTildeCoreShortcut(
+  input: ChromeCommandKeyboardInput,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  for (const reserved of RESERVED_TILDE_CORE_SHORTCUTS) {
+    if (matchesChromeCommandShortcut(input, reserved, platform)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ExtensionCommandCandidate {
+  id: string;
+  enabled: boolean;
+  commands: readonly ChromeCommandInfo[];
+}
+
+export function findMatchingExtensionCommand(
+  input: ChromeCommandKeyboardInput,
+  extensions: readonly ExtensionCommandCandidate[],
+  platform: NodeJS.Platform = process.platform,
+): { extensionId: string; commandName: string } | null {
+  if (input.type !== 'keyDown' || input.isAutoRepeat) return null;
+  if (isReservedTildeCoreShortcut(input, platform)) return null;
+  for (const ext of extensions) {
+    if (!ext.enabled || !ext.commands || ext.commands.length === 0) continue;
+    for (const cmd of ext.commands) {
+      if (!cmd.name || !cmd.shortcut) continue;
+      if (matchesChromeCommandShortcut(input, cmd.shortcut, platform)) {
+        return { extensionId: ext.id, commandName: cmd.name };
+      }
+    }
+  }
+  return null;
+}
+
+export type ExtensionToolbarClickOutcome = 'ignore' | 'open-popup' | 'dispatch-on-clicked';
+
+/**
+ * Resolves what happens when a user clicks an extension toolbar button (or invokes
+ * `_execute_action` / `_execute_browser_action`):
+ * - Disabled extension or `chrome.action.disable(tabId)` -> `'ignore'`
+ * - Effective `defaultPopup` + `popupUrl` present -> `'open-popup'`
+ * - No popup (manifest omitted or cleared via `chrome.action.setPopup({ popup: '' })`) -> `'dispatch-on-clicked'`
+ */
+export function resolveExtensionToolbarClick(input: {
+  extension: Pick<ExtensionSnapshot, 'id' | 'enabled' | 'defaultPopup' | 'popupUrl'> | null;
+  actionEnabled?: boolean;
+}): ExtensionToolbarClickOutcome {
+  const { extension, actionEnabled = true } = input;
+  if (!extension || !extension.enabled || !actionEnabled) {
+    return 'ignore';
+  }
+  if (extension.defaultPopup && extension.popupUrl) {
+    return 'open-popup';
+  }
+  return 'dispatch-on-clicked';
+}
+
 export class MainWindow implements RegistrableWindow<WebContents> {
   private static readonly MAX_COMMAND_HISTORY = 50;
 
@@ -694,6 +1004,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly browsingSession?: Session;
   private readonly browsingStore?: BrowsingStore;
   private readonly extensionManager?: ExtensionManager;
+  private readonly extensionActionStore?: ChromeActionStateStore;
+  private readonly extensionContextMenus?: ChromeContextMenusRegistry;
+  private readonly extensionWebNavigation?: ChromeWebNavigationTracker;
   private readonly webStoreCoordinator: WebStoreInstallCoordinator;
   private readonly settingsStore?: SettingsStore;
   private unregisterExtensionHost: () => void = () => undefined;
@@ -769,6 +1082,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.browsingSession = options.browsingSession;
     this.browsingStore = options.browsingStore;
     this.extensionManager = options.extensionManager;
+    this.extensionActionStore = options.extensionActionStore;
+    this.extensionContextMenus = options.extensionContextMenus;
+    this.extensionWebNavigation = options.extensionWebNavigation;
     this.settingsStore = options.settingsStore;
     this.siteDataManager = options.siteDataManager;
     this.permissionManager = options.permissionManager;
@@ -1009,6 +1325,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         onSleepPane: (paneId) => {
           this.sleepPane(paneId);
         },
+        getChromeTabInfo: (paneId) => this.getChromeTabInfoForPane(paneId),
+        onWebNavigationEvent: (_paneId, event) => {
+          this.handlePaneWebNavigationEvent(event);
+        },
       },
       log: options.log ? options.log : undefined,
     });
@@ -1151,7 +1471,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.extensionPopup = new ExtensionPopupHost({
       hostWindow: this.window,
       ...(options.browsingSession ? { session: options.browsingSession } : {}),
-      getExtension: (extensionId) => this.extensionManager?.getExtension(extensionId) ?? null,
+      getExtension: (extensionId) =>
+        this.extensionManager?.getExtension(
+          extensionId,
+          this.getActiveChromeTabId() ?? undefined,
+        ) ?? null,
       getActiveTabTarget: () => this.resolveActiveBrowsingTarget(),
       onOpenUrl: (url) => {
         const snap = this.controller.getSnapshot();
@@ -1186,10 +1510,15 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     });
 
     if (this.extensionManager) {
-      this.extensionSnapshots = this.extensionManager.listExtensions();
-      this.unsubscribeExtensions = this.extensionManager.subscribe((extensions) => {
-        this.extensionSnapshots = extensions;
-        this.extensionPopup.handleExtensionsChanged(extensions);
+      this.extensionSnapshots = this.extensionManager.listExtensions(
+        this.getActiveChromeTabId() ?? undefined,
+      );
+      this.unsubscribeExtensions = this.extensionManager.subscribe(() => {
+        if (this.disposed) return;
+        this.extensionSnapshots = this.extensionManager!.listExtensions(
+          this.getActiveChromeTabId() ?? undefined,
+        );
+        this.extensionPopup.handleExtensionsChanged(this.extensionSnapshots);
         this.refresh(false);
       });
       this.unsubscribeExtensionLifecycle = this.extensionManager.subscribeLifecycle((event) => {
@@ -1338,6 +1667,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       focusChromeWindow: () => this.focusChromeWindow(),
       updateChromeWindow: (updateInfo) => this.updateChromeWindow(updateInfo),
       closeChromeWindow: () => this.closeWindow(),
+      getTabWebContents: (tabId) => this.getTabWebContents(tabId),
+      goBackChromeTab: (tabId) => this.goBackChromeTab(tabId),
+      goForwardChromeTab: (tabId) => this.goForwardChromeTab(tabId),
+      duplicateChromeTab: (tabId) => this.duplicateChromeTab(tabId),
+      moveChromeTab: (tabId, moveProps) => this.moveChromeTab(tabId, moveProps),
+      highlightChromeTabs: (tabIndices) => this.highlightChromeTabs(tabIndices),
+      discardChromeTab: (tabId) => this.discardChromeTab(tabId),
+      getChromeTabZoom: (tabId) => this.getChromeTabZoom(tabId),
+      setChromeTabZoom: (tabId, zoomFactor) => this.setChromeTabZoom(tabId, zoomFactor),
+      captureVisibleChromeTab: (captureOptions) => this.captureVisibleChromeTab(captureOptions),
+      openExtensionActionPopup: (extensionId) => this.openExtensionActionPopup(extensionId),
+      openExtensionOptionsPage: (extensionId, optionsUrl) =>
+        this.openExtensionOptionsPage(extensionId, optionsUrl),
     });
     if (this.isFullScreen) {
       this.overlay.syncSpaceBehavior(true);
@@ -4940,12 +5282,83 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return this.extensionManager.removeExtension(extensionId);
   }
 
+  private getExtensionActionStore(): ChromeActionStateStore | null {
+    if (this.extensionActionStore) return this.extensionActionStore;
+    if (this.extensionManager) return this.extensionManager.getActionStore();
+    const ses = this.getBrowsingSession();
+    return ses ? chromeExtensionBridgeRegistry.getActionStore(ses) : null;
+  }
+
+  private getDefaultExtensionToolbarAnchorRect(): Rect {
+    const snapshot = this.controller.getSnapshot();
+    const { width, height } = snapshot.windowSize;
+    if (snapshot.tabBarMode === 'side') {
+      const sidebarWidth = Math.max(120, Math.round(snapshot.sidebarWidth || LAYOUT.sidebarWidth));
+      return {
+        x: Math.max(12, Math.min(sidebarWidth - 40, 18)),
+        y: Math.max(12, Math.round(height - 44)),
+        width: 28,
+        height: 28,
+      };
+    }
+    return {
+      x: Math.max(16, Math.round(width - 52)),
+      y: 8,
+      width: 28,
+      height: 28,
+    };
+  }
+
   openExtensionPopup(extensionId: string, anchorRect?: Rect): Promise<boolean> {
-    if (this.disposed || this.htmlFullScreenPaneId) return Promise.resolve(false);
+    if (this.disposed || this.htmlFullScreenPaneId || !extensionId) return Promise.resolve(false);
     if (this.extensionsManagerState?.open) {
       this.closeExtensionsManager();
     }
-    return this.extensionPopup.open(extensionId, anchorRect);
+    const activeTabInfo = this.getActiveChromeTabInfo();
+    const activeTabId = activeTabInfo?.id;
+    const ext = this.extensionManager?.getExtension(extensionId, activeTabId) ?? null;
+    const actionStore = this.getExtensionActionStore();
+    const actionEnabled = actionStore
+      ? actionStore.isEnabled(ext?.id ?? extensionId, activeTabId)
+      : true;
+    const outcome = resolveExtensionToolbarClick({ extension: ext, actionEnabled });
+    if (outcome === 'ignore') {
+      return Promise.resolve(false);
+    }
+    if (outcome === 'dispatch-on-clicked') {
+      const ses = this.getBrowsingSession();
+      if (!ses || !ext) return Promise.resolve(false);
+      chromeExtensionBridgeRegistry.dispatchActionClicked(ses, ext.id, activeTabInfo);
+      return Promise.resolve(true);
+    }
+    return this.extensionPopup.open(
+      ext!.id,
+      anchorRect ?? this.getDefaultExtensionToolbarAnchorRect(),
+    );
+  }
+
+  /** Programmatic `chrome.action.openPopup()` handler anchored near the toolbar. */
+  openExtensionActionPopup(extensionId: string, anchorRect?: Rect): Promise<boolean> {
+    if (this.disposed || this.htmlFullScreenPaneId || !extensionId) return Promise.resolve(false);
+    const activeTabId = this.getActiveChromeTabId() ?? undefined;
+    const ext = this.extensionManager?.getExtension(extensionId, activeTabId) ?? null;
+    const actionStore = this.getExtensionActionStore();
+    const actionEnabled = actionStore
+      ? actionStore.isEnabled(ext?.id ?? extensionId, activeTabId)
+      : true;
+    if (!ext || !ext.enabled || !actionEnabled || !ext.defaultPopup || !ext.popupUrl) {
+      return Promise.resolve(false);
+    }
+    if (this.extensionPopup.isOpen() && this.extensionPopup.getState()?.extensionId === ext.id) {
+      return Promise.resolve(true);
+    }
+    if (this.extensionsManagerState?.open) {
+      this.closeExtensionsManager();
+    }
+    return this.extensionPopup.open(
+      ext.id,
+      anchorRect ?? this.getDefaultExtensionToolbarAnchorRect(),
+    );
   }
 
   closeExtensionPopup(restoreFocus = false): void {
@@ -5084,33 +5497,48 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
   }
 
-  openExtensionOptions(extensionId: string): void {
-    if (this.disposed || !extensionId) return;
+  openExtensionOptionsPage(extensionId: string, optionsUrl: string): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed() || !optionsUrl) return null;
     if (this.extensionsManagerState?.open) {
       this.closeExtensionsManager();
     }
+    const existing = this.getChromeTabs().find((tab) => tab.url === optionsUrl);
+    if (existing) {
+      const activated = this.updateChromeTab(existing.id, { active: true });
+      this.focusChromeWindow();
+      return activated ?? existing;
+    }
     const ext = this.extensionManager?.getExtension(extensionId);
-    if (!ext || !ext.enabled || !ext.optionsUrl) return;
+    const title = ext ? `${ext.name} — Options` : undefined;
     const snap = this.controller.getSnapshot();
     const target = this.resolveActiveBrowsingPaneId(snap);
     if (target && snap.panes.some((pane) => pane.id === target)) {
-      const newPaneId = this.controller.splitPane(target, 'right', ext.optionsUrl);
+      const newPaneId = this.controller.splitPane(target, 'right', optionsUrl);
       if (newPaneId) {
-        this.controller.updatePaneMetadata(newPaneId, {
-          title: `${ext.name} — Options`,
-        });
+        if (title) {
+          this.controller.updatePaneMetadata(newPaneId, { title });
+        }
         this.paneViews.focusPaneView(newPaneId);
-        return;
+        return this.getChromeTabInfoForPane(newPaneId);
       }
     }
-    const tabId = this.controller.createTab({ url: ext.optionsUrl });
+    const tabId = this.controller.createTab({ url: optionsUrl });
     const nextSnap = this.controller.getSnapshot();
     if (tabId && nextSnap.activePaneId) {
-      this.controller.updatePaneMetadata(nextSnap.activePaneId, {
-        title: `${ext.name} — Options`,
-      });
+      if (title) {
+        this.controller.updatePaneMetadata(nextSnap.activePaneId, { title });
+      }
       this.paneViews.focusPaneView(nextSnap.activePaneId);
+      return this.getChromeTabInfoForPane(nextSnap.activePaneId);
     }
+    return null;
+  }
+
+  openExtensionOptions(extensionId: string): void {
+    if (this.disposed || !extensionId) return;
+    const ext = this.extensionManager?.getExtension(extensionId);
+    if (!ext || !ext.enabled || !ext.optionsUrl) return;
+    this.openExtensionOptionsPage(ext.id, ext.optionsUrl);
   }
 
   openDevTools(
@@ -5273,6 +5701,26 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   /** Returns the Electron browsing session backing this window's web panes. */
   getBrowsingSession(): Session | null {
     return this.browsingSession ?? session.defaultSession ?? null;
+  }
+
+  private getActiveChromeTabId(): number | null {
+    const target = this.resolveActiveBrowsingTarget();
+    if (!target || target.webContents.isDestroyed()) return null;
+    return typeof target.webContents.id === 'number' && Number.isInteger(target.webContents.id)
+      ? target.webContents.id
+      : null;
+  }
+
+  private getActiveChromeTabInfo(): ChromeTabInfo | null {
+    const activeTabId = this.getActiveChromeTabId();
+    if (activeTabId === null) return null;
+    return this.getChromeTabs().find((t) => t.id === activeTabId) ?? null;
+  }
+
+  private getChromeTabInfoForPane(paneId: string): ChromeTabInfo | null {
+    const wc = this.paneViews.getWebContents(paneId);
+    if (!wc || wc.isDestroyed()) return null;
+    return this.getChromeTabs().find((t) => t.id === wc.id) ?? null;
   }
 
   /**
@@ -5475,6 +5923,194 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return true;
   }
 
+  getTabWebContents(tabId: number): WebContents | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    const wc = this.paneViews.getWebContents(paneId);
+    return wc && !wc.isDestroyed() ? wc : null;
+  }
+
+  goBackChromeTab(tabId: number): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return false;
+    this.paneViews.goBack(paneId);
+    return true;
+  }
+
+  goForwardChromeTab(tabId: number): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return false;
+    this.paneViews.goForward(paneId);
+    return true;
+  }
+
+  duplicateChromeTab(tabId: number): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    const existingTab = this.getChromeTabs().find((t) => t.id === tabId) ?? null;
+    const ownerTabId = this.controller.getTabIdForPane?.(paneId);
+    const paneIdsInTab = ownerTabId ? (this.controller.getPaneIdsForTab?.(ownerTabId) ?? []) : [];
+    if (ownerTabId && paneIdsInTab.length <= 1) {
+      const newTabId = this.duplicateTab(ownerTabId);
+      if (newTabId) {
+        const nextPaneId = this.controller.getSnapshot().activePaneId;
+        if (nextPaneId) {
+          const dupInfo = this.getChromeTabInfoForPane(nextPaneId);
+          if (dupInfo) return dupInfo;
+        }
+      }
+    }
+    const newPaneId = this.duplicatePane(paneId);
+    if (newPaneId) {
+      const dupInfo = this.getChromeTabInfoForPane(newPaneId);
+      if (dupInfo) return dupInfo;
+    }
+    if (existingTab?.url) {
+      return this.createChromeTab({ url: existingTab.url, active: true });
+    }
+    return null;
+  }
+
+  moveChromeTab(tabId: number, moveProps: ChromeTabsMoveProperties): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    if (
+      typeof moveProps.windowId === 'number' &&
+      moveProps.windowId !== CHROME_WINDOW_ID_CURRENT &&
+      moveProps.windowId !== this.windowId
+    ) {
+      // Delegate cross-window moves to ChromeExtensionBridgeRegistry.
+      return null;
+    }
+    const ownerTabId = this.controller.getTabIdForPane?.(paneId);
+    if (!ownerTabId) {
+      return this.getChromeTabs().find((t) => t.id === tabId) ?? null;
+    }
+    const tabs = this.controller.getSnapshot().tabs;
+    const others = tabs.filter((t) => t.id !== ownerTabId);
+    const targetIndex =
+      moveProps.index < 0 || moveProps.index >= others.length
+        ? others.length
+        : Math.max(0, Math.floor(moveProps.index));
+    const beforeTabId = targetIndex < others.length ? others[targetIndex]?.id : undefined;
+    this.controller.reorderTab(ownerTabId, beforeTabId);
+    return this.getChromeTabs().find((t) => t.id === tabId) ?? null;
+  }
+
+  highlightChromeTabs(tabIndices: number[]): ChromeWindowInfo | null {
+    if (this.disposed || this.window.isDestroyed() || tabIndices.length === 0) return null;
+    const tabs = this.getChromeTabs();
+    const firstMatch = tabs.find((t) => t.index === tabIndices[0]) ?? tabs[tabIndices[0]!];
+    if (!firstMatch) return null;
+    this.updateChromeTab(firstMatch.id, { active: true, highlighted: true });
+    const focused = mainWindowRegistry.getFocusedWindowForProfile(this.profileId) === this;
+    return this.getChromeWindowInfo(true, focused);
+  }
+
+  discardChromeTab(tabId: number): ChromeTabInfo | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    const before = this.getChromeTabs().find((t) => t.id === tabId) ?? null;
+    if (!before) return null;
+    const slept = this.sleepPane(paneId);
+    if (!slept) return null;
+    return {
+      ...before,
+      discarded: true,
+    };
+  }
+
+  getChromeTabZoom(tabId: number): number | null {
+    if (this.disposed || this.window.isDestroyed()) return null;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return null;
+    const factor = this.paneViews.getZoomFactor(paneId);
+    return typeof factor === 'number' && Number.isFinite(factor) && factor > 0 ? factor : 1.0;
+  }
+
+  setChromeTabZoom(tabId: number, zoomFactor: number): boolean {
+    if (this.disposed || this.window.isDestroyed()) return false;
+    const paneId = this.findPaneIdByWebContentsId(tabId);
+    if (!paneId) return false;
+    this.setPaneZoom(paneId, zoomFactor);
+    return true;
+  }
+
+  async captureVisibleChromeTab(
+    options?: ChromeTabsCaptureVisibleTabOptions,
+  ): Promise<string> {
+    if (this.disposed || this.window.isDestroyed()) {
+      throw new Error('Window is closed.');
+    }
+    const target = this.resolveActiveBrowsingTarget();
+    const wc = target?.webContents ?? null;
+    if (!wc || wc.isDestroyed() || typeof wc.capturePage !== 'function') {
+      throw new Error('No active visible browsing pane available to capture.');
+    }
+    const image = await wc.capturePage();
+    const format = options?.format === 'jpeg' ? 'jpeg' : 'png';
+    const quality =
+      typeof options?.quality === 'number' && Number.isFinite(options.quality)
+        ? Math.max(0, Math.min(100, Math.round(options.quality)))
+        : 92;
+    if (format === 'jpeg') {
+      return `data:image/jpeg;base64,${image.toJPEG(quality).toString('base64')}`;
+    }
+    return `data:image/png;base64,${image.toPNG().toString('base64')}`;
+  }
+
+  private handlePaneWebNavigationEvent(event: PaneWebNavigationEvent): void {
+    if (this.disposed) return;
+    const ses = this.getBrowsingSession();
+    if (ses) {
+      chromeExtensionBridgeRegistry.handleWebNavigationEvent(ses, event);
+      return;
+    }
+    if (this.extensionWebNavigation) {
+      const hookInput = {
+        tabId: event.tabId,
+        url: event.url,
+        processId: event.processId,
+        isMainFrame: event.isMainFrame,
+        isInPlace: event.isInPlace,
+        frameProcessId: event.frameProcessId,
+        frameRoutingId: event.frameRoutingId,
+        errorCode: event.errorCode,
+        error: event.errorDescription,
+        timeStamp: event.timeStamp,
+      };
+      switch (event.kind) {
+        case 'will-navigate':
+          this.extensionWebNavigation.onWillNavigate(hookInput);
+          break;
+        case 'did-start-navigation':
+          this.extensionWebNavigation.onDidStartNavigation(hookInput);
+          break;
+        case 'did-navigate':
+          this.extensionWebNavigation.onDidNavigate(hookInput);
+          break;
+        case 'dom-ready':
+          this.extensionWebNavigation.onDomReady(hookInput);
+          break;
+        case 'did-finish-load':
+          this.extensionWebNavigation.onDidFinishLoad(hookInput);
+          break;
+        case 'did-fail-load':
+          this.extensionWebNavigation.onDidFailLoad(hookInput);
+          break;
+        case 'did-navigate-in-page':
+          this.extensionWebNavigation.onDidNavigateInPage(hookInput);
+          break;
+      }
+    }
+  }
+
   focusChromeWindow(): void {
     if (this.disposed || this.window.isDestroyed()) return;
     try {
@@ -5528,6 +6164,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     }
     webContents.once('destroyed', () => {
       if (this.knownChromeTabIds.delete(tabId)) {
+        chromeExtensionBridgeRegistry.clearTabState(ses, tabId);
         chromeExtensionBridgeRegistry.broadcastEvent(ses, 'tabs.onRemoved', [
           tabId,
           { windowId: this.windowId, isWindowClosing: this.disposed },
@@ -5945,7 +6582,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       downloads: this.downloadSnapshots,
       bookmarks: this.getBookmarks(),
       history: this.getRecentHistory(),
-      extensions: this.extensionSnapshots,
+      extensions: this.extensionManager
+        ? this.extensionManager.listExtensions(this.getActiveChromeTabId() ?? undefined)
+        : this.extensionSnapshots,
       extensionsManager: htmlFsActive ? null : this.extensionsManagerState,
       pendingExtensionInstall: htmlFsActive ? null : this.pendingExtensionInstall,
       settings: this.getSettings(),
@@ -6823,6 +7462,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         }
       }
 
+      // Manifest-declared Chrome extension commands (only when no Tilde core shortcut matched
+      // and no drag / modal overlay / HTML fullscreen is active).
+      if (
+        !this.dragActive &&
+        !this.isModalOverlayBlockingNavigation() &&
+        !this.htmlFullScreenPaneId &&
+        this.tryDispatchExtensionCommand(input)
+      ) {
+        event.preventDefault();
+        return;
+      }
+
       const drag = this.controller.getDragState();
       if (!drag || !drag.active) return;
 
@@ -6870,6 +7521,39 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         }
       }
     });
+  }
+
+  private tryDispatchExtensionCommand(input: ChromeCommandKeyboardInput): boolean {
+    if (this.disposed || !this.extensionManager) return false;
+    const ses = this.getBrowsingSession();
+    if (!ses) return false;
+    const activeTabId = this.getActiveChromeTabId() ?? undefined;
+    const candidates: ExtensionCommandCandidate[] = [];
+    for (const ext of this.extensionManager.listExtensions(activeTabId)) {
+      if (!ext.enabled) continue;
+      const commands = this.extensionManager.getExtensionCommands(ext.id);
+      if (commands.length === 0) continue;
+      candidates.push({ id: ext.id, enabled: ext.enabled, commands });
+    }
+    if (candidates.length === 0) return false;
+    const matched = findMatchingExtensionCommand(input, candidates);
+    if (!matched) return false;
+
+    if (
+      matched.commandName === '_execute_action' ||
+      matched.commandName === '_execute_browser_action' ||
+      matched.commandName === '_execute_page_action'
+    ) {
+      void this.openExtensionPopup(matched.extensionId);
+      return true;
+    }
+
+    const activeTabInfo = this.getActiveChromeTabInfo();
+    chromeExtensionBridgeRegistry.sendEventToExtension(ses, matched.extensionId, 'commands.onCommand', [
+      matched.commandName,
+      ...(activeTabInfo ? [activeTabInfo] : []),
+    ]);
+    return true;
   }
 
   private dispose(): void {

@@ -38,8 +38,17 @@ import {
   type DownloadShellLike,
 } from './download-manager';
 import {
+  ChromeActionStateStore,
+  ChromeContextMenusRegistry,
+  ChromeCookiesBridge,
+  chromeExtensionBridgeRegistry,
+  ChromeNotificationsBridge,
+  ChromeWebNavigationTracker,
   createExtensionManager,
   SHELL_SESSION_PARTITION,
+  type ChromeExtensionBridgeRegistry,
+  type ElectronCookieSessionLike,
+  type ElectronNotificationConstructor,
   type ExtensionDialogLike,
   type ExtensionManager,
   type ExtensionSessionLike,
@@ -135,6 +144,16 @@ export interface ProfileRuntime {
   readonly downloadManager: DownloadManager;
   /** Profile-scoped Chrome extension manager (`<dataDir>/extensions.json` & `<dataDir>/extensions/`). */
   readonly extensionManager: ExtensionManager;
+  /** Profile-scoped dynamic `chrome.action` badge/title/icon/popup/enabled state store. */
+  readonly extensionActionStore: ChromeActionStateStore;
+  /** Profile-scoped `chrome.contextMenus` registry isolated to this profile. */
+  readonly extensionContextMenus: ChromeContextMenusRegistry;
+  /** Profile-scoped `chrome.cookies` bridge wrapping `session.cookies` when available. */
+  readonly extensionCookiesBridge: ChromeCookiesBridge | null;
+  /** Profile-scoped `chrome.webNavigation` frame & lifecycle tracker. */
+  readonly extensionWebNavigation: ChromeWebNavigationTracker;
+  /** Profile-scoped `chrome.notifications` bridge isolated to this profile. */
+  readonly extensionNotifications: ChromeNotificationsBridge;
   /** Idempotently initializes persisted Chrome extensions for this profile's session. */
   initializeExtensions(): Promise<ExtensionSnapshot[]>;
 }
@@ -183,6 +202,12 @@ export interface ProfileRuntimeManagerOptions extends DataDirOptions {
     frame: WebAuthnFrameLike | null | undefined,
     profileId: string,
   ) => WebAuthnResolvedTarget | null | undefined;
+  /** Optional `ChromeExtensionBridgeRegistry` override (defaults to singleton `chromeExtensionBridgeRegistry`). */
+  extensionBridgeRegistry?: ChromeExtensionBridgeRegistry;
+  /** Optional callback returning live Chrome tab IDs for a profile (used by `chrome.cookies.getAllCookieStores`). */
+  resolveProfileTabIds?: (profileId: string) => number[];
+  /** Optional Electron `Notification` constructor override forwarded to each profile's `ChromeNotificationsBridge`. */
+  extensionNotificationCtor?: ElectronNotificationConstructor | null;
 }
 
 export interface DeleteProfileRuntimeResult {
@@ -199,6 +224,7 @@ interface InternalProfileRuntimeEntry {
   readonly runtime: ProfileRuntime;
   readonly detachPermissions: () => void;
   readonly detachWebAuthn: (() => void) | null;
+  readonly detachChromeExtensionBridge: () => void;
   readonly detachBrowserIdentity: () => void;
   extensionsInitPromise: Promise<ExtensionSnapshot[]> | null;
   disposed: boolean;
@@ -308,6 +334,9 @@ export class ProfileRuntimeManager {
     frame: WebAuthnFrameLike | null | undefined,
     profileId: string,
   ) => WebAuthnResolvedTarget | null | undefined;
+  private readonly extensionBridgeRegistry: ChromeExtensionBridgeRegistry;
+  private readonly resolveProfileTabIds?: (profileId: string) => number[];
+  private readonly extensionNotificationCtor: ElectronNotificationConstructor | null | undefined;
 
   private readonly runtimes = new Map<string, InternalProfileRuntimeEntry>();
   private cachedShellSession: SiteDataSessionLike | null | undefined;
@@ -341,6 +370,9 @@ export class ProfileRuntimeManager {
     this.log = options.log ?? defaultLog;
     this.webAuthnManager = options.webAuthnManager ?? null;
     this.resolveWebAuthnTarget = options.resolveWebAuthnTarget;
+    this.extensionBridgeRegistry = options.extensionBridgeRegistry ?? chromeExtensionBridgeRegistry;
+    this.resolveProfileTabIds = options.resolveProfileTabIds;
+    this.extensionNotificationCtor = options.extensionNotificationCtor;
   }
 
   /** Returns `true` when `profileId` has an instantiated runtime currently cached. */
@@ -417,6 +449,12 @@ export class ProfileRuntimeManager {
     let detachWebAuthn: (() => void) | null = null;
     let downloadManager: DownloadManager | null = null;
     let extensionManager: ExtensionManager | null = null;
+    let extensionActionStore: ChromeActionStateStore | null = null;
+    let extensionContextMenus: ChromeContextMenusRegistry | null = null;
+    let extensionCookiesBridge: ChromeCookiesBridge | null = null;
+    let extensionWebNavigation: ChromeWebNavigationTracker | null = null;
+    let extensionNotifications: ChromeNotificationsBridge | null = null;
+    let detachChromeExtensionBridge: (() => void) | null = null;
 
     try {
       const browserIdentity = this.configureBrowserIdentity(profileSession, {
@@ -483,15 +521,82 @@ export class ProfileRuntimeManager {
         log: scopedLog('site-data'),
       });
 
+      extensionActionStore = new ChromeActionStateStore({
+        profileId: safeId,
+        resolveExtensionDir: (extId) => extensionManager?.getBridgeExtensionMetadata(extId)?.path,
+        getExtensionDefaults: (extId) => {
+          const info = extensionManager?.getBridgeExtensionMetadata(extId);
+          if (!info) return null;
+          return {
+            extensionDir: info.path,
+            actionTitle: info.actionTitle,
+            defaultPopup: info.defaultPopup,
+            iconDataUrl: info.iconDataUrl,
+          };
+        },
+      });
+
+      extensionContextMenus = new ChromeContextMenusRegistry({
+        profileId: safeId,
+        getExtensionInfo: (extId) => {
+          const info = extensionManager?.getBridgeExtensionMetadata(extId);
+          if (!info) return null;
+          return {
+            name: info.name,
+            ...(info.iconDataUrl ? { iconDataUrl: info.iconDataUrl } : {}),
+          };
+        },
+      });
+
+      extensionWebNavigation = new ChromeWebNavigationTracker({
+        profileId: safeId,
+        ...(this.now ? { now: this.now } : {}),
+      });
+
+      extensionNotifications = new ChromeNotificationsBridge({
+        profileId: safeId,
+        ...(this.extensionNotificationCtor !== undefined
+          ? { NotificationCtor: this.extensionNotificationCtor }
+          : {}),
+        resolveExtensionDir: (extId) => extensionManager?.getBridgeExtensionMetadata(extId)?.path,
+      });
+
+      const cookiesCandidate = (profileSession as unknown as Partial<ElectronCookieSessionLike>).cookies;
+      if (
+        cookiesCandidate &&
+        typeof cookiesCandidate.get === 'function' &&
+        typeof cookiesCandidate.set === 'function' &&
+        typeof cookiesCandidate.remove === 'function'
+      ) {
+        extensionCookiesBridge = new ChromeCookiesBridge({
+          session: profileSession as unknown as ElectronCookieSessionLike,
+          profileId: safeId,
+          getTabIds: () => this.resolveProfileTabIds?.(safeId) ?? [],
+        });
+      }
+
       extensionManager = createExtensionManager({
         dataDir,
         session: profileSession,
+        actionStore: extensionActionStore,
         ...(this.extensionDialog !== undefined ? { dialog: this.extensionDialog } : {}),
         ...(this.getParentWindow
           ? { getParentWindow: () => this.getParentWindow?.(safeId) }
           : {}),
         ...(this.now ? { now: this.now } : {}),
         log: scopedLog('extensions'),
+      });
+
+      detachChromeExtensionBridge = this.extensionBridgeRegistry.attachSession(profileSession, {
+        profileId: safeId,
+        actionStore: extensionActionStore,
+        contextMenus: extensionContextMenus,
+        cookiesBridge: extensionCookiesBridge,
+        webNavigation: extensionWebNavigation,
+        notifications: extensionNotifications,
+        getExtensionCommands: (extensionId) => extensionManager!.getExtensionCommands(extensionId),
+        getExtensionInfo: (extensionId) => extensionManager!.getBridgeExtensionMetadata(extensionId),
+        log: scopedLog('ext-bridge'),
       });
 
       const entryRef: { current: InternalProfileRuntimeEntry | null } = { current: null };
@@ -510,6 +615,11 @@ export class ProfileRuntimeManager {
         siteDataManager,
         downloadManager,
         extensionManager,
+        extensionActionStore,
+        extensionContextMenus,
+        extensionCookiesBridge,
+        extensionWebNavigation,
+        extensionNotifications,
         initializeExtensions: () => {
           const activeEntry = entryRef.current;
           if (!activeEntry || activeEntry.disposed) {
@@ -526,6 +636,7 @@ export class ProfileRuntimeManager {
         runtime,
         detachPermissions,
         detachWebAuthn,
+        detachChromeExtensionBridge,
         detachBrowserIdentity: () => {
           this.detachBrowserIdentity(profileSession);
         },
@@ -541,6 +652,18 @@ export class ProfileRuntimeManager {
       return runtime;
     } catch (error) {
       this.safeRun('rollback extensionManager.dispose', () => extensionManager?.dispose());
+      this.safeRun('rollback detachChromeExtensionBridge', () => detachChromeExtensionBridge?.());
+      this.safeRun('rollback extensionNotifications.dispose', () =>
+        extensionNotifications?.dispose(),
+      );
+      this.safeRun('rollback extensionWebNavigation.dispose', () =>
+        extensionWebNavigation?.dispose(),
+      );
+      this.safeRun('rollback extensionCookiesBridge.dispose', () =>
+        extensionCookiesBridge?.dispose(),
+      );
+      this.safeRun('rollback extensionContextMenus.dispose', () => extensionContextMenus?.dispose());
+      this.safeRun('rollback extensionActionStore.dispose', () => extensionActionStore?.dispose());
       this.safeRun('rollback downloadManager.dispose', () => downloadManager?.dispose());
       this.safeRun('rollback detachWebAuthn', () => detachWebAuthn?.());
       this.safeRun('rollback detachPermissions', () => detachPermissions?.());
@@ -724,6 +847,24 @@ export class ProfileRuntimeManager {
     );
     this.safeRun(`extensionManager.dispose (${profileId})`, () =>
       entry.runtime.extensionManager.dispose(),
+    );
+    this.safeRun(`detachChromeExtensionBridge (${profileId})`, () =>
+      entry.detachChromeExtensionBridge(),
+    );
+    this.safeRun(`extensionNotifications.dispose (${profileId})`, () =>
+      entry.runtime.extensionNotifications.dispose(),
+    );
+    this.safeRun(`extensionWebNavigation.dispose (${profileId})`, () =>
+      entry.runtime.extensionWebNavigation.dispose(),
+    );
+    this.safeRun(`extensionCookiesBridge.dispose (${profileId})`, () =>
+      entry.runtime.extensionCookiesBridge?.dispose(),
+    );
+    this.safeRun(`extensionContextMenus.dispose (${profileId})`, () =>
+      entry.runtime.extensionContextMenus.dispose(),
+    );
+    this.safeRun(`extensionActionStore.dispose (${profileId})`, () =>
+      entry.runtime.extensionActionStore.dispose(),
     );
     this.safeRun(`detachBrowserIdentity (${profileId})`, () => entry.detachBrowserIdentity());
 
