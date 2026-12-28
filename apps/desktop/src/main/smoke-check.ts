@@ -12288,7 +12288,11 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             return (
               snap.panes.length >= 2 &&
               (snap.floatingPanes ?? []).length >= 1 &&
-              Boolean(closeTargetWc && !closeTargetWc.isDestroyed())
+              Boolean(
+                closeTargetWc &&
+                  !closeTargetWc.isDestroyed() &&
+                  closeTargetWc.getURL().startsWith(webAuthnClosePaneUrl),
+              )
             );
           },
           5000,
@@ -12411,6 +12415,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           { credentialId: 'cred-alice-1', name: 'alice@tilde.dev', displayName: 'Alice' },
         ]);
         await waitForPickerReady();
+        await delay(80);
         const cancelCenter = await evaluate<{ x: number; y: number } | null>(
           topPopoverWc!,
           `(() => {
@@ -12421,11 +12426,13 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           })()`,
         );
         if (cancelCenter) {
+          topPopoverWc!.focus();
           topPopoverWc!.sendInputEvent({
             type: 'mouseMove',
             x: cancelCenter.x,
             y: cancelCenter.y,
           });
+          await delay(16);
           topPopoverWc!.sendInputEvent({
             type: 'mouseDown',
             x: cancelCenter.x,
@@ -12433,6 +12440,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             button: 'left',
             clickCount: 1,
           });
+          await delay(16);
           topPopoverWc!.sendInputEvent({
             type: 'mouseUp',
             x: cancelCenter.x,
@@ -12452,6 +12460,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           { credentialId: 'cred-alice-1', name: 'alice@tilde.dev', displayName: 'Alice' },
         ]);
         await waitForPickerReady();
+        await delay(80);
+        topPopoverWc!.focus();
         topPopoverWc!.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
         topPopoverWc!.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
         const prompt3Escaped = await waitFor(
@@ -12465,6 +12475,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           { credentialId: 'cred-close-1', name: 'close@tilde.dev' },
         ]);
         await waitForPickerReady();
+        await delay(50);
         webAuthnController.closePane(closeTargetPaneId!);
         const prompt4PaneClosed = await waitFor(
           () => prompt4.calls.length === 1 && !webAuthnWindow!.topPopoverOverlay.isMounted(),
@@ -12488,8 +12499,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
           ceremonyOutcome,
           picker1,
           prompt1Calls: prompt1.calls,
+          cancelCenter,
+          prompt2Cancelled,
           prompt2Calls: prompt2.calls,
+          prompt3Escaped,
           prompt3Calls: prompt3.calls,
+          prompt4PaneClosed,
           prompt4Calls: prompt4.calls,
         };
       } catch (error) {

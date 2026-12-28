@@ -9,6 +9,7 @@ import type * as BrowserIdentityModule from '../src/main/browser-identity';
 import type * as ExtensionsModule from '../src/main/extensions';
 import type * as ProfileRuntimeModule from '../src/main/profile-runtime';
 import type * as StorageModule from '../src/main/storage';
+import type * as WebAuthnModule from '../src/main/webauthn';
 import type { DownloadItemLike } from '../src/main/download-manager';
 import type {
   PermissionCheckHandlerFn,
@@ -29,12 +30,14 @@ let runtimeMod: typeof ProfileRuntimeModule;
 let storageMod: typeof StorageModule;
 let extensionsMod: typeof ExtensionsModule;
 let identityMod: typeof BrowserIdentityModule;
+let webAuthnMod: typeof WebAuthnModule;
 
 if (fs.existsSync(distRuntimePath)) {
   runtimeMod = require('../dist/main/profile-runtime.js') as typeof ProfileRuntimeModule;
   storageMod = require('../dist/main/storage/index.js') as typeof StorageModule;
   extensionsMod = require('../dist/main/extensions/index.js') as typeof ExtensionsModule;
   identityMod = require('../dist/main/browser-identity.js') as typeof BrowserIdentityModule;
+  webAuthnMod = require('../dist/main/webauthn.js') as typeof WebAuthnModule;
 } else {
   // Allow running `node --test apps/desktop/test/profile-runtime.test.mts` before `tsc`.
   if (typeof registerHooks === 'function') {
@@ -63,6 +66,7 @@ if (fs.existsSync(distRuntimePath)) {
   storageMod = (await import('../src/main/storage/index.ts')) as typeof StorageModule;
   extensionsMod = (await import('../src/main/extensions/index.ts')) as typeof ExtensionsModule;
   identityMod = (await import('../src/main/browser-identity.ts')) as typeof BrowserIdentityModule;
+  webAuthnMod = (await import('../src/main/webauthn.ts')) as typeof WebAuthnModule;
 }
 
 const { ProfileRuntimeManager, createProfileRuntimeManager } = runtimeMod;
@@ -102,6 +106,7 @@ interface MockProfileSession extends ProfileRuntimeModule.ProfileSessionLike {
   permissionRequestRegistrations: number;
   permissionCheckRegistrations: number;
   readonly willDownloadListeners: Set<WillDownloadListener>;
+  readonly webAuthnListeners: Set<(...args: unknown[]) => void>;
   readonly extensionEventListeners: Map<string, Set<(...args: unknown[]) => void>>;
   readonly loadedExtensions: Map<string, ElectronExtensionLike>;
   readonly cookieJar: SiteDataCookieLike[];
@@ -119,6 +124,7 @@ function createMockSession(options: {
 }): MockProfileSession {
   const userAgentCalls: Array<{ userAgent: string; acceptLanguages?: string }> = [];
   const willDownloadListeners = new Set<WillDownloadListener>();
+  const webAuthnListeners = new Set<(...args: unknown[]) => void>();
   const extensionEventListeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const loadedExtensions = new Map<string, ElectronExtensionLike>();
   const cookieJar: SiteDataCookieLike[] = [...(options.initialCookies ?? [])];
@@ -140,6 +146,7 @@ function createMockSession(options: {
     permissionRequestRegistrations: 0,
     permissionCheckRegistrations: 0,
     willDownloadListeners,
+    webAuthnListeners,
     extensionEventListeners,
     loadedExtensions,
     cookieJar,
@@ -225,24 +232,30 @@ function createMockSession(options: {
       },
     },
 
-    on(event: 'will-download', listener: WillDownloadListener) {
+    on(event: 'will-download' | 'select-webauthn-account', listener: unknown) {
       mutationLog.push(`on:${event}`);
       if (event === 'will-download') {
-        willDownloadListeners.add(listener);
+        willDownloadListeners.add(listener as WillDownloadListener);
+      } else if (event === 'select-webauthn-account') {
+        webAuthnListeners.add(listener as (...args: unknown[]) => void);
       }
     },
 
-    removeListener(event: 'will-download', listener: WillDownloadListener) {
+    removeListener(event: 'will-download' | 'select-webauthn-account', listener: unknown) {
       mutationLog.push(`removeListener:${event}`);
       if (event === 'will-download') {
-        willDownloadListeners.delete(listener);
+        willDownloadListeners.delete(listener as WillDownloadListener);
+      } else if (event === 'select-webauthn-account') {
+        webAuthnListeners.delete(listener as (...args: unknown[]) => void);
       }
     },
 
-    off(event: 'will-download', listener: WillDownloadListener) {
+    off(event: 'will-download' | 'select-webauthn-account', listener: unknown) {
       mutationLog.push(`off:${event}`);
       if (event === 'will-download') {
-        willDownloadListeners.delete(listener);
+        willDownloadListeners.delete(listener as WillDownloadListener);
+      } else if (event === 'select-webauthn-account') {
+        webAuthnListeners.delete(listener as (...args: unknown[]) => void);
       }
     },
 
@@ -996,6 +1009,50 @@ test('disposeProfileRuntime and manager.dispose flush stores and detach hooks wh
     assert.throws(() => manager.getOrCreateRuntime('default'), /disposed/i);
     assert.deepEqual(shellSession.mutationLog, []);
 
+    settingsStore.dispose();
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('ProfileRuntimeManager attaches WebAuthnManager to default and custom profile sessions, never shell, and detaches on teardown', () => {
+  const rootDir = makeTempDir();
+  try {
+    const { provider, defaultSession, shellSession, partitions } = createMockSessionProvider(rootDir);
+    const settingsStore = createSettingsStore({ dataDir: rootDir });
+    const webAuthnManager = webAuthnMod.createWebAuthnManager({ log: () => undefined });
+    const manager = createProfileRuntimeManager({
+      dataDir: rootDir,
+      settingsStore,
+      sessionProvider: provider,
+      shellSession,
+      webAuthnManager,
+      resolveWebAuthnTarget: (_frame, profileId) => ({
+        windowId: profileId === 'default' ? 1 : 2,
+        paneId: `pane-${profileId}`,
+      }),
+      beforeQuitHost: null,
+      downloadShell: null,
+      extensionDialog: null,
+      log: () => undefined,
+    });
+
+    manager.getOrCreateRuntime('default');
+    manager.getOrCreateRuntime('work');
+    const workSession = partitions.get('persist:profile-work')!;
+
+    assert.equal(defaultSession.webAuthnListeners.size, 1);
+    assert.equal(workSession.webAuthnListeners.size, 1);
+    assert.equal(shellSession.webAuthnListeners.size, 0);
+    assert.deepEqual(shellSession.mutationLog, []);
+
+    assert.equal(manager.disposeProfileRuntime('work'), true);
+    assert.equal(workSession.webAuthnListeners.size, 0);
+    assert.equal(defaultSession.webAuthnListeners.size, 1);
+
+    manager.dispose();
+    assert.equal(defaultSession.webAuthnListeners.size, 0);
+    webAuthnManager.dispose();
     settingsStore.dispose();
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
