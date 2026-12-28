@@ -113,6 +113,10 @@ import {
   type WebAuthnFrameLike,
   type WebAuthnManager,
 } from './webauthn';
+import type {
+  PasswordFillPayload,
+  PasswordManager,
+} from './password-manager';
 
 const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
 
@@ -598,6 +602,10 @@ export interface PaneViewManagerOptions {
   defaultZoomFactor?: number;
   /** Optional shared `WebAuthnManager` for non-hanging fallback guard and lifecycle cancellation. */
   webAuthnManager?: WebAuthnManager;
+  /** Optional profile-scoped `PasswordManager` for lifecycle cancellation on navigation/close. */
+  passwordManager?: PasswordManager;
+  /** Initial enabled state propagated to pane preloads (`IPC_CHANNELS.pane.passwordSetEnabled`). */
+  passwordManagerEnabled?: boolean;
 }
 
 export interface PaneViewSyncOptions {
@@ -1012,6 +1020,8 @@ export class PaneViewManager {
   private unsubscribeResilience: (() => void) | null = null;
   private readonly memorySaver: MemorySaverScheduler;
   private readonly webAuthnManager?: WebAuthnManager;
+  private readonly passwordManager?: PasswordManager;
+  private passwordManagerEnabled: boolean;
   private readonly popupOpenerPaneByWebContents = new Map<WebContents, string>();
   private readonly ownsMemorySaver: boolean;
   private readonly sleepingPanes = new Map<string, SleepingPaneSnapshot>();
@@ -1044,6 +1054,8 @@ export class PaneViewManager {
     this.resolvedTheme = options.resolvedTheme ?? 'dark';
     this.defaultZoomFactor = clampZoomFactor(options.defaultZoomFactor ?? 1.0);
     this.webAuthnManager = options.webAuthnManager;
+    this.passwordManager = options.passwordManager;
+    this.passwordManagerEnabled = options.passwordManagerEnabled ?? true;
 
     this.hasExternalResilience = Boolean(options.resilience);
     this.ownsResilience = !options.resilience;
@@ -1285,6 +1297,77 @@ export class PaneViewManager {
       } catch {
         // ignore
       }
+    }
+  }
+
+  /** Returns whether the built-in password manager detector is currently enabled for web panes. */
+  isPasswordManagerEnabled(): boolean {
+    return this.passwordManagerEnabled;
+  }
+
+  /**
+   * Updates the built-in password manager enabled flag and immediately propagates
+   * `IPC_CHANNELS.pane.passwordSetEnabled` to every live web pane (and auth popups).
+   */
+  setPasswordManagerEnabled(enabled: boolean): void {
+    const next = enabled === true;
+    this.passwordManagerEnabled = next;
+    for (const record of this.records.values()) {
+      if (record.disposing || record.isDevToolsHost) continue;
+      this.syncPasswordManagerEnabledForWebContents(record.view.webContents);
+    }
+    for (const popupWc of this.popupOpenerPaneByWebContents.keys()) {
+      this.syncPasswordManagerEnabledForWebContents(popupWc);
+    }
+  }
+
+  /**
+   * Returns the live canonical origin of `paneId`'s current document (or matching
+   * subframe when `frameId` is specified), or `''` if unavailable.
+   */
+  getPaneCurrentOrigin(paneId: string, frameId?: number): string {
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return '';
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return '';
+    if (typeof frameId === 'number') {
+      const targetFrame = this.findWebFrameById(wc, frameId);
+      if (targetFrame?.url) {
+        return safeOriginOf(targetFrame.url);
+      }
+    }
+    const mainUrl = wc.mainFrame?.url || safeWebContentsUrl(wc);
+    return safeOriginOf(mainUrl);
+  }
+
+  /**
+   * Sends a verified credential or generated-password fill payload to `paneId`'s
+   * isolated-world preload via `IPC_CHANNELS.pane.passwordApplyFill`.
+   */
+  applyPasswordFill(paneId: string, fill: PasswordFillPayload): boolean {
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return false;
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return false;
+    const message = {
+      origin: fill.origin,
+      ...(fill.username !== undefined ? { username: fill.username } : {}),
+      password: fill.password,
+      ...(fill.fieldToken ? { fieldToken: fill.fieldToken } : {}),
+      generated: fill.generated === true,
+    };
+    try {
+      if (typeof fill.frameId === 'number') {
+        const targetFrame = this.findWebFrameById(wc, fill.frameId);
+        if (targetFrame && typeof targetFrame.send === 'function') {
+          targetFrame.send(IPC_CHANNELS.pane.passwordApplyFill, message);
+          return true;
+        }
+      }
+      wc.send(IPC_CHANNELS.pane.passwordApplyFill, message);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -2922,9 +3005,11 @@ export class PaneViewManager {
       });
       popupWc.on('did-navigate', () => {
         applyPaneVisualZoomLimits(popupWc, false);
+        this.syncPasswordManagerEnabledForWebContents(popupWc);
       });
       popupWc.on('dom-ready', () => {
         applyPaneVisualZoomLimits(popupWc, false);
+        this.syncPasswordManagerEnabledForWebContents(popupWc);
       });
     });
 
@@ -2966,6 +3051,9 @@ export class PaneViewManager {
       const prevUrl = safeWebContentsUrl(wc) || record.requestedUrl || record.lastSnapshotUrl;
       if (prevUrl && url && !sameOrigin(prevUrl, url)) {
         this.webAuthnManager?.cancelForPane(paneId);
+        this.passwordManager?.cancelForPane(paneId);
+      } else if (url) {
+        this.passwordManager?.handlePaneNavigation(paneId, url);
       }
       this.applyBackgroundColor(record, url);
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
@@ -3063,6 +3151,7 @@ export class PaneViewManager {
 
     wc.on('did-navigate', (_event, url) => {
       applyPaneVisualZoomLimits(wc, false);
+      this.syncPasswordManagerEnabledForWebContents(wc);
       if (
         url.toLowerCase() === 'about:blank' &&
         record.requestedUrl &&
@@ -3078,6 +3167,9 @@ export class PaneViewManager {
       const prevUrl = record.requestedUrl || record.lastSnapshotUrl;
       if (prevUrl && url && !sameOrigin(prevUrl, url)) {
         this.webAuthnManager?.cancelForPane(paneId);
+        this.passwordManager?.cancelForPane(paneId);
+      } else if (url) {
+        this.passwordManager?.handlePaneNavigation(paneId, url);
       }
       record.requestedUrl = url;
       this.applyBackgroundColor(record, url);
@@ -3159,6 +3251,7 @@ export class PaneViewManager {
         frameRoutingId: typeof frameRoutingId === 'number' ? frameRoutingId : undefined,
       });
       if (!isMainFrame) return;
+      this.syncPasswordManagerEnabledForWebContents(wc);
       record.requestedUrl = url;
       if (url && isGooglePasskeyChallengeUrl(url) && !wc.isDestroyed()) {
         try {
@@ -3268,6 +3361,7 @@ export class PaneViewManager {
 
     wc.on('dom-ready', () => {
       applyPaneVisualZoomLimits(wc, false);
+      this.syncPasswordManagerEnabledForWebContents(wc);
       this.resilience.setLoadProgress(paneId, 0.8);
       this.emitWebNavigationHook(record, wc, {
         kind: 'dom-ready',
@@ -3293,6 +3387,7 @@ export class PaneViewManager {
 
     wc.on('did-finish-load', () => {
       this.resilience.setLoadProgress(paneId, 1.0);
+      this.syncPasswordManagerEnabledForWebContents(wc);
       const finishedUrl = safeWebContentsUrl(wc) || record.requestedUrl || '';
       if (
         finishedUrl.toLowerCase() === 'about:blank' &&
@@ -4189,8 +4284,37 @@ export class PaneViewManager {
     }
   }
 
+  private syncPasswordManagerEnabledForWebContents(wc: WebContents): void {
+    if (wc.isDestroyed()) return;
+    try {
+      wc.send(IPC_CHANNELS.pane.passwordSetEnabled, this.passwordManagerEnabled);
+    } catch {
+      // ignore
+    }
+  }
+
+  private findWebFrameById(
+    wc: WebContents,
+    frameId: number,
+  ): { url?: string; send?: (channel: string, ...args: unknown[]) => void } | null {
+    try {
+      const mainFrame = wc.mainFrame;
+      if (!mainFrame) return null;
+      const candidates = [mainFrame, ...(mainFrame.framesInSubtree ?? [])];
+      for (const frame of candidates) {
+        if (frame.frameTreeNodeId === frameId || frame.routingId === frameId) {
+          return frame;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   private disposeRecord(record: PaneViewRecord): void {
     this.webAuthnManager?.cancelForPane(record.paneId);
+    this.passwordManager?.cancelForPane(record.paneId);
     this.teardownBottomClip(record);
     this.unmount(record);
     this.lastUserInteractionAt.delete(record.paneId);

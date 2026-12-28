@@ -77,7 +77,9 @@ export type CommandBarActionId =
   | 'new-profile-window'
   | 'manage-profiles'
   | 'check-for-updates'
-  | 'install-update';
+  | 'install-update'
+  | 'open-passwords-settings'
+  | 'generate-password';
 
 export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.freeze([
   'toggle-tab-bar',
@@ -122,6 +124,8 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'manage-profiles',
   'check-for-updates',
   'install-update',
+  'open-passwords-settings',
+  'generate-password',
 ]);
 
 export interface CommandBarActionHandlers {
@@ -164,6 +168,8 @@ export interface CommandBarActionHandlers {
   manageProfiles?: () => void;
   checkForUpdates?: () => void;
   installUpdate?: () => void;
+  openPasswordsSettings?: () => void;
+  generatePassword?: () => void;
 }
 
 export interface CommandBarActionResult {
@@ -307,6 +313,12 @@ export function executeCommandBarAction(
     case 'install-update':
       handlers.installUpdate?.();
       return { handled: true, restoreFocus: false };
+    case 'open-passwords-settings':
+      handlers.openPasswordsSettings?.();
+      return { handled: true, restoreFocus: false };
+    case 'generate-password':
+      handlers.generatePassword?.();
+      return { handled: true, restoreFocus: true };
     default:
       return { handled: false, restoreFocus: true };
   }

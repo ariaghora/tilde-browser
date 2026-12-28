@@ -92,6 +92,9 @@ export function requiresFullWindowTopLayerSurface(snapshot: WorkspaceSnapshot): 
   if (snapshot.pendingWebAuthnHybridPrompt) {
     return true;
   }
+  if (snapshot.pendingPermission && snapshot.pendingPasswordSavePrompt) {
+    return true;
+  }
   return false;
 }
 
@@ -110,6 +113,9 @@ export function hasActiveTopLayerSurface(snapshot: WorkspaceSnapshot): boolean {
   if (snapshot.pendingPermission) {
     return true;
   }
+  if (snapshot.pendingPasswordSavePrompt) {
+    return true;
+  }
   return false;
 }
 
@@ -117,6 +123,11 @@ const PERMISSION_OVERLAY_MAX_WIDTH = 580;
 const PERMISSION_OVERLAY_MIN_WIDTH = 320;
 const PERMISSION_OVERLAY_HEIGHT = 96;
 const PERMISSION_OVERLAY_MARGIN = 8;
+
+const PASSWORD_SAVE_OVERLAY_MAX_WIDTH = 336;
+const PASSWORD_SAVE_OVERLAY_MIN_WIDTH = 256;
+const PASSWORD_SAVE_OVERLAY_PADDING = 24;
+const PASSWORD_SAVE_OVERLAY_HEIGHT = 290;
 
 /**
  * Computes tight compact bounds strictly enclosing the top-center permission
@@ -187,6 +198,73 @@ export function buildLocalizedPermissionSnapshot(
       pane.id === targetPaneId
         ? { ...pane, rect: localRect, contentRect: localRect }
         : pane,
+    ),
+  };
+}
+
+/**
+ * Computes tight compact bounds strictly enclosing the non-blocking top-right
+ * password save/update prompt card for `snapshot.pendingPasswordSavePrompt`,
+ * leaving the rest of the web page clickable, scrollable, and hoverable.
+ */
+export function computePasswordSavePromptOverlayBounds(
+  snapshot: WorkspaceSnapshot,
+  windowSize: { width: number; height: number },
+): Rect {
+  const winW = Math.max(0, Math.round(windowSize.width));
+  const winH = Math.max(0, Math.round(windowSize.height));
+  if (winW <= 0 || winH <= 0) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+
+  const cardWidth = Math.min(
+    PASSWORD_SAVE_OVERLAY_MAX_WIDTH,
+    Math.max(PASSWORD_SAVE_OVERLAY_MIN_WIDTH, winW - PERMISSION_OVERLAY_MARGIN * 2),
+  );
+  const width = Math.min(winW, cardWidth + PASSWORD_SAVE_OVERLAY_PADDING);
+  const height = Math.min(winH, PASSWORD_SAVE_OVERLAY_HEIGHT);
+
+  const paneId = snapshot.pendingPasswordSavePrompt?.paneId;
+  const pane =
+    snapshot.panes.find((candidate) => candidate.id === paneId) ??
+    (snapshot.floatingPanes ?? []).find((candidate) => candidate.id === paneId) ??
+    null;
+
+  const hostRect = pane ? (pane.contentRect ?? pane.rect) : snapshot.workspaceRect;
+  const preferredX = hostRect ? Math.round(hostRect.x + hostRect.width - width) : Math.round(winW - width);
+  const x = Math.max(0, Math.min(preferredX, Math.max(0, winW - width)));
+  const preferredY = hostRect ? Math.round(hostRect.y) : 0;
+  const y = Math.max(0, Math.min(preferredY, Math.max(0, winH - height)));
+
+  return normalizeRect({ x, y, width, height });
+}
+
+/**
+ * Translates `snapshot` into the local coordinate space of a compact
+ * password-save-prompt `#top-popover` view so `TopPasswordSavePrompt`
+ * anchors cleanly at top-right inside `compactBounds`.
+ */
+export function buildLocalizedPasswordSavePromptSnapshot(
+  snapshot: WorkspaceSnapshot,
+  compactBounds: Rect,
+): WorkspaceSnapshot {
+  const localRect: Rect = {
+    x: 0,
+    y: 0,
+    width: compactBounds.width,
+    height: compactBounds.height,
+  };
+  const targetPaneId = snapshot.pendingPasswordSavePrompt?.paneId;
+  return {
+    ...snapshot,
+    hoveredLinkUrl: null,
+    toasts: [],
+    workspaceRect: localRect,
+    panes: snapshot.panes.map((pane) =>
+      pane.id === targetPaneId ? { ...pane, rect: localRect, contentRect: localRect } : pane,
+    ),
+    floatingPanes: (snapshot.floatingPanes ?? []).map((pane) =>
+      pane.id === targetPaneId ? { ...pane, rect: localRect, contentRect: localRect } : pane,
     ),
   };
 }
@@ -329,7 +407,11 @@ export class TopPopoverController {
       return;
     }
     this.applyBounds(target);
-    if (this.loaded && !requiresFullWindowTopLayerSurface(snapshot) && snapshot.pendingPermission) {
+    if (
+      this.loaded &&
+      !requiresFullWindowTopLayerSurface(snapshot) &&
+      (snapshot.pendingPermission || snapshot.pendingPasswordSavePrompt)
+    ) {
       this.push(this.prepareSnapshotForView(snapshot, target));
     }
   }
@@ -409,6 +491,13 @@ export class TopPopoverController {
     ) {
       return computePermissionOverlayBounds(snapshot, windowSize);
     }
+    if (
+      snapshot &&
+      !requiresFullWindowTopLayerSurface(snapshot) &&
+      snapshot.pendingPasswordSavePrompt
+    ) {
+      return computePasswordSavePromptOverlayBounds(snapshot, windowSize);
+    }
     if (this.explicitBounds) {
       return this.explicitBounds;
     }
@@ -423,6 +512,9 @@ export class TopPopoverController {
   private prepareSnapshotForView(snapshot: WorkspaceSnapshot, bounds: Rect): WorkspaceSnapshot {
     if (!requiresFullWindowTopLayerSurface(snapshot) && snapshot.pendingPermission) {
       return buildLocalizedPermissionSnapshot(snapshot, bounds);
+    }
+    if (!requiresFullWindowTopLayerSurface(snapshot) && snapshot.pendingPasswordSavePrompt) {
+      return buildLocalizedPasswordSavePromptSnapshot(snapshot, bounds);
     }
     // Passive hover pill & toasts are rendered in PassiveHudController.
     return {
