@@ -737,6 +737,16 @@ test('unprovisioned WebAuthn guard prevents hangs, preserves extensions, and is 
   // Idempotent re-run must not double-wrap
   vm.runInNewContext(scriptNoKey, envA.sandbox);
 
+  assert.equal(
+    Object.getOwnPropertySymbols(envA.sandbox.CredentialsContainer.prototype).length,
+    0,
+    'must NEVER stamp custom symbols onto CredentialsContainer.prototype',
+  );
+  assert.equal(
+    Object.getOwnPropertySymbols(envA.sandbox.PublicKeyCredential).length,
+    0,
+    'must NEVER stamp custom symbols onto PublicKeyCredential',
+  );
   assert.equal(typeof envA.sandbox.PublicKeyCredential, 'function');
   assert.equal(
     await envA.sandbox.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
@@ -814,4 +824,222 @@ test('unprovisioned WebAuthn guard prevents hangs, preserves extensions, and is 
     1,
     'AbortController must cancel underlying Chromium FidoRequestHandlerBase on timeout',
   );
+});
+
+test('WebAuthnManager orchestrates hybrid method choice, retry, cancel, lifecycle cleanup, and origin/RP validation', async () => {
+  assert.equal(
+    webauthn.isGooglePasskeyChallengeUrl('https://accounts.google.com/v3/signin/identifier'),
+    false,
+  );
+  assert.equal(
+    webauthn.isGooglePasskeyChallengeUrl('https://accounts.google.com/v3/signin/challenge/pwd'),
+    false,
+  );
+  assert.equal(
+    webauthn.isGooglePasskeyChallengeUrl('https://accounts.google.com/v3/signin/challenge/pk'),
+    true,
+  );
+  assert.equal(
+    webauthn.isGooglePasskeyChallengeUrl('https://accounts.google.co.jp/signin/v2/challenge/sk'),
+    true,
+  );
+
+  assert.equal(
+    webauthn.validateHybridOriginAndRpId('https://github.com', 'github.com', 'https://github.com/login').ok,
+    true,
+  );
+  assert.equal(
+    webauthn.validateHybridOriginAndRpId('http://localhost:3000', 'localhost', 'http://localhost:3000/auth').ok,
+    true,
+  );
+  assert.equal(
+    webauthn.validateHybridOriginAndRpId('http://example.com', 'example.com', 'http://example.com').ok,
+    false,
+  );
+  assert.equal(
+    webauthn.validateHybridOriginAndRpId('https://github.com', 'evil.com', 'https://github.com/login').ok,
+    false,
+  );
+  assert.equal(
+    webauthn.validateHybridOriginAndRpId('https://github.com', 'github.com', 'https://evil.example/login').ok,
+    false,
+  );
+
+  let sessionCount = 0;
+  let cancelledSessions = 0;
+  const manager = webauthn.createWebAuthnManager({
+    capabilityStatus: {
+      touchIdConfigured: true,
+      keychainAccessGroup: 'TEAM123456.com.tilde.browser.webauthn',
+      reason: 'configured',
+    },
+    log: () => {},
+  });
+
+  // 1. choose-method -> touch-id returns delegateToNativeTouchId: true
+  const observedStages: string[] = [];
+  const unsub = manager.onHybridPromptsChange((prompts) => {
+    observedStages.push(prompts[0]?.stage ?? 'none');
+  });
+
+  const touchIdChoicePromise = manager.startHybridCeremony({
+    clientRequestId: 'req-touch-1',
+    windowId: 1,
+    paneId: 'pane-1',
+    operation: 'create',
+    allowMethodChoice: true,
+    touchIdAllowed: true,
+    origin: 'https://github.com',
+    request: {
+      rp: { id: 'github.com', name: 'GitHub' },
+      user: { id: 'dXNlcg', name: 'alice', displayName: 'Alice' },
+      challenge: 'Y2hhbGxlbmdl',
+      origin: 'https://github.com',
+    },
+  });
+
+  const pendingChoice = manager.getPendingHybridPrompt({ windowId: 1 });
+  assert.ok(pendingChoice);
+  assert.equal(pendingChoice.stage, 'choose-method');
+  assert.equal(pendingChoice.touchIdAvailable, true);
+  assert.equal(pendingChoice.userDisplayName, 'Alice');
+  assert.equal(manager.chooseMethod(pendingChoice.requestId, 'touch-id'), true);
+
+  const touchIdOutcome = await touchIdChoicePromise;
+  assert.deepEqual(touchIdOutcome, { ok: true, delegateToNativeTouchId: true });
+  assert.equal(manager.getPendingHybridPrompt({ windowId: 1 }), null);
+
+  // 2. choose-method -> hybrid-qr -> failure -> retryHybrid -> success
+  manager.setHybridSessionFactory((opts) => {
+    sessionCount += 1;
+    const idx = sessionCount;
+    return {
+      qrUri: `FIDO:/00000000000000000${idx}`,
+      async run() {
+        opts.onStateChange?.({ stage: 'qr-ready', qrUri: `FIDO:/00000000000000000${idx}` });
+        if (idx === 1) {
+          throw new Error('Transient tunnel timeout');
+        }
+        opts.onStateChange?.({ stage: 'waiting-device', qrUri: `FIDO:/00000000000000000${idx}` });
+        return {
+          id: 'cred-hybrid-ok',
+          rawId: 'cred-hybrid-ok',
+          type: 'public-key',
+          authenticatorAttachment: 'cross-platform',
+          response: {
+            clientDataJSON: 'e30',
+            authenticatorData: 'AAAA',
+            signature: 'BBBB',
+            userHandle: null,
+          },
+          clientExtensionResults: {},
+        };
+      },
+      cancel() {
+        cancelledSessions += 1;
+      },
+    };
+  });
+
+  const retryFlowPromise = manager.startHybridCeremony({
+    clientRequestId: 'req-retry-1',
+    windowId: 1,
+    paneId: 'pane-1',
+    operation: 'get',
+    allowMethodChoice: false,
+    touchIdAllowed: true,
+    origin: 'https://github.com',
+    request: {
+      rpId: 'github.com',
+      challenge: 'Y2hhbGxlbmdl',
+      origin: 'https://github.com',
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  const erroredPrompt = manager.getPendingHybridPrompt({ windowId: 1 });
+  assert.ok(erroredPrompt);
+  assert.equal(erroredPrompt.stage, 'error');
+  assert.equal(erroredPrompt.canRetry, true);
+  assert.equal(erroredPrompt.qrUri, 'FIDO:/000000000000000001');
+
+  assert.equal(manager.retryHybrid(erroredPrompt.requestId), true);
+  const retryOutcome = await retryFlowPromise;
+  assert.equal(retryOutcome.ok, true);
+  assert.equal(retryOutcome.delegateToNativeTouchId, undefined);
+  if (retryOutcome.ok && !retryOutcome.delegateToNativeTouchId) {
+    assert.equal(retryOutcome.credential.id, 'cred-hybrid-ok');
+  }
+  assert.equal(manager.getPendingHybridPrompt({ windowId: 1 }), null);
+
+  // 3. Abort via clientRequestId and pane/window cleanup tear down active sessions cleanly
+  manager.setHybridSessionFactory(() => ({
+    qrUri: 'FIDO:/999999999999999999',
+    run() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      cancelledSessions += 1;
+    },
+  }));
+
+  const abortPromise = manager.startHybridCeremony({
+    clientRequestId: 'req-abort-1',
+    windowId: 2,
+    paneId: 'pane-2',
+    operation: 'get',
+    origin: 'https://github.com',
+    request: {
+      rpId: 'github.com',
+      challenge: 'Y2hhbGxlbmdl',
+      origin: 'https://github.com',
+    },
+  });
+  assert.equal(
+    manager.cancelHybridByClientRequestId('req-abort-1', { windowId: 2, paneId: 'pane-2' }),
+    true,
+  );
+  const abortOutcome = await abortPromise;
+  assert.equal(abortOutcome.ok, false);
+  if (!abortOutcome.ok) {
+    assert.equal(abortOutcome.errorName, 'AbortError');
+  }
+  assert.ok(cancelledSessions >= 1);
+
+  const paneClosePromise = manager.startHybridCeremony({
+    clientRequestId: 'req-pane-close',
+    windowId: 3,
+    paneId: 'pane-3',
+    operation: 'get',
+    origin: 'https://github.com',
+    request: {
+      rpId: 'github.com',
+      challenge: 'Y2hhbGxlbmdl',
+      origin: 'https://github.com',
+    },
+  });
+  assert.equal(manager.cancelForPane('pane-3'), 1);
+  const paneCloseOutcome = await paneClosePromise;
+  assert.equal(paneCloseOutcome.ok, false);
+
+  // 4. Explicit select-webauthn-account cancel increments pane sequence
+  const ses = new FakeSession({ partition: 'persist:profile-default' });
+  manager.attachToSession(ses, {
+    resolveTarget: () => ({ windowId: 1, paneId: 'pane-1' }),
+  });
+  const seqBefore = manager.getAccountPromptCancelledSeq('pane-1');
+  ses.emit(
+    'select-webauthn-account',
+    {},
+    { relyingPartyId: 'github.com', accounts: [{ credentialId: 'c1', name: 'a' }] },
+    () => {},
+  );
+  const acctPrompt = manager.getPendingPrompt({ paneId: 'pane-1' });
+  assert.ok(acctPrompt);
+  assert.equal(manager.respondAccountSelection(acctPrompt.requestId, null), true);
+  assert.ok(manager.getAccountPromptCancelledSeq('pane-1') > seqBefore);
+
+  unsub();
+  assert.ok(observedStages.includes('choose-method'));
+  manager.dispose();
 });
