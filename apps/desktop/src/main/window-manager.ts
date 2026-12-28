@@ -3111,15 +3111,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     snapshot?: WorkspaceSnapshot,
   ): WebAuthnAccountPromptSnapshot | null {
     if (!this.webAuthnManager) return null;
-    const windowPrompt = this.webAuthnManager.getPendingPrompt({
+    const openIds = new Set(this.controller.getAllPaneIds());
+    const windowPrompts = this.webAuthnManager.getPendingPrompts({
       windowId: this.windowId,
     });
+    const windowPrompt = windowPrompts.find(
+      (prompt) => !prompt.paneId || openIds.has(prompt.paneId),
+    );
     if (windowPrompt) {
       return windowPrompt;
     }
     const unattributed = this.webAuthnManager.getPendingPrompts({ windowId: null });
     if (unattributed.length === 0) return null;
-    const openIds = new Set(this.controller.getAllPaneIds());
     const isFocusedWin = mainWindowRegistry.getFocusedWindow() === this;
     const match = unattributed.find((prompt) =>
       prompt.paneId ? openIds.has(prompt.paneId) : isFocusedWin,
@@ -5830,6 +5833,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
 
     this.floatingChrome.sync(floatingPanes, { suppressed: htmlFsActive });
     this.syncPanes(snapshot);
+    // Disposing a closed pane inside `syncPanes` can cancel a pending WebAuthn
+    // prompt synchronously; re-read before syncing `#top-popover` so a stale
+    // prompt can never re-mount the overlay.
+    snapshot.pendingWebAuthnAccountPrompt = htmlFsActive
+      ? null
+      : this.getActiveWebAuthnAccountPrompt(target);
     this.findBar.sync(snapshot);
     this.topPopoverOverlay.syncActiveState(snapshot);
     this.extensionsManagerOverlay.sync(snapshot);
