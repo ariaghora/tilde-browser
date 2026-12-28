@@ -430,6 +430,31 @@ export interface HttpAuthPromptSnapshot {
   isProxy: boolean;
 }
 
+export interface WebAuthnAccountOption {
+  readonly credentialId: string;
+  readonly name: string;
+  readonly displayName?: string;
+  readonly userHandle?: string;
+}
+
+export interface WebAuthnAccountPromptSnapshot {
+  readonly requestId: string;
+  readonly paneId: string | null;
+  readonly relyingPartyId: string;
+  readonly accounts: readonly WebAuthnAccountOption[];
+}
+
+export interface WebAuthnCapabilityStatus {
+  readonly touchIdConfigured: boolean;
+  readonly keychainAccessGroup: string | null;
+  readonly reason:
+    | 'configured'
+    | 'missing-provisioning-profile'
+    | 'missing-entitlement'
+    | 'unsupported-platform'
+    | 'not-packaged';
+}
+
 export interface ToastSnapshot {
   id: string;
   message: string;
@@ -595,6 +620,10 @@ export interface WorkspaceSnapshot {
   pendingPermission?: PendingPermissionPrompt | null;
   /** Pending HTTP Basic/Digest/Proxy authentication prompt, if any. */
   pendingHttpAuth?: HttpAuthPromptSnapshot | null;
+  /** Pending WebAuthn / Passkey account selection prompt, if any. */
+  pendingWebAuthnAccountPrompt?: WebAuthnAccountPromptSnapshot | null;
+  /** Platform WebAuthn / Touch ID Passkey capability status, if available. */
+  webAuthnStatus?: WebAuthnCapabilityStatus;
   /** Active transient toast notifications. */
   toasts?: ToastSnapshot[];
   /** Active browser profile owning this window (defaults to the `'default'` Personal profile). */
@@ -884,6 +913,9 @@ export interface TildeShellBridge {
   checkForUpdates?(): Promise<UpdateStatusSnapshot>;
   quitAndInstallUpdate?(): Promise<boolean>;
   cancelUpdateDownload?(): Promise<boolean>;
+  /** WebAuthn / Passkey account picker response and Touch ID capability status. */
+  respondWebAuthnAccount?(requestId: string, credentialId: string | null): Promise<boolean>;
+  getWebAuthnStatus?(): Promise<WebAuthnCapabilityStatus>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -1037,6 +1069,8 @@ export const IPC_CHANNELS = {
     checkForUpdates: 'tilde:check-for-updates',
     quitAndInstallUpdate: 'tilde:quit-and-install-update',
     cancelUpdateDownload: 'tilde:cancel-update-download',
+    respondWebAuthnAccount: 'tilde:respond-webauthn-account',
+    getWebAuthnStatus: 'tilde:get-webauthn-status',
   },
   overlay: {
     getDragState: 'tilde:overlay-get-state',

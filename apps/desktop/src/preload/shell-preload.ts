@@ -34,6 +34,7 @@ import type {
   UpdateProfileInput,
   UpdateStatusSnapshot,
   UrlSuggestion,
+  WebAuthnCapabilityStatus,
   WebStoreInstallResult,
   WebStoreInstallSource,
   WorkspaceSnapshot,
@@ -164,6 +165,8 @@ const CH: typeof IPC_CHANNELS.shell = {
   checkForUpdates: 'tilde:check-for-updates',
   quitAndInstallUpdate: 'tilde:quit-and-install-update',
   cancelUpdateDownload: 'tilde:cancel-update-download',
+  respondWebAuthnAccount: 'tilde:respond-webauthn-account',
+  getWebAuthnStatus: 'tilde:get-webauthn-status',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -756,6 +759,14 @@ const bridge: Required<TildeShellBridge> = {
 
   cancelUpdateDownload(): Promise<boolean> {
     return ipcRenderer.invoke(CH.cancelUpdateDownload) as Promise<boolean>;
+  },
+
+  respondWebAuthnAccount(requestId: string, credentialId: string | null): Promise<boolean> {
+    return ipcRenderer.invoke(CH.respondWebAuthnAccount, requestId, credentialId) as Promise<boolean>;
+  },
+
+  getWebAuthnStatus(): Promise<WebAuthnCapabilityStatus> {
+    return ipcRenderer.invoke(CH.getWebAuthnStatus) as Promise<WebAuthnCapabilityStatus>;
   },
 };
 
