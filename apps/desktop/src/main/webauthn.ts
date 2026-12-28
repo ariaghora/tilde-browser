@@ -2085,6 +2085,14 @@ export class WebAuthnManager {
       if (authError) {
         return authError;
       }
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
+      }
 
       const result = await this.nativePasskeyAdapter.performAssertion({
         requestId: entry.requestId,
@@ -2286,6 +2294,14 @@ export class WebAuthnManager {
       const authError = await this.ensureNativeAuthorization(entry);
       if (authError) {
         return authError;
+      }
+      if (entry.cancelled || this.disposed) {
+        return {
+          ok: false,
+          code: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'The operation was aborted.',
+        };
       }
 
       const result = await this.nativePasskeyAdapter.performRegistration({

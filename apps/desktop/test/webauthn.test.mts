@@ -1451,7 +1451,13 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
   deniedManager.dispose();
 
   // 6. Cancellation by clientRequestId, pane close, and window close cleanly cancel ASAuthorizationController
-  let releasePendingAssertion: ((err: unknown) => void) | null = null;
+  const pendingRejects = new Map<string, (err: unknown) => void>();
+  const waitForAssertionStart = (): Promise<void> =>
+    new Promise((resolve) => {
+      onAssertionStarted = resolve;
+    });
+  let onAssertionStarted: (() => void) | null = null;
+
   const cancelManager = webauthn.createWebAuthnManager({
     nativePasskeyAdapter: createFakeNativeAdapter({
       ...fakeAddon,
@@ -1461,15 +1467,26 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
         entitled: true,
         authorizationState: 'authorized',
       }),
-      performAssertion: () =>
+      performAssertion: (opts) =>
         new Promise((_resolve, reject) => {
-          releasePendingAssertion = reject;
+          pendingRejects.set(opts.requestId, reject);
+          const cb = onAssertionStarted;
+          onAssertionStarted = null;
+          cb?.();
         }),
+      cancel: (requestId) => {
+        cancelledNativeIds.push(requestId);
+        const rej = pendingRejects.get(requestId);
+        pendingRejects.delete(requestId);
+        rej?.(new macosNative.MacOsPasskeyNativeError('Cancelled', { code: 'cancelled' }));
+        return true;
+      },
     }),
     resolveNativeWindowHandle: () => expectedWindowHandle,
     log: () => {},
   });
 
+  const started1 = waitForAssertionStart();
   const p1 = cancelManager.performNativePlatformGet(
     { windowId: 7, paneId: 'pane-c1', senderUrl: 'https://github.com/login' },
     {
@@ -1478,11 +1495,11 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
       publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
     },
   );
+  await started1;
   assert.equal(
     cancelManager.cancelNativePlatformCeremony('req-cancel-1', { windowId: 7, paneId: 'pane-c1' }),
     true,
   );
-  releasePendingAssertion?.(new macosNative.MacOsPasskeyNativeError('Cancelled', { code: 'cancelled' }));
   const r1 = await p1;
   assert.equal(r1.ok, false);
   if (!r1.ok) {
@@ -1490,6 +1507,7 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
     assert.equal(r1.errorName, 'AbortError');
   }
 
+  const started2 = waitForAssertionStart();
   const p2 = cancelManager.performNativePlatformGet(
     { windowId: 9, paneId: 'pane-c2', senderUrl: 'https://github.com/login' },
     {
@@ -1498,11 +1516,12 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
       publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
     },
   );
+  await started2;
   assert.equal(cancelManager.cancelForPane('pane-c2'), 1);
-  releasePendingAssertion?.(new Error('pane closed'));
   const r2 = await p2;
   assert.equal(r2.ok, false);
 
+  const started3 = waitForAssertionStart();
   const p3 = cancelManager.performNativePlatformGet(
     { windowId: 11, paneId: 'pane-c3', senderUrl: 'https://github.com/login' },
     {
@@ -1511,11 +1530,28 @@ test('WebAuthnManager orchestrates entitled macOS iCloud Keychain get/create, au
       publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
     },
   );
+  await started3;
   assert.equal(cancelManager.cancelForWindow(11), 1);
-  releasePendingAssertion?.(new Error('window closed'));
   const r3 = await p3;
   assert.equal(r3.ok, false);
   assert.equal(cancelledNativeIds.length, 3);
+
+  // 6b. Cancelling synchronously before performAssertion even starts aborts cleanly without invoking addon
+  const pImmediateCancel = cancelManager.performNativePlatformGet(
+    { windowId: 12, paneId: 'pane-c4', senderUrl: 'https://github.com/login' },
+    {
+      clientRequestId: 'req-cancel-immediate',
+      origin: 'https://github.com',
+      publicKey: { rpId: 'github.com', challenge: 'Y2hhbGxlbmdl' },
+    },
+  );
+  assert.equal(cancelManager.cancelNativePlatformCeremony('req-cancel-immediate'), true);
+  const rImmediate = await pImmediateCancel;
+  assert.equal(rImmediate.ok, false);
+  if (!rImmediate.ok) {
+    assert.equal(rImmediate.code, 'cancelled');
+    assert.equal(rImmediate.errorName, 'AbortError');
+  }
 
   cancelManager.dispose();
   manager.dispose();
