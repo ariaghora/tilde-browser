@@ -6993,6 +6993,18 @@ process.on('SIGTERM', () => process.exit(0));
           runtime: extRuntimeReport,
         };
       }
+        // Restore shared harness permission handlers on defaultSession after
+        // isolated multi-profile extension runtimes finish disposing.
+        if (permissionManager) {
+          detachPermissionSession?.();
+          detachPermissionSession = permissionManager.attachToSession(
+            session.defaultSession,
+            (wc) => {
+              if (!wc || !mainWindow || mainWindow.isDestroyed()) return null;
+              return mainWindow.paneViews.getPaneIdForWebContents(wc as WebContents);
+            },
+          );
+        }
         endSuite('extensions', extT0);
       }
 
@@ -15303,6 +15315,7 @@ process.on('SIGTERM', () => process.exit(0));
       let pwRuntimeManager: ProfileRuntimeManager | null = null;
       let pwWinA: MainWindow | null = null;
       let pwWinB: MainWindow | null = null;
+      const pwFocusEmulationWcs: WebContents[] = [];
       const previousMainWinForPw = mainWindow;
 
       try {
@@ -15435,14 +15448,35 @@ process.on('SIGTERM', () => process.exit(0));
         const afterSplitSnap = await getStateA();
         const secondPane = afterSplitSnap.panes.find((p) => p.id !== loginPaneId);
         if (secondPane) {
-          await evaluate<void>(chromeWcA, `window.tilde.floatPane(${JSON.stringify(secondPane.id)})`);
+          await evaluate<void>(
+            chromeWcA,
+            `window.tilde.floatPane(${JSON.stringify(secondPane.id)}, ${JSON.stringify({ x: 860, y: 120, width: 420, height: 300 })})`,
+          );
         }
         await evaluate<void>(chromeWcA, `window.tilde.focusPane(${JSON.stringify(loginPaneId)})`);
+        pwWinA.paneViews.focusPaneView(loginPaneId, { allowUnfocusedWindow: true });
         await delay(80);
 
         const loginPaneWc = await waitForPaneWebContents(pwWinA, loginPaneId, 6000);
-        const waitForPageReady = async (wc: WebContents, urlPrefix: string, selector: string): Promise<boolean> =>
-          waitForAsync(async () => {
+        const ensureHiddenFocusEmulation = async (wc: WebContents): Promise<void> => {
+          if (wc.isDestroyed()) return;
+          try {
+            if (!wc.debugger.isAttached()) {
+              wc.debugger.attach('1.3');
+              pwFocusEmulationWcs.push(wc);
+            }
+            await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+            await delay(40);
+          } catch {
+            // ignore if debugger unavailable
+          }
+        };
+        if (loginPaneWc) {
+          await ensureHiddenFocusEmulation(loginPaneWc);
+        }
+
+        const waitForPageReady = async (wc: WebContents, urlPrefix: string, selector: string): Promise<boolean> => {
+          const ready = await waitForAsync(async () => {
             if (wc.isDestroyed()) return false;
             try {
               return (
@@ -15456,6 +15490,17 @@ process.on('SIGTERM', () => process.exit(0));
               return false;
             }
           }, 8000, 60);
+          if (ready && !wc.isDestroyed()) {
+            // Force a compositor frame in hidden BaseWindow so sendInputEvent hit-testing is live.
+            try {
+              await withTimeout(wc.capturePage(), 1500, null);
+            } catch {
+              // ignore
+            }
+            await delay(40);
+          }
+          return ready;
+        };
 
         const clickSelector = async (wc: WebContents, selector: string): Promise<boolean> => {
           const rect = await evaluate<{ x: number; y: number } | null>(
@@ -15470,8 +15515,11 @@ process.on('SIGTERM', () => process.exit(0));
           );
           if (!rect) return false;
           wc.focus();
+          await delay(20);
           wc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y });
+          await delay(16);
           wc.sendInputEvent({ type: 'mouseDown', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+          await delay(16);
           wc.sendInputEvent({ type: 'mouseUp', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
           await delay(50);
           return true;
@@ -15976,6 +16024,9 @@ process.on('SIGTERM', () => process.exit(0));
           const initSnapB = await getStateB();
           const paneBId = initSnapB.activePaneId;
           const paneBWc = await waitForPaneWebContents(pwWinB, paneBId, 6000);
+          if (paneBWc) {
+            await ensureHiddenFocusEmulation(paneBWc);
+          }
           const profileBLoginReady = paneBWc
             ? await waitForPageReady(paneBWc, loginUrl, '#login-email')
             : false;
@@ -16032,6 +16083,16 @@ process.on('SIGTERM', () => process.exit(0));
       } catch (error) {
         notes.push(`Passwords E2E suite failed: ${String(error)}`);
       } finally {
+        for (const wc of pwFocusEmulationWcs) {
+          try {
+            if (!wc.isDestroyed() && wc.debugger.isAttached()) {
+              await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
+              wc.debugger.detach();
+            }
+          } catch {
+            // ignore
+          }
+        }
         for (const w of [pwWinA, pwWinB]) {
           if (!w) continue;
           passwordsE2eDiagnostics.consoleErrors.push(
