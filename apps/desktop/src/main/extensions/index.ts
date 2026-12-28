@@ -10,3 +10,4 @@ export * from './chrome-context-menus';
 export * from './chrome-cookies-bridge';
 export * from './chrome-web-navigation';
 export * from './chrome-notifications';
+export * from './chrome-native-messaging';
