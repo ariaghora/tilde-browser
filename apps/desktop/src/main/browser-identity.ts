@@ -840,6 +840,38 @@ function attachScopedGoogleAuthListeners(
       // ignore
     }
   });
+  // When a browsing WebContents opens a Google Auth OAuth popup via `window.open`,
+  // Chromium initializes the popup's first NavigationEntry with the opener's
+  // non-overridden Chrome UA even if `setUserAgent` ran during `web-contents-created`.
+  // Re-issuing `loadURL(details.url)` once from `did-create-window` commits the
+  // popup's first entry with `navigator.userAgent === Safari 18.4` while preserving
+  // `window.opener` and issuing a single HTTP request.
+  wc.on('did-create-window', (childWindow, details) => {
+    try {
+      const popupUrl = typeof details?.url === 'string' ? details.url : '';
+      const popupWc = childWindow?.webContents;
+      if (!popupUrl || !popupWc || popupWc.isDestroyed()) return;
+      if (!tracker.isGoogleAuthUrl(popupUrl)) return;
+      tracker.googleAuthWebContentsIds.add(popupWc.id);
+      if (typeof popupWc.setUserAgent === 'function') {
+        popupWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+      }
+      if (typeof popupWc.loadURL === 'function') {
+        setImmediate(() => {
+          if (popupWc.isDestroyed()) return;
+          if (typeof popupWc.setUserAgent === 'function') {
+            popupWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
+          }
+          const p = popupWc.loadURL(popupUrl);
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => undefined);
+          }
+        });
+      }
+    } catch {
+      // ignore destroyed/malformed popup window
+    }
+  });
   wc.on('destroyed', () => {
     tracker.googleAuthWebContentsIds.delete(wc.id);
   });
@@ -869,22 +901,10 @@ function ensureWebContentsCreatedHook(log: (message: string) => void): void {
           tracker.pendingGoogleAuthPopups.shift();
         }
         if (tracker.pendingGoogleAuthPopups.length > 0) {
-          const pendingPopup = tracker.pendingGoogleAuthPopups.shift()!;
+          tracker.pendingGoogleAuthPopups.shift();
           tracker.googleAuthWebContentsIds.add(createdWc.id);
           if (typeof createdWc.setUserAgent === 'function') {
             createdWc.setUserAgent(GOOGLE_AUTH_SAFARI_USER_AGENT);
-          }
-          // Re-issue the popup's initial navigation on `setImmediate` so its
-          // first NavigationEntry commits with `navigator.userAgent === Safari`
-          // (preserving `window.opener` and issuing a single HTTP request).
-          if (typeof createdWc.loadURL === 'function') {
-            setImmediate(() => {
-              if (createdWc.isDestroyed()) return;
-              const p = createdWc.loadURL(pendingPopup.url);
-              if (p && typeof p.catch === 'function') {
-                p.catch(() => undefined);
-              }
-            });
           }
         }
         attachScopedGoogleAuthListeners(createdWc, tracker);
