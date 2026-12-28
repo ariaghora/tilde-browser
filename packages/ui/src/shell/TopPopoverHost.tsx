@@ -19,6 +19,8 @@ import type {
   TopPopoverState,
   UrlSuggestion,
   WebAuthnAccountPromptSnapshot,
+  WebAuthnHybridPromptSnapshot,
+  WebAuthnMethodChoice,
   WebStoreInstallPromptSnapshot,
   WorkspaceSnapshot,
 } from '../bridge-types';
@@ -40,13 +42,16 @@ import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '.
 import {
   AlertTriangleIcon,
   ArrowUpRightIcon,
+  BluetoothIcon,
   CheckIcon,
+  ChevronRightIcon,
   Code2Icon,
   Columns2Icon,
   CommandIcon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FingerprintIcon,
   FolderIcon,
   GlobeIcon,
   HistoryIcon,
@@ -73,11 +78,13 @@ import {
   Rows2Icon,
   SearchIcon,
   SettingsIcon,
+  SmartphoneIcon,
   StarIcon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
 } from '../shared/icons';
+import { encodeQrMatrix, QR_QUIET_ZONE, qrMatrixToSvgPath } from '../shared/qr';
 import { HttpAuthPrompt } from './HttpAuthPrompt';
 import type {
   HttpAuthCredentials,
@@ -2506,6 +2513,439 @@ function TopWebAuthnAccountSheet({ prompt, onRespond }: TopWebAuthnAccountSheetP
   );
 }
 
+interface TopWebAuthnHybridSheetProps {
+  prompt: WebAuthnHybridPromptSnapshot;
+  onChooseMethod: (requestId: string, method: WebAuthnMethodChoice) => Promise<void> | void;
+  onCancel: (requestId: string) => Promise<void> | void;
+  onRetry: (requestId: string) => Promise<void> | void;
+}
+
+function TopWebAuthnHybridSheet({
+  prompt,
+  onChooseMethod,
+  onCancel,
+  onRetry,
+}: TopWebAuthnHybridSheetProps) {
+  const titleId = useId();
+  const descId = useId();
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const stateKeyRef = useRef(`${prompt.requestId}:${prompt.stage}`);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const primaryOptionRef = useRef<HTMLButtonElement | null>(null);
+  const phoneOptionRef = useRef<HTMLButtonElement | null>(null);
+  const retryBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    stateKeyRef.current = `${prompt.requestId}:${prompt.stage}`;
+    submittingRef.current = false;
+    setSubmitting(false);
+
+    const frame = window.requestAnimationFrame(() => {
+      if (prompt.stage === 'choose-method') {
+        if (prompt.touchIdAvailable && primaryOptionRef.current) {
+          primaryOptionRef.current.focus();
+        } else if (phoneOptionRef.current) {
+          phoneOptionRef.current.focus();
+        } else {
+          sheetRef.current?.focus();
+        }
+      } else if (
+        (prompt.stage === 'bluetooth-permission' ||
+          prompt.stage === 'bluetooth-off' ||
+          prompt.stage === 'bluetooth-unavailable' ||
+          (prompt.stage === 'error' && prompt.canRetry)) &&
+        retryBtnRef.current
+      ) {
+        retryBtnRef.current.focus();
+      } else {
+        sheetRef.current?.focus();
+      }
+    });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+    };
+  }, [prompt.requestId, prompt.stage, prompt.touchIdAvailable, prompt.canRetry]);
+
+  const runAction = useCallback(
+    async (action: () => Promise<void> | void, label: string): Promise<void> => {
+      if (submittingRef.current) {
+        return;
+      }
+      submittingRef.current = true;
+      setSubmitting(true);
+      const expectedKey = `${prompt.requestId}:${prompt.stage}`;
+      try {
+        await action();
+      } catch (error) {
+        console.error(`[tilde] ${label} failed`, error);
+      } finally {
+        if (mountedRef.current && stateKeyRef.current === expectedKey) {
+          submittingRef.current = false;
+          setSubmitting(false);
+        }
+      }
+    },
+    [prompt.requestId, prompt.stage],
+  );
+
+  const handleCancel = useCallback((): void => {
+    void runAction(() => onCancel(prompt.requestId), 'cancelWebAuthnHybrid');
+  }, [onCancel, prompt.requestId, runAction]);
+
+  const handleChooseMethod = useCallback(
+    (method: WebAuthnMethodChoice): void => {
+      void runAction(() => onChooseMethod(prompt.requestId, method), 'chooseWebAuthnMethod');
+    },
+    [onChooseMethod, prompt.requestId, runAction],
+  );
+
+  const handleRetry = useCallback((): void => {
+    void runAction(() => onRetry(prompt.requestId), 'retryWebAuthnHybrid');
+  }, [onRetry, prompt.requestId, runAction]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!submittingRef.current) {
+          handleCancel();
+        }
+        return;
+      }
+
+      if (
+        prompt.stage === 'choose-method' &&
+        !submittingRef.current &&
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+      ) {
+        const options = [
+          prompt.touchIdAvailable ? primaryOptionRef.current : null,
+          phoneOptionRef.current,
+        ].filter((node): node is HTMLButtonElement => Boolean(node));
+        if (options.length > 1) {
+          event.preventDefault();
+          event.stopPropagation();
+          const activeIdx = options.indexOf(document.activeElement as HTMLButtonElement);
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          const nextIdx =
+            activeIdx === -1 ? 0 : (activeIdx + delta + options.length) % options.length;
+          options[nextIdx]?.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [handleCancel, prompt.stage, prompt.touchIdAvailable]);
+
+  const isQrStage =
+    prompt.stage === 'qr-ready' ||
+    prompt.stage === 'ble-connecting' ||
+    prompt.stage === 'tunnel-connected' ||
+    prompt.stage === 'waiting-device';
+
+  const qrRenderData = useMemo(() => {
+    if (!isQrStage || !prompt.qrUri) {
+      return null;
+    }
+    try {
+      const matrix = encodeQrMatrix(prompt.qrUri, 'M');
+      const viewBoxSize = matrix.size + QR_QUIET_ZONE * 2;
+      const path = qrMatrixToSvgPath(matrix, QR_QUIET_ZONE);
+      return { viewBoxSize, path };
+    } catch (error) {
+      console.error('[tilde] failed to encode WebAuthn hybrid QR URI', error);
+      return null;
+    }
+  }, [isQrStage, prompt.qrUri]);
+
+  const titleText =
+    prompt.operation === 'create' ? 'Save a Passkey' : 'Sign In with a Passkey';
+  const userHint = prompt.userDisplayName?.trim() || null;
+
+  const headerIcon =
+    prompt.stage === 'bluetooth-permission' ||
+    prompt.stage === 'bluetooth-off' ||
+    prompt.stage === 'bluetooth-unavailable' ? (
+      <BluetoothIcon size={18} strokeWidth={1.6} />
+    ) : prompt.stage === 'error' ? (
+      <AlertTriangleIcon size={18} strokeWidth={1.6} />
+    ) : (
+      <KeyRoundIcon size={18} strokeWidth={1.6} />
+    );
+
+  return (
+    <div
+      className="tilde-scrim tilde-webauthn-backdrop tilde-webauthn-hybrid-backdrop"
+      data-no-drag
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && !submittingRef.current) {
+          handleCancel();
+        }
+      }}
+    >
+      <SheetSurface
+        ref={sheetRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        className="tilde-webauthn-sheet tilde-webauthn-hybrid-sheet"
+        data-hybrid-stage={prompt.stage}
+      >
+        <div className="tilde-webauthn-header">
+          <div
+            className={`tilde-webauthn-icon${prompt.stage === 'error' ? ' is-error' : ''}`}
+            aria-hidden="true"
+          >
+            {headerIcon}
+          </div>
+          <div className="tilde-webauthn-heading">
+            <h2 id={titleId} className="tilde-webauthn-title">
+              {titleText}
+            </h2>
+            <p id={descId} className="tilde-webauthn-subtitle">
+              <span className="tilde-webauthn-rp">{prompt.relyingPartyId}</span>
+              {isQrStage && userHint ? (
+                <span className="tilde-webauthn-user">{userHint}</span>
+              ) : null}
+            </p>
+          </div>
+          <IconButton
+            label="Cancel Passkey Request"
+            title="Cancel (Esc)"
+            disabled={submitting}
+            onClick={handleCancel}
+          >
+            <XIcon size={14} />
+          </IconButton>
+        </div>
+
+        {prompt.stage === 'choose-method' ? (
+          <div className="tilde-webauthn-hybrid-body">
+            <div className="tilde-webauthn-list" role="group" aria-label="Passkey options">
+              <button
+                ref={primaryOptionRef}
+                type="button"
+                disabled={submitting || !prompt.touchIdAvailable}
+                className={`tilde-webauthn-option tilde-webauthn-method${prompt.touchIdAvailable ? ' is-primary' : ''}`}
+                onClick={() => handleChooseMethod('touch-id')}
+              >
+                <span className="tilde-webauthn-option__icon" aria-hidden="true">
+                  <FingerprintIcon size={18} strokeWidth={1.6} />
+                </span>
+                <span className="tilde-webauthn-option__text">
+                  <span className="tilde-webauthn-option__primary">This Mac (Touch ID)</span>
+                  <span className="tilde-webauthn-option__secondary">
+                    {prompt.touchIdAvailable
+                      ? 'Saved locally to Tilde on this Mac'
+                      : 'Touch ID is unavailable on this Mac'}
+                  </span>
+                </span>
+                <span className="tilde-webauthn-method__chevron" aria-hidden="true">
+                  <ChevronRightIcon size={14} />
+                </span>
+              </button>
+
+              <button
+                ref={phoneOptionRef}
+                type="button"
+                disabled={submitting}
+                className={`tilde-webauthn-option tilde-webauthn-method${!prompt.touchIdAvailable ? ' is-primary' : ''}`}
+                onClick={() => handleChooseMethod('hybrid-qr')}
+              >
+                <span className="tilde-webauthn-option__icon" aria-hidden="true">
+                  <SmartphoneIcon size={18} strokeWidth={1.6} />
+                </span>
+                <span className="tilde-webauthn-option__text">
+                  <span className="tilde-webauthn-option__primary">iPhone, iPad, or Android</span>
+                  <span className="tilde-webauthn-option__secondary">
+                    Scan a QR code to use iCloud Keychain or phone passkeys
+                  </span>
+                </span>
+                <span className="tilde-webauthn-method__chevron" aria-hidden="true">
+                  <ChevronRightIcon size={14} />
+                </span>
+              </button>
+            </div>
+
+            <div className="tilde-webauthn-actions">
+              <Button variant="secondary" disabled={submitting} onClick={handleCancel}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {isQrStage ? (
+          <div className="tilde-webauthn-hybrid-body">
+            <div className="tilde-webauthn-qr-stage">
+              <div className="tilde-webauthn-qr-frame">
+                {qrRenderData ? (
+                  <svg
+                    className="tilde-webauthn-qr-svg"
+                    width={200}
+                    height={200}
+                    viewBox={`0 0 ${qrRenderData.viewBoxSize} ${qrRenderData.viewBoxSize}`}
+                    role="img"
+                    aria-label={`Passkey QR code for ${prompt.relyingPartyId}`}
+                    shapeRendering="crispEdges"
+                  >
+                    <rect
+                      x={0}
+                      y={0}
+                      width={qrRenderData.viewBoxSize}
+                      height={qrRenderData.viewBoxSize}
+                      fill="#ffffff"
+                    />
+                    <path d={qrRenderData.path} fill="#000000" />
+                  </svg>
+                ) : (
+                  <div className="tilde-webauthn-qr-placeholder" aria-label="Preparing QR code">
+                    <span className="tilde-webauthn-spinner" aria-hidden="true" />
+                  </div>
+                )}
+              </div>
+
+              {prompt.stage === 'qr-ready' ? (
+                <p className="tilde-webauthn-qr-hint">
+                  Scan with your iPhone, iPad, or Android camera to use a passkey from iCloud
+                  Keychain or your phone.
+                </p>
+              ) : (
+                <div className="tilde-webauthn-status-row" role="status" aria-live="polite">
+                  <span className="tilde-webauthn-spinner" aria-hidden="true" />
+                  <span className="tilde-webauthn-status-text">
+                    {prompt.stage === 'ble-connecting'
+                      ? 'Connecting to your device…'
+                      : 'Approve the passkey prompt on your device…'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="tilde-webauthn-actions">
+              {prompt.touchIdAvailable ? (
+                <Button
+                  variant="secondary"
+                  disabled={submitting}
+                  onClick={() => handleChooseMethod('touch-id')}
+                >
+                  Use Touch ID Instead
+                </Button>
+              ) : null}
+              <Button variant="secondary" disabled={submitting} onClick={handleCancel}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'bluetooth-permission' ? (
+          <div className="tilde-webauthn-hybrid-body">
+            <div className="tilde-webauthn-guidance">
+              <p className="tilde-webauthn-guidance__primary">
+                Bluetooth access is required to verify your phone is nearby.
+              </p>
+              <p className="tilde-webauthn-guidance__secondary">
+                Allow Bluetooth for Tilde in System Settings → Privacy &amp; Security → Bluetooth,
+                then try again.
+              </p>
+            </div>
+
+            <div className="tilde-webauthn-actions">
+              <Button variant="secondary" disabled={submitting} onClick={handleCancel}>
+                Cancel
+              </Button>
+              <Button
+                ref={retryBtnRef}
+                variant="default"
+                disabled={submitting}
+                onClick={handleRetry}
+              >
+                Try Again
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'bluetooth-off' || prompt.stage === 'bluetooth-unavailable' ? (
+          <div className="tilde-webauthn-hybrid-body">
+            <div className="tilde-webauthn-guidance">
+              <p className="tilde-webauthn-guidance__primary">
+                Turn on Bluetooth on your Mac to connect to your phone.
+              </p>
+              {prompt.stage === 'bluetooth-unavailable' ? (
+                <p className="tilde-webauthn-guidance__secondary">
+                  Bluetooth hardware is currently unavailable on this Mac.
+                </p>
+              ) : null}
+            </div>
+
+            <div className="tilde-webauthn-actions">
+              <Button variant="secondary" disabled={submitting} onClick={handleCancel}>
+                Cancel
+              </Button>
+              <Button
+                ref={retryBtnRef}
+                variant="default"
+                disabled={submitting}
+                onClick={handleRetry}
+              >
+                Try Again
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {prompt.stage === 'error' ? (
+          <div className="tilde-webauthn-hybrid-body">
+            <div className="tilde-ext-install-error" role="alert">
+              <span className="tilde-ext-install-error__icon" aria-hidden="true">
+                <AlertTriangleIcon size={16} />
+              </span>
+              <span className="tilde-ext-install-error__text">
+                {prompt.errorMessage?.trim() || 'Passkey verification failed.'}
+              </span>
+            </div>
+
+            <div className="tilde-webauthn-actions">
+              <Button variant="secondary" disabled={submitting} onClick={handleCancel}>
+                Cancel
+              </Button>
+              {prompt.canRetry ? (
+                <Button
+                  ref={retryBtnRef}
+                  variant="default"
+                  disabled={submitting}
+                  onClick={handleRetry}
+                >
+                  Try Again
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+      </SheetSurface>
+    </div>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -2678,7 +3118,8 @@ export function TopPopoverHost({
       !handlesGlobalEsc ||
       state?.pendingHttpAuth ||
       state?.pendingExtensionInstall ||
-      state?.pendingWebAuthnAccountPrompt
+      state?.pendingWebAuthnAccountPrompt ||
+      state?.pendingWebAuthnHybridPrompt
     ) {
       return undefined;
     }
@@ -2698,6 +3139,7 @@ export function TopPopoverHost({
     state?.pendingHttpAuth,
     state?.pendingExtensionInstall,
     state?.pendingWebAuthnAccountPrompt,
+    state?.pendingWebAuthnHybridPrompt,
     handleCloseTopPopover,
   ]);
 
@@ -2836,6 +3278,27 @@ export function TopPopoverHost({
     [bridge],
   );
 
+  const handleChooseWebAuthnMethod = useCallback(
+    async (requestId: string, method: WebAuthnMethodChoice): Promise<void> => {
+      await bridge.chooseWebAuthnMethod?.(requestId, method);
+    },
+    [bridge],
+  );
+
+  const handleCancelWebAuthnHybrid = useCallback(
+    async (requestId: string): Promise<void> => {
+      await bridge.cancelWebAuthnHybrid?.(requestId);
+    },
+    [bridge],
+  );
+
+  const handleRetryWebAuthnHybrid = useCallback(
+    async (requestId: string): Promise<void> => {
+      await bridge.retryWebAuthnHybrid?.(requestId);
+    },
+    [bridge],
+  );
+
   const toastItems: ToastItem[] = useMemo(
     () =>
       (state?.toasts ?? []).map((toast) => ({
@@ -2903,7 +3366,8 @@ export function TopPopoverHost({
             Boolean(
               state.pendingHttpAuth ||
                 state.pendingExtensionInstall ||
-                state.pendingWebAuthnAccountPrompt,
+                state.pendingWebAuthnAccountPrompt ||
+                state.pendingWebAuthnHybridPrompt,
             ) || !standalone
           }
           onClose={handleCloseTopPopover}
@@ -3002,6 +3466,15 @@ export function TopPopoverHost({
         <TopWebAuthnAccountSheet
           prompt={state.pendingWebAuthnAccountPrompt}
           onRespond={handleRespondWebAuthnAccount}
+        />
+      ) : null}
+
+      {state?.pendingWebAuthnHybridPrompt ? (
+        <TopWebAuthnHybridSheet
+          prompt={state.pendingWebAuthnHybridPrompt}
+          onChooseMethod={handleChooseWebAuthnMethod}
+          onCancel={handleCancelWebAuthnHybrid}
+          onRetry={handleRetryWebAuthnHybrid}
         />
       ) : null}
 

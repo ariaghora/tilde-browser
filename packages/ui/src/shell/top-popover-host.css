@@ -37,7 +37,8 @@
 .tilde-top-popover-host .tilde-permission-pill,
 .tilde-top-popover-host .tilde-http-auth-backdrop,
 .tilde-top-popover-host .tilde-ext-install-backdrop,
-.tilde-top-popover-host .tilde-webauthn-backdrop {
+.tilde-top-popover-host .tilde-webauthn-backdrop,
+.tilde-top-popover-host .tilde-webauthn-hybrid-backdrop {
   pointer-events: auto;
 }
 
@@ -1360,6 +1361,164 @@
   margin-top: 2px;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Top-Layer WebAuthn Hybrid Passkey (QR / Touch ID) Sheet                    */
+/* -------------------------------------------------------------------------- */
+
+.tilde-webauthn-hybrid-backdrop {
+  z-index: 127;
+}
+
+.tilde-webauthn-hybrid-sheet {
+  width: min(404px, calc(100vw - 32px));
+}
+
+.tilde-webauthn-icon.is-error {
+  background: var(--color-danger-fill);
+  box-shadow: inset 0 0 0 1px var(--color-danger-border);
+  color: var(--color-danger);
+}
+
+.tilde-webauthn-user {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-webauthn-hybrid-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tilde-webauthn-method {
+  min-height: var(--size-settings-row-desc);
+  padding: 9px 10px;
+}
+
+.tilde-webauthn-method.is-primary {
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.tilde-webauthn-method.is-primary:hover:not(:disabled) {
+  background: var(--color-accent-fill);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+
+.tilde-webauthn-method.is-primary .tilde-webauthn-option__icon {
+  color: var(--color-accent);
+}
+
+.tilde-webauthn-method__chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+}
+
+.tilde-webauthn-method.is-primary .tilde-webauthn-method__chevron {
+  color: var(--color-accent);
+}
+
+.tilde-webauthn-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 4px 2px;
+}
+
+.tilde-webauthn-qr-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 200px;
+  height: 200px;
+  border-radius: var(--radius-popover);
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--hairline-surface);
+}
+
+.tilde-webauthn-qr-svg {
+  display: block;
+  width: 200px;
+  height: 200px;
+}
+
+.tilde-webauthn-qr-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: var(--color-surface-group);
+}
+
+.tilde-webauthn-qr-hint {
+  margin: 0;
+  max-width: 320px;
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
+.tilde-webauthn-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.tilde-webauthn-status-text {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
+  color: var(--color-text);
+}
+
+.tilde-webauthn-spinner {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 2px solid var(--hairline-surface);
+  border-top-color: var(--color-accent);
+  animation: tilde-ext-reload-spin 0.8s linear infinite;
+}
+
+.tilde-webauthn-guidance {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+}
+
+.tilde-webauthn-guidance__primary {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
+  color: var(--color-text);
+}
+
+.tilde-webauthn-guidance__secondary {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
 @keyframes tilde-dl-indeterminate {
   0% {
     left: -36%;
@@ -1396,7 +1555,8 @@
   .tilde-downloads-ring-svg.is-indeterminate,
   .tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill,
   .tilde-ext-install-spinner,
-  .tilde-ext-install-progress.is-indeterminate .tilde-ext-install-progress__fill {
+  .tilde-ext-install-progress.is-indeterminate .tilde-ext-install-progress__fill,
+  .tilde-webauthn-spinner {
     animation: none;
   }
 }

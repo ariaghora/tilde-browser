@@ -46,6 +46,8 @@ import type {
   UrlSuggestion,
   WebAuthnAccountPromptSnapshot,
   WebAuthnCapabilityStatus,
+  WebAuthnHybridPromptSnapshot,
+  WebAuthnMethodChoice,
   WebStoreInstallPromptSnapshot,
   WebStoreInstallResult,
   WebStoreInstallSource,
@@ -164,6 +166,7 @@ interface MockStore {
   pendingPermission: PendingPermissionPrompt | null;
   pendingHttpAuth: HttpAuthPromptSnapshot | null;
   pendingWebAuthnAccountPrompt: WebAuthnAccountPromptSnapshot | null;
+  pendingWebAuthnHybridPrompt: WebAuthnHybridPromptSnapshot | null;
   webAuthnStatus: WebAuthnCapabilityStatus;
   toasts: ToastSnapshot[];
   profiles: ProfileSummary[];
@@ -867,6 +870,7 @@ function createInitialStore(): MockStore {
     pendingPermission: null,
     pendingHttpAuth: null,
     pendingWebAuthnAccountPrompt: null,
+    pendingWebAuthnHybridPrompt: null,
     webAuthnStatus: {
       touchIdConfigured: false,
       keychainAccessGroup: null,
@@ -1498,6 +1502,9 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
           ...store.pendingWebAuthnAccountPrompt,
           accounts: store.pendingWebAuthnAccountPrompt.accounts.map((account) => ({ ...account })),
         }
+      : null,
+    pendingWebAuthnHybridPrompt: store.pendingWebAuthnHybridPrompt
+      ? { ...store.pendingWebAuthnHybridPrompt }
       : null,
     webAuthnStatus: { ...store.webAuthnStatus },
     toasts: store.toasts.map((toast) => ({ ...toast })),
@@ -2974,7 +2981,8 @@ export function createMockShellBridge(): TildeShellBridge {
         store.settingsOpen ||
         Boolean(store.pendingHttpAuth) ||
         Boolean(store.pendingExtensionInstall) ||
-        Boolean(store.pendingWebAuthnAccountPrompt);
+        Boolean(store.pendingWebAuthnAccountPrompt) ||
+        Boolean(store.pendingWebAuthnHybridPrompt);
       if (!modalBlocking && event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'Tab' || event.code === 'Tab')) {
         event.preventDefault();
         void bridge.cycleTab?.(event.shiftKey ? -1 : 1);
@@ -5163,6 +5171,63 @@ export function createMockShellBridge(): TildeShellBridge {
 
     async getWebAuthnStatus(): Promise<WebAuthnCapabilityStatus> {
       return { ...store.webAuthnStatus };
+    },
+
+    async chooseWebAuthnMethod(
+      requestId: string,
+      method: WebAuthnMethodChoice,
+    ): Promise<boolean> {
+      const prompt = store.pendingWebAuthnHybridPrompt;
+      if (!prompt || prompt.requestId !== requestId) {
+        return false;
+      }
+      if (method === 'touch-id') {
+        store.pendingWebAuthnHybridPrompt = null;
+        pushToast(
+          prompt.operation === 'create'
+            ? `Saved passkey for ${prompt.relyingPartyId} on this Mac`
+            : `Signed in to ${prompt.relyingPartyId} with Touch ID`,
+          'success',
+        );
+        emit();
+        return true;
+      }
+      const mockDigits = String(Date.now()).padStart(16, '0').repeat(10).slice(0, 160);
+      store.pendingWebAuthnHybridPrompt = {
+        ...prompt,
+        stage: 'qr-ready',
+        qrUri: `FIDO:/${mockDigits}`,
+        errorMessage: undefined,
+      };
+      emit();
+      return true;
+    },
+
+    async cancelWebAuthnHybrid(requestId: string): Promise<boolean> {
+      const prompt = store.pendingWebAuthnHybridPrompt;
+      if (!prompt || prompt.requestId !== requestId) {
+        return false;
+      }
+      store.pendingWebAuthnHybridPrompt = null;
+      pushToast('Passkey verification cancelled', 'neutral');
+      emit();
+      return true;
+    },
+
+    async retryWebAuthnHybrid(requestId: string): Promise<boolean> {
+      const prompt = store.pendingWebAuthnHybridPrompt;
+      if (!prompt || prompt.requestId !== requestId) {
+        return false;
+      }
+      const mockDigits = String(Date.now()).padStart(16, '0').repeat(10).slice(0, 160);
+      store.pendingWebAuthnHybridPrompt = {
+        ...prompt,
+        stage: 'qr-ready',
+        qrUri: `FIDO:/${mockDigits}`,
+        errorMessage: undefined,
+      };
+      emit();
+      return true;
     },
   };
 
