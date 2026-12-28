@@ -1041,10 +1041,11 @@ sign_apple_bundle() {
     echo "[dry-run] # 1. Sign nested .dylib libraries inside Contents/Frameworks with --options runtime --timestamp"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib\""
-    echo "[dry-run] # 2. Sign nested helper executables (chrome_crashpad_handler, app_shim_loader, ShipIt)"
+    echo "[dry-run] # 2. Sign nested helper executables (chrome_crashpad_handler, app_shim_loader, ShipIt, tilde-ble-scanner)"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt\""
+    echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Resources/app/dist/native/tilde-ble-scanner\""
     echo "[dry-run] # 3. Sign embedded frameworks"
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/Mantle.framework\""
     echo "[dry-run] codesign ${CODESIGN_KEYCHAIN_DISPLAY}--force --timestamp --options runtime --sign \"${SIGNING_IDENTITY_DISPLAY}\" \"${app}/Contents/Frameworks/ReactiveObjC.framework\""
@@ -1082,11 +1083,12 @@ sign_apple_bundle() {
     codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${dylib}"
   done < <(find "${app}/Contents/Frameworks" -type f -name '*.dylib' -print0)
 
-  # 2. Sign nested helper binaries (crashpad, app_shim_loader, Squirrel ShipIt)
+  # 2. Sign nested helper binaries (crashpad, app_shim_loader, Squirrel ShipIt, native BLE scanner)
   for helper_bin in \
     "${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler" \
     "${app}/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader" \
-    "${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt"; do
+    "${app}/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt" \
+    "${app}/Contents/Resources/app/dist/native/tilde-ble-scanner"; do
     if [[ -f "${helper_bin}" ]]; then
       codesign ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --force --timestamp --options runtime --sign "${identity}" "${helper_bin}"
     fi

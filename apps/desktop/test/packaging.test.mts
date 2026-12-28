@@ -45,6 +45,7 @@ test('Hardened Runtime entitlements plists are valid XML and include Chromium/Wi
 
 test('macOS packaging, EVS signing, release, and DRM verification scripts pass bash syntax checks', () => {
   const scripts = [
+    'build-ble-scanner.sh',
     'package-mac.sh',
     'install-mac.sh',
     'evs-sign.sh',
@@ -1775,4 +1776,113 @@ test('.github/workflows/release-mac.yml supports optional APPLE_PROVISIONING_PRO
     content.includes('"${RUNNER_TEMP}/embedded.provisionprofile"'),
     'release-mac.yml cleanup step must remove temporary embedded.provisionprofile',
   );
+});
+
+test('build-ble-scanner.sh compiles tilde-ble-scanner cleanly and --self-test exits 0 with valid JSON', () => {
+  if (process.platform !== 'darwin') return;
+
+  const buildScript = path.join(scriptsDir, 'build-ble-scanner.sh');
+  const swiftSource = path.join(desktopDir, 'native', 'tilde-ble-scanner.swift');
+  assert.equal(existsSync(buildScript), true, 'build-ble-scanner.sh must exist');
+  assert.equal(existsSync(swiftSource), true, 'tilde-ble-scanner.swift must exist');
+
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'tilde-ble-scanner-test-'));
+  try {
+    const outBin = path.join(tempRoot, 'tilde-ble-scanner');
+    execFileSync('bash', [buildScript, '--out', outBin, '--force'], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+
+    assert.equal(existsSync(outBin), true, 'compiled tilde-ble-scanner binary must exist');
+
+    const expectedArch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+    const actualArchs = execFileSync('lipo', ['-archs', outBin], { encoding: 'utf8' }).trim();
+    assert.equal(actualArchs, expectedArch, 'default build must match host architecture');
+
+    // Re-running without --force should skip recompilation cleanly
+    const mtimeBefore = lstatSync(outBin).mtimeMs;
+    execFileSync('bash', [buildScript, '--out', outBin], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    const mtimeAfter = lstatSync(outBin).mtimeMs;
+    assert.equal(mtimeAfter, mtimeBefore, 'up-to-date binary should skip recompilation without --force');
+
+    // --self-test must exit 0 immediately with ready JSON without starting CoreBluetooth
+    const stdout = execFileSync(outBin, ['--self-test'], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 5000,
+    }).trim();
+    const parsed = JSON.parse(stdout) as { type?: unknown; selfTest?: unknown };
+    assert.deepEqual(parsed, { type: 'ready', selfTest: true });
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('apps/desktop/package.json wires build-ble-scanner.sh into its build script', () => {
+  const pkg = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8')) as {
+    scripts?: Record<string, string>;
+  };
+  assert.ok(
+    pkg.scripts?.build?.includes('build-ble-scanner.sh'),
+    'apps/desktop/package.json build script must invoke scripts/build-ble-scanner.sh',
+  );
+});
+
+test('package-mac.sh bundles tilde-ble-scanner and configures Bluetooth passkey Info.plist descriptions', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'package-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('build-ble-scanner.sh" --arch "${ARCH}"'),
+    'package-mac.sh must build tilde-ble-scanner for the target --arch',
+  );
+  assert.ok(
+    scriptContent.includes('dist/native/tilde-ble-scanner'),
+    'package-mac.sh must verify and bundle dist/native/tilde-ble-scanner into Contents/Resources/app/dist/native/tilde-ble-scanner',
+  );
+  assert.ok(
+    scriptContent.includes('chmod 0755 "${APP_RES_DIR}/dist/native/tilde-ble-scanner"'),
+    'package-mac.sh must ensure tilde-ble-scanner is executable (0755)',
+  );
+  const expectedUsage =
+    'Tilde uses Bluetooth to connect to your phone when signing in with a passkey QR code.';
+  assert.ok(
+    scriptContent.includes(`"NSBluetoothAlwaysUsageDescription" "string" "${expectedUsage}"`),
+    'package-mac.sh must set NSBluetoothAlwaysUsageDescription for passkey QR code Bluetooth usage',
+  );
+  assert.ok(
+    scriptContent.includes(`"NSBluetoothPeripheralUsageDescription" "string" "${expectedUsage}"`),
+    'package-mac.sh must set NSBluetoothPeripheralUsageDescription for compatibility',
+  );
+});
+
+test('release-mac.sh explicitly signs tilde-ble-scanner with hardened runtime before signing Tilde.app', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'release-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('${app}/Contents/Resources/app/dist/native/tilde-ble-scanner'),
+    'release-mac.sh must include Contents/Resources/app/dist/native/tilde-ble-scanner in nested binary signing',
+  );
+
+  if (process.platform !== 'darwin') return;
+
+  const dryRunOut = execFileSync('bash', [path.join(scriptsDir, 'release-mac.sh'), '--dry-run'], {
+    encoding: 'utf8',
+    env: { ...process.env },
+  });
+  const bleSignIdx = dryRunOut.indexOf(
+    'Contents/Resources/app/dist/native/tilde-ble-scanner',
+  );
+  const mainSignIdx = dryRunOut.indexOf('--entitlements "');
+  const verifyIdx = dryRunOut.indexOf('codesign --verify --deep --strict');
+
+  assert.ok(bleSignIdx >= 0, 'release-mac.sh --dry-run must show codesign for tilde-ble-scanner');
+  const bleSignLine = dryRunOut
+    .split('\n')
+    .find((line) => line.includes('Contents/Resources/app/dist/native/tilde-ble-scanner'));
+  assert.ok(bleSignLine?.includes('--options runtime'), 'tilde-ble-scanner codesign must enable hardened runtime');
+  assert.ok(bleSignLine?.includes('--timestamp'), 'tilde-ble-scanner codesign must include --timestamp');
+  assert.ok(bleSignIdx < mainSignIdx, 'tilde-ble-scanner must be signed before Tilde.app');
+  assert.ok(mainSignIdx < verifyIdx, 'Tilde.app must be signed before deep verification');
 });

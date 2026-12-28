@@ -7,7 +7,7 @@
   "description": "Tilde desktop shell - macOS Electron (castLabs ECS) with multi-WebContentsView tiling islands and Widevine DRM.",
   "main": "dist/main/index.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && bash scripts/build-ble-scanner.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.json && node --test test/*.test.mts",
     "start": "pnpm --dir ../../packages/tiling-core build && pnpm --dir ../../packages/ui build && tsc -p tsconfig.json && electron .",

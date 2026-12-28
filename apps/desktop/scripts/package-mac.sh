@@ -207,10 +207,13 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   pnpm --dir "${REPO_ROOT}/packages/tiling-core" build
   pnpm --dir "${REPO_ROOT}/packages/ui" build
   pnpm --dir "${DESKTOP_DIR}" build
+  echo "==> Building native BLE passkey scanner (${ARCH})"
+  bash "${SCRIPT_DIR}/build-ble-scanner.sh" --arch "${ARCH}"
 fi
 
 for required_path in \
   "${DESKTOP_DIR}/dist/main/index.js" \
+  "${DESKTOP_DIR}/dist/native/tilde-ble-scanner" \
   "${REPO_ROOT}/packages/ui/dist/index.html" \
   "${REPO_ROOT}/packages/ui/dist/overlay.html" \
   "${REPO_ROOT}/packages/ui/dist/command.html" \
@@ -410,7 +413,8 @@ plist_set "${INFO_PLIST}" "NSHumanReadableCopyright" "string" "Copyright © 2026
 plist_set "${INFO_PLIST}" "NSCameraUsageDescription" "string" "Tilde allows websites you visit to use your camera when you grant permission."
 plist_set "${INFO_PLIST}" "NSMicrophoneUsageDescription" "string" "Tilde allows websites you visit to use your microphone when you grant permission."
 plist_set "${INFO_PLIST}" "NSAudioCaptureUsageDescription" "string" "Tilde allows websites you visit to capture audio when you grant permission."
-plist_set "${INFO_PLIST}" "NSBluetoothAlwaysUsageDescription" "string" "Tilde allows websites you visit to connect to Bluetooth devices when you grant permission."
+plist_set "${INFO_PLIST}" "NSBluetoothAlwaysUsageDescription" "string" "Tilde uses Bluetooth to connect to your phone when signing in with a passkey QR code."
+plist_set "${INFO_PLIST}" "NSBluetoothPeripheralUsageDescription" "string" "Tilde uses Bluetooth to connect to your phone when signing in with a passkey QR code."
 plist_set "${INFO_PLIST}" "TildeElectronVersion" "string" "${ECS_VERSION}"
 plist_set "${INFO_PLIST}" "TildeTargetArch" "string" "${ARCH}"
 
@@ -479,6 +483,11 @@ rsync -a \
   --exclude='.DS_Store' \
   "${DESKTOP_DIR}/dist/" "${APP_RES_DIR}/dist/"
 
+# Ensure native BLE scanner helper is bundled and executable inside Contents/Resources/app/dist/native/
+mkdir -p "${APP_RES_DIR}/dist/native"
+cp -f "${DESKTOP_DIR}/dist/native/tilde-ble-scanner" "${APP_RES_DIR}/dist/native/tilde-ble-scanner"
+chmod 0755 "${APP_RES_DIR}/dist/native/tilde-ble-scanner"
+
 # Copy built renderer UI bundles (exclude source maps).
 rsync -a \
   --exclude='*.map' \
@@ -517,6 +526,7 @@ fi
 # disabled (--no-adhoc is passed by release-mac.sh before EVS VMP + Apple codesign).
 if [[ "${ADHOC_SIGN}" -eq 1 ]]; then
   echo "==> Applying ad-hoc signature for local execution (unsigned mode)"
+  codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-ble-scanner" >/dev/null
   codesign --force --deep --sign - "${APP_PATH}" >/dev/null
   echo "    Note: ad-hoc unsigned builds omit keychain-access-groups; Touch ID WebAuthn passkeys require a signed release with --provisioning-profile."
 fi
