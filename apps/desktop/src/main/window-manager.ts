@@ -5502,11 +5502,18 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.extensionsManagerState?.open) {
       this.closeExtensionsManager();
     }
-    const existing = this.getChromeTabs().find((tab) => tab.url === optionsUrl);
-    if (existing) {
-      const activated = this.updateChromeTab(existing.id, { active: true });
-      this.focusChromeWindow();
-      return activated ?? existing;
+    const profileWindows = mainWindowRegistry.getWindowsByProfile(this.profileId);
+    const searchWindows = profileWindows.includes(this)
+      ? [this, ...profileWindows.filter((win) => win !== this)]
+      : [this, ...profileWindows];
+    for (const candidate of searchWindows) {
+      if (candidate.isDestroyed()) continue;
+      const existing = candidate.getChromeTabs().find((tab) => tab.url === optionsUrl);
+      if (existing) {
+        const activated = candidate.updateChromeTab(existing.id, { active: true });
+        candidate.focusChromeWindow();
+        return activated ?? existing;
+      }
     }
     const ext = this.extensionManager?.getExtension(extensionId);
     const title = ext ? `${ext.name} — Options` : undefined;
@@ -6068,7 +6075,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private handlePaneWebNavigationEvent(event: PaneWebNavigationEvent): void {
     if (this.disposed) return;
     const ses = this.getBrowsingSession();
-    if (ses) {
+    if (ses && chromeExtensionBridgeRegistry.getWebNavigationTracker(ses)) {
       chromeExtensionBridgeRegistry.handleWebNavigationEvent(ses, event);
       return;
     }
@@ -6108,6 +6115,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           this.extensionWebNavigation.onDidNavigateInPage(hookInput);
           break;
       }
+    }
+    if (ses) {
+      chromeExtensionBridgeRegistry.handleWebNavigationEvent(ses, event);
     }
   }
 
@@ -7527,13 +7537,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.disposed || !this.extensionManager) return false;
     const ses = this.getBrowsingSession();
     if (!ses) return false;
-    const activeTabId = this.getActiveChromeTabId() ?? undefined;
     const candidates: ExtensionCommandCandidate[] = [];
-    for (const ext of this.extensionManager.listExtensions(activeTabId)) {
-      if (!ext.enabled) continue;
+    for (const ext of this.extensionManager.listExtensions()) {
+      if (this.extensionManager.getWebStoreStatus(ext.id) !== 'enabled') continue;
       const commands = this.extensionManager.getExtensionCommands(ext.id);
       if (commands.length === 0) continue;
-      candidates.push({ id: ext.id, enabled: ext.enabled, commands });
+      candidates.push({ id: ext.id, enabled: true, commands });
     }
     if (candidates.length === 0) return false;
     const matched = findMatchingExtensionCommand(input, candidates);

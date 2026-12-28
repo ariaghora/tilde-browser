@@ -112,6 +112,7 @@ interface MockProfileSession extends ProfileRuntimeModule.ProfileSessionLike {
   readonly cookieJar: SiteDataCookieLike[];
   readonly clearStorageCalls: Array<SiteDataClearStorageOptions | undefined>;
   clearCacheCalls: number;
+  readonly cookieChangedListeners: Set<(...args: unknown[]) => void>;
   readonly mutationLog: string[];
   emitWillDownload(item: DownloadItemLike, webContents?: unknown): void;
 }
@@ -129,6 +130,7 @@ function createMockSession(options: {
   const loadedExtensions = new Map<string, ElectronExtensionLike>();
   const cookieJar: SiteDataCookieLike[] = [...(options.initialCookies ?? [])];
   const clearStorageCalls: Array<SiteDataClearStorageOptions | undefined> = [];
+  const cookieChangedListeners = new Set<(...args: unknown[]) => void>();
   const mutationLog: string[] = [];
   let extSeq = 0;
 
@@ -152,6 +154,7 @@ function createMockSession(options: {
     cookieJar,
     clearStorageCalls,
     clearCacheCalls: 0,
+    cookieChangedListeners,
     mutationLog,
 
     getStoragePath() {
@@ -219,6 +222,28 @@ function createMockSession(options: {
           return true;
         });
       },
+      async set(details: {
+        url: string;
+        name?: string;
+        value?: string;
+        domain?: string;
+        path?: string;
+        secure?: boolean;
+        httpOnly?: boolean;
+      }) {
+        mutationLog.push(`cookies.set:${details.url}:${details.name ?? ''}`);
+        const parsed = new URL(details.url);
+        const domain = details.domain ?? parsed.hostname;
+        const entry: SiteDataCookieLike = {
+          name: details.name ?? '',
+          value: details.value ?? '',
+          domain,
+          path: details.path ?? '/',
+          secure: details.secure ?? parsed.protocol === 'https:',
+          httpOnly: details.httpOnly ?? false,
+        };
+        cookieJar.push(entry);
+      },
       async remove(url: string, name: string) {
         mutationLog.push(`cookies.remove:${url}:${name}`);
         const host = new URL(url).hostname;
@@ -230,7 +255,19 @@ function createMockSession(options: {
           }
         }
       },
-    },
+      on(event: string, listener: (...args: unknown[]) => void) {
+        mutationLog.push(`cookies.on:${event}`);
+        if (event === 'changed') cookieChangedListeners.add(listener);
+      },
+      off(event: string, listener: (...args: unknown[]) => void) {
+        mutationLog.push(`cookies.off:${event}`);
+        if (event === 'changed') cookieChangedListeners.delete(listener);
+      },
+      removeListener(event: string, listener: (...args: unknown[]) => void) {
+        mutationLog.push(`cookies.removeListener:${event}`);
+        if (event === 'changed') cookieChangedListeners.delete(listener);
+      },
+    } as MockProfileSession['cookies'],
 
     on(event: 'will-download' | 'select-webauthn-account', listener: unknown) {
       mutationLog.push(`on:${event}`);
@@ -1053,6 +1090,217 @@ test('ProfileRuntimeManager attaches WebAuthnManager to default and custom profi
     manager.dispose();
     assert.equal(defaultSession.webAuthnListeners.size, 0);
     webAuthnManager.dispose();
+    settingsStore.dispose();
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('ProfileRuntimeManager attaches isolated per-profile Chrome extension runtime bridges and tears them down cleanly on disposal & quit', async () => {
+  const rootDir = makeTempDir();
+  try {
+    const { provider, defaultSession, shellSession, partitions } = createMockSessionProvider(rootDir);
+    const settingsStore = createSettingsStore({ dataDir: rootDir });
+    const { ChromeExtensionBridgeRegistry } = extensionsMod;
+    const bridgeRegistry = new ChromeExtensionBridgeRegistry();
+
+    const createdNotifications: Array<{ title: string; body: string }> = [];
+    class MockNotification {
+      private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+      constructor(opts: { title?: string; body?: string }) {
+        createdNotifications.push({ title: opts.title ?? '', body: opts.body ?? '' });
+      }
+      static isSupported(): boolean {
+        return true;
+      }
+      show(): void {}
+      close(): void {
+        for (const fn of this.listeners.get('close') ?? []) fn();
+      }
+      on(event: string, fn: (...args: unknown[]) => void): void {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(fn);
+      }
+      off(event: string, fn: (...args: unknown[]) => void): void {
+        this.listeners.get(event)?.delete(fn);
+      }
+    }
+
+    const manager = createProfileRuntimeManager({
+      dataDir: rootDir,
+      settingsStore,
+      sessionProvider: provider,
+      shellSession,
+      extensionBridgeRegistry: bridgeRegistry,
+      extensionNotificationCtor: MockNotification as unknown as ExtensionsModule.ElectronNotificationConstructor,
+      resolveProfileTabIds: (profileId) => (profileId === 'default' ? [101] : [201, 202]),
+      beforeQuitHost: null,
+      downloadShell: null,
+      extensionDialog: null,
+      log: () => undefined,
+    });
+
+    const personal = manager.getOrCreateRuntime('default');
+    const work = manager.getOrCreateRuntime('work');
+    const workSession = partitions.get('persist:profile-work')!;
+
+    // Every per-profile bridge service is created, distinct across profiles, and registered on the bridge.
+    assert.notEqual(personal.extensionActionStore, work.extensionActionStore);
+    assert.notEqual(personal.extensionContextMenus, work.extensionContextMenus);
+    assert.notEqual(personal.extensionCookiesBridge, work.extensionCookiesBridge);
+    assert.notEqual(personal.extensionWebNavigation, work.extensionWebNavigation);
+    assert.notEqual(personal.extensionNotifications, work.extensionNotifications);
+    assert.equal(personal.extensionManager.getActionStore(), personal.extensionActionStore);
+    assert.equal(work.extensionManager.getActionStore(), work.extensionActionStore);
+
+    assert.equal(bridgeRegistry.getActionStore(defaultSession), personal.extensionActionStore);
+    assert.equal(bridgeRegistry.getContextMenusRegistry(defaultSession), personal.extensionContextMenus);
+    assert.equal(bridgeRegistry.getCookiesBridge(defaultSession), personal.extensionCookiesBridge);
+    assert.equal(bridgeRegistry.getWebNavigationTracker(defaultSession), personal.extensionWebNavigation);
+    assert.equal(bridgeRegistry.getNotificationsBridge(defaultSession), personal.extensionNotifications);
+
+    assert.equal(bridgeRegistry.getActionStore(workSession), work.extensionActionStore);
+    assert.equal(bridgeRegistry.getContextMenusRegistry(workSession), work.extensionContextMenus);
+    assert.equal(bridgeRegistry.getCookiesBridge(workSession), work.extensionCookiesBridge);
+    assert.equal(bridgeRegistry.getWebNavigationTracker(workSession), work.extensionWebNavigation);
+    assert.equal(bridgeRegistry.getNotificationsBridge(workSession), work.extensionNotifications);
+
+    // Shell session MUST NEVER be registered or mutated.
+    assert.equal(bridgeRegistry.getActionStore(shellSession), null);
+    assert.equal(bridgeRegistry.getContextMenusRegistry(shellSession), null);
+    assert.equal(bridgeRegistry.getCookiesBridge(shellSession), null);
+    assert.equal(bridgeRegistry.getWebNavigationTracker(shellSession), null);
+    assert.equal(bridgeRegistry.getNotificationsBridge(shellSession), null);
+    assert.deepEqual(shellSession.mutationLog, []);
+
+    // Load isolated extensions into Personal and Work profiles.
+    const personalExtDir = createUnpackedExtensionFixture(path.join(rootDir, 'ext-p'), 'Personal Ext');
+    const workExtDir = createUnpackedExtensionFixture(path.join(rootDir, 'ext-w'), 'Work Ext');
+    const personalLoaded = await personal.extensionManager.loadExtension(personalExtDir);
+    const workLoaded = await work.extensionManager.loadExtension(workExtDir);
+    assert.equal(personalLoaded.ok, true);
+    assert.equal(workLoaded.ok, true);
+    const personalExtId = personalLoaded.extension!.id;
+    const workExtId = workLoaded.extension!.id;
+
+    // 1. Dynamic chrome.action badge mutation updates Work's ExtensionManager immediately without crossing into Personal.
+    const workChanges: string[] = [];
+    const personalChanges: string[] = [];
+    const unsubWork = work.extensionManager.subscribe((_exts, change) => {
+      if (change?.reason) workChanges.push(change.reason);
+    });
+    const unsubPersonal = personal.extensionManager.subscribe((_exts, change) => {
+      if (change?.reason) personalChanges.push(change.reason);
+    });
+
+    await bridgeRegistry.dispatchRpc(workSession, 'action.setBadgeText', [{ text: '7' }], {
+      extensionId: workExtId,
+      currentWindowId: null,
+    });
+    assert.deepEqual(workChanges, ['action-state']);
+    assert.deepEqual(personalChanges, []);
+    assert.equal(work.extensionManager.getExtension(workExtId)?.badge?.text, '7');
+    assert.equal(personal.extensionManager.getExtension(personalExtId)?.badge?.text, undefined);
+    unsubWork();
+    unsubPersonal();
+
+    // 2. Context menus stay strictly isolated per profile.
+    await bridgeRegistry.dispatchRpc(
+      workSession,
+      'contextMenus.create',
+      [{ id: 'work-item', title: 'Send to Work', contexts: ['page'] }],
+      { extensionId: workExtId, currentWindowId: null },
+    );
+    assert.equal(
+      work.extensionContextMenus.getMenuItemsForContext({ pageUrl: 'https://example.com' }).length,
+      1,
+    );
+    assert.equal(
+      personal.extensionContextMenus.getMenuItemsForContext({ pageUrl: 'https://example.com' }).length,
+      0,
+    );
+
+    // 3. Cookies bridge stays strictly isolated per profile & reports profile-scoped tab IDs.
+    await bridgeRegistry.dispatchRpc(
+      workSession,
+      'cookies.set',
+      [{ url: 'https://work.example/', name: 'sid', value: 'work-token' }],
+      { extensionId: workExtId, currentWindowId: null },
+    );
+    const workCookies = (await bridgeRegistry.dispatchRpc(
+      workSession,
+      'cookies.getAll',
+      [{ url: 'https://work.example/' }],
+      { extensionId: workExtId, currentWindowId: null },
+    )) as Array<{ name: string; value: string }>;
+    const personalCookies = (await bridgeRegistry.dispatchRpc(
+      defaultSession,
+      'cookies.getAll',
+      [{ url: 'https://work.example/' }],
+      { extensionId: personalExtId, currentWindowId: null },
+    )) as Array<{ name: string; value: string }>;
+    assert.equal(workCookies.length, 1);
+    assert.equal(workCookies[0]!.value, 'work-token');
+    assert.equal(personalCookies.length, 0);
+
+    const workStores = (await bridgeRegistry.dispatchRpc(
+      workSession,
+      'cookies.getAllCookieStores',
+      [],
+      { extensionId: workExtId, currentWindowId: null },
+    )) as Array<{ id: string; tabIds: number[] }>;
+    assert.deepEqual(workStores[0]?.tabIds, [201, 202]);
+
+    // 4. WebNavigation tracker stays strictly isolated per profile.
+    bridgeRegistry.handleWebNavigationEvent(workSession, {
+      kind: 'did-navigate',
+      tabId: 201,
+      url: 'https://work.example/dashboard',
+      isMainFrame: true,
+      frameProcessId: 10,
+      frameRoutingId: 1,
+    });
+    assert.equal(work.extensionWebNavigation.getAllFrames({ tabId: 201 })?.length, 1);
+    assert.equal(personal.extensionWebNavigation.getAllFrames({ tabId: 201 }), null);
+
+    // 5. Notifications bridge stays strictly isolated per profile.
+    await bridgeRegistry.dispatchRpc(
+      workSession,
+      'notifications.create',
+      ['work-notif-1', { type: 'basic', title: 'Work Alert', message: 'Build green' }],
+      { extensionId: workExtId, currentWindowId: null },
+    );
+    assert.deepEqual(work.extensionNotifications.getAll(workExtId), { 'work-notif-1': true });
+    assert.deepEqual(personal.extensionNotifications.getAll(workExtId), {});
+    assert.equal(createdNotifications.length, 1);
+
+    // 6. Disposing Work profile tears down ONLY Work's bridge services & detaches Work's cookie listener.
+    assert.equal(manager.disposeProfileRuntime('work'), true);
+    assert.equal(bridgeRegistry.getActionStore(workSession), null);
+    assert.equal(bridgeRegistry.getContextMenusRegistry(workSession), null);
+    assert.equal(bridgeRegistry.getCookiesBridge(workSession), null);
+    assert.equal(bridgeRegistry.getWebNavigationTracker(workSession), null);
+    assert.equal(bridgeRegistry.getNotificationsBridge(workSession), null);
+    assert.equal(workSession.cookieChangedListeners.size, 0);
+
+    // Personal remains intact.
+    assert.equal(bridgeRegistry.getActionStore(defaultSession), personal.extensionActionStore);
+    assert.equal(defaultSession.cookieChangedListeners.size, 1);
+
+    // 7. Disposing manager (quit) tears down Personal's bridge services cleanly without touching shell.
+    manager.dispose();
+    assert.equal(bridgeRegistry.getActionStore(defaultSession), null);
+    assert.equal(bridgeRegistry.getContextMenusRegistry(defaultSession), null);
+    assert.equal(bridgeRegistry.getCookiesBridge(defaultSession), null);
+    assert.equal(bridgeRegistry.getWebNavigationTracker(defaultSession), null);
+    assert.equal(bridgeRegistry.getNotificationsBridge(defaultSession), null);
+    assert.equal(defaultSession.cookieChangedListeners.size, 0);
+    assert.deepEqual(shellSession.mutationLog, []);
+
     settingsStore.dispose();
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
