@@ -8,13 +8,18 @@ import type {
   ClearBrowsingDataRequest,
   ClearBrowsingDataResult,
   CreateProfileInput,
+  GeneratePasswordOptions,
+  NeverSaveOriginEntry,
+  PasswordEntrySummary,
   PermissionDecision,
   ProfileSummary,
+  SavePasswordInput,
   SitePermissionEntry,
   SitePermissionKind,
   ResolvedTheme,
   TildeSettings,
   TildeSettingsPatch,
+  UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStatusSnapshot,
   WorkspaceSnapshot,
@@ -36,6 +41,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectio
   'profiles',
   'appearance',
   'privacy',
+  'passwords',
   'permissions',
   'performance',
   'shortcuts',
@@ -90,6 +96,8 @@ function SettingsHostApp() {
   const [directUpdateStatus, setDirectUpdateStatus] = useState<UpdateStatusSnapshot | null>(null);
   const [permissions, setPermissions] = useState<SitePermissionEntry[]>([]);
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
+  const [passwords, setPasswords] = useState<PasswordEntrySummary[]>([]);
+  const [neverSavePasswordOrigins, setNeverSavePasswordOrigins] = useState<NeverSaveOriginEntry[]>([]);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
   const [clearBusy, setClearBusy] = useState(false);
   const [clearResult, setClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -124,6 +132,25 @@ function SettingsHostApp() {
       }
     } catch (error) {
       console.error('[tilde] failed to list profiles', error);
+    }
+  }, [bridge]);
+
+  const refreshPasswords = useCallback(async (): Promise<void> => {
+    try {
+      const [entries, neverOrigins] = await Promise.all([
+        bridge.listPasswords ? bridge.listPasswords() : Promise.resolve(null),
+        bridge.listNeverSavePasswordOrigins
+          ? bridge.listNeverSavePasswordOrigins()
+          : Promise.resolve(null),
+      ]);
+      if (Array.isArray(entries)) {
+        setPasswords(entries);
+      }
+      if (Array.isArray(neverOrigins)) {
+        setNeverSavePasswordOrigins(neverOrigins);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list passwords', error);
     }
   }, [bridge]);
 
@@ -214,7 +241,8 @@ function SettingsHostApp() {
     }
     void refreshPermissions();
     void refreshProfiles();
-  }, [isOpen, refreshPermissions, refreshProfiles]);
+    void refreshPasswords();
+  }, [isOpen, state?.activeProfile?.id, refreshPermissions, refreshProfiles, refreshPasswords]);
 
   const activeSite = useMemo(() => resolveActiveSite(state), [state]);
 
@@ -375,6 +403,70 @@ function SettingsHostApp() {
     return cancelled;
   }, [bridge]);
 
+  const handleSavePassword = useCallback(
+    async (input: SavePasswordInput) => {
+      const saved = await bridge.savePassword?.(input);
+      await refreshPasswords();
+      return saved;
+    },
+    [bridge, refreshPasswords],
+  );
+
+  const handleUpdatePassword = useCallback(
+    async (id: string, patch: UpdatePasswordInput) => {
+      const updated = await bridge.updatePassword?.(id, patch);
+      await refreshPasswords();
+      return updated;
+    },
+    [bridge, refreshPasswords],
+  );
+
+  const handleDeletePassword = useCallback(
+    async (id: string) => {
+      const deleted = await bridge.deletePassword?.(id);
+      await refreshPasswords();
+      return deleted;
+    },
+    [bridge, refreshPasswords],
+  );
+
+  const handleRevealPassword = useCallback(
+    (id: string) => bridge.revealPassword?.(id),
+    [bridge],
+  );
+
+  const handleCopyPassword = useCallback(
+    (id: string) => bridge.copyPassword?.(id),
+    [bridge],
+  );
+
+  const handleGeneratePassword = useCallback(
+    (options?: GeneratePasswordOptions) => bridge.generatePassword?.(options),
+    [bridge],
+  );
+
+  const handleRemoveNeverSavePasswordOrigin = useCallback(
+    async (origin: string) => {
+      const removed = await bridge.removeNeverSavePasswordOrigin?.(origin);
+      await refreshPasswords();
+      return removed;
+    },
+    [bridge, refreshPasswords],
+  );
+
+  const handleImportPasswordsCsv = useCallback(async () => {
+    const result = await bridge.importPasswordsCsv?.();
+    if (result?.ok) {
+      await refreshPasswords();
+    }
+    return result;
+  }, [bridge, refreshPasswords]);
+
+  const handleExportPasswordsCsv = useCallback(
+    () => bridge.exportPasswordsCsv?.(),
+    [bridge],
+  );
+
   if (!settings) {
     return null;
   }
@@ -411,6 +503,7 @@ function SettingsHostApp() {
       sleepingPaneCount={countSleepingPanes(state)}
       profiles={profiles.length > 0 ? profiles : (state?.profiles ?? [])}
       activeProfileId={state?.activeProfile?.id ?? null}
+      activeProfileName={state?.activeProfile?.name ?? null}
       onCreateProfile={handleCreateProfile}
       onUpdateProfile={handleUpdateProfile}
       onDeleteProfile={handleDeleteProfile}
@@ -419,6 +512,19 @@ function SettingsHostApp() {
       onCheckForUpdates={handleCheckForUpdates}
       onQuitAndInstallUpdate={handleQuitAndInstallUpdate}
       onCancelUpdateDownload={bridge.cancelUpdateDownload ? handleCancelUpdateDownload : undefined}
+      passwords={passwords}
+      neverSavePasswordOrigins={neverSavePasswordOrigins}
+      onSavePassword={bridge.savePassword ? handleSavePassword : undefined}
+      onUpdatePassword={bridge.updatePassword ? handleUpdatePassword : undefined}
+      onDeletePassword={bridge.deletePassword ? handleDeletePassword : undefined}
+      onRevealPassword={bridge.revealPassword ? handleRevealPassword : undefined}
+      onCopyPassword={bridge.copyPassword ? handleCopyPassword : undefined}
+      onGeneratePassword={bridge.generatePassword ? handleGeneratePassword : undefined}
+      onRemoveNeverSavePasswordOrigin={
+        bridge.removeNeverSavePasswordOrigin ? handleRemoveNeverSavePasswordOrigin : undefined
+      }
+      onImportPasswordsCsv={bridge.importPasswordsCsv ? handleImportPasswordsCsv : undefined}
+      onExportPasswordsCsv={bridge.exportPasswordsCsv ? handleExportPasswordsCsv : undefined}
     />
   );
 }

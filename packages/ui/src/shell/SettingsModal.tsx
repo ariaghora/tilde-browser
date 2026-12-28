@@ -8,9 +8,18 @@ import type {
 import type {
   BlankLinkTarget,
   CreateProfileInput,
+  GeneratedPasswordResult,
+  GeneratePasswordOptions,
+  NeverSaveOriginEntry,
+  PasswordCopyResult,
+  PasswordEntrySummary,
+  PasswordExportResult,
+  PasswordImportResult,
+  PasswordRevealResult,
   PermissionDecision,
   ProfileAvatarIcon,
   ProfileSummary,
+  SavePasswordInput,
   SearchEnginePreset,
   SitePermissionEntry,
   SitePermissionKind,
@@ -18,6 +27,7 @@ import type {
   ThemePreference,
   TildeSettings,
   TildeSettingsPatch,
+  UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStateKind,
   UpdateStatusSnapshot,
@@ -25,16 +35,24 @@ import type {
 import {
   BookOpenIcon,
   BriefcaseIcon,
+  CheckIcon,
   CircleUserIcon,
   Code2Icon,
   CommandIcon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  EyeOffIcon,
   GlobeIcon,
   InfoIcon,
+  KeyRoundIcon,
   LayersIcon,
   LockIcon,
+  PlusIcon,
   SearchIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  UploadIcon,
   UsersIcon,
   XIcon,
   type IconProps,
@@ -56,6 +74,7 @@ export type SettingsSectionId =
   | 'profiles'
   | 'appearance'
   | 'privacy'
+  | 'passwords'
   | 'permissions'
   | 'performance'
   | 'shortcuts'
@@ -116,6 +135,26 @@ export interface SettingsModalProps {
   onCheckForUpdates?: () => Promise<UpdateStatusSnapshot | void> | void;
   onQuitAndInstallUpdate?: () => Promise<boolean | void> | void;
   onCancelUpdateDownload?: () => Promise<boolean | void> | void;
+  /** Saved passwords for the active profile (metadata only; secrets fetched on demand). */
+  passwords?: PasswordEntrySummary[];
+  /** Origins excluded from password save prompts for the active profile. */
+  neverSavePasswordOrigins?: NeverSaveOriginEntry[];
+  /** Optional display name of the active profile for the Passwords vault header. */
+  activeProfileName?: string | null;
+  onSavePassword?: (input: SavePasswordInput) => Promise<PasswordEntrySummary | void> | void;
+  onUpdatePassword?: (
+    id: string,
+    patch: UpdatePasswordInput,
+  ) => Promise<PasswordEntrySummary | null | void> | void;
+  onDeletePassword?: (id: string) => Promise<boolean | void> | void;
+  onRevealPassword?: (id: string) => Promise<PasswordRevealResult | void> | void;
+  onCopyPassword?: (id: string) => Promise<PasswordCopyResult | void> | void;
+  onGeneratePassword?: (
+    options?: GeneratePasswordOptions,
+  ) => Promise<GeneratedPasswordResult | void> | void;
+  onRemoveNeverSavePasswordOrigin?: (origin: string) => Promise<boolean | void> | void;
+  onImportPasswordsCsv?: () => Promise<PasswordImportResult | void> | void;
+  onExportPasswordsCsv?: () => Promise<PasswordExportResult | void> | void;
 }
 
 interface NavSectionMeta {
@@ -169,6 +208,7 @@ const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'profiles', label: 'Profiles', title: 'Profiles', Icon: UsersIcon },
   { id: 'appearance', label: 'Appearance', title: 'Appearance', Icon: LayersIcon },
   { id: 'privacy', label: 'Privacy & Data', title: 'Privacy & Data', Icon: LockIcon },
+  { id: 'passwords', label: 'Passwords', title: 'Passwords', Icon: KeyRoundIcon },
   { id: 'permissions', label: 'Site Permissions', title: 'Site Permissions', Icon: GlobeIcon },
   { id: 'performance', label: 'Performance', title: 'Performance', Icon: BoltGaugeIcon },
   { id: 'shortcuts', label: 'Shortcuts', title: 'Shortcuts', Icon: CommandIcon },
@@ -457,6 +497,28 @@ function normalizeHostEntry(raw: string): { valid: boolean; host: string; error?
   }
 }
 
+function normalizePasswordOriginInput(raw: string): { origin: string | null; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { origin: null, error: 'Enter a website address (for example, github.com).' };
+  }
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { origin: null, error: 'Website must use http:// or https://.' };
+    }
+    if (!parsed.hostname) {
+      return { origin: null, error: 'Enter a valid website hostname.' };
+    }
+    return { origin: parsed.origin };
+  } catch {
+    return { origin: null, error: 'Enter a valid website address.' };
+  }
+}
+
 export function SettingsModal({
   open,
   settings,
@@ -489,6 +551,18 @@ export function SettingsModal({
   onCheckForUpdates,
   onQuitAndInstallUpdate,
   onCancelUpdateDownload,
+  passwords = [],
+  neverSavePasswordOrigins = [],
+  activeProfileName = null,
+  onSavePassword,
+  onUpdatePassword,
+  onDeletePassword,
+  onRevealPassword,
+  onCopyPassword,
+  onGeneratePassword,
+  onRemoveNeverSavePasswordOrigin,
+  onImportPasswordsCsv,
+  onExportPasswordsCsv,
 }: SettingsModalProps) {
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(initialSection);
   const [customUrlDraft, setCustomUrlDraft] = useState(settings.customSearchUrl);
@@ -541,10 +615,41 @@ export function SettingsModal({
   const [cancellingUpdate, setCancellingUpdate] = useState(false);
   const [updateTickMs, setUpdateTickMs] = useState<number>(() => Date.now());
 
+  // Password Manager states
+  const [passwordQuery, setPasswordQuery] = useState('');
+  const [showAddPasswordForm, setShowAddPasswordForm] = useState(false);
+  const [addPasswordOrigin, setAddPasswordOrigin] = useState('');
+  const [addPasswordUsername, setAddPasswordUsername] = useState('');
+  const [addPasswordValue, setAddPasswordValue] = useState('');
+  const [addPasswordVisible, setAddPasswordVisible] = useState(false);
+  const [addingPassword, setAddingPassword] = useState(false);
+  const [addPasswordError, setAddPasswordError] = useState<string | null>(null);
+  const [editingPasswordId, setEditingPasswordId] = useState<string | null>(null);
+  const [editPasswordOrigin, setEditPasswordOrigin] = useState('');
+  const [editPasswordUsername, setEditPasswordUsername] = useState('');
+  const [editPasswordValue, setEditPasswordValue] = useState('');
+  const [editPasswordVisible, setEditPasswordVisible] = useState(false);
+  const [savingPasswordId, setSavingPasswordId] = useState<string | null>(null);
+  const [editPasswordError, setEditPasswordError] = useState<string | null>(null);
+  const [deletingPasswordId, setDeletingPasswordId] = useState<string | null>(null);
+  const [deletingPasswordBusy, setDeletingPasswordBusy] = useState(false);
+  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, string>>({});
+  const [revealingPasswordId, setRevealingPasswordId] = useState<string | null>(null);
+  const [copyingPasswordId, setCopyingPasswordId] = useState<string | null>(null);
+  const [copiedFeedbackKey, setCopiedFeedbackKey] = useState<string | null>(null);
+  const [passwordActionError, setPasswordActionError] = useState<string | null>(null);
+  const [passwordTransferBusy, setPasswordTransferBusy] = useState<'import' | 'export' | null>(null);
+  const [passwordTransferFeedback, setPasswordTransferFeedback] = useState<{
+    tone: 'positive' | 'error' | 'neutral';
+    text: string;
+  } | null>(null);
+  const [removingNeverSaveOrigin, setRemovingNeverSaveOrigin] = useState<string | null>(null);
+
   const titleId = useId();
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const wasOpenRef = useRef(false);
   const updateFallbackStartedAtRef = useRef<number | null>(null);
+  const copiedFeedbackTimerRef = useRef<number | null>(null);
 
   const currentSection = activeSection ?? internalSection;
 
@@ -578,9 +683,366 @@ export function SettingsModal({
       setCheckingUpdate(false);
       setRestartingForUpdate(false);
       setCancellingUpdate(false);
+      setShowAddPasswordForm(false);
+      setAddPasswordOrigin('');
+      setAddPasswordUsername('');
+      setAddPasswordValue('');
+      setAddPasswordVisible(false);
+      setAddPasswordError(null);
+      setEditingPasswordId(null);
+      setEditPasswordError(null);
+      setDeletingPasswordId(null);
+      setRevealedPasswords({});
+      setPasswordActionError(null);
+      setPasswordTransferFeedback(null);
+    }
+    if (!open && wasOpenRef.current) {
+      setRevealedPasswords({});
     }
     wasOpenRef.current = open;
   }, [open, initialSection, activeSection]);
+
+  useEffect(() => {
+    if (currentSection !== 'passwords') {
+      setRevealedPasswords({});
+    }
+  }, [currentSection]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copiedFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashCopiedFeedback = (key: string): void => {
+    setCopiedFeedbackKey(key);
+    if (copiedFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copiedFeedbackTimerRef.current);
+    }
+    copiedFeedbackTimerRef.current = window.setTimeout(() => {
+      setCopiedFeedbackKey(null);
+      copiedFeedbackTimerRef.current = null;
+    }, 1800);
+  };
+
+  const resolvedActiveProfileName = useMemo(() => {
+    const match = profiles.find((profile) => profile.id === activeProfileId);
+    return match?.name?.trim() || activeProfileName?.trim() || 'Personal';
+  }, [profiles, activeProfileId, activeProfileName]);
+
+  const filteredPasswords = useMemo(() => {
+    const needle = passwordQuery.trim().toLowerCase();
+    const sorted = [...passwords].sort((a, b) => {
+      const hostCmp = a.hostname.localeCompare(b.hostname);
+      if (hostCmp !== 0) return hostCmp;
+      return a.username.localeCompare(b.username);
+    });
+    if (!needle) {
+      return sorted;
+    }
+    return sorted.filter(
+      (entry) =>
+        entry.hostname.toLowerCase().includes(needle) ||
+        entry.origin.toLowerCase().includes(needle) ||
+        entry.username.toLowerCase().includes(needle) ||
+        (entry.displayName?.toLowerCase().includes(needle) ?? false),
+    );
+  }, [passwords, passwordQuery]);
+
+  const handleAddPasswordSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (!onSavePassword || addingPassword) {
+      return;
+    }
+    const normalized = normalizePasswordOriginInput(addPasswordOrigin);
+    if (!normalized.origin) {
+      setAddPasswordError(normalized.error ?? 'Enter a valid website address.');
+      return;
+    }
+    if (!addPasswordValue) {
+      setAddPasswordError('Enter a password to save.');
+      return;
+    }
+    setAddingPassword(true);
+    setAddPasswordError(null);
+    setPasswordActionError(null);
+    try {
+      await onSavePassword({
+        origin: normalized.origin,
+        username: addPasswordUsername.trim(),
+        password: addPasswordValue,
+      });
+      setAddPasswordOrigin('');
+      setAddPasswordUsername('');
+      setAddPasswordValue('');
+      setAddPasswordVisible(false);
+      setShowAddPasswordForm(false);
+    } catch (error) {
+      setAddPasswordError(error instanceof Error ? error.message : 'Could not save password.');
+    } finally {
+      setAddingPassword(false);
+    }
+  };
+
+  const handleStartEditPassword = (entry: PasswordEntrySummary): void => {
+    setShowAddPasswordForm(false);
+    setDeletingPasswordId(null);
+    setPasswordActionError(null);
+    setEditingPasswordId(entry.id);
+    setEditPasswordOrigin(entry.origin);
+    setEditPasswordUsername(entry.username);
+    setEditPasswordValue('');
+    setEditPasswordVisible(false);
+    setEditPasswordError(null);
+  };
+
+  const handleSaveEditPassword = async (
+    event: FormEvent<HTMLFormElement>,
+    entry: PasswordEntrySummary,
+  ): Promise<void> => {
+    event.preventDefault();
+    if (!onUpdatePassword || savingPasswordId !== null) {
+      return;
+    }
+    const normalized = normalizePasswordOriginInput(editPasswordOrigin);
+    if (!normalized.origin) {
+      setEditPasswordError(normalized.error ?? 'Enter a valid website address.');
+      return;
+    }
+    setSavingPasswordId(entry.id);
+    setEditPasswordError(null);
+    setPasswordActionError(null);
+    try {
+      const patch: UpdatePasswordInput = {
+        origin: normalized.origin,
+        username: editPasswordUsername.trim(),
+      };
+      if (editPasswordValue) {
+        patch.password = editPasswordValue;
+      }
+      await onUpdatePassword(entry.id, patch);
+      setEditingPasswordId(null);
+      setEditPasswordValue('');
+      setEditPasswordVisible(false);
+      setRevealedPasswords((prev) => {
+        if (!(entry.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+    } catch (error) {
+      setEditPasswordError(error instanceof Error ? error.message : 'Could not update password.');
+    } finally {
+      setSavingPasswordId(null);
+    }
+  };
+
+  const handleConfirmDeletePassword = async (entry: PasswordEntrySummary): Promise<void> => {
+    if (!onDeletePassword || deletingPasswordBusy) {
+      return;
+    }
+    setDeletingPasswordBusy(true);
+    setPasswordActionError(null);
+    try {
+      await onDeletePassword(entry.id);
+      setDeletingPasswordId(null);
+      setRevealedPasswords((prev) => {
+        if (!(entry.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+    } catch (error) {
+      setPasswordActionError(error instanceof Error ? error.message : 'Could not delete password.');
+    } finally {
+      setDeletingPasswordBusy(false);
+    }
+  };
+
+  const handleCopyUsername = async (entry: PasswordEntrySummary): Promise<void> => {
+    if (!entry.username) {
+      return;
+    }
+    setPasswordActionError(null);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(entry.username);
+      }
+      flashCopiedFeedback(`user:${entry.id}`);
+    } catch (error) {
+      setPasswordActionError(error instanceof Error ? error.message : 'Could not copy username.');
+    }
+  };
+
+  const handleCopyPassword = async (entry: PasswordEntrySummary): Promise<void> => {
+    if (!onCopyPassword || copyingPasswordId !== null) {
+      return;
+    }
+    setCopyingPasswordId(entry.id);
+    setPasswordActionError(null);
+    try {
+      const result = await onCopyPassword(entry.id);
+      if (result && !result.ok) {
+        if (!result.cancelled) {
+          setPasswordActionError(result.error || 'Could not copy password.');
+        }
+        return;
+      }
+      flashCopiedFeedback(`pass:${entry.id}`);
+    } catch (error) {
+      setPasswordActionError(error instanceof Error ? error.message : 'Could not copy password.');
+    } finally {
+      setCopyingPasswordId(null);
+    }
+  };
+
+  const handleToggleRevealPassword = async (entry: PasswordEntrySummary): Promise<void> => {
+    if (entry.id in revealedPasswords) {
+      setRevealedPasswords((prev) => {
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+      return;
+    }
+    if (!onRevealPassword || revealingPasswordId !== null) {
+      return;
+    }
+    setRevealingPasswordId(entry.id);
+    setPasswordActionError(null);
+    try {
+      const result = await onRevealPassword(entry.id);
+      if (result && result.ok && typeof result.password === 'string') {
+        setRevealedPasswords((prev) => ({ ...prev, [entry.id]: result.password! }));
+      } else if (result && !result.ok && !result.cancelled) {
+        setPasswordActionError(result.error || 'Could not reveal password.');
+      }
+    } catch (error) {
+      setPasswordActionError(error instanceof Error ? error.message : 'Could not reveal password.');
+    } finally {
+      setRevealingPasswordId(null);
+    }
+  };
+
+  const handleGenerateIntoDraft = async (target: 'add' | 'edit'): Promise<void> => {
+    if (!onGeneratePassword) {
+      return;
+    }
+    try {
+      const result = await onGeneratePassword();
+      if (result?.password) {
+        if (target === 'add') {
+          setAddPasswordValue(result.password);
+          setAddPasswordVisible(true);
+          setAddPasswordError(null);
+        } else {
+          setEditPasswordValue(result.password);
+          setEditPasswordVisible(true);
+          setEditPasswordError(null);
+        }
+      }
+    } catch (error) {
+      setPasswordActionError(
+        error instanceof Error ? error.message : 'Could not generate a password.',
+      );
+    }
+  };
+
+  const handleImportPasswordsCsv = async (): Promise<void> => {
+    if (!onImportPasswordsCsv || passwordTransferBusy !== null) {
+      return;
+    }
+    setPasswordTransferBusy('import');
+    setPasswordTransferFeedback(null);
+    setPasswordActionError(null);
+    try {
+      const result = await onImportPasswordsCsv();
+      if (!result || result.cancelled) {
+        return;
+      }
+      if (!result.ok) {
+        setPasswordTransferFeedback({
+          tone: 'error',
+          text: result.error || 'Could not import passwords from CSV.',
+        });
+        return;
+      }
+      const parts: string[] = [];
+      if (result.importedCount > 0) {
+        parts.push(`Imported ${result.importedCount}`);
+      }
+      if (result.updatedCount > 0) {
+        parts.push(`updated ${result.updatedCount}`);
+      }
+      if (result.skippedCount > 0) {
+        parts.push(`skipped ${result.skippedCount}`);
+      }
+      setPasswordTransferFeedback({
+        tone: 'positive',
+        text: parts.length > 0 ? `${parts.join(', ')} from CSV.` : 'No new passwords found in CSV.',
+      });
+    } catch (error) {
+      setPasswordTransferFeedback({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Could not import passwords from CSV.',
+      });
+    } finally {
+      setPasswordTransferBusy(null);
+    }
+  };
+
+  const handleExportPasswordsCsv = async (): Promise<void> => {
+    if (!onExportPasswordsCsv || passwordTransferBusy !== null) {
+      return;
+    }
+    setPasswordTransferBusy('export');
+    setPasswordTransferFeedback(null);
+    setPasswordActionError(null);
+    try {
+      const result = await onExportPasswordsCsv();
+      if (!result || result.cancelled) {
+        return;
+      }
+      if (!result.ok) {
+        setPasswordTransferFeedback({
+          tone: 'error',
+          text: result.error || 'Could not export passwords to CSV.',
+        });
+        return;
+      }
+      const count = result.exportedCount;
+      setPasswordTransferFeedback({
+        tone: 'positive',
+        text: `Exported ${count} ${count === 1 ? 'password' : 'passwords'} to CSV.`,
+      });
+    } catch (error) {
+      setPasswordTransferFeedback({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Could not export passwords to CSV.',
+      });
+    } finally {
+      setPasswordTransferBusy(null);
+    }
+  };
+
+  const handleRemoveNeverSaveOrigin = async (origin: string): Promise<void> => {
+    if (!onRemoveNeverSavePasswordOrigin || removingNeverSaveOrigin !== null) {
+      return;
+    }
+    setRemovingNeverSaveOrigin(origin);
+    setPasswordActionError(null);
+    try {
+      await onRemoveNeverSavePasswordOrigin(origin);
+    } catch (error) {
+      setPasswordActionError(
+        error instanceof Error ? error.message : 'Could not remove site from Never Saved list.',
+      );
+    } finally {
+      setRemovingNeverSaveOrigin(null);
+    }
+  };
 
   const updateSupported = Boolean(updateStatus?.supported) && updateStatus?.state !== 'disabled';
   const rawUpdateState: UpdateStateKind = !updateSupported
@@ -2423,6 +2885,549 @@ export function SettingsModal({
     );
   };
 
+  const renderPasswordsSection = () => {
+    const passwordManagerEnabled = settings.passwordManagerEnabled ?? true;
+    const autoOfferSave = settings.passwordManagerAutoOfferSave ?? true;
+    const requireTouchId = settings.passwordManagerRequireTouchId ?? true;
+
+    return (
+      <div className="tilde-settings-stack">
+        <div className="tilde-settings-group">
+          <h3 className="tilde-settings-group-title">Autofill &amp; Storage</h3>
+          <div className="tilde-settings-card">
+            <div className="tilde-settings-row tilde-settings-row--desc">
+              <div className="tilde-settings-row-info">
+                <span className="tilde-settings-row-label">Enable Tilde Password Manager</span>
+                <span className="tilde-settings-row-desc">
+                  Turn off if you use a password manager extension like 1Password, Bitwarden, or
+                  KeePassXC.
+                </span>
+              </div>
+              <Switch
+                checked={passwordManagerEnabled}
+                aria-label="Enable Tilde Password Manager"
+                onCheckedChange={(checked) => handlePatch({ passwordManagerEnabled: checked })}
+              />
+            </div>
+
+            <div className={`tilde-settings-row${!passwordManagerEnabled ? ' is-dimmed' : ''}`}>
+              <span className="tilde-settings-row-label">Offer to save passwords</span>
+              <Switch
+                checked={autoOfferSave}
+                disabled={!passwordManagerEnabled}
+                aria-label="Offer to save passwords"
+                onCheckedChange={(checked) => handlePatch({ passwordManagerAutoOfferSave: checked })}
+              />
+            </div>
+
+            <div
+              className={`tilde-settings-row tilde-settings-row--desc${
+                !passwordManagerEnabled ? ' is-dimmed' : ''
+              }`}
+            >
+              <div className="tilde-settings-row-info">
+                <span className="tilde-settings-row-label">
+                  Require Touch ID to reveal or autofill
+                </span>
+                <span className="tilde-settings-row-desc">
+                  Verify with Touch ID or your Mac password before revealing, copying, or
+                  autofilling saved credentials.
+                </span>
+              </div>
+              <Switch
+                checked={requireTouchId}
+                disabled={!passwordManagerEnabled}
+                aria-label="Require Touch ID to reveal or autofill"
+                onCheckedChange={(checked) =>
+                  handlePatch({ passwordManagerRequireTouchId: checked })
+                }
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="tilde-settings-group">
+          <div className="tilde-settings-pw-group-header">
+            <h3 className="tilde-settings-group-title">Saved Passwords</h3>
+            <span
+              className="tilde-settings-profile-tag tilde-settings-profile-tag--active"
+              title={`Active profile vault: ${resolvedActiveProfileName}`}
+            >
+              {resolvedActiveProfileName}
+            </span>
+          </div>
+
+          <div className="tilde-settings-pw-toolbar">
+            <TextField
+              wrapperClassName="tilde-settings-pw-search"
+              leading={<SearchIcon size={14} />}
+              type="search"
+              value={passwordQuery}
+              placeholder="Search websites or usernames…"
+              aria-label="Search saved passwords"
+              onValueChange={setPasswordQuery}
+            />
+            <div className="tilde-settings-pw-toolbar-actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                leadingIcon={<PlusIcon size={14} />}
+                disabled={!onSavePassword}
+                onClick={() => {
+                  setEditingPasswordId(null);
+                  setDeletingPasswordId(null);
+                  setAddPasswordError(null);
+                  setPasswordActionError(null);
+                  setShowAddPasswordForm((prev) => !prev);
+                }}
+              >
+                Add Password
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                leadingIcon={<UploadIcon size={14} />}
+                disabled={!onImportPasswordsCsv || passwordTransferBusy !== null}
+                onClick={() => void handleImportPasswordsCsv()}
+              >
+                {passwordTransferBusy === 'import' ? 'Importing…' : 'Import CSV…'}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                leadingIcon={<DownloadIcon size={14} />}
+                disabled={
+                  !onExportPasswordsCsv || passwordTransferBusy !== null || passwords.length === 0
+                }
+                onClick={() => void handleExportPasswordsCsv()}
+              >
+                {passwordTransferBusy === 'export' ? 'Exporting…' : 'Export CSV…'}
+              </Button>
+            </div>
+          </div>
+
+          {passwordTransferFeedback ? (
+            <p
+              className={`tilde-settings-helper${
+                passwordTransferFeedback.tone === 'error'
+                  ? ' tilde-settings-helper--error'
+                  : passwordTransferFeedback.tone === 'positive'
+                    ? ' tilde-settings-helper--positive'
+                    : ''
+              }`}
+              role={passwordTransferFeedback.tone === 'error' ? 'alert' : 'status'}
+            >
+              {passwordTransferFeedback.text}
+            </p>
+          ) : null}
+
+          {showAddPasswordForm ? (
+            <div className="tilde-settings-card">
+              <form
+                className="tilde-settings-pw-form"
+                onSubmit={(event) => void handleAddPasswordSubmit(event)}
+              >
+                <div className="tilde-settings-pw-form-grid">
+                  <div className="tilde-settings-pw-form-field">
+                    <label className="tilde-settings-pw-field-label" htmlFor="tilde-pw-add-origin">
+                      Website
+                    </label>
+                    <TextField
+                      id="tilde-pw-add-origin"
+                      type="text"
+                      autoFocus
+                      value={addPasswordOrigin}
+                      placeholder="https://example.com"
+                      disabled={addingPassword}
+                      onValueChange={(value) => {
+                        setAddPasswordOrigin(value);
+                        if (addPasswordError) setAddPasswordError(null);
+                      }}
+                    />
+                  </div>
+                  <div className="tilde-settings-pw-form-field">
+                    <label className="tilde-settings-pw-field-label" htmlFor="tilde-pw-add-user">
+                      Username
+                    </label>
+                    <TextField
+                      id="tilde-pw-add-user"
+                      type="text"
+                      value={addPasswordUsername}
+                      placeholder="name@example.com"
+                      disabled={addingPassword}
+                      onValueChange={setAddPasswordUsername}
+                    />
+                  </div>
+                  <div className="tilde-settings-pw-form-field tilde-settings-pw-form-field--full">
+                    <label className="tilde-settings-pw-field-label" htmlFor="tilde-pw-add-pass">
+                      Password
+                    </label>
+                    <div className="tilde-settings-pw-secret-row">
+                      <TextField
+                        id="tilde-pw-add-pass"
+                        type={addPasswordVisible ? 'text' : 'password'}
+                        monospace={addPasswordVisible}
+                        value={addPasswordValue}
+                        placeholder="Enter password"
+                        autoComplete="new-password"
+                        disabled={addingPassword}
+                        onValueChange={(value) => {
+                          setAddPasswordValue(value);
+                          if (addPasswordError) setAddPasswordError(null);
+                        }}
+                      />
+                      <IconButton
+                        label={addPasswordVisible ? 'Hide Password' : 'Show Password'}
+                        disabled={addingPassword}
+                        onClick={() => setAddPasswordVisible((prev) => !prev)}
+                      >
+                        {addPasswordVisible ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
+                      </IconButton>
+                      {onGeneratePassword ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          leadingIcon={<SparklesIcon size={13} />}
+                          disabled={addingPassword}
+                          onClick={() => void handleGenerateIntoDraft('add')}
+                        >
+                          Generate
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+                <div className="tilde-settings-pw-form-footer">
+                  {addPasswordError ? (
+                    <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+                      {addPasswordError}
+                    </p>
+                  ) : (
+                    <span className="tilde-settings-helper">
+                      Saved securely in the {resolvedActiveProfileName} profile vault.
+                    </span>
+                  )}
+                  <div className="tilde-settings-confirm-actions">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={addingPassword}
+                      onClick={() => {
+                        setShowAddPasswordForm(false);
+                        setAddPasswordError(null);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="submit"
+                      variant="default"
+                      size="sm"
+                      disabled={addingPassword || !addPasswordOrigin.trim() || !addPasswordValue}
+                    >
+                      {addingPassword ? 'Saving…' : 'Save Password'}
+                    </Button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          ) : null}
+
+          {filteredPasswords.length === 0 ? (
+            <div className="tilde-settings-empty">
+              {passwords.length === 0
+                ? `No passwords saved in ${resolvedActiveProfileName}.`
+                : 'No saved passwords match your search.'}
+            </div>
+          ) : (
+            <div className="tilde-settings-card" role="list" aria-label="Saved passwords">
+              {filteredPasswords.map((entry) => {
+                const isEditing = editingPasswordId === entry.id;
+                const isConfirmingDelete = deletingPasswordId === entry.id;
+                const isSaving = savingPasswordId === entry.id;
+                const revealedSecret = revealedPasswords[entry.id];
+                const isRevealed = typeof revealedSecret === 'string';
+                const isRevealing = revealingPasswordId === entry.id;
+                const isCopying = copyingPasswordId === entry.id;
+                const userCopied = copiedFeedbackKey === `user:${entry.id}`;
+                const passCopied = copiedFeedbackKey === `pass:${entry.id}`;
+
+                return (
+                  <div key={entry.id} className="tilde-settings-pw-item" role="listitem">
+                    {isEditing ? (
+                      <form
+                        className="tilde-settings-pw-form"
+                        onSubmit={(event) => void handleSaveEditPassword(event, entry)}
+                      >
+                        <div className="tilde-settings-pw-form-grid">
+                          <div className="tilde-settings-pw-form-field">
+                            <label
+                              className="tilde-settings-pw-field-label"
+                              htmlFor={`tilde-pw-edit-origin-${entry.id}`}
+                            >
+                              Website
+                            </label>
+                            <TextField
+                              id={`tilde-pw-edit-origin-${entry.id}`}
+                              type="text"
+                              autoFocus
+                              value={editPasswordOrigin}
+                              disabled={isSaving}
+                              onValueChange={(value) => {
+                                setEditPasswordOrigin(value);
+                                if (editPasswordError) setEditPasswordError(null);
+                              }}
+                            />
+                          </div>
+                          <div className="tilde-settings-pw-form-field">
+                            <label
+                              className="tilde-settings-pw-field-label"
+                              htmlFor={`tilde-pw-edit-user-${entry.id}`}
+                            >
+                              Username
+                            </label>
+                            <TextField
+                              id={`tilde-pw-edit-user-${entry.id}`}
+                              type="text"
+                              value={editPasswordUsername}
+                              disabled={isSaving}
+                              onValueChange={setEditPasswordUsername}
+                            />
+                          </div>
+                          <div className="tilde-settings-pw-form-field tilde-settings-pw-form-field--full">
+                            <label
+                              className="tilde-settings-pw-field-label"
+                              htmlFor={`tilde-pw-edit-pass-${entry.id}`}
+                            >
+                              New Password
+                            </label>
+                            <div className="tilde-settings-pw-secret-row">
+                              <TextField
+                                id={`tilde-pw-edit-pass-${entry.id}`}
+                                type={editPasswordVisible ? 'text' : 'password'}
+                                monospace={editPasswordVisible}
+                                value={editPasswordValue}
+                                placeholder="Leave blank to keep existing password"
+                                autoComplete="new-password"
+                                disabled={isSaving}
+                                onValueChange={setEditPasswordValue}
+                              />
+                              <IconButton
+                                label={editPasswordVisible ? 'Hide Password' : 'Show Password'}
+                                disabled={isSaving}
+                                onClick={() => setEditPasswordVisible((prev) => !prev)}
+                              >
+                                {editPasswordVisible ? (
+                                  <EyeOffIcon size={14} />
+                                ) : (
+                                  <EyeIcon size={14} />
+                                )}
+                              </IconButton>
+                              {onGeneratePassword ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  leadingIcon={<SparklesIcon size={13} />}
+                                  disabled={isSaving}
+                                  onClick={() => void handleGenerateIntoDraft('edit')}
+                                >
+                                  Generate
+                                </Button>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="tilde-settings-pw-form-footer">
+                          {editPasswordError ? (
+                            <p
+                              className="tilde-settings-helper tilde-settings-helper--error"
+                              role="alert"
+                            >
+                              {editPasswordError}
+                            </p>
+                          ) : (
+                            <span className="tilde-settings-helper">
+                              Update saved credentials for {entry.hostname}.
+                            </span>
+                          )}
+                          <div className="tilde-settings-confirm-actions">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={isSaving}
+                              onClick={() => {
+                                setEditingPasswordId(null);
+                                setEditPasswordError(null);
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              type="submit"
+                              variant="default"
+                              size="sm"
+                              disabled={isSaving || !editPasswordOrigin.trim()}
+                            >
+                              {isSaving ? 'Saving…' : 'Save'}
+                            </Button>
+                          </div>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="tilde-settings-pw-row">
+                        <span className="tilde-settings-pw-icon" aria-hidden="true">
+                          <KeyRoundIcon size={15} />
+                        </span>
+                        <div className="tilde-settings-pw-info">
+                          <span className="tilde-settings-pw-host" title={entry.origin}>
+                            {entry.hostname}
+                          </span>
+                          <span className="tilde-settings-pw-user" title={entry.username}>
+                            {entry.username || 'No username'}
+                          </span>
+                        </div>
+                        <div className="tilde-settings-pw-actions">
+                          <Button
+                            variant="quiet"
+                            size="sm"
+                            disabled={!entry.username}
+                            leadingIcon={
+                              userCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />
+                            }
+                            onClick={() => void handleCopyUsername(entry)}
+                          >
+                            {userCopied ? 'Copied' : 'Copy Username'}
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            size="sm"
+                            disabled={!onCopyPassword || isCopying}
+                            leadingIcon={
+                              passCopied ? <CheckIcon size={13} /> : <KeyRoundIcon size={13} />
+                            }
+                            onClick={() => void handleCopyPassword(entry)}
+                          >
+                            {passCopied ? 'Copied' : 'Copy Password'}
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            size="sm"
+                            disabled={!onRevealPassword || isRevealing}
+                            leadingIcon={
+                              isRevealed ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />
+                            }
+                            onClick={() => void handleToggleRevealPassword(entry)}
+                          >
+                            {isRevealing ? 'Verifying…' : isRevealed ? 'Hide' : 'Reveal'}
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            size="sm"
+                            disabled={
+                              !onUpdatePassword || savingPasswordId !== null || deletingPasswordBusy
+                            }
+                            onClick={() => handleStartEditPassword(entry)}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            emphasis="quiet"
+                            size="sm"
+                            disabled={
+                              !onDeletePassword || deletingPasswordBusy || isConfirmingDelete
+                            }
+                            onClick={() => {
+                              setEditingPasswordId(null);
+                              setShowAddPasswordForm(false);
+                              setPasswordActionError(null);
+                              setDeletingPasswordId(entry.id);
+                            }}
+                          >
+                            Delete
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isRevealed && !isEditing ? (
+                      <div className="tilde-settings-pw-revealed">
+                        <span className="tilde-settings-pw-revealed-label">Password</span>
+                        <code className="tilde-settings-pw-revealed-value">{revealedSecret}</code>
+                      </div>
+                    ) : null}
+
+                    {isConfirmingDelete ? (
+                      <div className="tilde-settings-confirm-bar" role="alert">
+                        <span>
+                          Delete saved password for “{entry.hostname}”
+                          {entry.username ? ` (${entry.username})` : ''}?
+                        </span>
+                        <div className="tilde-settings-confirm-actions">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={deletingPasswordBusy}
+                            onClick={() => setDeletingPasswordId(null)}
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            emphasis="solid"
+                            size="sm"
+                            disabled={deletingPasswordBusy}
+                            onClick={() => void handleConfirmDeletePassword(entry)}
+                          >
+                            {deletingPasswordBusy ? 'Deleting…' : 'Delete'}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {passwordActionError ? (
+            <p className="tilde-settings-helper tilde-settings-helper--error" role="alert">
+              {passwordActionError}
+            </p>
+          ) : null}
+        </div>
+
+        {neverSavePasswordOrigins.length > 0 ? (
+          <div className="tilde-settings-group">
+            <h3 className="tilde-settings-group-title">Never Saved Sites</h3>
+            <div className="tilde-settings-card" role="list" aria-label="Never saved sites">
+              {neverSavePasswordOrigins.map((entry) => (
+                <div key={entry.origin} className="tilde-settings-pw-never-row" role="listitem">
+                  <div className="tilde-settings-row-info">
+                    <span className="tilde-settings-row-label">{entry.hostname}</span>
+                    <span className="tilde-settings-row-desc tilde-settings-row-desc--mono">
+                      {entry.origin}
+                    </span>
+                  </div>
+                  <Button
+                    variant="quiet"
+                    size="sm"
+                    disabled={
+                      !onRemoveNeverSavePasswordOrigin || removingNeverSaveOrigin === entry.origin
+                    }
+                    onClick={() => void handleRemoveNeverSaveOrigin(entry.origin)}
+                  >
+                    Remove
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   const renderSectionContent = () => {
     switch (currentSection) {
       case 'general':
@@ -2433,6 +3438,8 @@ export function SettingsModal({
         return renderAppearanceSection();
       case 'privacy':
         return renderPrivacySection();
+      case 'passwords':
+        return renderPasswordsSection();
       case 'permissions':
         return renderPermissionsSection();
       case 'performance':
@@ -2492,6 +3499,8 @@ export function SettingsModal({
                   ? permissions.length
                   : section.id === 'profiles' && profiles.length > 0
                     ? profiles.length
+                    : section.id === 'passwords' && passwords.length > 0
+                      ? passwords.length
                     : null;
               return (
                 <button

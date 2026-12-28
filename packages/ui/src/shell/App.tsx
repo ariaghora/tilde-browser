@@ -3,11 +3,16 @@ import type {
   ClearBrowsingDataRequest,
   ClearBrowsingDataResult,
   CreateProfileInput,
+  GeneratePasswordOptions,
+  NeverSaveOriginEntry,
+  PasswordEntrySummary,
   PermissionDecision,
   ProfileSummary,
+  SavePasswordInput,
   SitePermissionEntry,
   SitePermissionKind,
   TildeSettingsPatch,
+  UpdatePasswordInput,
   UpdateProfileInput,
   WorkspaceSnapshot,
 } from '../bridge-types';
@@ -30,6 +35,7 @@ const SETTINGS_SECTIONS: ReadonlySet<SettingsSectionId> = new Set<SettingsSectio
   'profiles',
   'appearance',
   'privacy',
+  'passwords',
   'permissions',
   'performance',
   'shortcuts',
@@ -83,6 +89,8 @@ export function App() {
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [mockPermissions, setMockPermissions] = useState<SitePermissionEntry[]>([]);
   const [mockProfiles, setMockProfiles] = useState<ProfileSummary[]>([]);
+  const [mockPasswords, setMockPasswords] = useState<PasswordEntrySummary[]>([]);
+  const [mockNeverSaveOrigins, setMockNeverSaveOrigins] = useState<NeverSaveOriginEntry[]>([]);
   const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
   const [mockClearBusy, setMockClearBusy] = useState(false);
   const [mockClearResult, setMockClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -163,6 +171,28 @@ export function App() {
     }
   }, [bridge, mockMode]);
 
+  const refreshMockPasswords = useCallback(async (): Promise<void> => {
+    if (!mockMode) {
+      return;
+    }
+    try {
+      const [entries, neverOrigins] = await Promise.all([
+        bridge.listPasswords ? bridge.listPasswords() : Promise.resolve(null),
+        bridge.listNeverSavePasswordOrigins
+          ? bridge.listNeverSavePasswordOrigins()
+          : Promise.resolve(null),
+      ]);
+      if (Array.isArray(entries)) {
+        setMockPasswords(entries);
+      }
+      if (Array.isArray(neverOrigins)) {
+        setMockNeverSaveOrigins(neverOrigins);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list mock passwords', error);
+    }
+  }, [bridge, mockMode]);
+
   useEffect(() => {
     if (!mockMode || !state?.settingsOpen) {
       return;
@@ -172,7 +202,16 @@ export function App() {
     }
     void refreshMockPermissions();
     void refreshMockProfiles();
-  }, [mockMode, state?.settingsOpen, state?.settingsSection, refreshMockPermissions, refreshMockProfiles]);
+    void refreshMockPasswords();
+  }, [
+    mockMode,
+    state?.settingsOpen,
+    state?.settingsSection,
+    state?.activeProfile?.id,
+    refreshMockPermissions,
+    refreshMockProfiles,
+    refreshMockPasswords,
+  ]);
 
   const urlFocusRequestId = state?.urlFocusRequestId;
   const activePaneId = state?.activePaneId;
@@ -468,6 +507,70 @@ export function App() {
     return bridge.cancelUpdateDownload?.();
   }, [bridge]);
 
+  const handleSavePassword = useCallback(
+    async (input: SavePasswordInput) => {
+      const saved = await bridge.savePassword?.(input);
+      await refreshMockPasswords();
+      return saved;
+    },
+    [bridge, refreshMockPasswords],
+  );
+
+  const handleUpdatePassword = useCallback(
+    async (id: string, patch: UpdatePasswordInput) => {
+      const updated = await bridge.updatePassword?.(id, patch);
+      await refreshMockPasswords();
+      return updated;
+    },
+    [bridge, refreshMockPasswords],
+  );
+
+  const handleDeletePassword = useCallback(
+    async (id: string) => {
+      const deleted = await bridge.deletePassword?.(id);
+      await refreshMockPasswords();
+      return deleted;
+    },
+    [bridge, refreshMockPasswords],
+  );
+
+  const handleRevealPassword = useCallback(
+    (id: string) => bridge.revealPassword?.(id),
+    [bridge],
+  );
+
+  const handleCopyPassword = useCallback(
+    (id: string) => bridge.copyPassword?.(id),
+    [bridge],
+  );
+
+  const handleGeneratePassword = useCallback(
+    (options?: GeneratePasswordOptions) => bridge.generatePassword?.(options),
+    [bridge],
+  );
+
+  const handleRemoveNeverSavePasswordOrigin = useCallback(
+    async (origin: string) => {
+      const removed = await bridge.removeNeverSavePasswordOrigin?.(origin);
+      await refreshMockPasswords();
+      return removed;
+    },
+    [bridge, refreshMockPasswords],
+  );
+
+  const handleImportPasswordsCsv = useCallback(async () => {
+    const result = await bridge.importPasswordsCsv?.();
+    if (result?.ok) {
+      await refreshMockPasswords();
+    }
+    return result;
+  }, [bridge, refreshMockPasswords]);
+
+  const handleExportPasswordsCsv = useCallback(
+    () => bridge.exportPasswordsCsv?.(),
+    [bridge],
+  );
+
   if (!state) {
     return <div className="app-root" data-focused="true" aria-busy="true" />;
   }
@@ -590,6 +693,7 @@ export function App() {
           sleepingPaneCount={countSleepingPanes(state)}
           profiles={mockProfiles.length > 0 ? mockProfiles : (state.profiles ?? [])}
           activeProfileId={state.activeProfile?.id ?? null}
+          activeProfileName={state.activeProfile?.name ?? null}
           onCreateProfile={handleCreateProfile}
           onUpdateProfile={handleUpdateProfile}
           onDeleteProfile={handleDeleteProfile}
@@ -600,6 +704,19 @@ export function App() {
           onCancelUpdateDownload={
             bridge.cancelUpdateDownload ? handleCancelUpdateDownload : undefined
           }
+          passwords={mockPasswords}
+          neverSavePasswordOrigins={mockNeverSaveOrigins}
+          onSavePassword={bridge.savePassword ? handleSavePassword : undefined}
+          onUpdatePassword={bridge.updatePassword ? handleUpdatePassword : undefined}
+          onDeletePassword={bridge.deletePassword ? handleDeletePassword : undefined}
+          onRevealPassword={bridge.revealPassword ? handleRevealPassword : undefined}
+          onCopyPassword={bridge.copyPassword ? handleCopyPassword : undefined}
+          onGeneratePassword={bridge.generatePassword ? handleGeneratePassword : undefined}
+          onRemoveNeverSavePasswordOrigin={
+            bridge.removeNeverSavePasswordOrigin ? handleRemoveNeverSavePasswordOrigin : undefined
+          }
+          onImportPasswordsCsv={bridge.importPasswordsCsv ? handleImportPasswordsCsv : undefined}
+          onExportPasswordsCsv={bridge.exportPasswordsCsv ? handleExportPasswordsCsv : undefined}
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}
