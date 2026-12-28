@@ -1803,7 +1803,7 @@ test('pane-preload main-world bridge routes entitled iCloud Keychain get/create,
   assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getAuthenticatorData')?.writable, true);
   assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getPublicKey')?.writable, true);
   assert.equal(Object.getOwnPropertyDescriptor(attResp, 'getPublicKeyAlgorithm')?.writable, true);
-  assert.deepEqual((attResp.getTransports as () => string[])(), ['internal', 'hybrid']);
+  assert.deepEqual(Array.from((attResp.getTransports as () => string[])()), ['internal', 'hybrid']);
   assert.equal((attResp.getPublicKeyAlgorithm as () => number)(), -7);
   assert.ok((attResp.getPublicKey as () => ArrayBuffer | null)() instanceof ArrayBuffer);
 
@@ -1851,6 +1851,16 @@ test('pane-preload main-world bridge routes entitled iCloud Keychain get/create,
     (err: unknown) => err instanceof DOMException && err.name === 'AbortError',
   );
   assert.equal(cancelledNativeClientIds.length, 1);
+
+  // 6b. Own-property password manager override (1Password / Bitwarden) runs untouched
+  (harness.credentials as Record<string, unknown>).get = async () => ({
+    id: 'password-manager-passkey',
+    type: 'public-key',
+  });
+  const pmCred = (await harness.credentials.get({
+    publicKey: { rpId: 'github.com', challenge: new Uint8Array([1, 2, 3]) },
+  })) as Record<string, unknown>;
+  assert.equal(pmCred.id, 'password-manager-passkey');
 
   // 7. Unentitled regression safety: preload never invokes performNativePlatformGet/Create
   const unentitledMethods: string[] = [];
