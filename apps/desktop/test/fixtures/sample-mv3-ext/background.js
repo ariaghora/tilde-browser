@@ -436,5 +436,108 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'test-native-send-message') {
+    (async () => {
+      try {
+        const hostName = typeof message.hostName === 'string' ? message.hostName : '';
+        const payload = message.payload !== undefined ? message.payload : { ping: true };
+        const result = await new Promise((resolve) => {
+          chrome.runtime.sendNativeMessage(hostName, payload, (response) => {
+            const lastError = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+            if (lastError) {
+              resolve({ ok: false, error: lastError, lastError, response: null });
+            } else {
+              resolve({ ok: true, response, lastError: null });
+            }
+          });
+        });
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err), lastError: null, response: null });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'test-native-connect') {
+    (async () => {
+      try {
+        const hostName = typeof message.hostName === 'string' ? message.hostName : '';
+        const outgoing = Array.isArray(message.messages) ? message.messages : [{ seq: 1 }];
+        const expectError = Boolean(message.expectError);
+        const timeoutMs = typeof message.timeoutMs === 'number' ? message.timeoutMs : 8000;
+
+        const result = await new Promise((resolve) => {
+          let settled = false;
+          let nextIndex = 0;
+          const responses = [];
+          let disconnected = false;
+          let disconnectError = null;
+          let port = null;
+
+          const finish = (ok, extra = {}) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({
+              ok,
+              portName: port ? port.name : hostName,
+              responses,
+              disconnected,
+              disconnectError,
+              ...extra,
+            });
+          };
+
+          const timer = setTimeout(() => {
+            try {
+              if (port) port.disconnect();
+            } catch {
+              // ignore
+            }
+            finish(false, { error: 'Timed out waiting for native messaging port exchange' });
+          }, timeoutMs);
+
+          port = chrome.runtime.connectNative(hostName);
+          port.onMessage.addListener((reply) => {
+            responses.push(reply);
+            if (nextIndex < outgoing.length) {
+              const nextPayload = outgoing[nextIndex++];
+              try {
+                port.postMessage(nextPayload);
+              } catch (postErr) {
+                finish(false, { error: String(postErr) });
+              }
+            } else {
+              try {
+                port.disconnect();
+                disconnected = true;
+              } catch (discErr) {
+                finish(false, { error: String(discErr) });
+                return;
+              }
+              finish(true);
+            }
+          });
+
+          port.onDisconnect.addListener(() => {
+            disconnected = true;
+            disconnectError = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+            finish(expectError ? Boolean(disconnectError) : false);
+          });
+
+          if (outgoing.length > 0) {
+            const firstPayload = outgoing[nextIndex++];
+            port.postMessage(firstPayload);
+          }
+        });
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err), responses: [], disconnected: true });
+      }
+    })();
+    return true;
+  }
+
   return false;
 });

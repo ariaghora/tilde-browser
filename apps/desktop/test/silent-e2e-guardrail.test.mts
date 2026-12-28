@@ -156,6 +156,7 @@ test('parseSmokeCliArgs defaults to all silent suites and excludes window-focus-
   assert.equal(parsed.suites.includes('settings'), true);
   assert.equal(parsed.suites.includes('theme'), true);
   assert.equal(parsed.suites.includes('updater'), true);
+  assert.equal(parsed.suites.includes('passwords'), true);
 });
 
 test('parseSmokeCliArgs supports --suite, --smoke-suite, TILDE_SMOKE_SUITES, and --list-suites', () => {
@@ -165,6 +166,14 @@ test('parseSmokeCliArgs supports --suite, --smoke-suite, TILDE_SMOKE_SUITES, and
   assert.equal(single.needsMainWindow, false);
   assert.equal(single.needsHttpServer, false);
   assert.equal(single.needsDrm, false);
+
+  const passwordsOnly = suitesMod.parseSmokeCliArgs(['--smoke-check', '--suite=passwords'], {});
+  assert.equal(passwordsOnly.ok, true);
+  assert.deepEqual(passwordsOnly.suites, ['passwords']);
+  assert.equal(passwordsOnly.needsMainWindow, false);
+  assert.equal(passwordsOnly.needsHttpServer, true);
+  assert.equal(passwordsOnly.needsDrm, false);
+  assert.equal(suitesMod.SMOKE_SUITE_REGISTRY.passwords.requiresVisibleWindows, false);
 
   const multi = suitesMod.parseSmokeCliArgs(
     ['--smoke-check', '--suite', 'theme,settings', '--smoke-suite=updater,theme'],

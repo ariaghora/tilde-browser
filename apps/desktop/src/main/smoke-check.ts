@@ -10,7 +10,9 @@
 import { app, BaseWindow, ipcMain, nativeImage, nativeTheme, session, WebContentsView } from 'electron';
 import type { Session as ElectronSession, WebContents } from 'electron';
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -70,6 +72,7 @@ import {
   type ProfileRuntimeManager,
 } from './profile-runtime';
 import { attachRendererDiagnostics, createRendererDiagnostics } from './renderer-diagnostics';
+import type { TouchIdPrompter } from './password-manager';
 import { createSiteDataManager, type SiteDataManager } from './site-data-manager';
 import {
   createBrowsingStore,
@@ -83,6 +86,7 @@ import {
   type PersistedWorkspaceExtras,
   type ProfileStore,
   type SettingsStore,
+  type VaultKeyProtector,
   type WorkspaceStore,
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
@@ -576,6 +580,88 @@ function startSmokeHttpServer(): Promise<{
       } else if (urlPath === '/search') {
         title = 'Custom Search Results';
         body = '<h1>Custom Search Results</h1>';
+      } else if (urlPath === '/login') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Tilde Login Lab</title></head>` +
+            `<body style="margin:0;padding:32px;font-family:system-ui;">` +
+            `<h1>Sign In</h1>` +
+            `<form id="login-form" method="get" action="/login-done" style="display:flex;flex-direction:column;gap:12px;max-width:320px;">` +
+            `<label for="login-email">Email</label>` +
+            `<input id="login-email" name="email" type="email" autocomplete="username" placeholder="Email address" style="padding:8px 10px;font-size:14px;" />` +
+            `<label for="login-password">Password</label>` +
+            `<input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Password" style="padding:8px 10px;font-size:14px;" />` +
+            `<button id="login-submit" type="submit" style="padding:10px 16px;font-size:14px;">Sign In</button>` +
+            `</form>` +
+            `<script>` +
+            `window.__pwEvents = { emailInput: 0, emailChange: 0, passwordInput: 0, passwordChange: 0, submitted: 0 };` +
+            `const emailEl = document.getElementById('login-email');` +
+            `const pwEl = document.getElementById('login-password');` +
+            `const formEl = document.getElementById('login-form');` +
+            `emailEl.addEventListener('input', function() { window.__pwEvents.emailInput += 1; });` +
+            `emailEl.addEventListener('change', function() { window.__pwEvents.emailChange += 1; });` +
+            `pwEl.addEventListener('input', function() { window.__pwEvents.passwordInput += 1; });` +
+            `pwEl.addEventListener('change', function() { window.__pwEvents.passwordChange += 1; });` +
+            `formEl.addEventListener('submit', function(e) { e.preventDefault(); window.__pwEvents.submitted += 1; });` +
+            `</script>` +
+            `</body></html>`,
+        );
+        return;
+      } else if (urlPath === '/login-done') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Tilde Login Done</title></head><body><h1>Signed In</h1></body></html>`,
+        );
+        return;
+      } else if (urlPath === '/signup') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Tilde Sign Up Lab</title></head>` +
+            `<body style="margin:0;padding:32px;font-family:system-ui;">` +
+            `<h1>Create Account</h1>` +
+            `<form id="signup-form" method="get" action="/signup-done" style="display:flex;flex-direction:column;gap:12px;max-width:320px;">` +
+            `<label for="signup-email">Email</label>` +
+            `<input id="signup-email" name="email" type="email" autocomplete="username" placeholder="Email address" style="padding:8px 10px;font-size:14px;" />` +
+            `<label for="signup-password">New Password</label>` +
+            `<input id="signup-password" name="new-password" type="password" autocomplete="new-password" placeholder="Create password" style="padding:8px 10px;font-size:14px;" />` +
+            `<label for="signup-confirm">Confirm Password</label>` +
+            `<input id="signup-confirm" name="confirm-password" type="password" autocomplete="new-password" placeholder="Confirm password" style="padding:8px 10px;font-size:14px;" />` +
+            `<button id="signup-submit" type="submit" style="padding:10px 16px;font-size:14px;">Create Account</button>` +
+            `</form>` +
+            `<script>` +
+            `window.__signupEvents = { emailInput: 0, passwordInput: 0, passwordChange: 0, confirmInput: 0, confirmChange: 0, submitted: 0 };` +
+            `const sEmail = document.getElementById('signup-email');` +
+            `const sPw = document.getElementById('signup-password');` +
+            `const sConfirm = document.getElementById('signup-confirm');` +
+            `const sForm = document.getElementById('signup-form');` +
+            `sEmail.addEventListener('input', function() { window.__signupEvents.emailInput += 1; });` +
+            `sPw.addEventListener('input', function() { window.__signupEvents.passwordInput += 1; });` +
+            `sPw.addEventListener('change', function() { window.__signupEvents.passwordChange += 1; });` +
+            `sConfirm.addEventListener('input', function() { window.__signupEvents.confirmInput += 1; });` +
+            `sConfirm.addEventListener('change', function() { window.__signupEvents.confirmChange += 1; });` +
+            `sForm.addEventListener('submit', function(e) { e.preventDefault(); window.__signupEvents.submitted += 1; });` +
+            `</script>` +
+            `</body></html>`,
+        );
+        return;
+      } else if (urlPath === '/signup-done') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Tilde Sign Up Done</title></head><body><h1>Account Created</h1></body></html>`,
+        );
+        return;
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(
@@ -925,6 +1011,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let extRuntimeNotificationsOk = false;
   let extRuntimeTabsExpandedOk = false;
   let extRuntimeCommandsAndOptionsPageOk = false;
+  let extRuntimeNativeMessagingSendOk = false;
+  let extRuntimeNativeMessagingConnectAndCleanupOk = false;
+  let extRuntimeNativeMessagingUnauthorizedRejectedOk = false;
   let extRuntimeReport: Record<string, unknown> = {};
   let extRuntimeE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
@@ -1070,6 +1159,17 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let webAuthnPickerCancelAndCloseOk = false;
   let webAuthnReport: Record<string, unknown> = {};
   let webAuthnE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let pwSavePromptAndEncryptionOk = false;
+  let pwAutofillAndEventsOk = false;
+  let pwGenerateStrongPasswordOk = false;
+  let pwSettingsAndOptOutOk = false;
+  let pwMultiProfileIsolationOk = false;
+  let passwordsReport: Record<string, unknown> = {};
+  let passwordsE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -5935,6 +6035,7 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
             let notifDetails: Record<string, unknown> = {};
             let tabsDetails: Record<string, unknown> = {};
             let cmdOptDetails: Record<string, unknown> = {};
+            let nativeMsgDetails: Record<string, unknown> = {};
 
             if (extIdA && extIdB && popupWcA && popupWcB && paneAWc) {
               await sendSwMsg(popupWcA, { type: 'reset-events' });
@@ -6523,6 +6624,253 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
                 optionsPageReady,
                 commandEventObserved,
               };
+
+              // (9) Live Chrome Native Messaging E2E:
+              //     Isolated temp TILDE_NATIVE_MESSAGING_DIRS manifest + real executable Node stdio
+              //     echo host script -> MV3 service worker sendNativeMessage round-trip,
+              //     connectNative multi-message bidirectional exchange + clean disconnect,
+              //     unauthorized extension rejection, and zero orphan child PIDs.
+              const nativeHostDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-native-msg-'));
+              const prevNativeMsgDirs = process.env.TILDE_NATIVE_MESSAGING_DIRS;
+              try {
+                const resolveSmokeNodeBinary = (): { bin: string; runAsNode: boolean } => {
+                  const pathEntries = (process.env.PATH ?? '')
+                    .split(path.delimiter)
+                    .filter((entry) => entry.length > 0);
+                  const candidates = [
+                    ...pathEntries.map((dir) => path.join(dir, 'node')),
+                    '/opt/homebrew/bin/node',
+                    '/usr/local/bin/node',
+                    '/usr/bin/node',
+                  ];
+                  for (const candidate of candidates) {
+                    try {
+                      if (existsSync(candidate)) {
+                        return { bin: candidate, runAsNode: false };
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  return { bin: process.execPath, runAsNode: true };
+                };
+                const isPidAlive = (pid: number): boolean => {
+                  if (!Number.isInteger(pid) || pid <= 0) return false;
+                  try {
+                    process.kill(pid, 0);
+                    return true;
+                  } catch (err) {
+                    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+                    return code !== 'ESRCH';
+                  }
+                };
+
+                const echoScriptPath = path.join(nativeHostDir, 'tilde-smoke-echo-host.cjs');
+                const echoLauncherPath = path.join(nativeHostDir, 'tilde-smoke-echo-host.sh');
+                const echoHostJs = `'use strict';
+const os = require('node:os');
+const isBE = os.endianness() === 'BE';
+let buf = Buffer.alloc(0);
+let seq = 0;
+function writeMsg(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  const header = Buffer.alloc(4);
+  if (isBE) header.writeUInt32BE(payload.length, 0);
+  else header.writeUInt32LE(payload.length, 0);
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (buf.length >= 4) {
+    const len = isBE ? buf.readUInt32BE(0) : buf.readUInt32LE(0);
+    if (buf.length < 4 + len) break;
+    const body = buf.subarray(4, 4 + len).toString('utf8');
+    buf = buf.subarray(4 + len);
+    let parsed = null;
+    try { parsed = JSON.parse(body); } catch { parsed = { parseError: true }; }
+    seq += 1;
+    writeMsg({ ok: true, seq, pid: process.pid, echo: parsed, argv: process.argv.slice(2) });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+`;
+                writeFileSync(echoScriptPath, echoHostJs, { encoding: 'utf8', mode: 0o644 });
+                const escapeSh = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+                const nodeTarget = resolveSmokeNodeBinary();
+                const launcherBody = nodeTarget.runAsNode
+                  ? `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${escapeSh(nodeTarget.bin)} ${escapeSh(echoScriptPath)} "$@"\n`
+                  : `#!/bin/sh\nexec ${escapeSh(nodeTarget.bin)} ${escapeSh(echoScriptPath)} "$@"\n`;
+                writeFileSync(echoLauncherPath, launcherBody, { encoding: 'utf8', mode: 0o755 });
+                chmodSync(echoLauncherPath, 0o755);
+
+                const echoHostName = 'com.tilde.smoke.echo_host';
+                const forbiddenHostName = 'com.tilde.smoke.forbidden_host';
+                writeFileSync(
+                  path.join(nativeHostDir, `${echoHostName}.json`),
+                  JSON.stringify(
+                    {
+                      name: echoHostName,
+                      description: 'Tilde silent E2E native messaging echo host',
+                      path: echoLauncherPath,
+                      type: 'stdio',
+                      allowed_origins: [`chrome-extension://${extIdA}/`],
+                    },
+                    null,
+                    2,
+                  ),
+                  'utf8',
+                );
+                writeFileSync(
+                  path.join(nativeHostDir, `${forbiddenHostName}.json`),
+                  JSON.stringify(
+                    {
+                      name: forbiddenHostName,
+                      description: 'Tilde silent E2E unauthorized native messaging host',
+                      path: echoLauncherPath,
+                      type: 'stdio',
+                      allowed_origins: ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/'],
+                    },
+                    null,
+                    2,
+                  ),
+                  'utf8',
+                );
+
+                process.env.TILDE_NATIVE_MESSAGING_DIRS = nativeHostDir;
+
+                // 9a. One-shot sendNativeMessage round-trip + child exit verification
+                const sendRes = await sendSwMsg<{
+                  ok: boolean;
+                  response?: { ok?: boolean; seq?: number; pid?: number; echo?: { ping?: string; n?: number } } | null;
+                  error?: string | null;
+                  lastError?: string | null;
+                }>(swChannelA, {
+                  type: 'test-native-send-message',
+                  hostName: echoHostName,
+                  payload: { ping: 'tilde-native-e2e', n: 42 },
+                });
+                const sendPid = typeof sendRes?.response?.pid === 'number' ? sendRes.response.pid : 0;
+                await withTimeout(rtA.nativeMessagingManager.waitForPendingExits(), 3000, undefined);
+                const sendPidExited = sendPid > 0 && (await waitFor(() => !isPidAlive(sendPid), 3000, 40));
+                extRuntimeNativeMessagingSendOk = Boolean(
+                  sendRes?.ok === true &&
+                    sendRes.response?.ok === true &&
+                    sendRes.response?.seq === 1 &&
+                    sendRes.response?.echo?.ping === 'tilde-native-e2e' &&
+                    sendRes.response?.echo?.n === 42 &&
+                    sendPidExited &&
+                    rtA.nativeMessagingManager.getActivePortCount() === 0,
+                );
+
+                // 9b. Persistent connectNative multi-message bidirectional exchange + clean disconnect
+                const connectRes = await sendSwMsg<{
+                  ok: boolean;
+                  portName?: string;
+                  responses?: Array<{ ok?: boolean; seq?: number; pid?: number; echo?: { step?: number; text?: string } }>;
+                  disconnected?: boolean;
+                  disconnectError?: string | null;
+                  error?: string;
+                }>(swChannelA, {
+                  type: 'test-native-connect',
+                  hostName: echoHostName,
+                  messages: [
+                    { step: 1, text: 'alpha' },
+                    { step: 2, text: 'beta' },
+                    { step: 3, text: 'gamma' },
+                  ],
+                });
+                const connectReplies = Array.isArray(connectRes?.responses) ? connectRes.responses : [];
+                const connectPid = typeof connectReplies[0]?.pid === 'number' ? connectReplies[0].pid : 0;
+                const samePersistentPid =
+                  connectPid > 0 &&
+                  connectReplies.length === 3 &&
+                  connectReplies.every((reply, idx) => reply.pid === connectPid && reply.seq === idx + 1);
+                await withTimeout(rtA.nativeMessagingManager.waitForPendingExits(), 3000, undefined);
+                const connectPortCleared = await waitFor(
+                  () => rtA.nativeMessagingManager.getActivePortCount() === 0,
+                  3000,
+                  40,
+                );
+                const connectPidExited =
+                  connectPid > 0 && (await waitFor(() => !isPidAlive(connectPid), 3000, 40));
+                extRuntimeNativeMessagingConnectAndCleanupOk = Boolean(
+                  connectRes?.ok === true &&
+                    connectRes.portName === echoHostName &&
+                    connectRes.disconnected === true &&
+                    samePersistentPid &&
+                    connectReplies[0]?.echo?.text === 'alpha' &&
+                    connectReplies[1]?.echo?.text === 'beta' &&
+                    connectReplies[2]?.echo?.text === 'gamma' &&
+                    connectPortCleared &&
+                    connectPidExited,
+                );
+
+                // 9c. Unauthorized extension rejection (sendNativeMessage + connectNative)
+                const forbiddenSendRes = await sendSwMsg<{
+                  ok: boolean;
+                  error?: string | null;
+                  lastError?: string | null;
+                }>(swChannelA, {
+                  type: 'test-native-send-message',
+                  hostName: forbiddenHostName,
+                  payload: { attempt: 'unauthorized' },
+                });
+                const forbiddenConnectRes = await sendSwMsg<{
+                  ok: boolean;
+                  disconnected?: boolean;
+                  disconnectError?: string | null;
+                }>(swChannelA, {
+                  type: 'test-native-connect',
+                  hostName: forbiddenHostName,
+                  messages: [{ attempt: 'unauthorized-port' }],
+                  expectError: true,
+                });
+                const forbiddenSendDenied =
+                  forbiddenSendRes?.ok === false &&
+                  /forbidden/i.test(String(forbiddenSendRes.error || forbiddenSendRes.lastError || ''));
+                const forbiddenConnectDenied =
+                  forbiddenConnectRes?.disconnected === true &&
+                  /forbidden/i.test(String(forbiddenConnectRes.disconnectError || ''));
+                extRuntimeNativeMessagingUnauthorizedRejectedOk = Boolean(
+                  forbiddenSendDenied &&
+                    forbiddenConnectDenied &&
+                    rtA.nativeMessagingManager.getActivePortCount() === 0,
+                );
+
+                nativeMsgDetails = {
+                  send: {
+                    ok: extRuntimeNativeMessagingSendOk,
+                    sendRes,
+                    sendPid,
+                    sendPidExited,
+                  },
+                  connect: {
+                    ok: extRuntimeNativeMessagingConnectAndCleanupOk,
+                    connectRes,
+                    connectPid,
+                    samePersistentPid,
+                    connectPortCleared,
+                    connectPidExited,
+                  },
+                  unauthorized: {
+                    ok: extRuntimeNativeMessagingUnauthorizedRejectedOk,
+                    forbiddenSendRes,
+                    forbiddenConnectRes,
+                  },
+                };
+              } finally {
+                if (prevNativeMsgDirs === undefined) {
+                  delete process.env.TILDE_NATIVE_MESSAGING_DIRS;
+                } else {
+                  process.env.TILDE_NATIVE_MESSAGING_DIRS = prevNativeMsgDirs;
+                }
+                try {
+                  rmSync(nativeHostDir, { recursive: true, force: true });
+                } catch {
+                  // ignore
+                }
+              }
             }
 
             extRuntimeReport = {
@@ -6555,6 +6903,12 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
               commandsAndOptionsPage: {
                 ok: extRuntimeCommandsAndOptionsPageOk,
                 ...cmdOptDetails,
+              },
+              nativeMessaging: {
+                sendOk: extRuntimeNativeMessagingSendOk,
+                connectAndCleanupOk: extRuntimeNativeMessagingConnectAndCleanupOk,
+                unauthorizedRejectedOk: extRuntimeNativeMessagingUnauthorizedRejectedOk,
+                ...nativeMsgDetails,
               },
             };
           } catch (error) {
@@ -14936,6 +15290,799 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
     }
 
     // -------------------------------------------------------------------------
+    // Live Silent Electron E2E: Built-in Per-Profile Password Manager
+    // (Save prompt + AES-256-GCM disk encryption, Autofill dropdown + DOM events,
+    //  Strong password generation, Settings Passwords + Opt-Out toggle,
+    //  and strict Profile A / Profile B isolation)
+    // -------------------------------------------------------------------------
+    if (hasSuite('passwords')) {
+      const pwT0 = beginSuite('passwords');
+      const pwDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-passwords-'));
+      let pwSettingsStore: SettingsStore | null = null;
+      let pwProfileStore: ProfileStore | null = null;
+      let pwRuntimeManager: ProfileRuntimeManager | null = null;
+      let pwWinA: MainWindow | null = null;
+      let pwWinB: MainWindow | null = null;
+      const previousMainWinForPw = mainWindow;
+
+      try {
+        log('e2e: Built-in Password Manager (save prompt, encryption, autofill, generation, Settings opt-out, multi-profile isolation)');
+        const localhostOrigin = baseUrl.replace('http://127.0.0.1:', 'http://localhost:');
+        const loginUrl = `${localhostOrigin}/login`;
+        const signupUrl = `${localhostOrigin}/signup`;
+
+        // Deterministic in-memory AES-256-GCM key protector (mirrors macOS Keychain /
+        // Electron safeStorage without risking interactive Keychain dialogs in headless runs)
+        // + silent Touch ID prompter recording invocations.
+        const smokeWrappingKey = crypto.randomBytes(32);
+        const smokeKeyProtector: VaultKeyProtector = {
+          isAvailable: () => true,
+          encryptString: (plaintext: string): Buffer => {
+            const iv = crypto.randomBytes(12);
+            const cipher = crypto.createCipheriv('aes-256-gcm', smokeWrappingKey, iv);
+            const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+            const tag = cipher.getAuthTag();
+            return Buffer.concat([iv, tag, enc]);
+          },
+          decryptString: (encrypted: Buffer): string => {
+            const iv = encrypted.subarray(0, 12);
+            const tag = encrypted.subarray(12, 28);
+            const enc = encrypted.subarray(28);
+            const decipher = crypto.createDecipheriv('aes-256-gcm', smokeWrappingKey, iv);
+            decipher.setAuthTag(tag);
+            return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+          },
+        };
+        const touchIdPromptReasons: string[] = [];
+        const smokeTouchIdPrompter: TouchIdPrompter = {
+          canPrompt: () => true,
+          prompt: async (reason: string) => {
+            touchIdPromptReasons.push(reason);
+          },
+        };
+
+        pwSettingsStore = createSettingsStore({ dataDir: pwDataDir, log });
+        pwProfileStore = createProfileStore({ dataDir: pwDataDir, log });
+        const profileA = pwProfileStore.get(DEFAULT_PROFILE_ID)!;
+        const profileB = pwProfileStore.create({ name: 'Work Vault Isolation', icon: 'briefcase' });
+
+        pwRuntimeManager = createProfileRuntimeManager({
+          dataDir: pwDataDir,
+          settingsStore: pwSettingsStore,
+          shellSession: session.fromPartition(SHELL_SESSION_PARTITION),
+          passwordKeyProtector: smokeKeyProtector,
+          passwordTouchIdPrompter: smokeTouchIdPrompter,
+          resolvePaneId: (webContents, profileId) => {
+            if (!webContents) return null;
+            const match = mainWindowRegistry.resolvePaneForSender(webContents as WebContents);
+            if (!match || match.window.profileId !== profileId) return null;
+            return match.paneId;
+          },
+          log,
+        });
+
+        const rtA = await pwRuntimeManager.ensureProfileInitialized(profileA.id);
+        const rtB = await pwRuntimeManager.ensureProfileInitialized(profileB.id);
+
+        const ctrlA = createTilingCoreWorkspaceController({ initialUrl: loginUrl });
+        const ctrlB = createTilingCoreWorkspaceController({ initialUrl: loginUrl });
+
+        pwWinA = new MainWindow({
+          controller: ctrlA,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          profileId: profileA.id,
+          browsingSession: rtA.session as ElectronSession,
+          browsingStore: rtA.browsingStore,
+          passwordManager: rtA.passwordManager,
+          settingsStore: pwSettingsStore,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+        pwWinB = new MainWindow({
+          controller: ctrlB,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          profileId: profileB.id,
+          browsingSession: rtB.session as ElectronSession,
+          browsingStore: rtB.browsingStore,
+          passwordManager: rtB.passwordManager,
+          settingsStore: pwSettingsStore,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+
+        await Promise.all([
+          withTimeout(pwWinA.chromeReady, 8000, undefined),
+          withTimeout(pwWinB.chromeReady, 8000, undefined),
+        ]);
+        const chromeWcA = pwWinA.chromeView.webContents;
+        const chromeWcB = pwWinB.chromeView.webContents;
+        await Promise.all([
+          waitForAsync(
+            async () => (await evaluate<string>(chromeWcA, 'typeof window.tilde')) === 'object',
+            6000,
+            50,
+          ),
+          waitForAsync(
+            async () => (await evaluate<string>(chromeWcB, 'typeof window.tilde')) === 'object',
+            6000,
+            50,
+          ),
+        ]);
+        setActiveMainWindow(pwWinA);
+
+        const getStateA = (): Promise<WorkspaceSnapshot> =>
+          evaluate<WorkspaceSnapshot>(chromeWcA, 'window.tilde.getState()');
+        const getStateB = (): Promise<WorkspaceSnapshot> =>
+          evaluate<WorkspaceSnapshot>(chromeWcB, 'window.tilde.getState()');
+
+        // Create BOTH tiled and floating panes in pwWinA to verify strict z-order above all panes.
+        const initSnapA = await getStateA();
+        const loginPaneId = initSnapA.activePaneId;
+        await evaluate<void>(
+          chromeWcA,
+          `window.tilde.splitPane(${JSON.stringify(loginPaneId)}, 'right', ${JSON.stringify(`${localhostOrigin}/alpha`)})`,
+        );
+        const afterSplitSnap = await getStateA();
+        const secondPane = afterSplitSnap.panes.find((p) => p.id !== loginPaneId);
+        if (secondPane) {
+          await evaluate<void>(chromeWcA, `window.tilde.floatPane(${JSON.stringify(secondPane.id)})`);
+        }
+        await evaluate<void>(chromeWcA, `window.tilde.focusPane(${JSON.stringify(loginPaneId)})`);
+        await delay(80);
+
+        const loginPaneWc = await waitForPaneWebContents(pwWinA, loginPaneId, 6000);
+        const waitForPageReady = async (wc: WebContents, urlPrefix: string, selector: string): Promise<boolean> =>
+          waitForAsync(async () => {
+            if (wc.isDestroyed()) return false;
+            try {
+              return (
+                wc.getURL().startsWith(urlPrefix) &&
+                (await evaluate<boolean>(
+                  wc,
+                  `document.readyState === 'complete' && Boolean(document.querySelector(${JSON.stringify(selector)}))`,
+                ))
+              );
+            } catch {
+              return false;
+            }
+          }, 8000, 60);
+
+        const clickSelector = async (wc: WebContents, selector: string): Promise<boolean> => {
+          const rect = await evaluate<{ x: number; y: number } | null>(
+            wc,
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return null;
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`,
+          );
+          if (!rect) return false;
+          wc.focus();
+          wc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y });
+          wc.sendInputEvent({ type: 'mouseDown', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+          wc.sendInputEvent({ type: 'mouseUp', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+          await delay(50);
+          return true;
+        };
+
+        const typeIntoFocused = async (wc: WebContents, text: string): Promise<void> => {
+          wc.focus();
+          for (const ch of text) {
+            wc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+            wc.sendInputEvent({ type: 'char', keyCode: ch });
+            wc.sendInputEvent({ type: 'keyUp', keyCode: ch });
+            await delay(12);
+          }
+          await delay(30);
+        };
+
+        const checkOverlayStrictlyAboveAllPanes = async (
+          win: MainWindow,
+          overlayView: WebContentsView | null,
+        ): Promise<{ ok: boolean; overlayIdx: number; maxPaneIdx: number; tiledCount: number; floatingCount: number }> => {
+          const snap = await evaluate<WorkspaceSnapshot>(
+            win.chromeView.webContents,
+            'window.tilde.getState()',
+          );
+          const children = win.window.contentView.children;
+          const overlayIdx = overlayView ? children.indexOf(overlayView) : -1;
+          let maxPaneIdx = -1;
+          for (const pane of snap.panes) {
+            const hostView = win.paneViews.getHostView(pane.id);
+            if (hostView) {
+              const idx = children.indexOf(hostView);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+          }
+          for (const pane of snap.floatingPanes) {
+            const hostView = win.paneViews.getHostView(pane.id);
+            if (hostView) {
+              const idx = children.indexOf(hostView);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+            const fc = win.floatingChrome.getView(pane.id);
+            if (fc) {
+              const idx = children.indexOf(fc);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+          }
+          return {
+            ok: overlayIdx > maxPaneIdx && maxPaneIdx > 0 && snap.panes.length >= 1 && snap.floatingPanes.length >= 1,
+            overlayIdx,
+            maxPaneIdx,
+            tiledCount: snap.panes.length,
+            floatingCount: snap.floatingPanes.length,
+          };
+        };
+
+        const savedUsername = 'alice@tilde.dev';
+        const savedPassword = 'TildeVault!Secret#987';
+        let saveDetails: Record<string, unknown> = {};
+        let autofillDetails: Record<string, unknown> = {};
+        let generateDetails: Record<string, unknown> = {};
+        let settingsOptOutDetails: Record<string, unknown> = {};
+        let isolationDetails: Record<string, unknown> = {};
+
+        if (loginPaneWc && (await waitForPageReady(loginPaneWc, loginUrl, '#login-email'))) {
+          // -------------------------------------------------------------------
+          // 1. Encrypted Save Prompt Flow
+          // -------------------------------------------------------------------
+          await clickSelector(loginPaneWc, '#login-email');
+          await typeIntoFocused(loginPaneWc, savedUsername);
+          await clickSelector(loginPaneWc, '#login-password');
+          await typeIntoFocused(loginPaneWc, savedPassword);
+          await clickSelector(loginPaneWc, '#login-submit');
+
+          const savePromptAppeared = await waitForAsync(async () => {
+            const s = await getStateA();
+            return Boolean(
+              s.pendingPasswordSavePrompt &&
+                s.pendingPasswordSavePrompt.username === savedUsername &&
+                s.pendingPasswordSavePrompt.mode === 'save' &&
+                pwWinA!.topPopoverOverlay.isMounted(),
+            );
+          }, 6000, 50);
+
+          const snapWithSavePrompt = await getStateA();
+          const savePromptMeta = snapWithSavePrompt.pendingPasswordSavePrompt ?? null;
+          const savePromptHasNoPlaintext =
+            savePromptMeta !== null && !JSON.stringify(savePromptMeta).includes(savedPassword);
+          const savePopoverZ = await checkOverlayStrictlyAboveAllPanes(
+            pwWinA,
+            pwWinA.topPopoverOverlay.getView(),
+          );
+          const topPopoverWcA = pwWinA.topPopoverOverlay.getWebContents();
+          const saveButtonReady = topPopoverWcA
+            ? await waitForAsync(async () => {
+                try {
+                  return await evaluate<boolean>(
+                    topPopoverWcA,
+                    "Boolean(document.querySelector('.tilde-pw-save-prompt button[type=\"submit\"]'))",
+                  );
+                } catch {
+                  return false;
+                }
+              }, 6000, 50)
+            : false;
+
+          let clickedSave = false;
+          if (topPopoverWcA && saveButtonReady) {
+            clickedSave = await clickSelector(
+              topPopoverWcA,
+              '.tilde-pw-save-prompt button[type="submit"]',
+            );
+          }
+          const savePromptClosed = await waitForAsync(async () => {
+            const s = await getStateA();
+            return !s.pendingPasswordSavePrompt && !pwWinA!.topPopoverOverlay.isMounted();
+          }, 6000, 50);
+
+          const diskPathA = rtA.passwordStore.filePath;
+          const diskExists = existsSync(diskPathA);
+          const rawDiskText = diskExists ? readFileSync(diskPathA, 'utf8') : '';
+          const plaintextAbsentFromDisk = diskExists && !rawDiskText.includes(savedPassword);
+          let parsedDiskEntries = 0;
+          let diskEncryptedCiphertextOk = false;
+          if (diskExists) {
+            try {
+              const parsed = JSON.parse(rawDiskText) as {
+                vaultKey?: { algorithm?: string; wrappedKey?: string };
+                entries?: Array<{ username?: string; secret?: { ciphertext?: string; iv?: string; authTag?: string } }>;
+              };
+              parsedDiskEntries = Array.isArray(parsed.entries) ? parsed.entries.length : 0;
+              diskEncryptedCiphertextOk = Boolean(
+                parsed.vaultKey?.algorithm === 'aes-256-gcm' &&
+                  typeof parsed.vaultKey?.wrappedKey === 'string' &&
+                  parsed.vaultKey.wrappedKey.length > 16 &&
+                  parsed.entries?.[0]?.username === savedUsername &&
+                  typeof parsed.entries?.[0]?.secret?.ciphertext === 'string' &&
+                  parsed.entries[0].secret.ciphertext.length > 0,
+              );
+            } catch {
+              diskEncryptedCiphertextOk = false;
+            }
+          }
+
+          pwSavePromptAndEncryptionOk = Boolean(
+            savePromptAppeared &&
+              savePromptHasNoPlaintext &&
+              savePopoverZ.ok &&
+              saveButtonReady &&
+              clickedSave &&
+              savePromptClosed &&
+              diskExists &&
+              plaintextAbsentFromDisk &&
+              parsedDiskEntries === 1 &&
+              diskEncryptedCiphertextOk,
+          );
+          saveDetails = {
+            savePromptAppeared,
+            savePromptHasNoPlaintext,
+            savePopoverZ,
+            saveButtonReady,
+            clickedSave,
+            savePromptClosed,
+            diskPathA,
+            diskExists,
+            plaintextAbsentFromDisk,
+            parsedDiskEntries,
+            diskEncryptedCiphertextOk,
+          };
+
+          // -------------------------------------------------------------------
+          // 2. Autofill Dropdown & Real Fill + input/change Events
+          // -------------------------------------------------------------------
+          await evaluate<void>(
+            chromeWcA,
+            `window.tilde.navigatePane(${JSON.stringify(loginPaneId)}, ${JSON.stringify(`${loginUrl}?autofill=1`)})`,
+          );
+          const loginReloaded = await waitForPageReady(loginPaneWc, `${loginUrl}?autofill=1`, '#login-email');
+          await clickSelector(loginPaneWc, '#login-email');
+          const autofillOpened = await waitForAsync(async () => {
+            const s = await getStateA();
+            return Boolean(
+              s.topPopover?.kind === 'password-autofill' &&
+                (s.topPopover.passwordAutofill?.options.length ?? 0) >= 1 &&
+                pwWinA!.topPopoverOverlay.isMounted(),
+            );
+          }, 6000, 50);
+          const autofillZ = await checkOverlayStrictlyAboveAllPanes(
+            pwWinA,
+            pwWinA.topPopoverOverlay.getView(),
+          );
+          const autofillPopoverWc = pwWinA.topPopoverOverlay.getWebContents();
+          const autofillOptionReady = autofillPopoverWc
+            ? await waitForAsync(async () => {
+                try {
+                  return await evaluate<boolean>(
+                    autofillPopoverWc,
+                    `(() => {
+                      const btn = document.querySelector('.tilde-top-popover-pw-autofill .tilde-pw-autofill__item');
+                      return Boolean(btn && (btn.textContent || '').includes(${JSON.stringify(savedUsername)}));
+                    })()`,
+                  );
+                } catch {
+                  return false;
+                }
+              }, 6000, 50)
+            : false;
+
+          const touchIdBeforeAutofill = touchIdPromptReasons.length;
+          let clickedAutofillOption = false;
+          if (autofillPopoverWc && autofillOptionReady) {
+            clickedAutofillOption = await clickSelector(
+              autofillPopoverWc,
+              '.tilde-top-popover-pw-autofill .tilde-pw-autofill__item',
+            );
+          }
+          const domFilled = await waitForAsync(async () => {
+            try {
+              return await evaluate<boolean>(
+                loginPaneWc,
+                `(() => {
+                  const email = document.getElementById('login-email');
+                  const pw = document.getElementById('login-password');
+                  return Boolean(
+                    email && pw &&
+                    email.value === ${JSON.stringify(savedUsername)} &&
+                    pw.value === ${JSON.stringify(savedPassword)}
+                  );
+                })()`,
+              );
+            } catch {
+              return false;
+            }
+          }, 6000, 50);
+          const domStateAfterFill = await evaluate<{
+            email: string;
+            password: string;
+            events: { emailInput: number; emailChange: number; passwordInput: number; passwordChange: number };
+          }>(
+            loginPaneWc,
+            `({
+              email: document.getElementById('login-email')?.value || '',
+              password: document.getElementById('login-password')?.value || '',
+              events: window.__pwEvents || { emailInput: 0, emailChange: 0, passwordInput: 0, passwordChange: 0 },
+            })`,
+          );
+          const autofillClosed = await waitFor(() => !pwWinA!.topPopoverOverlay.isMounted(), 4000, 50);
+          const touchIdInvoked = touchIdPromptReasons.length > touchIdBeforeAutofill;
+
+          pwAutofillAndEventsOk = Boolean(
+            loginReloaded &&
+              autofillOpened &&
+              autofillZ.ok &&
+              autofillOptionReady &&
+              clickedAutofillOption &&
+              domFilled &&
+              domStateAfterFill.email === savedUsername &&
+              domStateAfterFill.password === savedPassword &&
+              domStateAfterFill.events.emailInput >= 1 &&
+              domStateAfterFill.events.emailChange >= 1 &&
+              domStateAfterFill.events.passwordInput >= 1 &&
+              domStateAfterFill.events.passwordChange >= 1 &&
+              autofillClosed &&
+              touchIdInvoked,
+          );
+          autofillDetails = {
+            loginReloaded,
+            autofillOpened,
+            autofillZ,
+            autofillOptionReady,
+            clickedAutofillOption,
+            domFilled,
+            domEvents: domStateAfterFill.events,
+            emailMatched: domStateAfterFill.email === savedUsername,
+            passwordMatched: domStateAfterFill.password === savedPassword,
+            autofillClosed,
+            touchIdInvoked,
+          };
+
+          // -------------------------------------------------------------------
+          // 3. Strong Password Generation on /signup
+          // -------------------------------------------------------------------
+          await evaluate<void>(
+            chromeWcA,
+            `window.tilde.navigatePane(${JSON.stringify(loginPaneId)}, ${JSON.stringify(signupUrl)})`,
+          );
+          const signupLoaded = await waitForPageReady(loginPaneWc, signupUrl, '#signup-password');
+          await clickSelector(loginPaneWc, '#signup-password');
+          const genPopoverOpened = await waitForAsync(async () => {
+            const s = await getStateA();
+            return Boolean(
+              s.topPopover?.kind === 'password-autofill' &&
+                s.topPopover.passwordAutofill?.canGeneratePassword === true &&
+                pwWinA!.topPopoverOverlay.isMounted(),
+            );
+          }, 6000, 50);
+          const genPopoverZ = await checkOverlayStrictlyAboveAllPanes(
+            pwWinA,
+            pwWinA.topPopoverOverlay.getView(),
+          );
+          const genPopoverWc = pwWinA.topPopoverOverlay.getWebContents();
+          const genRowReady = genPopoverWc
+            ? await waitForAsync(async () => {
+                try {
+                  return await evaluate<boolean>(
+                    genPopoverWc,
+                    "Boolean(document.querySelector('.tilde-top-popover-pw-autofill .tilde-pw-autofill__item--generate'))",
+                  );
+                } catch {
+                  return false;
+                }
+              }, 6000, 50)
+            : false;
+          let clickedGenerate = false;
+          if (genPopoverWc && genRowReady) {
+            clickedGenerate = await clickSelector(
+              genPopoverWc,
+              '.tilde-top-popover-pw-autofill .tilde-pw-autofill__item--generate',
+            );
+          }
+          const generatedPopulated = await waitForAsync(async () => {
+            try {
+              return await evaluate<boolean>(
+                loginPaneWc,
+                `Boolean((document.getElementById('signup-password')?.value || '').length >= 16)`,
+              );
+            } catch {
+              return false;
+            }
+          }, 6000, 50);
+          const signupState = await evaluate<{
+            pwLen: number;
+            confirmMatches: boolean;
+            hasUpper: boolean;
+            hasLower: boolean;
+            hasDigit: boolean;
+            hasSymbol: boolean;
+            events: { passwordInput: number; passwordChange: number };
+          }>(
+            loginPaneWc,
+            `(() => {
+              const v = document.getElementById('signup-password')?.value || '';
+              const c = document.getElementById('signup-confirm')?.value || '';
+              return {
+                pwLen: v.length,
+                confirmMatches: v.length > 0 && c === v,
+                hasUpper: /[A-Z]/.test(v),
+                hasLower: /[a-z]/.test(v),
+                hasDigit: /[0-9]/.test(v),
+                hasSymbol: /[^A-Za-z0-9]/.test(v),
+                events: window.__signupEvents || { passwordInput: 0, passwordChange: 0 },
+              };
+            })()`,
+          );
+          pwGenerateStrongPasswordOk = Boolean(
+            signupLoaded &&
+              genPopoverOpened &&
+              genPopoverZ.ok &&
+              genRowReady &&
+              clickedGenerate &&
+              generatedPopulated &&
+              signupState.pwLen >= 16 &&
+              signupState.confirmMatches &&
+              signupState.hasUpper &&
+              signupState.hasLower &&
+              signupState.hasDigit &&
+              signupState.hasSymbol &&
+              signupState.events.passwordInput >= 1 &&
+              signupState.events.passwordChange >= 1,
+          );
+          generateDetails = {
+            signupLoaded,
+            genPopoverOpened,
+            genPopoverZ,
+            genRowReady,
+            clickedGenerate,
+            generatedPopulated,
+            signupState,
+          };
+
+          // -------------------------------------------------------------------
+          // 4. Settings Passwords & Opt-Out Toggle
+          // -------------------------------------------------------------------
+          await evaluate<void>(chromeWcA, "window.tilde.openSettings('passwords')");
+          const settingsMounted = await waitFor(
+            () => pwWinA!.settingsOverlay.isMounted() === true,
+            5000,
+            50,
+          );
+          const settingsZ = await checkOverlayStrictlyAboveAllPanes(
+            pwWinA,
+            pwWinA.settingsOverlay.getView(),
+          );
+          const settingsWcA = pwWinA.settingsOverlay.getWebContents();
+          const settingsPasswordsRendered = settingsWcA
+            ? await waitForAsync(async () => {
+                try {
+                  return await evaluate<boolean>(
+                    settingsWcA,
+                    `(() => {
+                      const sw = document.querySelector('[aria-label="Enable Tilde Password Manager"]');
+                      const bodyText = document.body.textContent || '';
+                      return Boolean(sw && sw.getAttribute('aria-checked') === 'true' && bodyText.includes(${JSON.stringify(savedUsername)}));
+                    })()`,
+                  );
+                } catch {
+                  return false;
+                }
+              }, 6000, 60)
+            : false;
+
+          let toggledOptOut = false;
+          if (settingsWcA && settingsPasswordsRendered) {
+            toggledOptOut = await clickSelector(
+              settingsWcA,
+              '[aria-label="Enable Tilde Password Manager"]',
+            );
+          }
+          const optOutSynced = await waitForAsync(async () => {
+            const s = await getStateA();
+            const checked = settingsWcA
+              ? await evaluate<string | null>(
+                  settingsWcA,
+                  `document.querySelector('[aria-label="Enable Tilde Password Manager"]')?.getAttribute('aria-checked') ?? null`,
+                )
+              : null;
+            return (
+              s.settings?.passwordManagerEnabled === false &&
+              rtA.passwordManager.isEnabled() === false &&
+              checked === 'false'
+            );
+          }, 5000, 50);
+
+          await evaluate<void>(chromeWcA, 'window.tilde.closeSettings()');
+          const settingsDetached = await waitFor(
+            () => !pwWinA!.settingsOverlay.isMounted(),
+            4000,
+            50,
+          );
+
+          // Navigate to /login while disabled -> focus must NOT open #top-popover
+          // and submitting must NOT trigger pendingPasswordSavePrompt.
+          await evaluate<void>(
+            chromeWcA,
+            `window.tilde.navigatePane(${JSON.stringify(loginPaneId)}, ${JSON.stringify(`${loginUrl}?optout=1`)})`,
+          );
+          const optOutLoginReady = await waitForPageReady(loginPaneWc, `${loginUrl}?optout=1`, '#login-email');
+          await clickSelector(loginPaneWc, '#login-email');
+          await delay(300);
+          const snapAfterOptOutFocus = await getStateA();
+          const noAutofillWhileDisabled =
+            !pwWinA.topPopoverOverlay.isMounted() && snapAfterOptOutFocus.topPopover?.kind !== 'password-autofill';
+
+          await typeIntoFocused(loginPaneWc, 'optout@tilde.dev');
+          await clickSelector(loginPaneWc, '#login-password');
+          await typeIntoFocused(loginPaneWc, 'OptOutSecret!456');
+          await clickSelector(loginPaneWc, '#login-submit');
+          await delay(350);
+          const snapAfterOptOutSubmit = await getStateA();
+          const noSavePromptWhileDisabled =
+            !snapAfterOptOutSubmit.pendingPasswordSavePrompt && !pwWinA.topPopoverOverlay.isMounted();
+
+          // Re-enable password manager before checking Profile B isolation.
+          await evaluate<void>(
+            chromeWcA,
+            'window.tilde.updateSettings({ passwordManagerEnabled: true })',
+          );
+          const reEnabled = await waitFor(
+            () => rtA.passwordManager.isEnabled() === true && rtB.passwordManager.isEnabled() === true,
+            4000,
+            50,
+          );
+
+          pwSettingsAndOptOutOk = Boolean(
+            settingsMounted &&
+              settingsZ.ok &&
+              settingsPasswordsRendered &&
+              toggledOptOut &&
+              optOutSynced &&
+              settingsDetached &&
+              optOutLoginReady &&
+              noAutofillWhileDisabled &&
+              noSavePromptWhileDisabled &&
+              reEnabled,
+          );
+          settingsOptOutDetails = {
+            settingsMounted,
+            settingsZ,
+            settingsPasswordsRendered,
+            toggledOptOut,
+            optOutSynced,
+            settingsDetached,
+            optOutLoginReady,
+            noAutofillWhileDisabled,
+            noSavePromptWhileDisabled,
+            reEnabled,
+          };
+
+          // -------------------------------------------------------------------
+          // 5. Multi-Profile Isolation (Profile A vs Profile B)
+          // -------------------------------------------------------------------
+          setActiveMainWindow(pwWinB);
+          const initSnapB = await getStateB();
+          const paneBId = initSnapB.activePaneId;
+          const paneBWc = await waitForPaneWebContents(pwWinB, paneBId, 6000);
+          const profileBLoginReady = paneBWc
+            ? await waitForPageReady(paneBWc, loginUrl, '#login-email')
+            : false;
+          const listA = await evaluate<Array<{ username: string }>>(
+            chromeWcA,
+            'window.tilde.listPasswords()',
+          );
+          const listB = await evaluate<Array<{ username: string }>>(
+            chromeWcB,
+            'window.tilde.listPasswords()',
+          );
+          if (paneBWc && profileBLoginReady) {
+            await clickSelector(paneBWc, '#login-email');
+            await delay(300);
+          }
+          const snapBFocus = await getStateB();
+          const profileBNoAutofillLeak =
+            !pwWinB.topPopoverOverlay.isMounted() && snapBFocus.topPopover?.kind !== 'password-autofill';
+          const diskPathB = rtB.passwordStore.filePath;
+          const profileBDiskIsolated =
+            diskPathA !== diskPathB &&
+            (!existsSync(diskPathB) || !readFileSync(diskPathB, 'utf8').includes(savedUsername));
+
+          pwMultiProfileIsolationOk = Boolean(
+            profileBLoginReady &&
+              Array.isArray(listA) &&
+              listA.length === 1 &&
+              listA[0]?.username === savedUsername &&
+              Array.isArray(listB) &&
+              listB.length === 0 &&
+              rtA.passwordManager.listPasswords().length === 1 &&
+              rtB.passwordManager.listPasswords().length === 0 &&
+              profileBNoAutofillLeak &&
+              profileBDiskIsolated,
+          );
+          isolationDetails = {
+            profileBLoginReady,
+            listACount: Array.isArray(listA) ? listA.length : -1,
+            listBCount: Array.isArray(listB) ? listB.length : -1,
+            profileBNoAutofillLeak,
+            diskPathA,
+            diskPathB,
+            profileBDiskIsolated,
+          };
+        }
+
+        passwordsReport = {
+          savePromptAndEncryption: { ok: pwSavePromptAndEncryptionOk, ...saveDetails },
+          autofillAndEvents: { ok: pwAutofillAndEventsOk, ...autofillDetails },
+          generateStrongPassword: { ok: pwGenerateStrongPasswordOk, ...generateDetails },
+          settingsAndOptOut: { ok: pwSettingsAndOptOutOk, ...settingsOptOutDetails },
+          multiProfileIsolation: { ok: pwMultiProfileIsolationOk, ...isolationDetails },
+        };
+      } catch (error) {
+        notes.push(`Passwords E2E suite failed: ${String(error)}`);
+      } finally {
+        for (const w of [pwWinA, pwWinB]) {
+          if (!w) continue;
+          passwordsE2eDiagnostics.consoleErrors.push(
+            ...w.diagnostics.consoleErrors,
+            ...w.topPopoverOverlay.diagnostics.consoleErrors,
+            ...w.settingsOverlay.diagnostics.consoleErrors,
+          );
+          passwordsE2eDiagnostics.pageCrashes.push(
+            ...w.diagnostics.pageCrashes,
+            ...w.topPopoverOverlay.diagnostics.pageCrashes,
+            ...w.settingsOverlay.diagnostics.pageCrashes,
+          );
+          passwordsE2eDiagnostics.loadFailures.push(
+            ...w.diagnostics.loadFailures,
+            ...w.topPopoverOverlay.diagnostics.loadFailures,
+            ...w.settingsOverlay.diagnostics.loadFailures,
+          );
+          try {
+            if (!w.window.isDestroyed()) {
+              w.window.destroy();
+            }
+          } catch {
+            // ignore
+          }
+        }
+        setActiveMainWindow(previousMainWinForPw);
+        try {
+          pwRuntimeManager?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          pwProfileStore?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          pwSettingsStore?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          rmSync(pwDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      endSuite('passwords', pwT0);
+    }
+
+    // -------------------------------------------------------------------------
     // Live Electron E2E: Settings -> Appearance -> Tab bar (`Top` | `Side` | `Hidden`)
     // Immediate Effect, Traffic-Light Sync, Multi-Window Sync, Divergence Edge Case,
     // and Sibling Appearance Settings (Auto-hide pane titlebars, Default zoom, Reduced motion)
@@ -15742,6 +16889,9 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       extRuntimeNotificationsOk,
       extRuntimeTabsExpandedOk,
       extRuntimeCommandsAndOptionsPageOk,
+      extRuntimeNativeMessagingSendOk,
+      extRuntimeNativeMessagingConnectAndCleanupOk,
+      extRuntimeNativeMessagingUnauthorizedRejectedOk,
       extRuntimeE2eConsoleClean: extRuntimeE2eDiagnostics.consoleErrors.length === 0,
       extRuntimeE2eNoPageCrash: extRuntimeE2eDiagnostics.pageCrashes.length === 0,
     });
@@ -15881,6 +17031,20 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       webAuthnE2eNoPageCrash: webAuthnE2eDiagnostics.pageCrashes.length === 0,
     });
     details.webauthn = webAuthnReport;
+  }
+
+  if (hasSuite('passwords')) {
+    activeDiagEntries.push(['passwordsE2e', passwordsE2eDiagnostics]);
+    Object.assign(checks, {
+      pwSavePromptAndEncryptionOk,
+      pwAutofillAndEventsOk,
+      pwGenerateStrongPasswordOk,
+      pwSettingsAndOptOutOk,
+      pwMultiProfileIsolationOk,
+      passwordsE2eConsoleClean: passwordsE2eDiagnostics.consoleErrors.length === 0,
+      passwordsE2eNoPageCrash: passwordsE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.passwords = passwordsReport;
   }
 
   if (hasSuite('window-focus-os') && allowVisibleWindows) {

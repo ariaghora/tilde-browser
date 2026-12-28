@@ -22,6 +22,7 @@ export const SMOKE_SUITE_NAMES = [
   'theme',
   'updater',
   'webauthn',
+  'passwords',
   'window-focus-os',
 ] as const;
 
@@ -239,6 +240,18 @@ export const SMOKE_SUITE_REGISTRY: Readonly<Record<SmokeSuiteName, SmokeSuiteMet
     requiresVisibleWindows: false,
     needsMainWindow: false,
     needsHttpServer: false,
+    needsDrm: false,
+    needsExtensions: false,
+    needsPrivacyServices: false,
+  },
+  passwords: {
+    name: 'passwords',
+    description:
+      'Built-in per-profile Password Manager E2E: encrypted save prompt & #top-popover z-order, autofill + input/change events, strong password generation, Settings opt-out toggle, and Profile A/B isolation',
+    defaultEnabled: true,
+    requiresVisibleWindows: false,
+    needsMainWindow: false,
+    needsHttpServer: true,
     needsDrm: false,
     needsExtensions: false,
     needsPrivacyServices: false,
