@@ -993,7 +993,7 @@ test('pane-preload isolated-world password detector preserves zero-BotGuard-impa
   const focusPayload = sentIpc[0]?.payload as Record<string, unknown>;
   assert.equal(focusPayload.fieldKind, 'username');
   assert.equal(focusPayload.origin, 'https://accounts.example.com');
-  assert.deepEqual(focusPayload.anchorRect, { x: 40, y: 80, width: 220, height: 32 });
+  assert.deepEqual({ ...(focusPayload.anchorRect as Record<string, unknown>) }, { x: 40, y: 80, width: 220, height: 32 });
   const fieldToken = String(focusPayload.fieldToken);
 
   // rAF-throttled scroll anchor update
@@ -1003,7 +1003,7 @@ test('pane-preload isolated-world password detector preserves zero-BotGuard-impa
   (rafCallback as () => void)();
   assert.equal(sentIpc.at(-1)?.channel, IPC_CHANNELS.pane.passwordFieldAnchorUpdate);
   assert.deepEqual(
-    (sentIpc.at(-1)?.payload as Record<string, unknown>).anchorRect,
+    { ...((sentIpc.at(-1)?.payload as Record<string, unknown>).anchorRect as Record<string, unknown>) },
     { x: 40, y: 55, width: 220, height: 32 },
   );
 
