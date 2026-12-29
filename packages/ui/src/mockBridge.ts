@@ -23,6 +23,7 @@ import type {
   NeverSaveOriginEntry,
   PaneErrorSnapshot,
   PaneSnapshot,
+  PaneTranslationState,
   PasswordAutofillPopoverData,
   PasswordCopyResult,
   PasswordEntrySummary,
@@ -52,6 +53,10 @@ import type {
   TildeShellBridge,
   ToastSnapshot,
   TopPopoverState,
+  TranslatePaneOptions,
+  TranslationDisplayMode,
+  TranslationLanguageOption,
+  TranslationStatus,
   UpdateDownloadProgress,
   UpdatePasswordInput,
   UpdateProfileInput,
@@ -81,6 +86,14 @@ import {
   safeHostname,
   safeParseUrl,
 } from './shared/format';
+import {
+  DEFAULT_TRANSLATION_LANGUAGE,
+  FALLBACK_TRANSLATION_LANGUAGES,
+  areSameTranslationLanguage,
+  formatLanguageName,
+  normalizeLanguageBaseTag,
+  normalizePreferredLanguageTag,
+} from './shared/translation';
 
 const WINDOW_INSET = 8;
 const GUTTER_SIZE = 8;
@@ -111,6 +124,7 @@ interface MockPaneState {
   error?: PaneErrorSnapshot | null;
   isSleeping?: boolean;
   sleptAt?: number;
+  translation?: PaneTranslationState | null;
 }
 
 type MockNode =
@@ -195,6 +209,8 @@ interface MockStore {
   updateStatus: UpdateStatusSnapshot;
   updateCheckTimer: ReturnType<typeof setTimeout> | null;
   updateDownloadTimers: Array<ReturnType<typeof setTimeout>>;
+  translationLanguages: TranslationLanguageOption[];
+  translationTimers: Map<string, Array<ReturnType<typeof setTimeout>>>;
 }
 
 interface Geometry {
@@ -350,6 +366,10 @@ function createDefaultSettings(): TildeSettings {
     passwordManagerEnabled: true,
     passwordManagerAutoOfferSave: true,
     passwordManagerRequireTouchId: true,
+    translationPreferredLanguage: DEFAULT_TRANSLATION_LANGUAGE,
+    translationDefaultMode: 'replace',
+    translationNeverTranslateSites: [],
+    translationNeverTranslateLanguages: [],
   };
 }
 
@@ -357,7 +377,90 @@ function cloneSettings(settings: TildeSettings): TildeSettings {
   return {
     ...settings,
     memorySaverNeverSleepHosts: [...settings.memorySaverNeverSleepHosts],
+    translationNeverTranslateSites: [...(settings.translationNeverTranslateSites ?? [])],
+    translationNeverTranslateLanguages: [...(settings.translationNeverTranslateLanguages ?? [])],
   };
+}
+
+function inferMockLanguageForUrl(url: string, fallback?: string | null): string | null {
+  const parsed = safeParseUrl(url);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const full = `${host}${parsed.pathname.toLowerCase()}`;
+  if (host.endsWith('.jp') || /(?:qiita|zenn|nihon|tokyo|ja\.wikipedia)/.test(full)) {
+    return 'ja';
+  }
+  if (host.endsWith('.kr') || /(?:naver|velog|daum|seoul|ko\.wikipedia)/.test(full)) {
+    return 'ko';
+  }
+  if (host.endsWith('.cn') || /(?:zhihu|juejin|zh\.wikipedia)/.test(full)) {
+    return 'zh-Hans';
+  }
+  if (host.endsWith('.fr') || /(?:lemonde|fr\.wikipedia)/.test(full)) {
+    return 'fr';
+  }
+  if (host.endsWith('.de') || /(?:heise|spiegel|de\.wikipedia)/.test(full)) {
+    return 'de';
+  }
+  if (host.endsWith('.es') || /(?:elpais|es\.wikipedia)/.test(full)) {
+    return 'es';
+  }
+  return fallback ?? 'en';
+}
+
+function buildMockPaneTranslation(
+  pane: MockPaneState,
+  settings: TildeSettings,
+  detectedOverride?: string | null,
+): PaneTranslationState {
+  const parsed = safeParseUrl(pane.url);
+  const isHttp = Boolean(parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:'));
+  const host = isHttp ? parsed!.hostname.toLowerCase().replace(/\.$/, '') : '';
+  const existing = pane.translation ?? null;
+  const detectedLanguage = isHttp
+    ? detectedOverride !== undefined
+      ? detectedOverride
+      : (existing?.detectedLanguage ?? inferMockLanguageForUrl(pane.url))
+    : null;
+  const preferredTarget = normalizePreferredLanguageTag(
+    settings.translationPreferredLanguage,
+    DEFAULT_TRANSLATION_LANGUAGE,
+  );
+  const defaultMode: TranslationDisplayMode =
+    settings.translationDefaultMode === 'bilingual' ? 'bilingual' : 'replace';
+  const neverSites = settings.translationNeverTranslateSites ?? [];
+  const neverLangs = settings.translationNeverTranslateLanguages ?? [];
+  const siteNeverTranslate = Boolean(host && neverSites.includes(host));
+  const languageNeverTranslate = Boolean(
+    detectedLanguage && neverLangs.some((code) => areSameTranslationLanguage(code, detectedLanguage)),
+  );
+  const isActive =
+    existing?.status === 'translated' ||
+    existing?.status === 'translating' ||
+    existing?.status === 'downloading-pack';
+
+  return {
+    paneId: pane.id,
+    detectedLanguage,
+    sourceLanguage: existing?.sourceLanguage ?? detectedLanguage,
+    targetLanguage: isActive && existing?.targetLanguage ? existing.targetLanguage : preferredTarget,
+    mode: existing?.mode ?? defaultMode,
+    status: isHttp ? (existing?.status ?? 'idle') : 'idle',
+    error: existing?.error ?? null,
+    available: isHttp,
+    translatedBlockCount: existing?.translatedBlockCount,
+    totalBlockCount: existing?.totalBlockCount,
+    siteNeverTranslate,
+    languageNeverTranslate,
+  };
+}
+
+function syncMockPaneTranslationFlags(store: MockStore): void {
+  for (const pane of allStorePanes(store)) {
+    pane.translation = buildMockPaneTranslation(pane, store.settings);
+  }
 }
 
 function buildSearchUrl(query: string, settings: TildeSettings): string {
@@ -533,9 +636,10 @@ function makePane(
     isSleeping?: boolean;
     sleptAt?: number;
     securityState?: SiteSecurityState;
+    detectedLanguage?: string | null;
   } = {},
 ): MockPaneState {
-  return {
+  const pane: MockPaneState = {
     id,
     url,
     title,
@@ -550,6 +654,12 @@ function makePane(
     isSleeping: options.isSleeping ?? false,
     sleptAt: options.sleptAt,
   };
+  pane.translation = buildMockPaneTranslation(
+    pane,
+    createDefaultSettings(),
+    options.detectedLanguage,
+  );
+  return pane;
 }
 
 function createTabState(url?: string, zoomLevel = 1): MockTabState {
@@ -579,6 +689,7 @@ function createInitialStore(): MockStore {
     'pane-article',
     'https://thequietreturn.example/field-notes',
     'The Quiet Return of Tiling',
+    { detectedLanguage: 'ja' },
   );
   const stream = makePane(
     'pane-stream',
@@ -1012,6 +1123,8 @@ function createInitialStore(): MockStore {
     },
     updateCheckTimer: null,
     updateDownloadTimers: [],
+    translationLanguages: FALLBACK_TRANSLATION_LANGUAGES.map((entry) => ({ ...entry })),
+    translationTimers: new Map(),
   };
 }
 
@@ -1286,6 +1399,7 @@ function layoutTab(
     isSleeping: Boolean(pane.isSleeping),
     sleptAt: pane.isSleeping ? pane.sleptAt : undefined,
     isZoomed,
+    translation: pane.translation ? { ...pane.translation } : null,
     rect: { ...rect },
     headerRect: {
       x: rect.x,
@@ -1522,6 +1636,7 @@ function buildWorkspaceSnapshot(store: MockStore): WorkspaceSnapshot {
         isSleeping: Boolean(entry.pane.isSleeping),
         sleptAt: entry.pane.isSleeping ? entry.pane.sleptAt : undefined,
         isZoomed: false,
+        translation: entry.pane.translation ? { ...entry.pane.translation } : null,
         rect,
         headerRect,
         contentRect: {
@@ -3234,6 +3349,11 @@ export function createMockShellBridge(): TildeShellBridge {
       pane.error = null;
       pane.isSleeping = false;
       pane.sleptAt = undefined;
+      pane.translation = buildMockPaneTranslation(
+        { ...pane, translation: null },
+        store.settings,
+        inferMockLanguageForUrl(parsed.url),
+      );
       recordHistory(store, parsed.url, parsed.title);
       runMockLoad(pane, 550);
     },
@@ -4185,7 +4305,43 @@ export function createMockShellBridge(): TildeShellBridge {
       if (patch.passwordManagerRequireTouchId !== undefined) {
         next.passwordManagerRequireTouchId = Boolean(patch.passwordManagerRequireTouchId);
       }
+      if (patch.translationPreferredLanguage !== undefined) {
+        next.translationPreferredLanguage = normalizePreferredLanguageTag(
+          patch.translationPreferredLanguage,
+          DEFAULT_TRANSLATION_LANGUAGE,
+        );
+      }
+      if (patch.translationDefaultMode !== undefined) {
+        next.translationDefaultMode =
+          patch.translationDefaultMode === 'bilingual' ? 'bilingual' : 'replace';
+      }
+      if (patch.translationNeverTranslateSites !== undefined) {
+        next.translationNeverTranslateSites = Array.from(
+          new Set(
+            patch.translationNeverTranslateSites
+              .map((site) => {
+                const trimmed = site.trim().toLowerCase().replace(/\.$/, '');
+                if (!trimmed) return '';
+                const parsed = safeParseUrl(
+                  /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`,
+                );
+                return parsed?.hostname?.toLowerCase().replace(/\.$/, '') ?? trimmed;
+              })
+              .filter(Boolean),
+          ),
+        );
+      }
+      if (patch.translationNeverTranslateLanguages !== undefined) {
+        next.translationNeverTranslateLanguages = Array.from(
+          new Set(
+            patch.translationNeverTranslateLanguages
+              .map((code) => normalizeLanguageBaseTag(code))
+              .filter((code): code is string => Boolean(code)),
+          ),
+        );
+      }
       store.settings = next;
+      syncMockPaneTranslationFlags(store);
       if (patch.paneHeaderAutoHide !== undefined) {
         store.paneHeaderAutoHide = next.paneHeaderAutoHide;
       }
@@ -4201,6 +4357,7 @@ export function createMockShellBridge(): TildeShellBridge {
 
     async resetSettings() {
       store.settings = createDefaultSettings();
+      syncMockPaneTranslationFlags(store);
       store.paneHeaderAutoHide = store.settings.paneHeaderAutoHide;
       store.tabBarMode = store.settings.defaultTabBarMode;
       if (typeof document !== 'undefined') {
@@ -4942,6 +5099,16 @@ export function createMockShellBridge(): TildeShellBridge {
           paneId: autofillData.paneId,
           ...(anchorRect ? { anchorRect } : {}),
           passwordAutofill: autofillData,
+        };
+      } else if (state.kind === 'translation') {
+        const targetPaneId =
+          state.translationTargetPaneId || state.paneId || store.activePaneId;
+        store.topPopover = {
+          ...state,
+          kind: 'translation',
+          paneId: targetPaneId || undefined,
+          translationTargetPaneId: targetPaneId || null,
+          ...(anchorRect ? { anchorRect } : {}),
         };
       } else {
         store.topPopover = {
@@ -5692,6 +5859,255 @@ export function createMockShellBridge(): TildeShellBridge {
       emit();
       return true;
     },
+
+    async getPaneTranslationState(paneId: string): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const next = buildMockPaneTranslation(loc.pane, store.settings);
+      loc.pane.translation = next;
+      return { ...next };
+    },
+
+    async translatePane(
+      paneId: string,
+      options?: TranslatePaneOptions,
+    ): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const { pane } = loc;
+      const existingTimers = store.translationTimers.get(pane.id);
+      if (existingTimers) {
+        for (const timer of existingTimers) {
+          clearTimeout(timer);
+        }
+        store.translationTimers.delete(pane.id);
+      }
+
+      const base = buildMockPaneTranslation(pane, store.settings);
+      const targetLanguage = normalizePreferredLanguageTag(
+        options?.targetLanguage || base.targetLanguage || store.settings.translationPreferredLanguage,
+        DEFAULT_TRANSLATION_LANGUAGE,
+      );
+      const mode: TranslationDisplayMode =
+        options?.mode ?? base.mode ?? store.settings.translationDefaultMode ?? 'replace';
+      const sourceLanguage =
+        options?.sourceLanguage !== undefined ? options.sourceLanguage : base.sourceLanguage;
+      const targetOption = store.translationLanguages.find(
+        (lang) => lang.code.toLowerCase() === targetLanguage.toLowerCase(),
+      );
+      const needsPack = Boolean(targetOption && targetOption.installed === false);
+      const totalBlockCount = 24;
+      const initialStatus: TranslationStatus = needsPack ? 'downloading-pack' : 'translating';
+
+      pane.translation = {
+        ...base,
+        sourceLanguage,
+        targetLanguage,
+        mode,
+        status: initialStatus,
+        error: null,
+        translatedBlockCount: needsPack ? 0 : 8,
+        totalBlockCount,
+      };
+      emit();
+
+      const timers: Array<ReturnType<typeof setTimeout>> = [];
+      const startTranslating = (): void => {
+        if (targetOption) {
+          targetOption.installed = true;
+        }
+        if (!pane.translation || pane.translation.status === 'idle') {
+          return;
+        }
+        pane.translation = {
+          ...pane.translation,
+          status: 'translating',
+          translatedBlockCount: 14,
+          totalBlockCount,
+        };
+        emit();
+        timers.push(
+          setTimeout(() => {
+            if (!pane.translation || pane.translation.status === 'idle') {
+              return;
+            }
+            pane.translation = {
+              ...pane.translation,
+              status: 'translated',
+              translatedBlockCount: totalBlockCount,
+              totalBlockCount,
+              error: null,
+            };
+            store.translationTimers.delete(pane.id);
+            emit();
+          }, 180),
+        );
+      };
+
+      if (needsPack) {
+        timers.push(setTimeout(startTranslating, 260));
+      } else {
+        timers.push(setTimeout(startTranslating, 120));
+      }
+      store.translationTimers.set(pane.id, timers);
+      return { ...pane.translation };
+    },
+
+    async setPaneTranslationTargetLanguage(
+      paneId: string,
+      targetLanguage: string,
+    ): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const normalized = normalizePreferredLanguageTag(
+        targetLanguage,
+        DEFAULT_TRANSLATION_LANGUAGE,
+      );
+      const current = buildMockPaneTranslation(loc.pane, store.settings);
+      const wasActive =
+        current.status === 'translated' ||
+        current.status === 'translating' ||
+        current.status === 'downloading-pack';
+      loc.pane.translation = {
+        ...current,
+        targetLanguage: normalized,
+      };
+      emit();
+      if (wasActive) {
+        return bridge.translatePane!(loc.pane.id, {
+          sourceLanguage: current.sourceLanguage,
+          targetLanguage: normalized,
+          mode: current.mode,
+        });
+      }
+      return { ...loc.pane.translation };
+    },
+
+    async setPaneTranslationMode(
+      paneId: string,
+      mode: TranslationDisplayMode,
+    ): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const nextMode: TranslationDisplayMode = mode === 'bilingual' ? 'bilingual' : 'replace';
+      const current = buildMockPaneTranslation(loc.pane, store.settings);
+      loc.pane.translation = {
+        ...current,
+        mode: nextMode,
+      };
+      emit();
+      return { ...loc.pane.translation };
+    },
+
+    async revertPaneTranslation(paneId: string): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const existingTimers = store.translationTimers.get(loc.pane.id);
+      if (existingTimers) {
+        for (const timer of existingTimers) {
+          clearTimeout(timer);
+        }
+        store.translationTimers.delete(loc.pane.id);
+      }
+      const current = buildMockPaneTranslation(loc.pane, store.settings);
+      loc.pane.translation = {
+        ...current,
+        status: 'idle',
+        error: null,
+        translatedBlockCount: undefined,
+        totalBlockCount: undefined,
+      };
+      emit();
+      return { ...loc.pane.translation };
+    },
+
+    async setNeverTranslateSite(
+      hostOrUrl: string,
+      neverTranslate: boolean,
+      paneId?: string,
+    ): Promise<boolean> {
+      const parsed = safeParseUrl(
+        /^[a-z][a-z0-9+.-]*:\/\//i.test(hostOrUrl.trim())
+          ? hostOrUrl.trim()
+          : `https://${hostOrUrl.trim()}`,
+      );
+      const host = (parsed?.hostname || hostOrUrl.trim()).toLowerCase().replace(/\.$/, '');
+      if (!host) {
+        return false;
+      }
+      const existing = store.settings.translationNeverTranslateSites ?? [];
+      const nextSites = neverTranslate
+        ? Array.from(new Set([...existing, host]))
+        : existing.filter((entry) => entry !== host);
+      await bridge.updateSettings!({ translationNeverTranslateSites: nextSites });
+      if (neverTranslate && paneId) {
+        await bridge.revertPaneTranslation!(paneId);
+      }
+      pushToast(
+        neverTranslate
+          ? `Will never translate ${host}`
+          : `Translation enabled for ${host}`,
+        'neutral',
+      );
+      emit();
+      return true;
+    },
+
+    async setNeverTranslateLanguage(
+      languageCode: string,
+      neverTranslate: boolean,
+      paneId?: string,
+    ): Promise<boolean> {
+      const baseTag = normalizeLanguageBaseTag(languageCode);
+      if (!baseTag) {
+        return false;
+      }
+      const existing = store.settings.translationNeverTranslateLanguages ?? [];
+      const nextLangs = neverTranslate
+        ? Array.from(new Set([...existing, baseTag]))
+        : existing.filter((entry) => entry !== baseTag);
+      await bridge.updateSettings!({ translationNeverTranslateLanguages: nextLangs });
+      if (neverTranslate && paneId) {
+        await bridge.revertPaneTranslation!(paneId);
+      }
+      const label = formatLanguageName(baseTag, store.translationLanguages);
+      pushToast(
+        neverTranslate
+          ? `Will never translate ${label}`
+          : `Translation enabled for ${label}`,
+        'neutral',
+      );
+      emit();
+      return true;
+    },
+
+    async listTranslationLanguages(): Promise<TranslationLanguageOption[]> {
+      return store.translationLanguages.map((entry) => ({ ...entry }));
+    },
+
+    async detectPaneLanguage(paneId: string): Promise<PaneTranslationState | null> {
+      const loc = findPaneLocation(store, paneId || store.activePaneId);
+      if (!loc) {
+        return null;
+      }
+      const detected = inferMockLanguageForUrl(
+        loc.pane.url,
+        loc.pane.translation?.detectedLanguage,
+      );
+      loc.pane.translation = buildMockPaneTranslation(loc.pane, store.settings, detected);
+      emit();
+      return { ...loc.pane.translation };
+    },
   };
 
   runtime.shellBridge = bridge;
@@ -5975,6 +6391,32 @@ export function createMockCommandBridge(): TildeCommandBridge {
           break;
         case 'install-update':
           await shell.quitAndInstallUpdate?.();
+          break;
+        case 'translate-page':
+          if (activeId) {
+            await shell.translatePane?.(activeId);
+          }
+          break;
+        case 'toggle-bilingual-translation':
+          if (activeId) {
+            const current = await shell.getPaneTranslationState?.(activeId);
+            const isActive =
+              current?.status === 'translated' ||
+              current?.status === 'translating' ||
+              current?.status === 'downloading-pack';
+            if (!isActive) {
+              await shell.translatePane?.(activeId, { mode: 'bilingual' });
+            } else {
+              const nextMode: TranslationDisplayMode =
+                current?.mode === 'bilingual' ? 'replace' : 'bilingual';
+              await shell.setPaneTranslationMode?.(activeId, nextMode);
+            }
+          }
+          break;
+        case 'show-original-page':
+          if (activeId) {
+            await shell.revertPaneTranslation?.(activeId);
+          }
           break;
         default:
           break;

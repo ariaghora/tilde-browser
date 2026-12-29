@@ -13,6 +13,11 @@ import { Favicon } from '../shared/Favicon';
 import { compactDomain, displayTitle } from '../shared/format';
 import { SheetSurface } from '../primitives';
 import {
+  DEFAULT_TRANSLATION_LANGUAGE,
+  formatLanguageName,
+  isTranslationActiveState,
+} from '../shared/translation';
+import {
   ArrowUpRightIcon,
   ClipboardIcon,
   Code2Icon,
@@ -24,6 +29,7 @@ import {
   GlobeIcon,
   HistoryIcon,
   KeyRoundIcon,
+  LanguagesIcon,
   LayersIcon,
   LayoutGridIcon,
   Maximize2Icon,
@@ -244,6 +250,13 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         (workspace.zoomedPaneId && workspace.zoomedPaneId === workspace.activePaneId),
     );
     const activeTabPinned = Boolean(activeTab?.pinned);
+    const activeTranslation = activePane?.translation ?? null;
+    const activeTranslationActive = isTranslationActiveState(activeTranslation?.status);
+    const activeTranslationTarget = formatLanguageName(
+      activeTranslation?.targetLanguage ||
+        workspace.settings?.translationPreferredLanguage ||
+        DEFAULT_TRANSLATION_LANGUAGE,
+    );
 
     // 1. Open Panes & Tabs
     const openItems: CommandResultItem[] = [];
@@ -586,6 +599,32 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         subtitle: 'Generate a strong random password and copy it to the clipboard',
         keywords: 'generate password strong random secret credential copy clipboard',
         icon: <SparklesIcon size={16} />,
+      },
+      {
+        actionId: 'translate-page',
+        title: 'Translate Page',
+        subtitle: activeTranslation?.detectedLanguage
+          ? `Translate from ${formatLanguageName(activeTranslation.detectedLanguage)} to ${activeTranslationTarget}`
+          : `Translate active pane to ${activeTranslationTarget}`,
+        keywords: 'translate page language on-device convert foreign text',
+        icon: <LanguagesIcon size={16} />,
+      },
+      {
+        actionId: 'toggle-bilingual-translation',
+        title: 'Toggle Bilingual Translation',
+        subtitle:
+          activeTranslationActive && activeTranslation?.mode === 'bilingual'
+            ? 'Switch active pane to Replace mode'
+            : 'Show translation alongside original text',
+        keywords: 'translate bilingual dual side by side language mode replace',
+        icon: <LanguagesIcon size={16} />,
+      },
+      {
+        actionId: 'show-original-page',
+        title: 'Show Original Page',
+        subtitle: activeTranslationActive ? 'Restore untranslated page text' : undefined,
+        keywords: 'translate revert show original restore untranslated page',
+        icon: <LanguagesIcon size={16} />,
       },
       {
         actionId: 'check-for-updates',
