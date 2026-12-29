@@ -1270,13 +1270,17 @@ test('PaneViewManager relays translation IPC to TranslationService and resets on
       return { source: 'ja', target, status: 'installed' };
     },
     async prepare({ target }) {
-      return { source: 'ja', target, status: 'installed' };
+      return { source: 'ja', target, status: 'installed', prepared: true };
     },
-    async translate({ texts, target }) {
+    async translate({ items, target }) {
       return {
         source: 'ja',
         target,
-        translations: texts.map((text) => `[en] ${text}`),
+        usedHeadless: true,
+        translations: items.map((item, index) => ({
+          id: item.id ?? String(index),
+          text: `[en] ${item.text}`,
+        })),
       };
     },
     cancelScope() {
