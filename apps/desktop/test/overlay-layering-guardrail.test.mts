@@ -166,6 +166,7 @@ test('overlay layering guardrail: TopPopoverKind parity across contract, bridge-
     'pane-overflow-menu',
     'tabbar-overflow-menu',
     'profile-switcher',
+    'translation',
   ];
 
   const contractSrc = fs.readFileSync(

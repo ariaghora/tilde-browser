@@ -10,6 +10,8 @@ import type * as OverlayWindowModule from '../src/main/overlay-window';
 import type * as SwipeIndicatorModule from '../src/main/swipe-indicator-window';
 import type * as PaneViewManagerModule from '../src/main/pane-view-manager';
 import type * as ContractModule from '../src/shared/contract';
+import type * as CommandBarModule from '../src/main/command-bar-window';
+import type * as TranslationServiceModule from '../src/main/translation-service';
 import type * as TilingControllerModule from '../src/main/tiling-core-controller';
 
 // ---------------------------------------------------------------------------
@@ -75,6 +77,10 @@ class FakeWebContents extends EventEmitter {
   setAudioMuted(_muted: boolean): void {}
 
   setZoomLevel(_level: number): void {}
+
+  reload(): void {
+    this.emit('did-start-navigation', {}, this.lastUrl, false, true);
+  }
 
   setWindowOpenHandler(handler: (details: unknown) => unknown): void {
     this.windowOpenHandler = handler;
@@ -246,6 +252,8 @@ const swipeIndicatorMod = require('../dist/main/swipe-indicator-window.js') as t
 const paneViewMod = require('../dist/main/pane-view-manager.js') as typeof PaneViewManagerModule;
 const contractMod = require('../dist/shared/contract.js') as typeof ContractModule;
 const controllerMod = require('../dist/main/tiling-core-controller.js') as typeof TilingControllerModule;
+const commandBarMod = require('../dist/main/command-bar-window.js') as typeof CommandBarModule;
+const translationServiceMod = require('../dist/main/translation-service.js') as typeof TranslationServiceModule;
 
 moduleInternals._load = originalModuleLoad;
 
@@ -387,6 +395,11 @@ test('hasActiveTopLayerSurface & requiresFullWindowTopLayerSurface return true f
     'url-autocomplete',
     'tab-context-menu',
     'pane-devtools-menu',
+    'pane-overflow-menu',
+    'tabbar-overflow-menu',
+    'profile-switcher',
+    'password-autofill',
+    'translation',
   ];
 
   for (const kind of interactiveKinds) {
@@ -1186,4 +1199,193 @@ test('TopPopoverController mounts compact overlay for pendingPasswordSavePrompt 
   assert.equal(ctrl.syncActiveState(makeBaseSnapshot()), false);
   assert.equal(ctrl.isMounted(), false);
   ctrl.dispose();
+});
+
+test('TopPopoverController mounts full-window for translation popover and detaches cleanly on close', () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  const ctrl = new topPopoverMod.TopPopoverController({
+    window: hostWin as unknown as import('electron').BaseWindow,
+    log: () => {},
+  });
+
+  const translationSnap = makeBaseSnapshot({
+    topPopover: {
+      kind: 'translation',
+      paneId: 'pane-1',
+      translationTargetPaneId: 'pane-1',
+      anchorRect: { x: 620, y: 52, width: 24, height: 24 },
+      placement: 'below',
+    },
+  });
+
+  assert.equal(topPopoverMod.hasActiveTopLayerSurface(translationSnap), true);
+  assert.equal(topPopoverMod.requiresFullWindowTopLayerSurface(translationSnap), true);
+  assert.equal(ctrl.syncActiveState(translationSnap), true);
+  assert.equal(ctrl.isMounted(), true);
+  assert.deepEqual(ctrl.getAppliedBounds(), { x: 0, y: 0, width: 1440, height: 900 });
+
+  // Closing detaches #top-popover cleanly.
+  assert.equal(ctrl.syncActiveState(makeBaseSnapshot()), false);
+  assert.equal(ctrl.isMounted(), false);
+  ctrl.dispose();
+});
+
+test('PaneViewManager relays translation IPC to TranslationService and resets on navigation, reload, and close', async () => {
+  const hostWin = makeFakeHostWindow({ x: 0, y: 0, width: 1440, height: 900 });
+  let paneManager!: PaneViewManagerModule.PaneViewManager;
+
+  const fakeBackend: TranslationServiceModule.TranslationBackend = {
+    async detect() {
+      return {
+        language: 'ja',
+        confidence: 0.98,
+        hypotheses: [{ language: 'ja', confidence: 0.98 }],
+      };
+    },
+    async listLanguages() {
+      return {
+        languages: [
+          {
+            identifier: 'en',
+            languageCode: 'en',
+            script: null,
+            region: null,
+            displayName: 'English',
+            nativeName: 'English',
+            statusToTarget: 'installed',
+          },
+          {
+            identifier: 'ja',
+            languageCode: 'ja',
+            script: null,
+            region: null,
+            displayName: 'Japanese',
+            nativeName: '日本語',
+            statusToTarget: 'installed',
+          },
+        ],
+      };
+    },
+    async checkAvailability({ target }) {
+      return { source: 'ja', target, status: 'installed' };
+    },
+    async prepare({ target }) {
+      return { source: 'ja', target, status: 'installed' };
+    },
+    async translate({ texts, target }) {
+      return {
+        source: 'ja',
+        target,
+        translations: texts.map((text) => `[en] ${text}`),
+      };
+    },
+    cancelScope() {
+      return 0;
+    },
+    dispose() {},
+  };
+
+  const translationService = translationServiceMod.createTranslationService({
+    backend: fakeBackend,
+    batchCoalesceMs: 1,
+    config: { preferredLanguage: 'en', defaultMode: 'replace' },
+    paneMessenger: {
+      sendExtractSample: (paneId, payload) => {
+        paneManager.sendTranslationExtractSample(paneId, payload);
+      },
+      sendStart: (paneId, payload) => {
+        paneManager.sendTranslationStart(paneId, payload);
+      },
+      sendApplyBatch: (paneId, payload) => {
+        paneManager.sendTranslationApplyBatch(paneId, payload);
+      },
+      sendSetMode: (paneId, payload) => {
+        paneManager.sendTranslationSetMode(paneId, payload);
+      },
+      sendRevert: (paneId, payload) => {
+        paneManager.sendTranslationRevert(paneId, payload);
+      },
+    },
+  });
+
+  paneManager = new paneViewMod.PaneViewManager({
+    contentView: hostWin.contentView as unknown as PaneViewManagerModule.PaneViewManagerOptions['contentView'],
+    window: hostWin as unknown as import('electron').BaseWindow,
+    userAgent: 'TildeTest/1.0',
+    translationService,
+    callbacks: {
+      onMetadata: () => {},
+      onRequestNewTab: () => {},
+      onFocus: () => {},
+    },
+    log: () => {},
+  });
+
+  const snap = makeBaseSnapshot();
+  snap.panes[0]!.url = 'https://ja.example.com/article';
+  paneManager.sync(snap, { openPaneIds: new Set(['pane-1']) });
+
+  const wc = paneManager.getWebContents('pane-1') as unknown as FakeWebContents;
+  assert.ok(wc, 'expected live WebContents for pane-1');
+
+  // 1. Uplink sample report updates detected language in TranslationService.
+  paneManager.handleTranslationSampleReport('pane-1', {
+    url: 'https://ja.example.com/article',
+    htmlLang: 'ja',
+    sampleText: 'これはテスト用の日本語の文章です。',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(translationService.getPaneState('pane-1')?.detectedLanguage, 'ja');
+
+  // 2. Starting translation pushes translationStart down to the pane WebContents.
+  const started = await translationService.translatePane('pane-1');
+  assert.ok(started);
+  const startMsg = wc.sentMessages.find(
+    (m) => m.channel === contractMod.IPC_CHANNELS.pane.translationStart,
+  );
+  assert.ok(startMsg, 'expected translationStart IPC to be pushed to pane WebContents');
+  const sessionId = (startMsg.args[0] as { sessionId: string }).sessionId;
+
+  // 3. Uplink extracted blocks trigger backend translation and push translationApplyBatch down.
+  paneManager.handleTranslationBlocksExtracted('pane-1', {
+    sessionId,
+    url: 'https://ja.example.com/article',
+    blocks: [{ id: 'b1', text: 'こんにちは世界', inViewport: true }],
+    totalDiscoveredBlocks: 1,
+  });
+  await translationService.flushPendingBatches('pane-1');
+  assert.equal(translationService.getPaneState('pane-1')?.status, 'translated');
+  assert.ok(
+    wc.sentMessages.some((m) => m.channel === contractMod.IPC_CHANNELS.pane.translationApplyBatch),
+    'expected translationApplyBatch IPC to be pushed to pane WebContents',
+  );
+
+  // 4. In-page SPA navigation preserves active translation session.
+  wc.emit('did-navigate-in-page', {}, 'https://ja.example.com/article#section-2', true);
+  assert.equal(translationService.getPaneState('pane-1')?.status, 'translated');
+
+  // 5. Cross-document navigation / reload clears translation state.
+  paneManager.reload('pane-1');
+  assert.equal(translationService.getPaneState('pane-1')?.status, 'idle');
+  assert.equal(translationService.getPaneState('pane-1')?.detectedLanguage, null);
+
+  // 6. Closing the pane removes its translation state cleanly.
+  paneManager.sync(makeBaseSnapshot({ panes: [] }), { openPaneIds: new Set() });
+  assert.equal(translationService.getPaneState('pane-1'), null);
+
+  paneManager.disposeAll();
+  translationService.dispose();
+});
+
+test('executeCommandBarAction dispatches translate-page, toggle-bilingual-translation, and show-original-page', () => {
+  const called: string[] = [];
+  const handlers: CommandBarModule.CommandBarActionHandlers = {
+    translatePage: () => called.push('translate-page'),
+    toggleBilingualTranslation: () => called.push('toggle-bilingual-translation'),
+    showOriginalPage: () => called.push('show-original-page'),
+  };
+  assert.equal(commandBarMod.executeCommandBarAction('translate-page', handlers).handled, true);
+  assert.equal(commandBarMod.executeCommandBarAction('toggle-bilingual-translation', handlers).handled, true);
+  assert.equal(commandBarMod.executeCommandBarAction('show-original-page', handlers).handled, true);
+  assert.deepEqual(called, ['translate-page', 'toggle-bilingual-translation', 'show-original-page']);
 });
