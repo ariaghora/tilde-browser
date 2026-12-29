@@ -56,11 +56,18 @@ if (fs.existsSync(distSettingsPath)) {
 const { TILDE_DATA_DIR_ENV } = atomicFs;
 const {
   DEFAULT_TILDE_SETTINGS,
+  DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
   SETTINGS_FILE_NAME,
   VALID_THEME_PREFERENCES,
+  VALID_TRANSLATION_DISPLAY_MODES,
   SettingsStore,
   createSettingsStore,
   normalizeSettings,
+  normalizeNeverTranslateLanguages,
+  normalizeNeverTranslateSites,
+  normalizeTranslationLanguageBaseTag,
+  normalizeTranslationSiteHost,
+  resolveDefaultTranslationLanguage,
 } = settingsMod;
 const {
   SEARCH_ENGINE_TEMPLATES,
@@ -112,12 +119,30 @@ test('DEFAULT_TILDE_SETTINGS exposes canonical defaults and storage barrel re-ex
       autoOfferSave: true,
       requireTouchId: true,
     },
+    translation: {
+      preferredLanguage: DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+      defaultMode: 'replace',
+      neverTranslateSites: [],
+      neverTranslateLanguages: [],
+    },
   });
+  assert.match(
+    DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+    /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?$/,
+  );
 
   assert.equal(storageBarrel.SettingsStore, SettingsStore);
   assert.equal(storageBarrel.createSettingsStore, createSettingsStore);
   assert.equal(storageBarrel.DEFAULT_TILDE_SETTINGS, DEFAULT_TILDE_SETTINGS);
   assert.equal(storageBarrel.VALID_THEME_PREFERENCES, VALID_THEME_PREFERENCES);
+  assert.equal(
+    storageBarrel.VALID_TRANSLATION_DISPLAY_MODES,
+    VALID_TRANSLATION_DISPLAY_MODES,
+  );
+  assert.equal(
+    storageBarrel.DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+    DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+  );
 });
 
 test('SettingsStore honors TILDE_DATA_DIR, starts with defaults, and returns defensive clones', () => {
@@ -134,8 +159,12 @@ test('SettingsStore honors TILDE_DATA_DIR, starts with defaults, and returns def
     // Mutating returned snapshot must not affect store state.
     snapshot.general.searchEngine = 'kagi';
     snapshot.memorySaver.excludedDomains.push('example.com');
+    snapshot.translation.neverTranslateSites.push('example.com');
+    snapshot.translation.neverTranslateLanguages.push('ja');
     assert.equal(store.get().general.searchEngine, 'google');
     assert.deepEqual(store.get().memorySaver.excludedDomains, []);
+    assert.deepEqual(store.get().translation.neverTranslateSites, []);
+    assert.deepEqual(store.get().translation.neverTranslateLanguages, []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -588,6 +617,183 @@ test('SettingsStore persists passwords settings, supports partial patches, norma
       autoOfferSave: true,
       requireTouchId: true,
     });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore persists translation settings, sanitizes hosts and BCP-47 language tags, and round-trips cleanly', () => {
+  const dir = makeTempDir();
+  try {
+    assert.deepEqual([...VALID_TRANSLATION_DISPLAY_MODES], ['replace', 'bilingual']);
+
+    // 1. Default locale resolution and fallback behavior.
+    assert.equal(resolveDefaultTranslationLanguage('en-US'), 'en');
+    assert.equal(resolveDefaultTranslationLanguage('ko_KR.UTF-8'), 'ko');
+    assert.equal(resolveDefaultTranslationLanguage('JA-jp'), 'ja');
+    assert.equal(resolveDefaultTranslationLanguage('zh-hans-CN'), 'zh-Hans');
+    assert.equal(resolveDefaultTranslationLanguage('zh_HANT_TW.UTF-8'), 'zh-Hant');
+    assert.equal(resolveDefaultTranslationLanguage(''), 'en');
+    assert.equal(resolveDefaultTranslationLanguage('invalid-locale-tag!'), 'en');
+
+    // 2. Hostname and BCP-47 base tag sanitization helpers.
+    assert.equal(normalizeTranslationSiteHost('Example.COM'), 'example.com');
+    assert.equal(
+      normalizeTranslationSiteHost('https://News.YCombinator.com:443/item?id=1'),
+      'news.ycombinator.com',
+    );
+    assert.equal(normalizeTranslationSiteHost('http://localhost:5173/path'), 'localhost');
+    assert.equal(normalizeTranslationSiteHost('docs.github.com.'), 'docs.github.com');
+    assert.equal(normalizeTranslationSiteHost('sub.example.org:8443/page'), 'sub.example.org');
+    assert.equal(normalizeTranslationSiteHost('about:blank'), null);
+    assert.equal(normalizeTranslationSiteHost('javascript:alert(1)'), null);
+    assert.equal(normalizeTranslationSiteHost('file:///Users/test'), null);
+    assert.equal(normalizeTranslationSiteHost('alice@example.com'), null);
+    assert.equal(normalizeTranslationSiteHost('not a host'), null);
+    assert.equal(normalizeTranslationSiteHost(''), null);
+
+    assert.deepEqual(
+      normalizeNeverTranslateSites([
+        '  GitHub.COM ',
+        'https://github.com/tilde',
+        'github.com.',
+        'https://Docs.RS:443/tokio',
+        'localhost:3000',
+        'about:blank',
+        'file:///etc/hosts',
+        '',
+        '   ',
+        42,
+      ]),
+      ['github.com', 'docs.rs', 'localhost'],
+    );
+
+    assert.equal(normalizeTranslationLanguageBaseTag('EN-us'), 'en');
+    assert.equal(normalizeTranslationLanguageBaseTag('ko_KR.UTF-8'), 'ko');
+    assert.equal(normalizeTranslationLanguageBaseTag('zh-Hans-CN'), 'zh');
+    assert.equal(normalizeTranslationLanguageBaseTag('FIL-ph'), 'fil');
+    assert.equal(normalizeTranslationLanguageBaseTag('123'), null);
+    assert.equal(normalizeTranslationLanguageBaseTag('english'), null);
+    assert.equal(normalizeTranslationLanguageBaseTag('en/us'), null);
+
+    assert.deepEqual(
+      normalizeNeverTranslateLanguages([
+        'EN-us',
+        'en',
+        '  ko_KR.UTF-8 ',
+        'KO',
+        'ja-JP',
+        'zh-Hans-CN',
+        'zh-Hant-TW',
+        'invalid!',
+        '',
+        null,
+        99,
+      ]),
+      ['en', 'ko', 'ja', 'zh'],
+    );
+
+    // 3. Fresh store defaults and defensive cloning.
+    const store = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(store.get().translation, {
+      preferredLanguage: DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+      defaultMode: 'replace',
+      neverTranslateSites: [],
+      neverTranslateLanguages: [],
+    });
+
+    const events: Array<{
+      prev: SettingsStoreModule.TranslationSettings;
+      next: SettingsStoreModule.TranslationSettings;
+    }> = [];
+    store.onChange((next, prev) => {
+      events.push({ prev: prev.translation, next: next.translation });
+    });
+
+    // 4. Sanitized update + round-trip persistence + no-op deduplication.
+    const updated = store.update({
+      translation: {
+        preferredLanguage: 'KO-kr',
+        defaultMode: 'bilingual',
+        neverTranslateSites: [
+          'https://Example.COM/docs',
+          'example.com.',
+          'Docs.Example.org:8080/guide',
+          'javascript:void(0)',
+        ],
+        neverTranslateLanguages: ['EN-us', 'en_GB', 'ja-JP', 'bad-tag!'],
+      },
+    });
+    assert.deepEqual(updated.translation, {
+      preferredLanguage: 'ko',
+      defaultMode: 'bilingual',
+      neverTranslateSites: ['example.com', 'docs.example.org'],
+      neverTranslateLanguages: ['en', 'ja'],
+    });
+    assert.equal(events.length, 1);
+
+    // Semantically identical patch must not emit a duplicate onChange event.
+    store.update({
+      translation: {
+        preferredLanguage: 'ko_KR.UTF-8',
+        defaultMode: 'bilingual',
+        neverTranslateSites: ['EXAMPLE.COM', 'https://docs.example.org/'],
+        neverTranslateLanguages: ['en', 'JA'],
+      },
+    });
+    assert.equal(events.length, 1);
+
+    // Partial patch preserves untouched translation fields and unrelated sections.
+    const afterPartial = store.update({
+      translation: { preferredLanguage: 'zh-hans-CN' },
+      general: { searchEngine: 'kagi' },
+    });
+    assert.deepEqual(afterPartial.translation, {
+      preferredLanguage: 'zh-Hans',
+      defaultMode: 'bilingual',
+      neverTranslateSites: ['example.com', 'docs.example.org'],
+      neverTranslateLanguages: ['en', 'ja'],
+    });
+    assert.equal(afterPartial.general.searchEngine, 'kagi');
+    assert.equal(events.length, 2);
+
+    // Reloading from disk preserves persisted translation settings verbatim.
+    const reloaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(reloaded.get().translation, afterPartial.translation);
+
+    // 5. Legacy settings.json without `translation` falls back cleanly to defaults.
+    fs.writeFileSync(
+      store.filePath,
+      JSON.stringify({ general: { searchEngine: 'brave' } }),
+      'utf8',
+    );
+    const legacyLoaded = createSettingsStore({ env: { [TILDE_DATA_DIR_ENV]: dir } });
+    assert.deepEqual(legacyLoaded.get().translation, DEFAULT_TILDE_SETTINGS.translation);
+    assert.equal(legacyLoaded.get().general.searchEngine, 'brave');
+
+    // 6. Flat translation keys and invalid values normalize safely.
+    const normalizedFromFlat = normalizeSettings({
+      translationPreferredLanguage: 'fr-CA',
+      translationDefaultMode: 'bilingual',
+      translationNeverTranslateSites: ['https://MDN.mozilla.org/en-US/'],
+      translationNeverTranslateLanguages: ['de-DE', 'DE'],
+    });
+    assert.deepEqual(normalizedFromFlat.translation, {
+      preferredLanguage: 'fr',
+      defaultMode: 'bilingual',
+      neverTranslateSites: ['mdn.mozilla.org'],
+      neverTranslateLanguages: ['de'],
+    });
+
+    const normalizedInvalid = normalizeSettings({
+      translation: {
+        preferredLanguage: 'not-valid!!!',
+        defaultMode: 'side-by-side',
+        neverTranslateSites: 'example.com',
+        neverTranslateLanguages: 123,
+      },
+    });
+    assert.deepEqual(normalizedInvalid.translation, DEFAULT_TILDE_SETTINGS.translation);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

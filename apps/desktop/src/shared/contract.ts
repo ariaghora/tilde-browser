@@ -110,6 +110,8 @@ export interface PaneSnapshot {
   sleptAt?: number;
   /** True when this pane is currently zoomed to fill the workspace. */
   isZoomed?: boolean;
+  /** Native on-device page translation state for this pane, if available or active. */
+  translation?: PaneTranslationState | null;
 }
 
 export interface FloatingPaneSnapshot extends PaneSnapshot {
@@ -347,6 +349,14 @@ export interface TildeSettings {
   passwordManagerAutoOfferSave?: boolean;
   /** Require macOS Touch ID / user presence before revealing or copying stored passwords (defaults to `true`). */
   passwordManagerRequireTouchId?: boolean;
+  /** Preferred target language BCP-47 tag for native page translation (defaults to macOS/system locale, e.g. `'en'`). */
+  translationPreferredLanguage?: string;
+  /** Default display mode when translating a page (`'replace'` or `'bilingual'`, defaults to `'replace'`). */
+  translationDefaultMode?: TranslationDisplayMode;
+  /** Normalized hostnames that should never offer or run automatic page translation. */
+  translationNeverTranslateSites?: string[];
+  /** Normalized BCP-47 base language tags that should never offer page translation. */
+  translationNeverTranslateLanguages?: string[];
 }
 
 export type TildeSettingsPatch = Partial<TildeSettings>;
@@ -612,6 +622,59 @@ export interface NeverSaveOriginEntry {
   createdAt: number;
 }
 
+export type TranslationDisplayMode = 'replace' | 'bilingual';
+
+export type TranslationStatus =
+  | 'idle'
+  | 'detecting'
+  | 'downloading-pack'
+  | 'translating'
+  | 'translated'
+  | 'error';
+
+export interface TranslationLanguageOption {
+  /** Normalized BCP-47 language code (e.g. `'en'`, `'ko'`, `'ja'`, `'zh-Hans'`). */
+  code: string;
+  /** Localized display name in the UI language (e.g. `'Korean'`). */
+  label: string;
+  /** Endonym / native display name (e.g. `'한국어'`). */
+  nativeLabel?: string;
+  /** True when the on-device translation language pack is already installed locally. */
+  installed?: boolean;
+}
+
+export interface PaneTranslationState {
+  paneId: string;
+  /** Detected page language BCP-47 tag, or `null` if unknown / not yet detected. */
+  detectedLanguage: string | null;
+  /** Active source language BCP-47 tag used for translation (defaults to `detectedLanguage`), or `null`. */
+  sourceLanguage: string | null;
+  /** Target language BCP-47 tag (e.g. user's preferred language or manual selection). */
+  targetLanguage: string;
+  /** Active display mode (`'replace'` or `'bilingual'`). */
+  mode: TranslationDisplayMode;
+  /** Current lifecycle status for this pane's translation. */
+  status: TranslationStatus;
+  /** Human-readable error message when `status === 'error'`. */
+  error?: string | null;
+  /** True when on-device translation is supported and available for this pane/language pair. */
+  available: boolean;
+  /** Number of DOM text blocks translated so far during progressive translation. */
+  translatedBlockCount?: number;
+  /** Total number of translatable DOM text blocks discovered in the page. */
+  totalBlockCount?: number;
+  /** True when the pane's current hostname is in `translationNeverTranslateSites`. */
+  siteNeverTranslate: boolean;
+  /** True when `detectedLanguage` is in `translationNeverTranslateLanguages`. */
+  languageNeverTranslate: boolean;
+}
+
+export interface TranslatePaneOptions {
+  sourceLanguage?: string | null;
+  targetLanguage?: string;
+  mode?: TranslationDisplayMode;
+}
+
 export interface ToastSnapshot {
   id: string;
   message: string;
@@ -689,7 +752,8 @@ export type TopPopoverKind =
   | 'pane-overflow-menu'
   | 'tabbar-overflow-menu'
   | 'profile-switcher'
-  | 'password-autofill';
+  | 'password-autofill'
+  | 'translation';
 
 export interface TopPopoverState {
   kind: TopPopoverKind;
@@ -704,6 +768,8 @@ export interface TopPopoverState {
   suggestions?: UrlSuggestion[];
   siteInfo?: SiteInfoSnapshot | null;
   passwordAutofill?: PasswordAutofillPopoverData | null;
+  /** Target pane id for `'translation'` popover (mirrors `paneId` when opened for a pane). */
+  translationTargetPaneId?: string | null;
 }
 
 export interface WorkspaceSnapshot {
@@ -1101,6 +1167,33 @@ export interface TildeShellBridge {
     decision: PasswordSavePromptDecision,
     options?: { username?: string },
   ): Promise<boolean>;
+  /** Native on-device page translation controls and language pack discovery. */
+  getPaneTranslationState?(paneId: string): Promise<PaneTranslationState | null>;
+  translatePane?(
+    paneId: string,
+    options?: TranslatePaneOptions,
+  ): Promise<PaneTranslationState | null>;
+  setPaneTranslationTargetLanguage?(
+    paneId: string,
+    targetLanguage: string,
+  ): Promise<PaneTranslationState | null>;
+  setPaneTranslationMode?(
+    paneId: string,
+    mode: TranslationDisplayMode,
+  ): Promise<PaneTranslationState | null>;
+  revertPaneTranslation?(paneId: string): Promise<PaneTranslationState | null>;
+  setNeverTranslateSite?(
+    hostOrUrl: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): Promise<boolean>;
+  setNeverTranslateLanguage?(
+    languageCode: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): Promise<boolean>;
+  listTranslationLanguages?(): Promise<TranslationLanguageOption[]>;
+  detectPaneLanguage?(paneId: string): Promise<PaneTranslationState | null>;
 }
 
 /** Bridge exposed as `window.tildeOverlay` in the transparent drag-overlay renderer. */
@@ -1308,6 +1401,14 @@ export const IPC_CHANNELS = {
     passwordFormSubmitted: 'tilde:pane-password-form-submitted',
     passwordApplyFill: 'tilde:pane-password-apply-fill',
     passwordSetEnabled: 'tilde:pane-password-set-enabled',
+    translationExtractSample: 'tilde:pane-translation-extract-sample',
+    translationSampleReport: 'tilde:pane-translation-sample-report',
+    translationStart: 'tilde:pane-translation-start',
+    translationApplyBatch: 'tilde:pane-translation-apply-batch',
+    translationSetMode: 'tilde:pane-translation-set-mode',
+    translationRevert: 'tilde:pane-translation-revert',
+    translationBlocksExtracted: 'tilde:pane-translation-blocks-extracted',
+    translationStatusUpdate: 'tilde:pane-translation-status-update',
   },
   webstore: {
     getExtensionStatus: 'tilde:webstore:get-extension-status',
@@ -1326,5 +1427,16 @@ export const IPC_CHANNELS = {
     performNativePlatformGet: 'tilde:webauthn:perform-native-platform-get',
     performNativePlatformCreate: 'tilde:webauthn:perform-native-platform-create',
     cancelNativePlatformCeremony: 'tilde:webauthn:cancel-native-platform-ceremony',
+  },
+  translation: {
+    getPaneState: 'tilde:translation:get-pane-state',
+    translatePane: 'tilde:translation:translate-pane',
+    setTargetLanguage: 'tilde:translation:set-target-language',
+    setDisplayMode: 'tilde:translation:set-display-mode',
+    revertPane: 'tilde:translation:revert-pane',
+    setNeverTranslateSite: 'tilde:translation:set-never-translate-site',
+    setNeverTranslateLanguage: 'tilde:translation:set-never-translate-language',
+    listLanguages: 'tilde:translation:list-languages',
+    detectPaneLanguage: 'tilde:translation:detect-pane-language',
   },
 } as const;

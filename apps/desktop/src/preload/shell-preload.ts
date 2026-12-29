@@ -23,6 +23,7 @@ import type {
   NeverSaveOriginEntry,
   PasswordCopyResult,
   PasswordEntrySummary,
+  PaneTranslationState,
   PasswordExportResult,
   PasswordImportResult,
   PasswordRevealResult,
@@ -41,6 +42,9 @@ import type {
   TildeSettingsPatch,
   TildeShellBridge,
   TopPopoverState,
+  TranslatePaneOptions,
+  TranslationDisplayMode,
+  TranslationLanguageOption,
   UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStatusSnapshot,
@@ -196,6 +200,18 @@ const CH: typeof IPC_CHANNELS.shell = {
   selectPasswordAutofill: 'tilde:select-password-autofill',
   fillGeneratedPassword: 'tilde:fill-generated-password',
   respondPasswordSavePrompt: 'tilde:respond-password-save-prompt',
+} as const;
+
+const TRANSLATION_CH: typeof IPC_CHANNELS.translation = {
+  getPaneState: 'tilde:translation:get-pane-state',
+  translatePane: 'tilde:translation:translate-pane',
+  setTargetLanguage: 'tilde:translation:set-target-language',
+  setDisplayMode: 'tilde:translation:set-display-mode',
+  revertPane: 'tilde:translation:revert-pane',
+  setNeverTranslateSite: 'tilde:translation:set-never-translate-site',
+  setNeverTranslateLanguage: 'tilde:translation:set-never-translate-language',
+  listLanguages: 'tilde:translation:list-languages',
+  detectPaneLanguage: 'tilde:translation:detect-pane-language',
 } as const;
 
 function invokeState(channel: string, ...args: unknown[]): Promise<WorkspaceSnapshot> {
@@ -880,6 +896,92 @@ const bridge: Required<TildeShellBridge> = {
       decision,
       options,
     ) as Promise<boolean>;
+  },
+
+  getPaneTranslationState(paneId: string): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.getPaneState,
+      paneId,
+    ) as Promise<PaneTranslationState | null>;
+  },
+
+  translatePane(
+    paneId: string,
+    options?: TranslatePaneOptions,
+  ): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.translatePane,
+      paneId,
+      options,
+    ) as Promise<PaneTranslationState | null>;
+  },
+
+  setPaneTranslationTargetLanguage(
+    paneId: string,
+    targetLanguage: string,
+  ): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.setTargetLanguage,
+      paneId,
+      targetLanguage,
+    ) as Promise<PaneTranslationState | null>;
+  },
+
+  setPaneTranslationMode(
+    paneId: string,
+    mode: TranslationDisplayMode,
+  ): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.setDisplayMode,
+      paneId,
+      mode,
+    ) as Promise<PaneTranslationState | null>;
+  },
+
+  revertPaneTranslation(paneId: string): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.revertPane,
+      paneId,
+    ) as Promise<PaneTranslationState | null>;
+  },
+
+  setNeverTranslateSite(
+    hostOrUrl: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): Promise<boolean> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.setNeverTranslateSite,
+      hostOrUrl,
+      neverTranslate,
+      paneId,
+    ) as Promise<boolean>;
+  },
+
+  setNeverTranslateLanguage(
+    languageCode: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): Promise<boolean> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.setNeverTranslateLanguage,
+      languageCode,
+      neverTranslate,
+      paneId,
+    ) as Promise<boolean>;
+  },
+
+  listTranslationLanguages(): Promise<TranslationLanguageOption[]> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.listLanguages,
+    ) as Promise<TranslationLanguageOption[]>;
+  },
+
+  detectPaneLanguage(paneId: string): Promise<PaneTranslationState | null> {
+    return ipcRenderer.invoke(
+      TRANSLATION_CH.detectPaneLanguage,
+      paneId,
+    ) as Promise<PaneTranslationState | null>;
   },
 };
 

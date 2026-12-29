@@ -10,7 +10,7 @@
  */
 
 import * as path from 'node:path';
-import type { TabBarMode } from '../../shared/contract';
+import type { TabBarMode, TranslationDisplayMode } from '../../shared/contract';
 import {
   quarantineCorruptFileSync,
   readJsonFileSync,
@@ -80,12 +80,20 @@ export interface PasswordManagerSettings {
   requireTouchId: boolean;
 }
 
+export interface TranslationSettings {
+  preferredLanguage: string;
+  defaultMode: TranslationDisplayMode;
+  neverTranslateSites: string[];
+  neverTranslateLanguages: string[];
+}
+
 export interface TildeSettings {
   general: GeneralSettings;
   appearance: AppearanceSettings;
   privacy: PrivacySettings;
   memorySaver: MemorySaverSettings;
   passwords: PasswordManagerSettings;
+  translation: TranslationSettings;
 }
 
 export interface TildeSettingsPatch {
@@ -94,6 +102,7 @@ export interface TildeSettingsPatch {
   privacy?: Partial<PrivacySettings>;
   memorySaver?: Partial<MemorySaverSettings>;
   passwords?: Partial<PasswordManagerSettings>;
+  translation?: Partial<TranslationSettings>;
 }
 
 export type SettingsChangeListener = (
@@ -135,6 +144,152 @@ export const VALID_THEME_PREFERENCES: ReadonlySet<ThemePreference> = new Set<The
   'dark',
 ]);
 
+export const VALID_TRANSLATION_DISPLAY_MODES: ReadonlySet<TranslationDisplayMode> =
+  new Set<TranslationDisplayMode>(['replace', 'bilingual']);
+
+function parseBcp47Subtags(value: unknown): string[] | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // Strip POSIX encoding/modifier suffixes such as `.UTF-8` or `@euro`.
+  const withoutPosix = trimmed.split(/[.@]/, 1)[0]?.trim() ?? '';
+  if (!withoutPosix) return null;
+  const normalized = withoutPosix.replace(/_/g, '-');
+  const subtags = normalized.split('-');
+  if (subtags.length === 0) return null;
+  const primary = subtags[0]?.toLowerCase() ?? '';
+  if (!/^[a-z]{2,3}$/.test(primary)) return null;
+  for (let i = 1; i < subtags.length; i += 1) {
+    if (!/^[a-z0-9]{1,8}$/i.test(subtags[i] ?? '')) {
+      return null;
+    }
+  }
+  return [primary, ...subtags.slice(1)];
+}
+
+/**
+ * Normalizes a BCP-47 tag or POSIX locale string to its lowercase base language subtag
+ * (e.g. `'en-US'` -> `'en'`, `'ko_KR.UTF-8'` -> `'ko'`, `'zh-Hans-CN'` -> `'zh'`).
+ */
+export function normalizeTranslationLanguageBaseTag(value: unknown): string | null {
+  const subtags = parseBcp47Subtags(value);
+  return subtags ? subtags[0] : null;
+}
+
+/**
+ * Normalizes a preferred target language tag to a canonical BCP-47 tag.
+ * Preserves a 4-letter script subtag in TitleCase when present (e.g. `'zh-Hans'`, `'zh-Hant'`)
+ * and otherwise reduces to the lowercase base language subtag (e.g. `'en-US'` -> `'en'`).
+ */
+export function normalizeTranslationPreferredLanguage(
+  value: unknown,
+  fallback: string = DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+): string {
+  const subtags = parseBcp47Subtags(value);
+  if (!subtags) return fallback;
+  const [primary, second] = subtags;
+  if (second && /^[a-z]{4}$/i.test(second)) {
+    const script = second.charAt(0).toUpperCase() + second.slice(1).toLowerCase();
+    return `${primary}-${script}`;
+  }
+  return primary;
+}
+
+function readSystemLocaleCandidate(): string | undefined {
+  try {
+    const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+    if (typeof intlLocale === 'string' && intlLocale.trim().length > 0) {
+      return intlLocale;
+    }
+  } catch {
+    // Fall back to environment locale below.
+  }
+  return process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG;
+}
+
+/**
+ * Resolves the default preferred translation language from the provided locale or
+ * macOS/system locale, falling back to `'en'` when unavailable or invalid.
+ */
+export function resolveDefaultTranslationLanguage(locale?: string): string {
+  const candidate = locale !== undefined ? locale : readSystemLocaleCandidate();
+  return normalizeTranslationPreferredLanguage(candidate, 'en');
+}
+
+export const DEFAULT_TRANSLATION_PREFERRED_LANGUAGE: string = resolveDefaultTranslationLanguage();
+
+/**
+ * Normalizes a site hostname or http(s) URL into a canonical lowercase hostname for
+ * `translation.neverTranslateSites` (stripping scheme, port, path, and trailing dots).
+ */
+export function normalizeTranslationSiteHost(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      candidate = parsed.hostname;
+    } catch {
+      return null;
+    }
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^[^/]+:\d+/.test(candidate)) {
+    return null;
+  } else {
+    try {
+      const parsed = new URL(`https://${candidate}`);
+      if (parsed.username || parsed.password) {
+        return null;
+      }
+      candidate = parsed.hostname;
+    } catch {
+      return null;
+    }
+  }
+
+  const host = candidate.replace(/\.+$/, '').toLowerCase();
+  if (!host || /\s/.test(host)) return null;
+  if (
+    !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])$/i.test(
+      host,
+    )
+  ) {
+    return null;
+  }
+  return host;
+}
+
+export function normalizeNeverTranslateSites(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of value) {
+    const host = normalizeTranslationSiteHost(item);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    normalized.push(host);
+  }
+  return normalized;
+}
+
+export function normalizeNeverTranslateLanguages(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of value) {
+    const tag = normalizeTranslationLanguageBaseTag(item);
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    normalized.push(tag);
+  }
+  return normalized;
+}
+
 export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
   general: Object.freeze({
     searchEngine: 'google' as SearchEngineId,
@@ -171,6 +326,12 @@ export const DEFAULT_TILDE_SETTINGS: Readonly<TildeSettings> = Object.freeze({
     enabled: true,
     autoOfferSave: true,
     requireTouchId: true,
+  }),
+  translation: Object.freeze({
+    preferredLanguage: DEFAULT_TRANSLATION_PREFERRED_LANGUAGE,
+    defaultMode: 'replace' as TranslationDisplayMode,
+    neverTranslateSites: Object.freeze([]) as unknown as string[],
+    neverTranslateLanguages: Object.freeze([]) as unknown as string[],
   }),
 });
 
@@ -236,6 +397,11 @@ export function cloneSettings(settings: TildeSettings): TildeSettings {
       excludedDomains: [...settings.memorySaver.excludedDomains],
     },
     passwords: { ...settings.passwords },
+    translation: {
+      ...settings.translation,
+      neverTranslateSites: [...settings.translation.neverTranslateSites],
+      neverTranslateLanguages: [...settings.translation.neverTranslateLanguages],
+    },
   };
 }
 
@@ -249,6 +415,7 @@ export function normalizeSettings(raw: unknown): TildeSettings {
   const privacyRaw = isRecord(root.privacy) ? root.privacy : {};
   const memorySaverRaw = isRecord(root.memorySaver) ? root.memorySaver : {};
   const passwordsRaw = isRecord(root.passwords) ? root.passwords : {};
+  const translationRaw = isRecord(root.translation) ? root.translation : {};
 
   return {
     general: {
@@ -367,6 +534,31 @@ export function normalizeSettings(raw: unknown): TildeSettings {
         DEFAULT_TILDE_SETTINGS.passwords.requireTouchId,
       ),
     },
+    translation: {
+      preferredLanguage: normalizeTranslationPreferredLanguage(
+        translationRaw.preferredLanguage !== undefined
+          ? translationRaw.preferredLanguage
+          : root.translationPreferredLanguage,
+        DEFAULT_TILDE_SETTINGS.translation.preferredLanguage,
+      ),
+      defaultMode: normalizeEnum(
+        translationRaw.defaultMode !== undefined
+          ? translationRaw.defaultMode
+          : root.translationDefaultMode,
+        VALID_TRANSLATION_DISPLAY_MODES,
+        DEFAULT_TILDE_SETTINGS.translation.defaultMode,
+      ),
+      neverTranslateSites: normalizeNeverTranslateSites(
+        translationRaw.neverTranslateSites !== undefined
+          ? translationRaw.neverTranslateSites
+          : root.translationNeverTranslateSites,
+      ),
+      neverTranslateLanguages: normalizeNeverTranslateLanguages(
+        translationRaw.neverTranslateLanguages !== undefined
+          ? translationRaw.neverTranslateLanguages
+          : root.translationNeverTranslateLanguages,
+      ),
+    },
   };
 }
 
@@ -447,6 +639,27 @@ function settingsEqual(a: TildeSettings, b: TildeSettings): boolean {
     return false;
   }
 
+  if (
+    a.translation.preferredLanguage !== b.translation.preferredLanguage ||
+    a.translation.defaultMode !== b.translation.defaultMode ||
+    a.translation.neverTranslateSites.length !== b.translation.neverTranslateSites.length ||
+    a.translation.neverTranslateLanguages.length !== b.translation.neverTranslateLanguages.length
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < a.translation.neverTranslateSites.length; i += 1) {
+    if (a.translation.neverTranslateSites[i] !== b.translation.neverTranslateSites[i]) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < a.translation.neverTranslateLanguages.length; i += 1) {
+    if (a.translation.neverTranslateLanguages[i] !== b.translation.neverTranslateLanguages[i]) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -504,6 +717,7 @@ export class SettingsStore {
       privacy: mergeSection(previous.privacy, patch?.privacy),
       memorySaver: mergeSection(previous.memorySaver, patch?.memorySaver),
       passwords: mergeSection(previous.passwords, patch?.passwords),
+      translation: mergeSection(previous.translation, patch?.translation),
     };
     const next = normalizeSettings(mergedRaw);
     this.current = next;
