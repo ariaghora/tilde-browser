@@ -211,12 +211,15 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   bash "${SCRIPT_DIR}/build-ble-scanner.sh" --arch "${ARCH}"
   echo "==> Building native macOS passkey N-API addon (${ARCH})"
   bash "${SCRIPT_DIR}/build-passkey-addon.sh" --arch "${ARCH}"
+  echo "==> Building native macOS translation helper (${ARCH})"
+  bash "${SCRIPT_DIR}/build-translate-helper.sh" --arch "${ARCH}"
 fi
 
 for required_path in \
   "${DESKTOP_DIR}/dist/main/index.js" \
   "${DESKTOP_DIR}/dist/native/tilde-ble-scanner" \
   "${DESKTOP_DIR}/dist/native/tilde-passkey-macos.node" \
+  "${DESKTOP_DIR}/dist/native/tilde-translate-helper" \
   "${REPO_ROOT}/packages/ui/dist/index.html" \
   "${REPO_ROOT}/packages/ui/dist/overlay.html" \
   "${REPO_ROOT}/packages/ui/dist/command.html" \
@@ -495,12 +498,14 @@ rsync -a \
   --exclude='.DS_Store' \
   "${DESKTOP_DIR}/dist/" "${APP_RES_DIR}/dist/"
 
-# Ensure native BLE scanner helper and macOS passkey N-API addon are bundled inside Contents/Resources/app/dist/native/
+# Ensure native BLE scanner helper, macOS passkey N-API addon, and translation helper are bundled inside Contents/Resources/app/dist/native/
 mkdir -p "${APP_RES_DIR}/dist/native"
 cp -f "${DESKTOP_DIR}/dist/native/tilde-ble-scanner" "${APP_RES_DIR}/dist/native/tilde-ble-scanner"
 chmod 0755 "${APP_RES_DIR}/dist/native/tilde-ble-scanner"
 cp -f "${DESKTOP_DIR}/dist/native/tilde-passkey-macos.node" "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node"
 chmod 0755 "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node"
+cp -f "${DESKTOP_DIR}/dist/native/tilde-translate-helper" "${APP_RES_DIR}/dist/native/tilde-translate-helper"
+chmod 0755 "${APP_RES_DIR}/dist/native/tilde-translate-helper"
 
 # Copy built renderer UI bundles (exclude source maps).
 rsync -a \
@@ -542,6 +547,7 @@ if [[ "${ADHOC_SIGN}" -eq 1 ]]; then
   echo "==> Applying ad-hoc signature for local execution (unsigned mode)"
   codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-ble-scanner" >/dev/null
   codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-passkey-macos.node" >/dev/null
+  codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-translate-helper" >/dev/null
   codesign --force --deep --sign - "${APP_PATH}" >/dev/null
   echo "    Note: ad-hoc unsigned builds omit keychain-access-groups; Touch ID WebAuthn passkeys require a signed release with --provisioning-profile."
 fi

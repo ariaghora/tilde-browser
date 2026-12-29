@@ -47,6 +47,7 @@ test('macOS packaging, EVS signing, release, and DRM verification scripts pass b
   const scripts = [
     'build-ble-scanner.sh',
     'build-passkey-addon.sh',
+    'build-translate-helper.sh',
     'package-mac.sh',
     'install-mac.sh',
     'evs-sign.sh',
@@ -2169,4 +2170,112 @@ generate_merged_webauthn_entitlements "$2" "$3" "\${PROFILE_APP_ID}" "\${WEBAUTH
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('apps/desktop/package.json wires build-translate-helper.sh into build, start, and smoke scripts', () => {
+  const pkg = JSON.parse(readFileSync(path.join(desktopDir, 'package.json'), 'utf8')) as {
+    scripts?: Record<string, string>;
+  };
+  for (const scriptName of ['build', 'start', 'smoke']) {
+    const cmd = pkg.scripts?.[scriptName] ?? '';
+    assert.ok(
+      cmd.includes('bash scripts/build-translate-helper.sh'),
+      `apps/desktop/package.json "${scriptName}" script must run bash scripts/build-translate-helper.sh`,
+    );
+    assert.ok(
+      cmd.includes('bash scripts/build-ble-scanner.sh'),
+      `apps/desktop/package.json "${scriptName}" script must keep bash scripts/build-ble-scanner.sh alongside build-translate-helper.sh`,
+    );
+    assert.ok(
+      cmd.includes('bash scripts/build-passkey-addon.sh'),
+      `apps/desktop/package.json "${scriptName}" script must keep bash scripts/build-passkey-addon.sh alongside build-translate-helper.sh`,
+    );
+  }
+});
+
+test('package-mac.sh builds, verifies, bundles, and ad-hoc signs tilde-translate-helper', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'package-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('build-translate-helper.sh" --arch "${ARCH}"'),
+    'package-mac.sh must build tilde-translate-helper for the target --arch',
+  );
+  assert.ok(
+    scriptContent.includes('"${DESKTOP_DIR}/dist/native/tilde-translate-helper"'),
+    'package-mac.sh must verify dist/native/tilde-translate-helper exists before bundling',
+  );
+  assert.ok(
+    scriptContent.includes(
+      'cp -f "${DESKTOP_DIR}/dist/native/tilde-translate-helper" "${APP_RES_DIR}/dist/native/tilde-translate-helper"',
+    ),
+    'package-mac.sh must copy tilde-translate-helper into Contents/Resources/app/dist/native/tilde-translate-helper',
+  );
+  assert.ok(
+    scriptContent.includes('chmod 0755 "${APP_RES_DIR}/dist/native/tilde-translate-helper"'),
+    'package-mac.sh must set executable permissions (0755) on bundled tilde-translate-helper',
+  );
+  assert.ok(
+    scriptContent.includes('codesign --force --sign - "${APP_RES_DIR}/dist/native/tilde-translate-helper"'),
+    'package-mac.sh must ad-hoc sign tilde-translate-helper in unsigned mode',
+  );
+});
+
+test('release-mac.sh explicitly signs tilde-translate-helper with hardened runtime before signing Tilde.app', () => {
+  const scriptContent = readFileSync(path.join(scriptsDir, 'release-mac.sh'), 'utf8');
+  assert.ok(
+    scriptContent.includes('${app}/Contents/Resources/app/dist/native/tilde-translate-helper'),
+    'release-mac.sh must include Contents/Resources/app/dist/native/tilde-translate-helper in nested binary signing',
+  );
+
+  // Ensure both the dry-run output and live helper_bin signing loop include tilde-translate-helper.
+  const liveLoopMatch = /for helper_bin in[\s\S]*?done/.exec(scriptContent);
+  assert.ok(liveLoopMatch, 'release-mac.sh must define the nested helper_bin signing loop');
+  assert.ok(
+    liveLoopMatch[0].includes('"${app}/Contents/Resources/app/dist/native/tilde-translate-helper"'),
+    'release-mac.sh live helper_bin signing loop must sign tilde-translate-helper',
+  );
+  assert.ok(
+    liveLoopMatch[0].includes('--force --timestamp --options runtime'),
+    'release-mac.sh live helper_bin signing loop must pass --force --timestamp --options runtime',
+  );
+
+  if (process.platform !== 'darwin') return;
+
+  const dryRunOut = execFileSync('bash', [path.join(scriptsDir, 'release-mac.sh'), '--dry-run'], {
+    encoding: 'utf8',
+    env: { ...process.env },
+  });
+  const translateSignIdx = dryRunOut.indexOf(
+    'Contents/Resources/app/dist/native/tilde-translate-helper',
+  );
+  const mainSignIdx = dryRunOut.indexOf('--entitlements "');
+  const verifyIdx = dryRunOut.indexOf('codesign --verify --deep --strict');
+
+  assert.ok(
+    translateSignIdx >= 0,
+    'release-mac.sh --dry-run must show codesign for tilde-translate-helper',
+  );
+  const translateSignLine = dryRunOut
+    .split('\n')
+    .find(
+      (line) =>
+        line.includes('codesign ') &&
+        line.includes('Contents/Resources/app/dist/native/tilde-translate-helper'),
+    );
+  assert.ok(
+    translateSignLine?.includes('--force'),
+    'tilde-translate-helper codesign must pass --force',
+  );
+  assert.ok(
+    translateSignLine?.includes('--options runtime'),
+    'tilde-translate-helper codesign must enable hardened runtime',
+  );
+  assert.ok(
+    translateSignLine?.includes('--timestamp'),
+    'tilde-translate-helper codesign must include --timestamp',
+  );
+  assert.ok(
+    translateSignIdx < mainSignIdx,
+    'tilde-translate-helper must be signed before Tilde.app',
+  );
+  assert.ok(mainSignIdx < verifyIdx, 'Tilde.app must be signed before deep verification');
 });
