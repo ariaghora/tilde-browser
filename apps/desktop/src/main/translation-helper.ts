@@ -355,9 +355,14 @@ export function resolveTranslationHelperBinaryPath(
     );
   }
 
+  const currentDir = typeof __dirname === 'string' ? __dirname : null;
+  if (currentDir) {
+    candidates.push(
+      path.resolve(currentDir, '../native/tilde-translate-helper'),
+      path.resolve(currentDir, '../../dist/native/tilde-translate-helper'),
+    );
+  }
   candidates.push(
-    path.resolve(__dirname, '../native/tilde-translate-helper'),
-    path.resolve(__dirname, '../../dist/native/tilde-translate-helper'),
     path.resolve(process.cwd(), 'apps/desktop/dist/native/tilde-translate-helper'),
     path.resolve(process.cwd(), 'dist/native/tilde-translate-helper'),
   );
