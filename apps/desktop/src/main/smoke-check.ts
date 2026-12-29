@@ -91,6 +91,16 @@ import {
 } from './storage';
 import { createTilingCoreWorkspaceController } from './tiling-core-controller';
 import {
+  createTranslationHelperClient,
+  runTranslationHelperSelfTest,
+  type TranslationHelperClient,
+} from './translation-helper';
+import {
+  createTranslationService,
+  type TranslationBackend,
+  type TranslationService,
+} from './translation-service';
+import {
   createAppUpdaterManager,
   resolveUpdateFeedUrl,
   type AutoUpdaterLike,
@@ -662,6 +672,39 @@ function startSmokeHttpServer(): Promise<{
           `<!doctype html><html><head><meta charset="utf-8"><title>Tilde Sign Up Done</title></head><body><h1>Account Created</h1></body></html>`,
         );
         return;
+      } else if (urlPath === '/translate-ja') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          `<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>Tilde 日本語翻訳テスト</title></head>` +
+            `<body style="margin:0;padding:24px;font-family:system-ui,sans-serif;line-height:1.6;">` +
+            `<h1 id="tr-heading">ティルドのネイティブページ翻訳テスト</h1>` +
+            `<p id="tr-p1">これは日本語で書かれた最初のテスト段落です。翻訳エンジンはこの文章を英語へ翻訳します。</p>` +
+            `<p id="tr-p2">二番目の段落にはインラインの<code id="tr-inline-code">const tildeKeep = "変更禁止";</code>と<span id="tr-no-translate" translate="no">TildeBrand 保持トークン</span>が含まれています。</p>` +
+            `<pre id="tr-pre-block"><code>function preserveBlock() {\n  return "翻訳されないプリフォーマットコード";\n}</code></pre>` +
+            `<button id="tr-append-spa" type="button" style="padding:8px 14px;font-size:14px;">動的段落を追加</button>` +
+            `<div id="tr-dynamic-host"></div>` +
+            `<script>` +
+            `(function () {` +
+            `  var btn = document.getElementById('tr-append-spa');` +
+            `  var host = document.getElementById('tr-dynamic-host');` +
+            `  var count = 0;` +
+            `  if (btn && host) {` +
+            `    btn.addEventListener('click', function () {` +
+            `      count += 1;` +
+            `      var p = document.createElement('p');` +
+            `      p.id = 'tr-dynamic-p-' + count;` +
+            `      p.textContent = 'これはボタン操作後に動的に追加された日本語の段落です。ミューテーション監視で自動翻訳されます。';` +
+            `      host.appendChild(p);` +
+            `    });` +
+            `  }` +
+            `})();` +
+            `</script>` +
+            `</body></html>`,
+        );
+        return;
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(
@@ -1170,6 +1213,21 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let pwMultiProfileIsolationOk = false;
   let passwordsReport: Record<string, unknown> = {};
   let passwordsE2eDiagnostics: RendererDiagnosticsSnapshot = {
+    consoleErrors: [],
+    pageCrashes: [],
+    loadFailures: [],
+  };
+  let trHelperSelfTestOk = false;
+  let trLanguageDetectAndHeaderBtnOk = false;
+  let trPopoverZOrderAndCloseOk = false;
+  let trReplaceModeAndExclusionsOk = false;
+  let trDynamicSpaMutationOk = false;
+  let trAltHoverPeekTooltipOk = false;
+  let trBilingualAndShowOriginalOk = false;
+  let trNeverTranslateSitePersistsOk = false;
+  let trBotGuardPrototypeCleanOk = false;
+  let translationReport: Record<string, unknown> = {};
+  let translationE2eDiagnostics: RendererDiagnosticsSnapshot = {
     consoleErrors: [],
     pageCrashes: [],
     loadFailures: [],
@@ -16144,6 +16202,1063 @@ process.on('SIGTERM', () => process.exit(0));
     }
 
     // -------------------------------------------------------------------------
+    // Live Silent Electron E2E: Native On-Device Page Translation
+    // (tilde-translate-helper --self-test, language detection + header trigger,
+    //  #top-popover z-order above tiled+floating panes + clean detach,
+    //  Replace mode + code/pre/translate="no" exclusions, SPA MutationObserver,
+    //  Alt-hover closed Shadow DOM peek tooltip, Bilingual + Show Original
+    //  lossless restore, Never translate site persistence across reload,
+    //  and zero main-world prototype tampering / BotGuard safety invariant)
+    // -------------------------------------------------------------------------
+    if (hasSuite('translation')) {
+      const trT0 = beginSuite('translation');
+      const trDataDir = mkdtempSync(path.join(tmpdir(), 'tilde-smoke-translation-'));
+      let trSettingsStore: SettingsStore | null = null;
+      let trSettingsUnsub: (() => void) | null = null;
+      let trNativeHelper: TranslationHelperClient | null = null;
+      let trService: TranslationService | null = null;
+      let trWin: MainWindow | null = null;
+      const trFocusEmulationWcs: WebContents[] = [];
+      const previousMainWinForTr = mainWindow;
+
+      try {
+        log('e2e: Native Page Translation (helper self-test, detection, #top-popover z-order, Replace/Bilingual/Original, SPA MutationObserver, Alt peek, Never-site persistence, BotGuard safety)');
+        const translateUrl = `${baseUrl}/translate-ja`;
+        const floatUrl = `${baseUrl}/alpha`;
+        const siteHost = new URL(translateUrl).hostname.toLowerCase();
+
+        // 1. Native `tilde-translate-helper --self-test` + live availability/detect probe.
+        const selfTest = await runTranslationHelperSelfTest({ timeoutMs: 8_000 });
+        trNativeHelper = createTranslationHelperClient({
+          idleTimeoutMs: 5_000,
+        });
+        let nativeDetectLang: string | null = null;
+        let nativeAvailabilityStatus: string = 'unknown';
+        let nativeLiveTranslateChecked = false;
+        let nativeLiveTranslateOk = true;
+        let nativeLiveTranslateOutput: string | null = null;
+        try {
+          const probeDetect = await trNativeHelper.detect({
+            text: 'これは日本語で書かれた最初のテスト段落です。翻訳エンジンはこの文章を英語へ翻訳します。',
+          });
+          nativeDetectLang = probeDetect.language;
+          const avail = await trNativeHelper.checkAvailability({ source: 'ja', target: 'en' });
+          nativeAvailabilityStatus = avail.status;
+          if (avail.status === 'installed') {
+            nativeLiveTranslateChecked = true;
+            const liveRes = await trNativeHelper.translate({
+              source: 'ja',
+              target: 'en',
+              items: [{ id: 'live-1', text: 'こんにちは、世界。' }],
+              allowDownloadUI: false,
+            });
+            nativeLiveTranslateOutput = liveRes.translations[0]?.text ?? null;
+            nativeLiveTranslateOk = Boolean(
+              nativeLiveTranslateOutput &&
+                nativeLiveTranslateOutput.trim().length > 0 &&
+                nativeLiveTranslateOutput !== 'こんにちは、世界。',
+            );
+          }
+        } catch (err) {
+          notes.push(`Native translation helper live probe error: ${String(err)}`);
+          nativeLiveTranslateOk = false;
+        }
+
+        trHelperSelfTestOk = Boolean(
+          selfTest.ok &&
+            typeof selfTest.binaryPath === 'string' &&
+            selfTest.binaryPath.length > 0 &&
+            selfTest.capabilities?.naturalLanguage === true &&
+            (nativeDetectLang === 'ja' || nativeDetectLang?.startsWith('ja-')) &&
+            nativeLiveTranslateOk,
+        );
+
+        // Deterministic translation backend for silent CI/headless DOM E2E:
+        // delegates real language detection to `tilde-translate-helper` (with
+        // deterministic fallback) and translates batches deterministically without
+        // ever popping macOS pack-download UI on machines lacking the `ja->en` pack.
+        const deterministicDict: Record<string, string> = {
+          'ティルドのネイティブページ翻訳テスト': 'Tilde Native Page Translation Test',
+          'これは日本語で書かれた最初のテスト段落です。翻訳エンジンはこの文章を英語へ翻訳します。':
+            'This is the first test paragraph written in Japanese. The translation engine translates this sentence into English.',
+          '二番目の段落にはインラインの': 'The second paragraph contains an inline ',
+          'と': ' and ',
+          'が含まれています。': ' tokens inside.',
+          '動的段落を追加': 'Append Dynamic Paragraph',
+          'これはボタン操作後に動的に追加された日本語の段落です。ミューテーション監視で自動翻訳されます。':
+            'This Japanese paragraph was dynamically appended after the button click and translated automatically via MutationObserver.',
+        };
+        const deterministicBackend: TranslationBackend = {
+          detect: async (opts, control) => {
+            if (trNativeHelper) {
+              try {
+                return await trNativeHelper.detect(opts, control);
+              } catch {
+                // Fall through to deterministic detection if helper fails.
+              }
+            }
+            const hasJapanese = /[\u3040-\u30ff\u4e00-\u9faf]/.test(opts.text);
+            return {
+              language: hasJapanese ? 'ja' : 'en',
+              confidence: 0.99,
+              hypotheses: [{ language: hasJapanese ? 'ja' : 'en', confidence: 0.99 }],
+            };
+          },
+          listLanguages: async () => ({
+            languages: [
+              {
+                identifier: 'en',
+                languageCode: 'en',
+                script: null,
+                region: null,
+                displayName: 'English',
+                nativeName: 'English',
+                statusToTarget: 'installed',
+              },
+              {
+                identifier: 'ja',
+                languageCode: 'ja',
+                script: null,
+                region: null,
+                displayName: 'Japanese',
+                nativeName: '日本語',
+                statusToTarget: 'installed',
+              },
+            ],
+          }),
+          checkAvailability: async (opts) => ({
+            source: opts.source ?? 'ja',
+            target: opts.target,
+            status: 'installed',
+          }),
+          prepare: async (opts) => ({
+            source: opts.source,
+            target: opts.target,
+            status: 'installed',
+            prepared: true,
+          }),
+          translate: async (opts) => ({
+            source: opts.source ?? 'ja',
+            target: opts.target,
+            usedHeadless: true,
+            translations: opts.items.map((item, idx) => ({
+              id: item.id ?? String(idx),
+              text: deterministicDict[item.text] ?? `[EN] ${item.text}`,
+            })),
+          }),
+          cancelScope: () => 0,
+          cancelAll: () => 0,
+          dispose: () => undefined,
+        };
+
+        trSettingsStore = createSettingsStore({ dataDir: trDataDir, log });
+        trSettingsStore.update({
+          appearance: { paneHeaderAutoHide: false },
+          translation: {
+            preferredLanguage: 'en',
+            defaultMode: 'replace',
+            neverTranslateSites: [],
+            neverTranslateLanguages: [],
+          },
+        });
+
+        trService = createTranslationService({
+          backend: deterministicBackend,
+          disposeBackend: false,
+          settingsStore: trSettingsStore,
+          paneMessenger: {
+            sendExtractSample: (paneId, payload) => {
+              trWin?.paneViews.sendTranslationExtractSample(paneId, payload);
+            },
+            sendStart: (paneId, payload) => {
+              trWin?.paneViews.sendTranslationStart(paneId, payload);
+            },
+            sendApplyBatch: (paneId, payload) => {
+              trWin?.paneViews.sendTranslationApplyBatch(paneId, payload);
+            },
+            sendSetMode: (paneId, payload) => {
+              trWin?.paneViews.sendTranslationSetMode(paneId, payload);
+            },
+            sendRevert: (paneId, payload) => {
+              trWin?.paneViews.sendTranslationRevert(paneId, payload);
+            },
+          },
+          log,
+        });
+        trSettingsUnsub = trSettingsStore.onChange((next) => {
+          trService?.updateConfig(next.translation);
+        });
+
+        const trCtrl = createTilingCoreWorkspaceController({ initialUrl: translateUrl });
+        trWin = new MainWindow({
+          controller: trCtrl,
+          preloadPath: options.preloadPath,
+          overlayPreloadPath: options.overlayPreloadPath,
+          commandPreloadPath: options.commandPreloadPath,
+          panePreloadPath: options.panePreloadPath,
+          userAgent: drm.userAgent,
+          settingsStore: trSettingsStore,
+          translationService: trService,
+          show: false,
+          animateLayout: false,
+          log,
+        });
+        setActiveMainWindow(trWin);
+
+        await withTimeout(trWin.chromeReady, 8_000, undefined);
+        const trChromeWc = trWin.chromeView.webContents;
+        await waitForAsync(
+          async () => (await evaluate<string>(trChromeWc, 'typeof window.tilde')) === 'object',
+          6_000,
+          50,
+        );
+
+        const getTrState = (): Promise<WorkspaceSnapshot> =>
+          evaluate<WorkspaceSnapshot>(trChromeWc, 'window.tilde.getState()');
+
+        // Ensure pinned pane headers so `.pane-translate-btn` renders directly in chromeView.
+        let initTrSnap = await getTrState();
+        if (initTrSnap.paneHeaderAutoHide) {
+          await evaluate<void>(trChromeWc, 'window.tilde.togglePaneHeaderAutoHide()');
+          await delay(60);
+          initTrSnap = await getTrState();
+        }
+        const trPaneId = initTrSnap.activePaneId;
+
+        // Mount a second pane and float it so BOTH tiled and floating panes are mounted
+        // simultaneously while testing `#top-popover` z-order!
+        await evaluate<void>(
+          trChromeWc,
+          `window.tilde.splitPane(${JSON.stringify(trPaneId)}, 'right', ${JSON.stringify(floatUrl)})`,
+        );
+        await delay(80);
+        const afterSplitSnap = await getTrState();
+        const floatPaneId = afterSplitSnap.panes.find((p) => p.id !== trPaneId)?.id ?? null;
+        if (floatPaneId) {
+          await evaluate<void>(
+            trChromeWc,
+            `window.tilde.floatPane(${JSON.stringify(floatPaneId)})`,
+          );
+          await delay(80);
+          await evaluate<void>(
+            trChromeWc,
+            `window.tilde.focusPane(${JSON.stringify(trPaneId)})`,
+          );
+          await delay(80);
+        }
+
+        const ensureTrFocusEmulation = async (wc: WebContents): Promise<void> => {
+          try {
+            if (!wc.debugger.isAttached()) {
+              wc.debugger.attach('1.3');
+              trFocusEmulationWcs.push(wc);
+            }
+            await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+          } catch {
+            // ignore
+          }
+        };
+
+        const clickBySelector = async (wc: WebContents, selector: string): Promise<boolean> => {
+          const pt = await evaluate<{ x: number; y: number } | null>(
+            wc,
+            `(() => {
+              const el = document.querySelector(${JSON.stringify(selector)});
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return null;
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`,
+          );
+          if (!pt) return false;
+          wc.focus();
+          await delay(20);
+          wc.sendInputEvent({ type: 'mouseMove', x: pt.x, y: pt.y });
+          await delay(16);
+          wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await delay(16);
+          wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await delay(60);
+          return true;
+        };
+
+        const clickByTextInSelector = async (
+          wc: WebContents,
+          selector: string,
+          textSubstring: string,
+        ): Promise<boolean> => {
+          const pt = await evaluate<{ x: number; y: number } | null>(
+            wc,
+            `(() => {
+              const els = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+              const el = els.find((node) => (node.textContent || '').includes(${JSON.stringify(textSubstring)}));
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return null;
+              return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`,
+          );
+          if (!pt) return false;
+          wc.focus();
+          await delay(20);
+          wc.sendInputEvent({ type: 'mouseMove', x: pt.x, y: pt.y });
+          await delay(16);
+          wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await delay(16);
+          wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await delay(60);
+          return true;
+        };
+
+        const checkTrPopoverAboveAllPanes = async (): Promise<{
+          ok: boolean;
+          popoverIdx: number;
+          maxPaneIdx: number;
+          tiledCount: number;
+          floatingCount: number;
+        }> => {
+          const snap = await getTrState();
+          const children = trWin!.window.contentView.children;
+          const popoverView = trWin!.topPopoverOverlay.getView();
+          const popoverIdx = popoverView ? children.indexOf(popoverView) : -1;
+          let maxPaneIdx = -1;
+          for (const pane of snap.panes) {
+            const hostView = trWin!.paneViews.getHostView(pane.id);
+            if (hostView) {
+              const idx = children.indexOf(hostView);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+          }
+          for (const pane of snap.floatingPanes) {
+            const hostView = trWin!.paneViews.getHostView(pane.id);
+            if (hostView) {
+              const idx = children.indexOf(hostView);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+            const fc = trWin!.floatingChrome.getView(pane.id);
+            if (fc) {
+              const idx = children.indexOf(fc);
+              if (idx > maxPaneIdx) maxPaneIdx = idx;
+            }
+          }
+          return {
+            ok:
+              popoverIdx > maxPaneIdx &&
+              maxPaneIdx > 0 &&
+              snap.panes.length >= 1 &&
+              snap.floatingPanes.length >= 1,
+            popoverIdx,
+            maxPaneIdx,
+            tiledCount: snap.panes.length,
+            floatingCount: snap.floatingPanes.length,
+          };
+        };
+
+        type CdpDomNode = {
+          nodeType?: number;
+          nodeName?: string;
+          nodeValue?: string;
+          attributes?: string[];
+          children?: CdpDomNode[];
+          shadowRoots?: CdpDomNode[];
+        };
+        const readCdpAttr = (node: CdpDomNode, name: string): string | null => {
+          const attrs = node.attributes;
+          if (!Array.isArray(attrs)) return null;
+          for (let i = 0; i + 1 < attrs.length; i += 2) {
+            if (attrs[i] === name) return attrs[i + 1] ?? '';
+          }
+          return null;
+        };
+        const collectCdpText = (node: CdpDomNode): string => {
+          if (node.nodeType === 3) return node.nodeValue ?? '';
+          let out = '';
+          for (const child of node.children ?? []) out += collectCdpText(child);
+          return out;
+        };
+        const inspectClosedPeekTooltipViaCdp = async (
+          wc: WebContents,
+        ): Promise<{
+          hostPresent: boolean;
+          closedShadowPresent: boolean;
+          cardDisplay: string;
+          badgeText: string;
+          bodyText: string;
+        }> => {
+          const docRes = (await wc.debugger.sendCommand('DOM.getDocument', {
+            depth: -1,
+            pierce: true,
+          })) as { root?: CdpDomNode };
+          let hostNode: CdpDomNode | null = null;
+          const findHost = (node: CdpDomNode | undefined): void => {
+            if (!node || hostNode) return;
+            if (readCdpAttr(node, 'data-tilde-translation-peek-host') === '1') {
+              hostNode = node;
+              return;
+            }
+            for (const child of node.children ?? []) findHost(child);
+          };
+          findHost(docRes.root);
+          if (!hostNode) {
+            return {
+              hostPresent: false,
+              closedShadowPresent: false,
+              cardDisplay: '',
+              badgeText: '',
+              bodyText: '',
+            };
+          }
+          const shadowRoot = (hostNode as CdpDomNode).shadowRoots?.[0];
+          let cardDisplay = '';
+          let badgeText = '';
+          let bodyText = '';
+          const walkShadow = (node: CdpDomNode | undefined): void => {
+            if (!node) return;
+            const cls = readCdpAttr(node, 'class') ?? '';
+            if (cls.includes('peek-card')) {
+              const styleStr = readCdpAttr(node, 'style') ?? '';
+              const m = styleStr.match(/display\s*:\s*([^;]+)/i);
+              cardDisplay = m ? m[1]!.trim().toLowerCase() : '';
+            }
+            if (cls.includes('peek-badge')) {
+              badgeText = collectCdpText(node).trim();
+            }
+            if (cls.includes('peek-body')) {
+              bodyText = collectCdpText(node).trim();
+            }
+            for (const child of node.children ?? []) walkShadow(child);
+          };
+          walkShadow(shadowRoot);
+          return {
+            hostPresent: true,
+            closedShadowPresent: Boolean(shadowRoot),
+            cardDisplay,
+            badgeText,
+            bodyText,
+          };
+        };
+
+        const readFixtureDom = (wc: WebContents) =>
+          evaluate<{
+            heading: string;
+            p1: string;
+            p2: string;
+            inlineCode: string;
+            noTranslate: string;
+            preBlock: string;
+            dynamicP1: string | null;
+            bilingualCount: number;
+            p1NextBilingual: string | null;
+            dynamicNextBilingual: string | null;
+            peekHostCount: number;
+            peekHostShadowNull: boolean;
+          }>(
+            wc,
+            `(() => {
+              const p1 = document.getElementById('tr-p1');
+              const dyn1 = document.getElementById('tr-dynamic-p-1');
+              const p1Next = p1 && p1.nextElementSibling && p1.nextElementSibling.hasAttribute('data-tilde-translation-bilingual')
+                ? (p1.nextElementSibling.textContent || '') : null;
+              const dynNext = dyn1 && dyn1.nextElementSibling && dyn1.nextElementSibling.hasAttribute('data-tilde-translation-bilingual')
+                ? (dyn1.nextElementSibling.textContent || '') : null;
+              const peekHost = document.querySelector('[data-tilde-translation-peek-host="1"]');
+              return {
+                heading: document.getElementById('tr-heading')?.textContent ?? '',
+                p1: p1?.textContent ?? '',
+                p2: document.getElementById('tr-p2')?.textContent ?? '',
+                inlineCode: document.getElementById('tr-inline-code')?.textContent ?? '',
+                noTranslate: document.getElementById('tr-no-translate')?.textContent ?? '',
+                preBlock: document.getElementById('tr-pre-block')?.textContent ?? '',
+                dynamicP1: dyn1 ? (dyn1.textContent ?? '') : null,
+                bilingualCount: document.querySelectorAll('[data-tilde-translation-bilingual]').length,
+                p1NextBilingual: p1Next,
+                dynamicNextBilingual: dynNext,
+                peekHostCount: document.querySelectorAll('[data-tilde-translation-peek-host]').length,
+                peekHostShadowNull: peekHost ? peekHost.shadowRoot === null : true,
+              };
+            })()`,
+          );
+
+        await ensureTrFocusEmulation(trChromeWc);
+        const trPaneWc = await waitForPaneWebContents(trWin, trPaneId, 6_000);
+        if (trPaneWc) {
+          await ensureTrFocusEmulation(trPaneWc);
+        }
+
+        const fixtureLoaded = Boolean(
+          trPaneWc &&
+            (await waitForAsync(
+              async () =>
+                !trPaneWc.isDestroyed() &&
+                !trPaneWc.isLoading() &&
+                trPaneWc.getURL().startsWith(translateUrl) &&
+                (await evaluate<boolean>(
+                  trPaneWc,
+                  "document.readyState === 'complete' && Boolean(document.getElementById('tr-p1'))",
+                )),
+              8_000,
+              40,
+            )),
+        );
+
+        const originalDom = fixtureLoaded && trPaneWc ? await readFixtureDom(trPaneWc) : null;
+
+        // 2. Language detection populates `pane.translation.detectedLanguage` and renders header translate button.
+        const detectedAndBtnVisible = await waitForAsync(async () => {
+          const snap = await getTrState();
+          const pane = snap.panes.find((p) => p.id === trPaneId);
+          const detected = pane?.translation?.detectedLanguage ?? null;
+          if (!detected || !detected.toLowerCase().startsWith('ja')) return false;
+          return await evaluate<boolean>(
+            trChromeWc,
+            "Boolean(document.querySelector('.pane-island.is-active .pane-translate-btn'))",
+          );
+        }, 8_000, 60);
+
+        const snapAfterDetect = await getTrState();
+        const paneAfterDetect = snapAfterDetect.panes.find((p) => p.id === trPaneId);
+        trLanguageDetectAndHeaderBtnOk = Boolean(
+          fixtureLoaded &&
+            detectedAndBtnVisible &&
+            paneAfterDetect?.translation?.detectedLanguage?.toLowerCase().startsWith('ja') &&
+            snapAfterDetect.panes.length >= 1 &&
+            snapAfterDetect.floatingPanes.length >= 1,
+        );
+
+        // 3. Trigger translate button via real input (`sendInputEvent`) -> assert `#top-popover`
+        //    mounts strictly above ALL tiled and floating pane views and detaches cleanly on close.
+        let popoverZDetails: Record<string, unknown> = {};
+        let replaceDetails: Record<string, unknown> = {};
+        let spaDetails: Record<string, unknown> = {};
+        let peekDetails: Record<string, unknown> = {};
+        let bilingualOriginalDetails: Record<string, unknown> = {};
+        let neverSiteDetails: Record<string, unknown> = {};
+        let botGuardDetails: Record<string, unknown> = {};
+
+        if (trLanguageDetectAndHeaderBtnOk && trPaneWc && originalDom) {
+          const clickedTrigger1 = await clickBySelector(
+            trChromeWc,
+            '.pane-island.is-active .pane-translate-btn',
+          );
+          const popoverMounted1 = await waitForAsync(async () => {
+            const snap = await getTrState();
+            return Boolean(
+              snap.topPopover?.kind === 'translation' && trWin!.topPopoverOverlay.isMounted(),
+            );
+          }, 6_000, 50);
+          const topPopoverWc = trWin.topPopoverOverlay.getWebContents();
+          if (topPopoverWc) {
+            await ensureTrFocusEmulation(topPopoverWc);
+          }
+          const popoverDialogRendered = Boolean(
+            topPopoverWc &&
+              (await waitForAsync(
+                async () =>
+                  evaluate<boolean>(
+                    topPopoverWc,
+                    "Boolean(document.querySelector('.tilde-top-popover-translation .tilde-tr-primary-btn'))",
+                  ),
+                6_000,
+                50,
+              )),
+          );
+          const zOrderCheck = await checkTrPopoverAboveAllPanes();
+
+          const clickedClose =
+            topPopoverWc && popoverDialogRendered
+              ? await clickBySelector(
+                  topPopoverWc,
+                  '.tilde-top-popover-translation button[aria-label="Close Translation"]',
+                )
+              : false;
+          const detachedOnClose = await waitForAsync(async () => {
+            const snap = await getTrState();
+            return (
+              !trWin!.topPopoverOverlay.isMounted() &&
+              (snap.topPopover?.kind === 'none' || !snap.topPopover)
+            );
+          }, 6_000, 50);
+
+          trPopoverZOrderAndCloseOk = Boolean(
+            clickedTrigger1 &&
+              popoverMounted1 &&
+              popoverDialogRendered &&
+              zOrderCheck.ok &&
+              clickedClose &&
+              detachedOnClose,
+          );
+          popoverZDetails = {
+            clickedTrigger1,
+            popoverMounted1,
+            popoverDialogRendered,
+            zOrderCheck,
+            clickedClose,
+            detachedOnClose,
+          };
+
+          // 4a. Re-open `#top-popover`, click Translate, and verify Replace mode + byte-for-byte
+          //     preservation of `<code>`, `<pre>`, and `translate="no"`.
+          const clickedTrigger2 = await clickBySelector(
+            trChromeWc,
+            '.pane-island.is-active .pane-translate-btn',
+          );
+          const popoverMounted2 = await waitForAsync(async () => {
+            const snap = await getTrState();
+            return Boolean(
+              snap.topPopover?.kind === 'translation' && trWin!.topPopoverOverlay.isMounted(),
+            );
+          }, 6_000, 50);
+          const popWc = trWin.topPopoverOverlay.getWebContents();
+          if (popWc) {
+            await ensureTrFocusEmulation(popWc);
+          }
+          const clickedTranslate =
+            popWc && popoverMounted2
+              ? await clickBySelector(
+                  popWc,
+                  '.tilde-top-popover-translation .tilde-tr-primary-btn',
+                )
+              : false;
+
+          const translatedReplaceReady = await waitForAsync(async () => {
+            const snap = await getTrState();
+            const p = snap.panes.find((candidate) => candidate.id === trPaneId);
+            if (p?.translation?.status !== 'translated') return false;
+            const dom = await readFixtureDom(trPaneWc);
+            return (
+              dom.p1 ===
+                'This is the first test paragraph written in Japanese. The translation engine translates this sentence into English.' &&
+              dom.heading === 'Tilde Native Page Translation Test'
+            );
+          }, 8_000, 60);
+
+          const replaceDom = await readFixtureDom(trPaneWc);
+          trReplaceModeAndExclusionsOk = Boolean(
+            clickedTrigger2 &&
+              popoverMounted2 &&
+              clickedTranslate &&
+              translatedReplaceReady &&
+              replaceDom.heading === 'Tilde Native Page Translation Test' &&
+              replaceDom.p1 !== originalDom.p1 &&
+              replaceDom.p2 !== originalDom.p2 &&
+              replaceDom.inlineCode === originalDom.inlineCode &&
+              replaceDom.preBlock === originalDom.preBlock &&
+              replaceDom.noTranslate === originalDom.noTranslate &&
+              replaceDom.bilingualCount === 0,
+          );
+          replaceDetails = {
+            clickedTrigger2,
+            clickedTranslate,
+            translatedReplaceReady,
+            replaceDom,
+          };
+
+          // Close popover before interacting with live pane DOM.
+          if (popWc && trWin.topPopoverOverlay.isMounted()) {
+            await clickBySelector(
+              popWc,
+              '.tilde-top-popover-translation button[aria-label="Close Translation"]',
+            );
+            await waitForAsync(async () => !trWin!.topPopoverOverlay.isMounted(), 4_000, 40);
+          }
+
+          // 4b. Dynamic SPA paragraph appended after translation is auto-translated via MutationObserver.
+          const expectedDynamicOriginal =
+            'これはボタン操作後に動的に追加された日本語の段落です。ミューテーション監視で自動翻訳されます。';
+          const expectedDynamicTranslated =
+            'This Japanese paragraph was dynamically appended after the button click and translated automatically via MutationObserver.';
+          const clickedAppendSpa = await clickBySelector(trPaneWc, '#tr-append-spa');
+          const dynamicTranslatedReady = await waitForAsync(async () => {
+            const dom = await readFixtureDom(trPaneWc);
+            return dom.dynamicP1 === expectedDynamicTranslated;
+          }, 8_000, 60);
+          const domAfterSpa = await readFixtureDom(trPaneWc);
+          trDynamicSpaMutationOk = Boolean(
+            clickedAppendSpa &&
+              dynamicTranslatedReady &&
+              domAfterSpa.dynamicP1 === expectedDynamicTranslated &&
+              domAfterSpa.inlineCode === originalDom.inlineCode &&
+              domAfterSpa.preBlock === originalDom.preBlock &&
+              domAfterSpa.noTranslate === originalDom.noTranslate,
+          );
+          spaDetails = {
+            clickedAppendSpa,
+            dynamicTranslatedReady,
+            dynamicP1: domAfterSpa.dynamicP1,
+          };
+
+          // 4c. Holding Alt/⌥ over a translated paragraph renders original-text peek tooltip
+          //     inside closed Shadow DOM without reverting the page.
+          const p1Rect = await evaluate<{ x: number; y: number } | null>(
+            trPaneWc,
+            `(() => {
+              const el = document.getElementById('tr-p1');
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: Math.round(r.left + Math.min(80, r.width / 2)), y: Math.round(r.top + r.height / 2) };
+            })()`,
+          );
+          let peekWhileAlt: Awaited<ReturnType<typeof inspectClosedPeekTooltipViaCdp>> | null =
+            null;
+          let peekAfterRelease: Awaited<ReturnType<typeof inspectClosedPeekTooltipViaCdp>> | null =
+            null;
+          let p1TextDuringPeek = '';
+          let peekMainWorldShadowNull = false;
+          if (p1Rect) {
+            trPaneWc.focus();
+            await delay(20);
+            trPaneWc.sendInputEvent({ type: 'mouseMove', x: p1Rect.x, y: p1Rect.y });
+            await delay(20);
+            trPaneWc.sendInputEvent({ type: 'keyDown', keyCode: 'Alt', modifiers: ['alt'] });
+            await delay(20);
+            trPaneWc.sendInputEvent({
+              type: 'mouseMove',
+              x: p1Rect.x,
+              y: p1Rect.y,
+              modifiers: ['alt'],
+            });
+            await waitForAsync(async () => {
+              const dom = await readFixtureDom(trPaneWc);
+              return dom.peekHostCount === 1;
+            }, 3_000, 40);
+            peekWhileAlt = await inspectClosedPeekTooltipViaCdp(trPaneWc);
+            const duringPeekDom = await readFixtureDom(trPaneWc);
+            p1TextDuringPeek = duringPeekDom.p1;
+            peekMainWorldShadowNull = duringPeekDom.peekHostShadowNull;
+
+            trPaneWc.sendInputEvent({ type: 'keyUp', keyCode: 'Alt' });
+            await delay(20);
+            trPaneWc.sendInputEvent({ type: 'mouseMove', x: p1Rect.x, y: p1Rect.y });
+            await delay(60);
+            peekAfterRelease = await inspectClosedPeekTooltipViaCdp(trPaneWc);
+          }
+          trAltHoverPeekTooltipOk = Boolean(
+            peekWhileAlt &&
+              peekWhileAlt.hostPresent &&
+              peekWhileAlt.closedShadowPresent &&
+              peekWhileAlt.cardDisplay === 'block' &&
+              peekWhileAlt.badgeText === 'JA' &&
+              peekWhileAlt.bodyText === originalDom.p1 &&
+              peekMainWorldShadowNull &&
+              p1TextDuringPeek ===
+                'This is the first test paragraph written in Japanese. The translation engine translates this sentence into English.' &&
+              peekAfterRelease &&
+              peekAfterRelease.cardDisplay === 'none',
+          );
+          peekDetails = {
+            peekWhileAlt,
+            peekAfterRelease,
+            p1TextDuringPeek,
+            peekMainWorldShadowNull,
+          };
+
+          // 4d. Switch to Bilingual (renders original + translated simultaneously),
+          //     then click Show Original (restores exact original DOM cleanly).
+          const reopenedForBilingual = await clickBySelector(
+            trChromeWc,
+            '.pane-island.is-active .pane-translate-btn',
+          );
+          await waitForAsync(
+            async () =>
+              Boolean(
+                trWin!.topPopoverOverlay.isMounted() &&
+                  (await getTrState()).topPopover?.kind === 'translation',
+              ),
+            6_000,
+            40,
+          );
+          const popWc2 = trWin.topPopoverOverlay.getWebContents();
+          if (popWc2) {
+            await ensureTrFocusEmulation(popWc2);
+          }
+          const clickedBilingual = popWc2
+            ? await clickByTextInSelector(
+                popWc2,
+                '.tilde-top-popover-translation .tilde-tr-segmented button',
+                'Bilingual',
+              )
+            : false;
+          const bilingualApplied = await waitForAsync(async () => {
+            const dom = await readFixtureDom(trPaneWc);
+            return (
+              dom.p1 === originalDom.p1 &&
+              dom.p1NextBilingual ===
+                'This is the first test paragraph written in Japanese. The translation engine translates this sentence into English.' &&
+              dom.dynamicP1 === expectedDynamicOriginal &&
+              dom.dynamicNextBilingual === expectedDynamicTranslated
+            );
+          }, 6_000, 50);
+          const bilingualDom = await readFixtureDom(trPaneWc);
+
+          const clickedShowOriginal = popWc2
+            ? await clickByTextInSelector(
+                popWc2,
+                '.tilde-top-popover-translation .tilde-tr-primary-btn',
+                'Show Original',
+              )
+            : false;
+          const revertedToOriginal = await waitForAsync(async () => {
+            const snap = await getTrState();
+            const p = snap.panes.find((candidate) => candidate.id === trPaneId);
+            if (p?.translation?.status !== 'idle') return false;
+            const dom = await readFixtureDom(trPaneWc);
+            return dom.bilingualCount === 0 && dom.peekHostCount === 0 && dom.p1 === originalDom.p1;
+          }, 6_000, 50);
+          const restoredDom = await readFixtureDom(trPaneWc);
+
+          trBilingualAndShowOriginalOk = Boolean(
+            reopenedForBilingual &&
+              clickedBilingual &&
+              bilingualApplied &&
+              bilingualDom.bilingualCount >= 3 &&
+              bilingualDom.inlineCode === originalDom.inlineCode &&
+              bilingualDom.preBlock === originalDom.preBlock &&
+              bilingualDom.noTranslate === originalDom.noTranslate &&
+              clickedShowOriginal &&
+              revertedToOriginal &&
+              restoredDom.heading === originalDom.heading &&
+              restoredDom.p1 === originalDom.p1 &&
+              restoredDom.p2 === originalDom.p2 &&
+              restoredDom.inlineCode === originalDom.inlineCode &&
+              restoredDom.preBlock === originalDom.preBlock &&
+              restoredDom.noTranslate === originalDom.noTranslate &&
+              restoredDom.dynamicP1 === expectedDynamicOriginal &&
+              restoredDom.bilingualCount === 0 &&
+              restoredDom.peekHostCount === 0,
+          );
+          bilingualOriginalDetails = {
+            reopenedForBilingual,
+            clickedBilingual,
+            bilingualApplied,
+            bilingualDom,
+            clickedShowOriginal,
+            revertedToOriginal,
+            restoredDom,
+          };
+
+          // 4f. Zero main-world prototype tampering (BotGuard safety invariant) right after full
+          //     translation + MutationObserver + Alt peek + Bilingual + Show Original cycle.
+          const protoProbe = await evaluate<{
+            appendChildNative: boolean;
+            insertAdjacentNative: boolean;
+            attachShadowNative: boolean;
+            mutationObserverNative: boolean;
+            intersectionObserverNative: boolean;
+            nodeProtoExtraSymbols: number;
+            elementProtoExtraSymbols: number;
+            htmlElementProtoExtraSymbols: number;
+            hasTildeGlobal: boolean;
+            hasTranslationGlobal: boolean;
+            leakedTranslationAttrs: number;
+          }>(
+            trPaneWc,
+            `(() => ({
+              appendChildNative: Function.prototype.toString.call(Node.prototype.appendChild).includes('[native code]'),
+              insertAdjacentNative: Function.prototype.toString.call(Element.prototype.insertAdjacentElement).includes('[native code]'),
+              attachShadowNative: Function.prototype.toString.call(Element.prototype.attachShadow).includes('[native code]'),
+              mutationObserverNative: Function.prototype.toString.call(window.MutationObserver).includes('[native code]'),
+              intersectionObserverNative: Function.prototype.toString.call(window.IntersectionObserver).includes('[native code]'),
+              nodeProtoExtraSymbols: Object.getOwnPropertySymbols(Node.prototype).filter((s) => s !== Symbol.toStringTag).length,
+              elementProtoExtraSymbols: Object.getOwnPropertySymbols(Element.prototype).filter((s) => s !== Symbol.toStringTag).length,
+              htmlElementProtoExtraSymbols: Object.getOwnPropertySymbols(HTMLElement.prototype).filter((s) => s !== Symbol.toStringTag).length,
+              hasTildeGlobal: 'tilde' in window,
+              hasTranslationGlobal: '__tildeTranslation' in window,
+              leakedTranslationAttrs: document.querySelectorAll('[data-tilde-translation-bilingual], [data-tilde-translation-peek-host]').length,
+            }))()`,
+          );
+          trBotGuardPrototypeCleanOk = Boolean(
+            protoProbe.appendChildNative &&
+              protoProbe.insertAdjacentNative &&
+              protoProbe.attachShadowNative &&
+              protoProbe.mutationObserverNative &&
+              protoProbe.intersectionObserverNative &&
+              protoProbe.nodeProtoExtraSymbols === 0 &&
+              protoProbe.elementProtoExtraSymbols === 0 &&
+              protoProbe.htmlElementProtoExtraSymbols === 0 &&
+              protoProbe.hasTildeGlobal === false &&
+              protoProbe.hasTranslationGlobal === false &&
+              protoProbe.leakedTranslationAttrs === 0,
+          );
+          botGuardDetails = protoProbe;
+
+          // 4e. Never translate this site persists to settings and hides the prompt on reload.
+          if (!trWin.topPopoverOverlay.isMounted()) {
+            await clickBySelector(trChromeWc, '.pane-island.is-active .pane-translate-btn');
+            await waitForAsync(async () => trWin!.topPopoverOverlay.isMounted(), 4_000, 40);
+          }
+          const popWc3 = trWin.topPopoverOverlay.getWebContents();
+          if (popWc3) {
+            await ensureTrFocusEmulation(popWc3);
+          }
+          const clickedNeverSite = popWc3
+            ? await clickByTextInSelector(
+                popWc3,
+                '.tilde-top-popover-translation .tilde-tr-footer-btn',
+                'Never translate this site',
+              )
+            : false;
+          const closedAfterNever = await waitForAsync(
+            async () => !trWin!.topPopoverOverlay.isMounted(),
+            6_000,
+            40,
+          );
+          const persistedInStore = trSettingsStore
+            .get()
+            .translation.neverTranslateSites.includes(siteHost);
+          const settingsDiskRaw = existsSync(trSettingsStore.filePath)
+            ? readFileSync(trSettingsStore.filePath, 'utf8')
+            : '';
+          const persistedOnDisk = settingsDiskRaw.includes(siteHost);
+          const headerBtnHiddenNow = await waitForAsync(
+            async () =>
+              await evaluate<boolean>(
+                trChromeWc,
+                "!document.querySelector('.pane-island.is-active .pane-translate-btn')",
+              ),
+            4_000,
+            40,
+          );
+
+          // Reload the pane and confirm detection finishes while the translate prompt stays hidden.
+          const reloadDonePromise = new Promise<void>((resolve) => {
+            const timer = setTimeout(() => resolve(), 6_000);
+            trPaneWc.once('did-finish-load', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+          await evaluate<void>(
+            trChromeWc,
+            `window.tilde.reloadPane(${JSON.stringify(trPaneId)})`,
+          );
+          await reloadDonePromise;
+          await trWin.detectPaneLanguage(trPaneId);
+          await delay(350);
+
+          const snapAfterReload = await getTrState();
+          const paneAfterReload = snapAfterReload.panes.find((p) => p.id === trPaneId);
+          const headerBtnHiddenAfterReload = await evaluate<boolean>(
+            trChromeWc,
+            "!document.querySelector('.pane-island.is-active .pane-translate-btn')",
+          );
+
+          trNeverTranslateSitePersistsOk = Boolean(
+            clickedNeverSite &&
+              closedAfterNever &&
+              persistedInStore &&
+              persistedOnDisk &&
+              headerBtnHiddenNow &&
+              paneAfterReload?.translation?.siteNeverTranslate === true &&
+              headerBtnHiddenAfterReload,
+          );
+          neverSiteDetails = {
+            siteHost,
+            clickedNeverSite,
+            closedAfterNever,
+            persistedInStore,
+            persistedOnDisk,
+            headerBtnHiddenNow,
+            siteNeverTranslateAfterReload: paneAfterReload?.translation?.siteNeverTranslate ?? null,
+            detectedAfterReload: paneAfterReload?.translation?.detectedLanguage ?? null,
+            headerBtnHiddenAfterReload,
+          };
+        }
+
+        translationReport = {
+          helperSelfTest: {
+            ok: trHelperSelfTestOk,
+            selfTest,
+            nativeDetectLang,
+            nativeAvailabilityStatus,
+            nativeLiveTranslateChecked,
+            nativeLiveTranslateOk,
+            nativeLiveTranslateOutput,
+          },
+          languageDetectAndHeaderBtn: {
+            ok: trLanguageDetectAndHeaderBtnOk,
+            detectedLanguage: paneAfterDetect?.translation?.detectedLanguage ?? null,
+          },
+          popoverZOrderAndClose: { ok: trPopoverZOrderAndCloseOk, ...popoverZDetails },
+          replaceModeAndExclusions: { ok: trReplaceModeAndExclusionsOk, ...replaceDetails },
+          dynamicSpaMutation: { ok: trDynamicSpaMutationOk, ...spaDetails },
+          altHoverPeekTooltip: { ok: trAltHoverPeekTooltipOk, ...peekDetails },
+          bilingualAndShowOriginal: {
+            ok: trBilingualAndShowOriginalOk,
+            ...bilingualOriginalDetails,
+          },
+          neverTranslateSitePersists: {
+            ok: trNeverTranslateSitePersistsOk,
+            ...neverSiteDetails,
+          },
+          botGuardPrototypeClean: { ok: trBotGuardPrototypeCleanOk, ...botGuardDetails },
+        };
+      } catch (error) {
+        notes.push(`Translation E2E suite failed: ${String(error)}`);
+      } finally {
+        for (const wc of trFocusEmulationWcs) {
+          try {
+            if (!wc.isDestroyed() && wc.debugger.isAttached()) {
+              await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
+                enabled: false,
+              });
+              wc.debugger.detach();
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (trWin) {
+          translationE2eDiagnostics.consoleErrors.push(
+            ...trWin.diagnostics.consoleErrors,
+            ...trWin.topPopoverOverlay.diagnostics.consoleErrors,
+          );
+          translationE2eDiagnostics.pageCrashes.push(
+            ...trWin.diagnostics.pageCrashes,
+            ...trWin.topPopoverOverlay.diagnostics.pageCrashes,
+          );
+          translationE2eDiagnostics.loadFailures.push(
+            ...trWin.diagnostics.loadFailures,
+            ...trWin.topPopoverOverlay.diagnostics.loadFailures,
+          );
+          try {
+            if (!trWin.window.isDestroyed()) {
+              trWin.window.destroy();
+            }
+          } catch {
+            // ignore
+          }
+        }
+        setActiveMainWindow(previousMainWinForTr);
+        try {
+          trSettingsUnsub?.();
+        } catch {
+          // ignore
+        }
+        try {
+          trService?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          trNativeHelper?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          trSettingsStore?.dispose();
+        } catch {
+          // ignore
+        }
+        try {
+          rmSync(trDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      endSuite('translation', trT0);
+    }
+
+    // -------------------------------------------------------------------------
     // Live Electron E2E: Settings -> Appearance -> Tab bar (`Top` | `Side` | `Hidden`)
     // Immediate Effect, Traffic-Light Sync, Multi-Window Sync, Divergence Edge Case,
     // and Sibling Appearance Settings (Auto-hide pane titlebars, Default zoom, Reduced motion)
@@ -17106,6 +18221,24 @@ process.on('SIGTERM', () => process.exit(0));
       passwordsE2eNoPageCrash: passwordsE2eDiagnostics.pageCrashes.length === 0,
     });
     details.passwords = passwordsReport;
+  }
+
+  if (hasSuite('translation')) {
+    activeDiagEntries.push(['translationE2e', translationE2eDiagnostics]);
+    Object.assign(checks, {
+      trHelperSelfTestOk,
+      trLanguageDetectAndHeaderBtnOk,
+      trPopoverZOrderAndCloseOk,
+      trReplaceModeAndExclusionsOk,
+      trDynamicSpaMutationOk,
+      trAltHoverPeekTooltipOk,
+      trBilingualAndShowOriginalOk,
+      trNeverTranslateSitePersistsOk,
+      trBotGuardPrototypeCleanOk,
+      translationE2eConsoleClean: translationE2eDiagnostics.consoleErrors.length === 0,
+      translationE2eNoPageCrash: translationE2eDiagnostics.pageCrashes.length === 0,
+    });
+    details.translation = translationReport;
   }
 
   if (hasSuite('window-focus-os') && allowVisibleWindows) {

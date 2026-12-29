@@ -23,6 +23,7 @@ export const SMOKE_SUITE_NAMES = [
   'updater',
   'webauthn',
   'passwords',
+  'translation',
   'window-focus-os',
 ] as const;
 
@@ -248,6 +249,18 @@ export const SMOKE_SUITE_REGISTRY: Readonly<Record<SmokeSuiteName, SmokeSuiteMet
     name: 'passwords',
     description:
       'Built-in per-profile Password Manager E2E: encrypted save prompt & #top-popover z-order, autofill + input/change events, strong password generation, Settings opt-out toggle, and Profile A/B isolation',
+    defaultEnabled: true,
+    requiresVisibleWindows: false,
+    needsMainWindow: false,
+    needsHttpServer: true,
+    needsDrm: false,
+    needsExtensions: false,
+    needsPrivacyServices: false,
+  },
+  translation: {
+    name: 'translation',
+    description:
+      'Native on-device page translation E2E: tilde-translate-helper --self-test, language detection, #top-popover z-order above tiled+floating panes, Replace/Bilingual/Show Original DOM integrity, SPA MutationObserver, Alt-hover peek tooltip, Never translate site persistence, and BotGuard prototype safety',
     defaultEnabled: true,
     requiresVisibleWindows: false,
     needsMainWindow: false,
