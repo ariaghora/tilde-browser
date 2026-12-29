@@ -27,11 +27,20 @@ import type {
   ThemePreference,
   TildeSettings,
   TildeSettingsPatch,
+  TranslationDisplayMode,
+  TranslationLanguageOption,
   UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStateKind,
   UpdateStatusSnapshot,
 } from '../bridge-types';
+import {
+  DEFAULT_TRANSLATION_LANGUAGE,
+  formatLanguageName,
+  formatLanguageOptionLabel,
+  mergeTranslationLanguages,
+  normalizePreferredLanguageTag,
+} from '../shared/translation';
 import {
   BookOpenIcon,
   BriefcaseIcon,
@@ -155,6 +164,8 @@ export interface SettingsModalProps {
   onRemoveNeverSavePasswordOrigin?: (origin: string) => Promise<boolean | void> | void;
   onImportPasswordsCsv?: () => Promise<PasswordImportResult | void> | void;
   onExportPasswordsCsv?: () => Promise<PasswordExportResult | void> | void;
+  /** Supported on-device translation languages for the Preferred Language selector. */
+  translationLanguages?: TranslationLanguageOption[];
 }
 
 interface NavSectionMeta {
@@ -563,6 +574,7 @@ export function SettingsModal({
   onRemoveNeverSavePasswordOrigin,
   onImportPasswordsCsv,
   onExportPasswordsCsv,
+  translationLanguages = [],
 }: SettingsModalProps) {
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(initialSection);
   const [customUrlDraft, setCustomUrlDraft] = useState(settings.customSearchUrl);
@@ -1379,6 +1391,34 @@ export function SettingsModal({
     });
   };
 
+  const preferredTranslationLanguage = normalizePreferredLanguageTag(
+    settings.translationPreferredLanguage,
+    DEFAULT_TRANSLATION_LANGUAGE,
+  );
+  const defaultTranslationMode: TranslationDisplayMode =
+    settings.translationDefaultMode === 'bilingual' ? 'bilingual' : 'replace';
+  const neverTranslateSites = settings.translationNeverTranslateSites ?? [];
+  const neverTranslateLanguages = settings.translationNeverTranslateLanguages ?? [];
+
+  const translationLanguageOptions = useMemo(
+    () => mergeTranslationLanguages(translationLanguages, [preferredTranslationLanguage]),
+    [translationLanguages, preferredTranslationLanguage],
+  );
+
+  const handleRemoveNeverTranslateSite = (siteToRemove: string): void => {
+    handlePatch({
+      translationNeverTranslateSites: neverTranslateSites.filter((site) => site !== siteToRemove),
+    });
+  };
+
+  const handleRemoveNeverTranslateLanguage = (codeToRemove: string): void => {
+    handlePatch({
+      translationNeverTranslateLanguages: neverTranslateLanguages.filter(
+        (code) => code !== codeToRemove,
+      ),
+    });
+  };
+
   const handleSleepInactiveNow = async (): Promise<void> => {
     if (!onSleepInactivePanesNow || sleepingNow) {
       return;
@@ -2108,6 +2148,117 @@ export function SettingsModal({
               aria-label="Ask where to save each file"
               onCheckedChange={(checked) => handlePatch({ askWhereToSave: checked })}
             />
+          </div>
+        </div>
+      </div>
+
+      <div className="tilde-settings-group">
+        <h3 className="tilde-settings-group-title">Translation</h3>
+        <div className="tilde-settings-card">
+          <div className="tilde-settings-row">
+            <label
+              className="tilde-settings-row-label"
+              htmlFor="tilde-translation-language-select"
+            >
+              Preferred language
+            </label>
+            <Select
+              id="tilde-translation-language-select"
+              className="tilde-settings-select"
+              value={preferredTranslationLanguage}
+              options={translationLanguageOptions.map((option) => ({
+                value: option.code,
+                label: formatLanguageOptionLabel(option),
+              }))}
+              onValueChange={(value) => handlePatch({ translationPreferredLanguage: value })}
+            />
+          </div>
+
+          <div className="tilde-settings-row">
+            <span className="tilde-settings-row-label">Default mode</span>
+            <SegmentedControl<TranslationDisplayMode>
+              value={defaultTranslationMode}
+              aria-label="Default translation mode"
+              onValueChange={(value) => handlePatch({ translationDefaultMode: value })}
+              options={[
+                { value: 'replace', label: 'Replace' },
+                { value: 'bilingual', label: 'Bilingual' },
+              ]}
+            />
+          </div>
+
+          <div className="tilde-settings-row tilde-settings-row--stacked">
+            <div className="tilde-settings-row-info">
+              <span className="tilde-settings-row-label">Never translate</span>
+              <span className="tilde-settings-row-desc">
+                Sites and languages excluded from automatic translation offers.
+              </span>
+            </div>
+
+            {neverTranslateSites.length === 0 && neverTranslateLanguages.length === 0 ? (
+              <p className="tilde-settings-helper">No excluded sites or languages.</p>
+            ) : (
+              <div className="tilde-settings-translation-lists">
+                {neverTranslateSites.length > 0 ? (
+                  <div className="tilde-settings-translation-sublist">
+                    <span className="tilde-settings-translation-sublabel">Sites</span>
+                    <div
+                      className="tilde-settings-host-chips"
+                      role="list"
+                      aria-label="Never-translated sites"
+                    >
+                      {neverTranslateSites.map((site) => (
+                        <span key={site} className="tilde-settings-host-chip" role="listitem">
+                          <span>{site}</span>
+                          <button
+                            type="button"
+                            className="tilde-settings-host-chip-remove"
+                            aria-label={`Remove ${site} from never-translated sites`}
+                            title={`Remove ${site}`}
+                            onClick={() => handleRemoveNeverTranslateSite(site)}
+                          >
+                            <XIcon size={12} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {neverTranslateLanguages.length > 0 ? (
+                  <div className="tilde-settings-translation-sublist">
+                    <span className="tilde-settings-translation-sublabel">Languages</span>
+                    <div
+                      className="tilde-settings-host-chips"
+                      role="list"
+                      aria-label="Never-translated languages"
+                    >
+                      {neverTranslateLanguages.map((code) => {
+                        const label = formatLanguageName(code, translationLanguageOptions);
+                        return (
+                          <span
+                            key={code}
+                            className="tilde-settings-host-chip tilde-settings-lang-chip"
+                            role="listitem"
+                          >
+                            <span>{label}</span>
+                            <button
+                              type="button"
+                              className="tilde-settings-host-chip-remove"
+                              aria-label={`Remove ${label} from never-translated languages`}
+                              title={`Remove ${label}`}
+                              onClick={() => handleRemoveNeverTranslateLanguage(code)}
+                            >
+                              <XIcon size={12} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
           </div>
         </div>
       </div>

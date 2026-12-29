@@ -12,6 +12,7 @@ import type {
   SitePermissionEntry,
   SitePermissionKind,
   TildeSettingsPatch,
+  TranslationLanguageOption,
   UpdatePasswordInput,
   UpdateProfileInput,
   WorkspaceSnapshot,
@@ -91,6 +92,7 @@ export function App() {
   const [mockProfiles, setMockProfiles] = useState<ProfileSummary[]>([]);
   const [mockPasswords, setMockPasswords] = useState<PasswordEntrySummary[]>([]);
   const [mockNeverSaveOrigins, setMockNeverSaveOrigins] = useState<NeverSaveOriginEntry[]>([]);
+  const [mockTranslationLanguages, setMockTranslationLanguages] = useState<TranslationLanguageOption[]>([]);
   const [mockSettingsSection, setMockSettingsSection] = useState<SettingsSectionId>('general');
   const [mockClearBusy, setMockClearBusy] = useState(false);
   const [mockClearResult, setMockClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -193,6 +195,20 @@ export function App() {
     }
   }, [bridge, mockMode]);
 
+  const refreshMockTranslationLanguages = useCallback(async (): Promise<void> => {
+    if (!mockMode || !bridge.listTranslationLanguages) {
+      return;
+    }
+    try {
+      const items = await bridge.listTranslationLanguages();
+      if (Array.isArray(items) && items.length > 0) {
+        setMockTranslationLanguages(items);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list mock translation languages', error);
+    }
+  }, [bridge, mockMode]);
+
   useEffect(() => {
     if (!mockMode || !state?.settingsOpen) {
       return;
@@ -203,6 +219,7 @@ export function App() {
     void refreshMockPermissions();
     void refreshMockProfiles();
     void refreshMockPasswords();
+    void refreshMockTranslationLanguages();
   }, [
     mockMode,
     state?.settingsOpen,
@@ -211,6 +228,7 @@ export function App() {
     refreshMockPermissions,
     refreshMockProfiles,
     refreshMockPasswords,
+    refreshMockTranslationLanguages,
   ]);
 
   const urlFocusRequestId = state?.urlFocusRequestId;
@@ -717,6 +735,7 @@ export function App() {
           }
           onImportPasswordsCsv={bridge.importPasswordsCsv ? handleImportPasswordsCsv : undefined}
           onExportPasswordsCsv={bridge.exportPasswordsCsv ? handleExportPasswordsCsv : undefined}
+          translationLanguages={mockTranslationLanguages}
         />
       ) : null}
       {mockMode ? <CommandBar /> : null}

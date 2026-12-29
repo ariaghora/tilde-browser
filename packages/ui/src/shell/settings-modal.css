@@ -798,6 +798,28 @@
   outline-offset: 1px;
 }
 
+.tilde-settings-translation-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tilde-settings-translation-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tilde-settings-translation-sublabel {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-muted);
+}
+
+.tilde-settings-lang-chip {
+  font-family: var(--font-sans);
+}
+
 /* Shortcuts & Gestures (Compact Two-Column List) -------------------------- */
 
 .tilde-settings-shortcuts-grid {

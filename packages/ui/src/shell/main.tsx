@@ -19,6 +19,7 @@ import type {
   ResolvedTheme,
   TildeSettings,
   TildeSettingsPatch,
+  TranslationLanguageOption,
   UpdatePasswordInput,
   UpdateProfileInput,
   UpdateStatusSnapshot,
@@ -98,6 +99,7 @@ function SettingsHostApp() {
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [passwords, setPasswords] = useState<PasswordEntrySummary[]>([]);
   const [neverSavePasswordOrigins, setNeverSavePasswordOrigins] = useState<NeverSaveOriginEntry[]>([]);
+  const [translationLanguages, setTranslationLanguages] = useState<TranslationLanguageOption[]>([]);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
   const [clearBusy, setClearBusy] = useState(false);
   const [clearResult, setClearResult] = useState<ClearBrowsingDataResult | null>(null);
@@ -151,6 +153,20 @@ function SettingsHostApp() {
       }
     } catch (error) {
       console.error('[tilde] failed to list passwords', error);
+    }
+  }, [bridge]);
+
+  const refreshTranslationLanguages = useCallback(async (): Promise<void> => {
+    if (!bridge.listTranslationLanguages) {
+      return;
+    }
+    try {
+      const items = await bridge.listTranslationLanguages();
+      if (Array.isArray(items) && items.length > 0) {
+        setTranslationLanguages(items);
+      }
+    } catch (error) {
+      console.error('[tilde] failed to list translation languages', error);
     }
   }, [bridge]);
 
@@ -242,7 +258,15 @@ function SettingsHostApp() {
     void refreshPermissions();
     void refreshProfiles();
     void refreshPasswords();
-  }, [isOpen, state?.activeProfile?.id, refreshPermissions, refreshProfiles, refreshPasswords]);
+    void refreshTranslationLanguages();
+  }, [
+    isOpen,
+    state?.activeProfile?.id,
+    refreshPermissions,
+    refreshProfiles,
+    refreshPasswords,
+    refreshTranslationLanguages,
+  ]);
 
   const activeSite = useMemo(() => resolveActiveSite(state), [state]);
 
@@ -525,6 +549,7 @@ function SettingsHostApp() {
       }
       onImportPasswordsCsv={bridge.importPasswordsCsv ? handleImportPasswordsCsv : undefined}
       onExportPasswordsCsv={bridge.exportPasswordsCsv ? handleExportPasswordsCsv : undefined}
+      translationLanguages={translationLanguages}
     />
   );
 }
