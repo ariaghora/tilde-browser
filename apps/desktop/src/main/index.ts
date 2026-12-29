@@ -47,6 +47,10 @@ import { runSmokeCheck } from './smoke-check';
 import { formatSuiteList, parseSmokeCliArgs } from './smoke/suites';
 import { createAppUpdaterManager, type AppUpdaterManager } from './updater';
 import {
+  createTranslationService,
+  type TranslationService,
+} from './translation-service';
+import {
   configureMacTouchIdWebAuthn,
   createWebAuthnManager,
   type WebAuthnFrameLike,
@@ -154,6 +158,7 @@ let profileRuntimeManager: ProfileRuntimeManager | null = null;
 let memorySaver: MemorySaverScheduler | null = null;
 let updaterManager: AppUpdaterManager | null = null;
 let webAuthnManager: WebAuthnManager | null = null;
+let translationService: TranslationService | null = null;
 let unsubscribeSettingsSync: (() => void) | null = null;
 let unsubscribeProfileStore: (() => void) | null = null;
 let unsubscribeUpdater: (() => void) | null = null;
@@ -355,6 +360,10 @@ function propagateSettingsToServices(next: TildeSettings, previous?: TildeSettin
     updaterManager.setAutoCheckEnabled(next.general.autoCheckUpdates);
   }
 
+  if (translationService) {
+    translationService.updateConfig(next.translation);
+  }
+
   for (const win of mainWindowRegistry.getAllWindows()) {
     if (win.isDestroyed()) continue;
     win.controller.setSearchSettings({
@@ -394,6 +403,7 @@ interface SharedServices {
   memorySaver: MemorySaverScheduler;
   updater: AppUpdaterManager;
   webAuthn: WebAuthnManager;
+  translation: TranslationService;
 }
 
 function initializeWebAuthnManager(): WebAuthnManager {
@@ -554,6 +564,48 @@ function ensureStores(): SharedServices {
       log: (message) => console.log(`[tilde:updater] ${message}`),
     });
   }
+  if (!translationService) {
+    const dispatchToPane = (
+      paneId: string,
+      dispatch: (win: MainWindow) => boolean,
+    ): void => {
+      for (const win of mainWindowRegistry.getAllWindows()) {
+        if (win.isDestroyed()) continue;
+        if (dispatch(win)) return;
+      }
+    };
+    translationService = createTranslationService({
+      settingsStore,
+      paneMessenger: {
+        sendExtractSample: (paneId, payload) => {
+          dispatchToPane(paneId, (win) =>
+            win.paneViews.sendTranslationExtractSample(paneId, payload),
+          );
+        },
+        sendStart: (paneId, payload) => {
+          dispatchToPane(paneId, (win) =>
+            win.paneViews.sendTranslationStart(paneId, payload),
+          );
+        },
+        sendApplyBatch: (paneId, payload) => {
+          dispatchToPane(paneId, (win) =>
+            win.paneViews.sendTranslationApplyBatch(paneId, payload),
+          );
+        },
+        sendSetMode: (paneId, payload) => {
+          dispatchToPane(paneId, (win) =>
+            win.paneViews.sendTranslationSetMode(paneId, payload),
+          );
+        },
+        sendRevert: (paneId, payload) => {
+          dispatchToPane(paneId, (win) =>
+            win.paneViews.sendTranslationRevert(paneId, payload),
+          );
+        },
+      },
+      log: (message) => console.log(message),
+    });
+  }
   if (!unsubscribeUpdater) {
     unsubscribeUpdater = updaterManager.onChange((status) => {
       handleUpdateStatusChange(status);
@@ -578,6 +630,7 @@ function ensureStores(): SharedServices {
     memorySaver,
     updater: updaterManager,
     webAuthn: sharedWebAuthn,
+    translation: translationService,
   };
 }
 
@@ -776,6 +829,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     memorySaver: sharedMemorySaver,
     updater,
     webAuthn: sharedWebAuthn,
+    translation: sharedTranslation,
   } = ensureStores();
   const requestedProfileId = options.profileId?.trim() || DEFAULT_PROFILE_ID;
   const profileId = profiles.get(requestedProfileId) ? requestedProfileId : DEFAULT_PROFILE_ID;
@@ -855,6 +909,7 @@ function createMainWindow(options: CreateMainWindowOptions = {}): MainWindow {
     passwordManager: runtime.passwordManager,
     memorySaver: sharedMemorySaver,
     webAuthnManager: sharedWebAuthn,
+    translationService: sharedTranslation,
     initialWindowBounds: initialBounds,
     getProfilesSnapshot: () => buildProfileSummaries(),
     updateCallbacks: {
@@ -1487,6 +1542,8 @@ async function bootstrap(): Promise<void> {
     memorySaver?.dispose();
     webAuthnManager?.dispose();
     webAuthnManager = null;
+    translationService?.dispose();
+    translationService = null;
     profileRuntimeManager?.dispose({ flush: false });
     profileStore?.dispose();
     settingsStore?.dispose();

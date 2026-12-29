@@ -1374,6 +1374,8 @@ function TopPaneOverflowMenu({
   const isDetachedDevTools = Boolean(
     pane.devToolsOpen && pane.devToolsMode === 'detached',
   );
+  const isTranslationActive = isTranslationActiveState(pane.translation?.status);
+  const canTranslatePane = /^https?:\/\//i.test(pane.url);
 
   const style = useMemo(
     () =>
@@ -1472,6 +1474,20 @@ function TopPaneOverflowMenu({
         }}
       >
         {pane.isBookmarked ? 'Remove Bookmark' : 'Bookmark Page'}
+      </MenuItem>
+      <MenuItem
+        icon={<LanguagesIcon size={16} />}
+        disabled={!canTranslatePane && !isTranslationActive}
+        onClick={() => {
+          if (isTranslationActive) {
+            invoke(bridge.revertPaneTranslation?.(pane.id).then(() => undefined));
+          } else {
+            invoke(bridge.translatePane?.(pane.id).then(() => undefined));
+          }
+          onClose();
+        }}
+      >
+        {isTranslationActive ? 'Show Original Page' : 'Translate Page'}
       </MenuItem>
       <MenuSeparator />
       <MenuItem

@@ -261,6 +261,8 @@ export interface PaneContextMenuActions {
   canGoForward: boolean;
   /** True when the pane is currently zoomed to fill the workspace. */
   isZoomed?: boolean;
+  /** True when native page translation is currently active on the pane. */
+  isTranslated?: boolean;
   openLinkInSplitRight(url: string): void;
   openLinkInSplitBelow(url: string): void;
   openLinkInNewTab(url: string): void;
@@ -278,6 +280,8 @@ export interface PaneContextMenuActions {
   toggleZoomPane?(): void;
   duplicatePane?(): void;
   sleepPane?(): void;
+  translatePage?(): void;
+  revertPageTranslation?(): void;
   /** Optional matching Chrome extension context menu items to append after a divider. */
   extensionMenuItems?: readonly ResolvedChromeContextMenuItem[];
   /** Optional callback invoked when a user clicks an appended extension context menu item. */
@@ -436,6 +440,17 @@ export function buildPaneContextMenuTemplate(
     pageItems.push({
       label: 'View Page Source',
       click: () => actions.viewPageSource?.(),
+    });
+  }
+  if (actions.isTranslated && actions.revertPageTranslation) {
+    pageItems.push({
+      label: 'Show Original Page',
+      click: () => actions.revertPageTranslation?.(),
+    });
+  } else if (actions.translatePage) {
+    pageItems.push({
+      label: 'Translate Page',
+      click: () => actions.translatePage?.(),
     });
   }
   if (pageItems.length > 0) {

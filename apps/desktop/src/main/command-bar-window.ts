@@ -79,7 +79,10 @@ export type CommandBarActionId =
   | 'check-for-updates'
   | 'install-update'
   | 'open-passwords-settings'
-  | 'generate-password';
+  | 'generate-password'
+  | 'translate-page'
+  | 'toggle-bilingual-translation'
+  | 'show-original-page';
 
 export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.freeze([
   'toggle-tab-bar',
@@ -126,6 +129,9 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'install-update',
   'open-passwords-settings',
   'generate-password',
+  'translate-page',
+  'toggle-bilingual-translation',
+  'show-original-page',
 ]);
 
 export interface CommandBarActionHandlers {
@@ -170,6 +176,9 @@ export interface CommandBarActionHandlers {
   installUpdate?: () => void;
   openPasswordsSettings?: () => void;
   generatePassword?: () => void;
+  translatePage?: () => void;
+  toggleBilingualTranslation?: () => void;
+  showOriginalPage?: () => void;
 }
 
 export interface CommandBarActionResult {
@@ -318,6 +327,15 @@ export function executeCommandBarAction(
       return { handled: true, restoreFocus: false };
     case 'generate-password':
       handlers.generatePassword?.();
+      return { handled: true, restoreFocus: true };
+    case 'translate-page':
+      handlers.translatePage?.();
+      return { handled: true, restoreFocus: true };
+    case 'toggle-bilingual-translation':
+      handlers.toggleBilingualTranslation?.();
+      return { handled: true, restoreFocus: true };
+    case 'show-original-page':
+      handlers.showOriginalPage?.();
       return { handled: true, restoreFocus: true };
     default:
       return { handled: false, restoreFocus: true };

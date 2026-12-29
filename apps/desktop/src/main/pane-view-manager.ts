@@ -107,7 +107,7 @@ import {
 } from './browser-identity';
 import { LAYOUT, type PaneMetadataPatch } from './engine-adapter';
 import { resolvePanePresentation } from './html-fullscreen';
-import { hostnameOf } from './url';
+import { hostnameOf, isWebUrl } from './url';
 import {
   isGooglePasskeyChallengeUrl,
   type WebAuthnFrameLike,
@@ -117,6 +117,18 @@ import type {
   PasswordFillPayload,
   PasswordManager,
 } from './password-manager';
+import type {
+  PaneTranslationApplyBatchCommand,
+  PaneTranslationBlockInput,
+  PaneTranslationBlocksExtractedPayload,
+  PaneTranslationExtractSampleCommand,
+  PaneTranslationRevertCommand,
+  PaneTranslationSampleReport,
+  PaneTranslationSetModeCommand,
+  PaneTranslationStartCommand,
+  PaneTranslationStatusUpdatePayload,
+  TranslationService,
+} from './translation-service';
 
 const CH_WEBAUTHN_RECHECK = 'tilde:webauthn:recheck';
 
@@ -572,6 +584,10 @@ export interface PaneViewCallbacks {
   onDuplicatePane?(paneId: string): void;
   /** Context-menu "Sleep Pane" requested for `paneId`. */
   onSleepPane?(paneId: string): void;
+  /** Context-menu "Translate Page" requested for `paneId`. */
+  onTranslatePane?(paneId: string): void;
+  /** Context-menu "Show Original Page" requested for `paneId`. */
+  onRevertPaneTranslation?(paneId: string): void;
   /** Optional resolver returning the `ChromeTabInfo` for `paneId` (used for `chrome.contextMenus.onClicked`). */
   getChromeTabInfo?(paneId: string): ChromeTabInfo | null;
   /** Optional `chrome.webNavigation` lifecycle callback emitted for browsing pane navigations. */
@@ -606,6 +622,8 @@ export interface PaneViewManagerOptions {
   passwordManager?: PasswordManager;
   /** Initial enabled state propagated to pane preloads (`IPC_CHANNELS.pane.passwordSetEnabled`). */
   passwordManagerEnabled?: boolean;
+  /** Optional shared `TranslationService` for native on-device page translation relay & lifecycle resets. */
+  translationService?: TranslationService;
 }
 
 export interface PaneViewSyncOptions {
@@ -1022,6 +1040,7 @@ export class PaneViewManager {
   private readonly webAuthnManager?: WebAuthnManager;
   private readonly passwordManager?: PasswordManager;
   private passwordManagerEnabled: boolean;
+  private readonly translationService?: TranslationService;
   private readonly popupOpenerPaneByWebContents = new Map<WebContents, string>();
   private readonly ownsMemorySaver: boolean;
   private readonly sleepingPanes = new Map<string, SleepingPaneSnapshot>();
@@ -1056,6 +1075,7 @@ export class PaneViewManager {
     this.webAuthnManager = options.webAuthnManager;
     this.passwordManager = options.passwordManager;
     this.passwordManagerEnabled = options.passwordManagerEnabled ?? true;
+    this.translationService = options.translationService;
 
     this.hasExternalResilience = Boolean(options.resilience);
     this.ownsResilience = !options.resilience;
@@ -1372,6 +1392,169 @@ export class PaneViewManager {
   }
 
   /**
+   * Sends a translation control payload down to `paneId`'s isolated-world preload.
+   * Returns true if `paneId` is a live web pane owned by this manager and the
+   * message was dispatched.
+   */
+  private sendPaneTranslationMessage(paneId: string, channel: string, payload: unknown): boolean {
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return false;
+    const wc = record.view.webContents;
+    if (wc.isDestroyed()) return false;
+    try {
+      wc.send(channel, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendTranslationExtractSample(
+    paneId: string,
+    payload: PaneTranslationExtractSampleCommand,
+  ): boolean {
+    return this.sendPaneTranslationMessage(
+      paneId,
+      IPC_CHANNELS.pane.translationExtractSample,
+      payload,
+    );
+  }
+
+  sendTranslationStart(paneId: string, payload: PaneTranslationStartCommand): boolean {
+    return this.sendPaneTranslationMessage(
+      paneId,
+      IPC_CHANNELS.pane.translationStart,
+      payload,
+    );
+  }
+
+  sendTranslationApplyBatch(paneId: string, payload: PaneTranslationApplyBatchCommand): boolean {
+    return this.sendPaneTranslationMessage(
+      paneId,
+      IPC_CHANNELS.pane.translationApplyBatch,
+      payload,
+    );
+  }
+
+  sendTranslationSetMode(paneId: string, payload: PaneTranslationSetModeCommand): boolean {
+    return this.sendPaneTranslationMessage(
+      paneId,
+      IPC_CHANNELS.pane.translationSetMode,
+      payload,
+    );
+  }
+
+  sendTranslationRevert(paneId: string, payload: PaneTranslationRevertCommand): boolean {
+    return this.sendPaneTranslationMessage(
+      paneId,
+      IPC_CHANNELS.pane.translationRevert,
+      payload,
+    );
+  }
+
+  /**
+   * Relays a lightweight page language sample from `pane-preload.ts` into
+   * `TranslationService` after validating the sender pane record.
+   */
+  handleTranslationSampleReport(paneId: string, rawPayload: unknown): void {
+    if (!this.translationService) return;
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return;
+    if (!rawPayload || typeof rawPayload !== 'object') return;
+    const data = rawPayload as Record<string, unknown>;
+    const wc = record.view.webContents;
+    const liveUrl = !wc.isDestroyed() ? safeWebContentsUrl(wc) : '';
+    const url =
+      typeof data.url === 'string' && data.url.trim()
+        ? data.url.trim()
+        : liveUrl || record.requestedUrl || '';
+    const htmlLang =
+      typeof data.htmlLang === 'string' && data.htmlLang.trim()
+        ? data.htmlLang.trim()
+        : null;
+    const sampleText = typeof data.sampleText === 'string' ? data.sampleText : '';
+    const requestId =
+      typeof data.requestId === 'string' && data.requestId.trim()
+        ? data.requestId.trim()
+        : undefined;
+    const report: PaneTranslationSampleReport = {
+      url,
+      htmlLang,
+      sampleText,
+      ...(requestId ? { requestId } : {}),
+      ...(data.isSpaNavigation === true ? { isSpaNavigation: true } : {}),
+    };
+    void this.translationService.handleSampleReport(paneId, report).catch((error) => {
+      this.log(`translation sample report failed for pane ${paneId}: ${String(error)}`);
+    });
+  }
+
+  /**
+   * Relays extracted DOM text blocks from `pane-preload.ts` into `TranslationService`.
+   */
+  handleTranslationBlocksExtracted(paneId: string, rawPayload: unknown): void {
+    if (!this.translationService) return;
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return;
+    if (!rawPayload || typeof rawPayload !== 'object') return;
+    const data = rawPayload as Record<string, unknown>;
+    const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+    if (!sessionId) return;
+    const rawBlocks = Array.isArray(data.blocks) ? data.blocks : [];
+    const blocks: PaneTranslationBlockInput[] = [];
+    for (const item of rawBlocks) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      const id = typeof entry.id === 'string' ? entry.id : '';
+      const text = typeof entry.text === 'string' ? entry.text : '';
+      if (!id || !text) continue;
+      blocks.push({
+        id,
+        text,
+        inViewport: entry.inViewport === true,
+      });
+    }
+    const totalDiscoveredBlocks =
+      typeof data.totalDiscoveredBlocks === 'number' && Number.isFinite(data.totalDiscoveredBlocks)
+        ? Math.max(0, Math.trunc(data.totalDiscoveredBlocks))
+        : blocks.length;
+    const payload: PaneTranslationBlocksExtractedPayload = {
+      sessionId,
+      ...(typeof data.url === 'string' && data.url ? { url: data.url } : {}),
+      blocks,
+      totalDiscoveredBlocks,
+    };
+    this.translationService.handleExtractedBlocks(paneId, payload);
+  }
+
+  /**
+   * Relays completion/error status telemetry from `pane-preload.ts` into `TranslationService`.
+   */
+  handleTranslationStatusUpdate(paneId: string, rawPayload: unknown): void {
+    if (!this.translationService) return;
+    const record = this.records.get(paneId);
+    if (!record || record.disposing || record.isDevToolsHost) return;
+    if (!rawPayload || typeof rawPayload !== 'object') return;
+    const data = rawPayload as Record<string, unknown>;
+    const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+    if (!sessionId) return;
+    const payload: PaneTranslationStatusUpdatePayload = {
+      sessionId,
+      translatedBlockCount:
+        typeof data.translatedBlockCount === 'number' && Number.isFinite(data.translatedBlockCount)
+          ? Math.max(0, Math.trunc(data.translatedBlockCount))
+          : 0,
+      totalBlockCount:
+        typeof data.totalBlockCount === 'number' && Number.isFinite(data.totalBlockCount)
+          ? Math.max(0, Math.trunc(data.totalBlockCount))
+          : 0,
+      ...(typeof data.done === 'boolean' ? { done: data.done } : {}),
+      ...(typeof data.error === 'string' || data.error === null ? { error: data.error } : {}),
+    };
+    this.translationService.handlePaneStatusUpdate(paneId, payload);
+  }
+
+  /**
    * Broadcasts a `chrome.management` lifecycle event strictly to top-level
    * `https://chromewebstore.google.com` main frames owned by this window.
    */
@@ -1540,6 +1723,8 @@ export class PaneViewManager {
       record.lastCertificateErrorUrl = null;
     }
     this.resilience.clearLoadError(paneId);
+    const currentUrl = safeWebContentsUrl(wc) || record?.requestedUrl || '';
+    this.translationService?.handlePaneNavigation(paneId, currentUrl, { isInPage: false });
     try {
       wc.reload();
     } catch (error) {
@@ -2398,6 +2583,7 @@ export class PaneViewManager {
     for (const sleepingId of [...this.sleepingPanes.keys()]) {
       if (!options.openPaneIds.has(sleepingId)) {
         this.sleepingPanes.delete(sleepingId);
+        this.translationService?.handlePaneClosed(sleepingId);
         this.resilience.clearPane(sleepingId);
         this.paneActivity.delete(sleepingId);
       }
@@ -3055,6 +3241,7 @@ export class PaneViewManager {
       } else if (url) {
         this.passwordManager?.handlePaneNavigation(paneId, url);
       }
+      this.translationService?.handlePaneNavigation(paneId, url, { isInPage: false });
       this.applyBackgroundColor(record, url);
       if (!sameOrigin(record.lastCertificateErrorUrl, url)) {
         record.lastCertificateError = null;
@@ -3171,6 +3358,7 @@ export class PaneViewManager {
       } else if (url) {
         this.passwordManager?.handlePaneNavigation(paneId, url);
       }
+      this.translationService?.handlePaneNavigation(paneId, url, { isInPage: false });
       record.requestedUrl = url;
       this.applyBackgroundColor(record, url);
       const certError = sameOrigin(record.lastCertificateErrorUrl, url)
@@ -3253,6 +3441,7 @@ export class PaneViewManager {
       if (!isMainFrame) return;
       this.syncPasswordManagerEnabledForWebContents(wc);
       record.requestedUrl = url;
+      this.translationService?.handlePaneNavigation(paneId, url, { isInPage: true });
       if (url && isGooglePasskeyChallengeUrl(url) && !wc.isDestroyed()) {
         try {
           wc.send(CH_WEBAUTHN_RECHECK);
@@ -3615,6 +3804,7 @@ export class PaneViewManager {
         return;
       }
       const failedUrl = safeWebContentsUrl(wc) || record.requestedUrl || '';
+      this.translationService?.handlePaneNavigation(paneId, failedUrl, { isInPage: false });
       const nav = this.navigationPatch(record);
       const crash = this.resilience.recordCrash(
         paneId,
@@ -3707,6 +3897,13 @@ export class PaneViewManager {
           isFrame: Boolean(frameUrl),
         })
       : [];
+    const translationState = this.translationService?.getPaneState(paneId) ?? null;
+    const isTranslated =
+      translationState?.status === 'translated' ||
+      translationState?.status === 'translating' ||
+      translationState?.status === 'downloading-pack';
+    const canOfferTranslation =
+      !record.isDevToolsHost && isWebUrl(pageUrl) && Boolean(this.translationService);
     const template = buildPaneContextMenuTemplate(params, {
       canGoBack: Boolean(nav.canGoBack),
       canGoForward: Boolean(nav.canGoForward),
@@ -3780,6 +3977,25 @@ export class PaneViewManager {
         }
         this.discardPaneView(paneId);
       },
+      ...(canOfferTranslation
+        ? {
+            isTranslated,
+            translatePage: () => {
+              if (this.callbacks.onTranslatePane) {
+                this.callbacks.onTranslatePane(paneId);
+              } else {
+                void this.translationService?.translatePane(paneId);
+              }
+            },
+            revertPageTranslation: () => {
+              if (this.callbacks.onRevertPaneTranslation) {
+                this.callbacks.onRevertPaneTranslation(paneId);
+              } else {
+                this.translationService?.revertPane(paneId);
+              }
+            },
+          }
+        : {}),
       inspectElement: (x, y) => {
         if (this.callbacks.onInspectElement) {
           this.callbacks.onInspectElement(paneId, x, y);
@@ -4315,6 +4531,7 @@ export class PaneViewManager {
   private disposeRecord(record: PaneViewRecord): void {
     this.webAuthnManager?.cancelForPane(record.paneId);
     this.passwordManager?.cancelForPane(record.paneId);
+    this.translationService?.handlePaneClosed(record.paneId);
     this.teardownBottomClip(record);
     this.unmount(record);
     this.lastUserInteractionAt.delete(record.paneId);

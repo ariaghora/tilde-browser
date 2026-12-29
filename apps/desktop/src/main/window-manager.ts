@@ -83,6 +83,10 @@ import {
   type ToastSnapshot,
   type TopPopoverKind,
   type TopPopoverState,
+  type PaneTranslationState,
+  type TranslatePaneOptions,
+  type TranslationDisplayMode,
+  type TranslationLanguageOption,
   type UpdatePasswordInput,
   type UpdateProfileInput,
   type UpdateStatusSnapshot,
@@ -120,6 +124,7 @@ import { installAppMenu } from './app-menu';
 import type { ClearDataRange, SiteDataManager } from './site-data-manager';
 import type { PermissionManager } from './permission-manager';
 import type { PasswordManager } from './password-manager';
+import type { TranslationService } from './translation-service';
 import type { MemorySaverConfig, MemorySaverScheduler, SleepCandidatePane } from './memory-saver';
 import {
   assertChromeWebStoreIpcEvent,
@@ -276,6 +281,8 @@ export interface MainWindowOptions {
   memorySaver?: MemorySaverScheduler;
   /** Optional shared WebAuthn / Passkey manager across windows. */
   webAuthnManager?: WebAuthnManager;
+  /** Optional shared native page translation service across windows. */
+  translationService?: TranslationService;
   /** Optional persisted outer window bounds to restore on launch. */
   initialWindowBounds?: Rect;
   /** Returns live profile summaries (including open window & tab counts) for snapshot broadcast. */
@@ -429,7 +436,8 @@ function sanitizeTopPopoverKind(value: unknown): TopPopoverKind {
     value === 'pane-overflow-menu' ||
     value === 'tabbar-overflow-menu' ||
     value === 'profile-switcher' ||
-    value === 'password-autofill'
+    value === 'password-autofill' ||
+    value === 'translation'
     ? value
     : 'none';
 }
@@ -482,6 +490,10 @@ export function storeSettingsToContract(stored: StoreTildeSettings): ContractTil
     passwordManagerEnabled: stored.passwords.enabled,
     passwordManagerAutoOfferSave: stored.passwords.autoOfferSave,
     passwordManagerRequireTouchId: stored.passwords.requireTouchId,
+    translationPreferredLanguage: stored.translation.preferredLanguage,
+    translationDefaultMode: stored.translation.defaultMode,
+    translationNeverTranslateSites: [...stored.translation.neverTranslateSites],
+    translationNeverTranslateLanguages: [...stored.translation.neverTranslateLanguages],
   };
 }
 
@@ -544,6 +556,21 @@ export function contractSettingsPatchToStore(
     passwords.requireTouchId = patch.passwordManagerRequireTouchId;
   }
   if (Object.keys(passwords).length > 0) result.passwords = passwords;
+
+  const translation: NonNullable<StoreTildeSettingsPatch['translation']> = {};
+  if (patch.translationPreferredLanguage !== undefined) {
+    translation.preferredLanguage = patch.translationPreferredLanguage;
+  }
+  if (patch.translationDefaultMode !== undefined) {
+    translation.defaultMode = patch.translationDefaultMode;
+  }
+  if (patch.translationNeverTranslateSites !== undefined) {
+    translation.neverTranslateSites = [...patch.translationNeverTranslateSites];
+  }
+  if (patch.translationNeverTranslateLanguages !== undefined) {
+    translation.neverTranslateLanguages = [...patch.translationNeverTranslateLanguages];
+  }
+  if (Object.keys(translation).length > 0) result.translation = translation;
 
   return result;
 }
@@ -665,6 +692,25 @@ function sanitizeSettingsPatch(raw: unknown): ContractTildeSettingsPatch {
   if (typeof record.passwordManagerRequireTouchId === 'boolean') {
     patch.passwordManagerRequireTouchId = record.passwordManagerRequireTouchId;
   }
+  if (typeof record.translationPreferredLanguage === 'string') {
+    patch.translationPreferredLanguage = record.translationPreferredLanguage;
+  }
+  if (
+    record.translationDefaultMode === 'replace' ||
+    record.translationDefaultMode === 'bilingual'
+  ) {
+    patch.translationDefaultMode = record.translationDefaultMode;
+  }
+  if (Array.isArray(record.translationNeverTranslateSites)) {
+    patch.translationNeverTranslateSites = record.translationNeverTranslateSites.filter(
+      (item): item is string => typeof item === 'string',
+    );
+  }
+  if (Array.isArray(record.translationNeverTranslateLanguages)) {
+    patch.translationNeverTranslateLanguages = record.translationNeverTranslateLanguages.filter(
+      (item): item is string => typeof item === 'string',
+    );
+  }
   return patch;
 }
 
@@ -733,6 +779,28 @@ function sanitizeRespondSavePromptOptions(raw: unknown): { username?: string } |
   if (!raw || typeof raw !== 'object') return undefined;
   const record = raw as Record<string, unknown>;
   return typeof record.username === 'string' ? { username: record.username } : undefined;
+}
+
+function sanitizeTranslationDisplayMode(value: unknown): TranslationDisplayMode {
+  return value === 'bilingual' ? 'bilingual' : 'replace';
+}
+
+function sanitizeTranslatePaneOptions(raw: unknown): TranslatePaneOptions | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  const options: TranslatePaneOptions = {};
+  if (typeof record.sourceLanguage === 'string') {
+    options.sourceLanguage = record.sourceLanguage;
+  } else if (record.sourceLanguage === null) {
+    options.sourceLanguage = null;
+  }
+  if (typeof record.targetLanguage === 'string' && record.targetLanguage.trim()) {
+    options.targetLanguage = record.targetLanguage.trim();
+  }
+  if (record.mode === 'replace' || record.mode === 'bilingual') {
+    options.mode = record.mode;
+  }
+  return Object.keys(options).length > 0 ? options : undefined;
 }
 
 function sanitizeOptionalPasswordAutofillData(
@@ -1179,6 +1247,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private unsubscribePasswords: () => void = () => undefined;
   private unsubscribeWebAuthn: () => void = () => undefined;
   private unsubscribeWebAuthnHybrid: () => void = () => undefined;
+  private unsubscribeTranslation: () => void = () => undefined;
   private readonly ownsDownloadManager: boolean;
   private dragActive = false;
   private fullScreenState: HtmlFullScreenState = createHtmlFullScreenState(false);
@@ -1201,6 +1270,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
   private readonly passwordManager?: PasswordManager;
   private readonly memorySaver?: MemorySaverScheduler;
   private readonly webAuthnManager?: WebAuthnManager;
+  private readonly translationService?: TranslationService;
   private activeWebAuthnPromptId: string | null = null;
   private activeWebAuthnHybridPromptId: string | null = null;
   private readonly getProfilesSnapshot?: () => ProfileSummary[];
@@ -1281,6 +1351,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     this.passwordManager = options.passwordManager;
     this.memorySaver = options.memorySaver;
     this.webAuthnManager = options.webAuthnManager;
+    this.translationService = options.translationService;
     this.getProfilesSnapshot = options.getProfilesSnapshot;
     this.updateCallbacks = options.updateCallbacks;
     this.onWindowBoundsChange = options.onWindowBoundsChange;
@@ -1399,6 +1470,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       memorySaver: this.memorySaver,
       ...(options.webAuthnManager ? { webAuthnManager: options.webAuthnManager } : {}),
       ...(this.passwordManager ? { passwordManager: this.passwordManager } : {}),
+      ...(this.translationService ? { translationService: this.translationService } : {}),
       passwordManagerEnabled: initialStoredSettings.passwords.enabled,
       memorySaverConfig: storeSettingsToMemorySaverConfig(initialStoredSettings),
       resolvedTheme: this.resolvedTheme,
@@ -1517,6 +1589,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         },
         onSleepPane: (paneId) => {
           this.sleepPane(paneId);
+        },
+        onTranslatePane: (paneId) => {
+          void this.translatePane(paneId);
+        },
+        onRevertPaneTranslation: (paneId) => {
+          this.revertPaneTranslation(paneId);
         },
         getChromeTabInfo: (paneId) => this.getChromeTabInfoForPane(paneId),
         onWebNavigationEvent: (_paneId, event) => {
@@ -1748,6 +1826,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       });
       this.unsubscribeWebAuthnHybrid = this.webAuthnManager.onHybridPromptsChange(() => {
         this.handleWebAuthnHybridPromptsChange();
+      });
+    }
+
+    if (this.translationService) {
+      this.unsubscribeTranslation = this.translationService.onChange((changedPaneId) => {
+        if (this.disposed) return;
+        if (
+          changedPaneId === null ||
+          this.knownPaneIds.has(changedPaneId) ||
+          this.controller.getAllPaneIds().includes(changedPaneId)
+        ) {
+          this.refresh(false);
+        }
       });
     }
 
@@ -2639,6 +2730,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.topPopoverState = { kind: 'none' };
       }
     }
+    if (this.translationService) {
+      this.translationService.updateConfig(next.translation);
+    }
     this.refresh(false);
   }
 
@@ -2672,6 +2766,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     return {
       ...this.fallbackSettings,
       memorySaverNeverSleepHosts: [...this.fallbackSettings.memorySaverNeverSleepHosts],
+      translationNeverTranslateSites: [
+        ...(this.fallbackSettings.translationNeverTranslateSites ?? []),
+      ],
+      translationNeverTranslateLanguages: [
+        ...(this.fallbackSettings.translationNeverTranslateLanguages ?? []),
+      ],
     };
   }
 
@@ -2706,6 +2806,12 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       memorySaverNeverSleepHosts: patch.memorySaverNeverSleepHosts
         ? [...patch.memorySaverNeverSleepHosts]
         : [...this.fallbackSettings.memorySaverNeverSleepHosts],
+      translationNeverTranslateSites: patch.translationNeverTranslateSites
+        ? [...patch.translationNeverTranslateSites]
+        : [...(this.fallbackSettings.translationNeverTranslateSites ?? [])],
+      translationNeverTranslateLanguages: patch.translationNeverTranslateLanguages
+        ? [...patch.translationNeverTranslateLanguages]
+        : [...(this.fallbackSettings.translationNeverTranslateLanguages ?? [])],
     };
     this.reducedMotion = this.fallbackSettings.reducedMotion;
     this.controller.setSearchSettings({
@@ -2774,6 +2880,19 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       if (!pwEnabled && this.topPopoverState.kind === 'password-autofill') {
         this.topPopoverState = { kind: 'none' };
       }
+    }
+    if (
+      patch.translationPreferredLanguage !== undefined ||
+      patch.translationDefaultMode !== undefined ||
+      patch.translationNeverTranslateSites !== undefined ||
+      patch.translationNeverTranslateLanguages !== undefined
+    ) {
+      this.translationService?.updateConfig({
+        translationPreferredLanguage: this.fallbackSettings.translationPreferredLanguage,
+        translationDefaultMode: this.fallbackSettings.translationDefaultMode,
+        translationNeverTranslateSites: this.fallbackSettings.translationNeverTranslateSites,
+        translationNeverTranslateLanguages: this.fallbackSettings.translationNeverTranslateLanguages,
+      });
     }
     this.refresh(false);
     return this.getSettings();
@@ -2903,6 +3022,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       rectsMatch &&
       a.paneId === b.paneId &&
       a.tabId === b.tabId &&
+      a.translationTargetPaneId === b.translationTargetPaneId &&
       a.placement === b.placement &&
       a.query === b.query &&
       a.selectedIndex === b.selectedIndex &&
@@ -2945,6 +3065,17 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     const { anchorRect: _discarded, ...rest } = nextState;
     nextState = rest;
   }
+  if (nextState.kind === 'translation') {
+    const resolvedTargetPaneId =
+      nextState.translationTargetPaneId ||
+      nextState.paneId ||
+      this.controller.getSnapshot().activePaneId ||
+      undefined;
+    if (resolvedTargetPaneId) {
+      nextState.paneId = resolvedTargetPaneId;
+      nextState.translationTargetPaneId = resolvedTargetPaneId;
+    }
+  }
   if (MainWindow.topPopoverStatesEqual(this.topPopoverState, nextState)) {
     return;
   }
@@ -2974,7 +3105,8 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     state.kind === 'pane-devtools-menu' ||
     state.kind === 'pane-overflow-menu' ||
     state.kind === 'tabbar-overflow-menu' ||
-    state.kind === 'profile-switcher'
+    state.kind === 'profile-switcher' ||
+    state.kind === 'translation'
   ) {
     this.topPopoverOverlay.focus();
   }
@@ -3000,6 +3132,14 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       });
     }
   }
+
+  if (nextState.kind === 'translation' && this.translationService) {
+    const targetPaneId = nextState.translationTargetPaneId || nextState.paneId;
+    const current = targetPaneId ? this.translationService.getPaneState(targetPaneId) : null;
+    if (targetPaneId && (!current || (!current.detectedLanguage && current.status === 'idle'))) {
+      void this.detectPaneLanguage(targetPaneId);
+    }
+  }
 }
 
   closeTopPopover(): void {
@@ -3018,6 +3158,110 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         this.paneViews.focusPaneView(targetPaneId);
       }
     }
+  }
+
+  // --------------------------------------------------- native page translation
+
+  getPaneTranslationState(paneId?: string): PaneTranslationState | null {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    return this.translationService.getPaneState(targetPaneId);
+  }
+
+  async translatePane(
+    paneId?: string,
+    options?: TranslatePaneOptions,
+  ): Promise<PaneTranslationState | null> {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    return await this.translationService.translatePane(targetPaneId, options);
+  }
+
+  async setPaneTranslationTargetLanguage(
+    paneId: string,
+    targetLanguage: string,
+  ): Promise<PaneTranslationState | null> {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId || !targetLanguage.trim()) return null;
+    return await this.translationService.setTargetLanguage(targetPaneId, targetLanguage.trim());
+  }
+
+  setPaneTranslationMode(
+    paneId: string,
+    mode: TranslationDisplayMode,
+  ): PaneTranslationState | null {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    return this.translationService.setDisplayMode(targetPaneId, mode);
+  }
+
+  revertPaneTranslation(paneId?: string): PaneTranslationState | null {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    return this.translationService.revertPane(targetPaneId);
+  }
+
+  async toggleBilingualTranslation(paneId?: string): Promise<PaneTranslationState | null> {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    const current = this.translationService.getPaneState(targetPaneId);
+    const isActive =
+      current?.status === 'translated' ||
+      current?.status === 'translating' ||
+      current?.status === 'downloading-pack';
+    if (!isActive) {
+      return await this.translationService.translatePane(targetPaneId, { mode: 'bilingual' });
+    }
+    const nextMode: TranslationDisplayMode = current.mode === 'bilingual' ? 'replace' : 'bilingual';
+    return this.translationService.setDisplayMode(targetPaneId, nextMode);
+  }
+
+  setNeverTranslateSite(
+    hostOrUrl: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): boolean {
+    if (this.disposed || !this.translationService) return false;
+    const changed = this.translationService.setNeverTranslateSite(
+      hostOrUrl,
+      neverTranslate,
+      paneId,
+    );
+    this.refresh(false);
+    return changed;
+  }
+
+  setNeverTranslateLanguage(
+    languageCode: string,
+    neverTranslate: boolean,
+    paneId?: string,
+  ): boolean {
+    if (this.disposed || !this.translationService) return false;
+    const changed = this.translationService.setNeverTranslateLanguage(
+      languageCode,
+      neverTranslate,
+      paneId,
+    );
+    this.refresh(false);
+    return changed;
+  }
+
+  async listTranslationLanguages(): Promise<TranslationLanguageOption[]> {
+    if (this.disposed || !this.translationService) return [];
+    return await this.translationService.listLanguages();
+  }
+
+  async detectPaneLanguage(paneId?: string): Promise<PaneTranslationState | null> {
+    if (this.disposed || !this.translationService) return null;
+    const targetPaneId = paneId || this.controller.getSnapshot().activePaneId;
+    if (!targetPaneId) return null;
+    return await this.translationService.detectPaneLanguage(targetPaneId);
   }
 
   async openSiteInfoPopover(paneId?: string, anchorRect?: Rect): Promise<void> {
@@ -5428,6 +5672,22 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         generatePassword: () => {
           this.generateAndCopyPassword();
         },
+        translatePage: () => {
+          if (!activeId) return;
+          void this.translatePane(activeId).catch((error) => {
+            this.log(`command translate-page failed: ${String(error)}`);
+          });
+        },
+        toggleBilingualTranslation: () => {
+          if (!activeId) return;
+          void this.toggleBilingualTranslation(activeId).catch((error) => {
+            this.log(`command toggle-bilingual-translation failed: ${String(error)}`);
+          });
+        },
+        showOriginalPage: () => {
+          if (!activeId) return;
+          this.revertPaneTranslation(activeId);
+        },
       });
       if (result.restoreFocus) {
         const nextActive = this.controller.getSnapshot().activePaneId;
@@ -7197,6 +7457,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       const isSleeping = pane.isSleeping === true || secSummary.isSleeping;
       const sleptAt = pane.sleptAt ?? sleepingSnapshot?.sleptAt;
       const isZoomed = pane.isZoomed === true || (Boolean(target.zoomedPaneId) && target.zoomedPaneId === pane.id);
+      const translation = this.translationService?.getPaneState(pane.id) ?? null;
       const headerHeight = Math.min(pane.headerRect.height, rect.height);
       const next: PaneSnapshot = {
         ...pane,
@@ -7225,6 +7486,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         ...(isSleeping ? { isSleeping: true } : { isSleeping: false }),
         ...(sleptAt !== undefined ? { sleptAt } : {}),
         ...(isZoomed ? { isZoomed: true } : {}),
+        ...(translation ? { translation } : {}),
       };
       return next;
     });
@@ -7241,6 +7503,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         const sleepingSnapshot = this.paneViews.getSleepingPane(pane.id);
         const isSleeping = pane.isSleeping === true || secSummary.isSleeping;
         const sleptAt = pane.sleptAt ?? sleepingSnapshot?.sleptAt;
+        const translation = this.translationService?.getPaneState(pane.id) ?? null;
         const headerHeight = Math.min(pane.headerRect.height, rect.height);
         const next: FloatingPaneSnapshot = {
           ...pane,
@@ -7263,6 +7526,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
           error: secSummary.error,
           ...(isSleeping ? { isSleeping: true } : { isSleeping: false }),
           ...(sleptAt !== undefined ? { sleptAt } : {}),
+          ...(translation ? { translation } : {}),
         };
         return next;
       });
@@ -7316,6 +7580,13 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       this.clearPasswordBlurDismissTimer();
       this.passwordAutofillKeyboardFocused = false;
       this.topPopoverState = { kind: 'none' };
+    }
+    if (this.topPopoverState.kind === 'translation') {
+      const targetTranslationPaneId =
+        this.topPopoverState.translationTargetPaneId || this.topPopoverState.paneId;
+      if (targetTranslationPaneId && !visiblePaneIds.has(targetTranslationPaneId)) {
+        this.topPopoverState = { kind: 'none' };
+      }
     }
 
     const { activeProfile, profiles } = this.resolveProfilesForSnapshot(target);
@@ -8441,6 +8712,20 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     } catch {
       // ignore
     }
+    try {
+      this.unsubscribeTranslation();
+    } catch {
+      // ignore
+    }
+    if (this.translationService) {
+      for (const paneId of this.controller.getAllPaneIds()) {
+        try {
+          this.translationService.handlePaneClosed(paneId);
+        } catch {
+          // ignore
+        }
+      }
+    }
     this.extensionPopup.dispose();
     this.commandBar.dispose();
     this.findBar.dispose();
@@ -9523,6 +9808,7 @@ export function registerShellIpcHandlers(): void {
       const kind = sanitizeTopPopoverKind(record.kind);
       const paneId = asOptionalString(record.paneId);
       const tabId = asOptionalString(record.tabId);
+      const translationTargetPaneId = asOptionalString(record.translationTargetPaneId);
       const anchorRect = sanitizeOptionalRect(record.anchorRect);
       const placement =
         record.placement === 'top' || record.placement === 'side' || record.placement === 'below'
@@ -9539,6 +9825,7 @@ export function registerShellIpcHandlers(): void {
         kind,
         ...(paneId ? { paneId } : {}),
         ...(tabId ? { tabId } : {}),
+        ...(translationTargetPaneId ? { translationTargetPaneId } : {}),
         ...(anchorRect ? { anchorRect } : {}),
         ...(placement ? { placement } : {}),
         ...(query !== undefined ? { query } : {}),
@@ -9856,6 +10143,88 @@ export function registerShellIpcHandlers(): void {
     }),
   );
 
+  // Native on-device page translation shell IPC handlers.
+  const T = IPC_CHANNELS.translation;
+  ipcMain.handle(
+    T.getPaneState,
+    shellHandler((win, paneId: unknown) => {
+      return win.getPaneTranslationState(asString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    T.translatePane,
+    shellHandler(async (win, paneId: unknown, rawOptions?: unknown) => {
+      return await win.translatePane(
+        asString(paneId),
+        sanitizeTranslatePaneOptions(rawOptions),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    T.setTargetLanguage,
+    shellHandler(async (win, paneId: unknown, targetLanguage: unknown) => {
+      return await win.setPaneTranslationTargetLanguage(
+        asString(paneId),
+        asString(targetLanguage),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    T.setDisplayMode,
+    shellHandler((win, paneId: unknown, mode: unknown) => {
+      return win.setPaneTranslationMode(
+        asString(paneId),
+        sanitizeTranslationDisplayMode(mode),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    T.revertPane,
+    shellHandler((win, paneId: unknown) => {
+      return win.revertPaneTranslation(asString(paneId));
+    }),
+  );
+
+  ipcMain.handle(
+    T.setNeverTranslateSite,
+    shellHandler((win, hostOrUrl: unknown, neverTranslate: unknown, paneId?: unknown) => {
+      return win.setNeverTranslateSite(
+        asString(hostOrUrl),
+        neverTranslate === true,
+        asOptionalString(paneId),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    T.setNeverTranslateLanguage,
+    shellHandler((win, languageCode: unknown, neverTranslate: unknown, paneId?: unknown) => {
+      return win.setNeverTranslateLanguage(
+        asString(languageCode),
+        neverTranslate === true,
+        asOptionalString(paneId),
+      );
+    }),
+  );
+
+  ipcMain.handle(
+    T.listLanguages,
+    shellHandler(async (win) => {
+      return await win.listTranslationLanguages();
+    }),
+  );
+
+  ipcMain.handle(
+    T.detectPaneLanguage,
+    shellHandler(async (win, paneId: unknown) => {
+      return await win.detectPaneLanguage(asString(paneId));
+    }),
+  );
+
   ipcMain.handle(IPC_CHANNELS.overlay.getDragState, (event) => {
     if (mainWindowRegistry.size === 0) return null;
     const win = mainWindowRegistry.resolveOverlayWindow(event.sender);
@@ -10023,6 +10392,34 @@ export function registerShellIpcHandlers(): void {
   });
   panePasswordListener(P.passwordFormSubmitted, (win, paneId, payload, senderFrame) => {
     win.handlePanePasswordFormSubmitted(paneId, payload, senderFrame);
+  });
+
+  // Isolated-world native page translation pane events (top-level frame only).
+  const paneTranslationListener = (
+    channel: string,
+    handler: (win: MainWindow, paneId: string, payload: Record<string, unknown>) => void,
+  ): void => {
+    ipcMain.on(channel, (event, rawPayload?: unknown) => {
+      if (event.senderFrame && event.senderFrame !== event.sender.mainFrame) {
+        return;
+      }
+      const match = mainWindowRegistry.resolvePaneForSender(event.sender);
+      if (!match) return;
+      const payload =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+      handler(match.window, match.paneId, payload);
+    });
+  };
+  paneTranslationListener(P.translationSampleReport, (win, paneId, payload) => {
+    win.paneViews.handleTranslationSampleReport(paneId, payload);
+  });
+  paneTranslationListener(P.translationBlocksExtracted, (win, paneId, payload) => {
+    win.paneViews.handleTranslationBlocksExtracted(paneId, payload);
+  });
+  paneTranslationListener(P.translationStatusUpdate, (win, paneId, payload) => {
+    win.paneViews.handleTranslationStatusUpdate(paneId, payload);
   });
 
   // Origin-locked Chrome Web Store (`chrome.webstorePrivate` & `chrome.management`) IPC handlers.
