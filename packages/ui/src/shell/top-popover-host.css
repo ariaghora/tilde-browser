@@ -33,6 +33,7 @@
 .tilde-top-popover-host .tilde-top-popover-downloads,
 .tilde-top-popover-host .tilde-top-popover-ac,
 .tilde-top-popover-host .tilde-top-popover-menu,
+.tilde-top-popover-host .tilde-top-popover-translation,
 .tilde-top-popover-host .tilde-top-popover-pw-autofill,
 .tilde-top-popover-host .tilde-pw-save-prompt,
 .tilde-top-popover-host .tilde-site-info-card,
@@ -57,6 +58,7 @@
 .tilde-top-popover-downloads,
 .tilde-top-popover-ac,
 .tilde-top-popover-menu,
+.tilde-top-popover-translation,
 .tilde-top-popover-pw-autofill,
 .tilde-pw-save-prompt {
   position: fixed;
@@ -1768,6 +1770,279 @@
   flex: 0 0 auto;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Page Translation Popover (.tilde-top-popover-translation, .tilde-tr-*)     */
+/* -------------------------------------------------------------------------- */
+
+.tilde-top-popover-translation {
+  z-index: 94;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tilde-tr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--hairline-divider);
+}
+
+.tilde-tr-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tilde-tr-header__icon {
+  flex: 0 0 auto;
+  color: var(--color-text-secondary);
+}
+
+.tilde-tr-header__icon.is-active {
+  color: var(--color-accent);
+}
+
+.tilde-tr-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+  line-height: 1.25;
+}
+
+.tilde-tr-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.tilde-tr-languages {
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+
+.tilde-tr-source {
+  display: inline-flex;
+  align-items: center;
+  height: var(--size-control);
+  max-width: 112px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-tr-arrow {
+  flex: 0 0 auto;
+  color: var(--color-text-muted);
+}
+
+.tilde-tr-target-wrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.tilde-tr-target-select {
+  width: 100%;
+}
+
+.tilde-tr-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tilde-tr-segmented {
+  width: 100%;
+}
+
+.tilde-tr-segmented .tilde-segmented-item {
+  flex: 1 1 0;
+}
+
+.tilde-tr-hint {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  line-height: 1.3;
+}
+
+.tilde-tr-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-group);
+  background: var(--color-surface-group);
+  box-shadow: inset 0 0 0 1px var(--hairline-divider);
+}
+
+.tilde-tr-status__row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.tilde-tr-spinner {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1.5px solid var(--hairline-pane);
+  border-top-color: var(--color-accent);
+  animation: tilde-ext-reload-spin 0.75s linear infinite;
+}
+
+.tilde-tr-status__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tilde-tr-status__pct {
+  flex: 0 0 auto;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.tilde-tr-progress {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--hairline-divider);
+  overflow: hidden;
+}
+
+.tilde-tr-progress__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+  transition: width var(--dur-control) var(--ease-fast-out);
+}
+
+.tilde-tr-progress.is-indeterminate .tilde-tr-progress__fill {
+  width: 36%;
+  animation: tilde-dl-indeterminate 1.2s var(--ease-fast-out) infinite;
+}
+
+.tilde-tr-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-group);
+  background: var(--color-warning-fill);
+  color: var(--color-warning);
+  font-size: var(--font-size-xs);
+  line-height: 1.35;
+}
+
+.tilde-tr-error__icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.tilde-tr-error__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--color-text);
+}
+
+.tilde-tr-pack-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  line-height: 1.3;
+}
+
+.tilde-tr-actions {
+  display: flex;
+  align-items: center;
+}
+
+.tilde-tr-primary-btn {
+  width: 100%;
+}
+
+.tilde-tr-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-top: 1px solid var(--hairline-divider);
+}
+
+.tilde-tr-footer-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--size-menu-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-regular);
+  text-align: left;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-fast-out),
+    color var(--dur-hover) var(--ease-fast-out);
+}
+
+.tilde-tr-footer-btn:hover:not(:disabled) {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.tilde-tr-footer-btn:active:not(:disabled) {
+  background: var(--color-pressed);
+  transition-duration: var(--dur-press);
+}
+
+.tilde-tr-footer-btn:focus-visible {
+  outline: 2px solid var(--color-accent-ring);
+  outline-offset: -2px;
+}
+
+.tilde-tr-footer-btn:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tilde-tr-footer-check {
+  flex: 0 0 auto;
+  color: var(--color-accent);
+}
+
 @keyframes tilde-dl-indeterminate {
   0% {
     left: -36%;
@@ -1799,13 +2074,16 @@
   .tilde-top-popover-downloads,
   .tilde-top-popover-ac,
   .tilde-top-popover-menu,
+  .tilde-top-popover-translation,
   .tilde-ext-popover,
   .tilde-ext-spin svg,
   .tilde-downloads-ring-svg.is-indeterminate,
   .tilde-dl-row__progress.is-indeterminate .tilde-dl-row__progress-fill,
   .tilde-ext-install-spinner,
   .tilde-ext-install-progress.is-indeterminate .tilde-ext-install-progress__fill,
-  .tilde-webauthn-spinner {
+  .tilde-webauthn-spinner,
+  .tilde-tr-spinner,
+  .tilde-tr-progress.is-indeterminate .tilde-tr-progress__fill {
     animation: none;
   }
 }

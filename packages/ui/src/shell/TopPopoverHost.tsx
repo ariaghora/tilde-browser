@@ -5,6 +5,7 @@ import type {
   DownloadItemSnapshot,
   HttpAuthPromptSnapshot as BridgeHttpAuthPromptSnapshot,
   PaneSnapshot,
+  PaneTranslationState,
   PasswordAutofillOption,
   PasswordAutofillPopoverData,
   PasswordSavePromptDecision,
@@ -21,6 +22,8 @@ import type {
   TildeShellBridge,
   ToastSnapshot,
   TopPopoverState,
+  TranslationDisplayMode,
+  TranslationLanguageOption,
   UrlSuggestion,
   WebAuthnAccountPromptSnapshot,
   WebAuthnHybridPromptSnapshot,
@@ -38,13 +41,26 @@ import {
   MenuSectionLabel,
   MenuSeparator,
   PopoverSurface,
+  SegmentedControl,
+  Select,
   SheetSurface,
   TextField,
 } from '../primitives';
 import { Favicon } from '../shared/Favicon';
 import { clamp, compactDomain, formatBytes, safeHostname, safeParseUrl } from '../shared/format';
 import {
+  DEFAULT_TRANSLATION_LANGUAGE,
+  areSameTranslationLanguage,
+  formatLanguageName,
+  formatLanguageOptionLabel,
+  isTranslationActiveState,
+  isTranslationBusyState,
+  mergeTranslationLanguages,
+  normalizePreferredLanguageTag,
+} from '../shared/translation';
+import {
   AlertTriangleIcon,
+  ArrowRightIcon,
   ArrowUpRightIcon,
   BluetoothIcon,
   CheckIcon,
@@ -60,6 +76,7 @@ import {
   GlobeIcon,
   HistoryIcon,
   KeyRoundIcon,
+  LanguagesIcon,
   LayersIcon,
   LayoutGridIcon,
   Maximize2Icon,
@@ -3438,6 +3455,469 @@ function TopPasswordSavePrompt({
   );
 }
 
+interface TopTranslationPopoverProps {
+  pane: PaneSnapshot;
+  workspace: WorkspaceSnapshot;
+  topPopover: TopPopoverState;
+  viewport: ViewportSize;
+  bridge: TildeShellBridge;
+  onClose: () => void;
+}
+
+function TopTranslationPopover({
+  pane,
+  workspace,
+  topPopover,
+  viewport,
+  bridge,
+  onClose,
+}: TopTranslationPopoverProps) {
+  const [languages, setLanguages] = useState<TranslationLanguageOption[] | null>(null);
+  const [fetchedState, setFetchedState] = useState<{
+    paneId: string;
+    state: PaneTranslationState;
+  } | null>(null);
+  const [pendingState, setPendingState] = useState<{
+    paneId: string;
+    state: PaneTranslationState;
+  } | null>(null);
+  const [draftTarget, setDraftTarget] = useState<string | null>(null);
+  const [draftMode, setDraftMode] = useState<TranslationDisplayMode | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    bridge
+      .listTranslationLanguages?.()
+      .then((items) => {
+        if (alive && Array.isArray(items) && items.length > 0) {
+          setLanguages(items);
+        }
+      })
+      .catch((error) => {
+        if (alive) {
+          console.error('[tilde] listTranslationLanguages failed', error);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  useEffect(() => {
+    let alive = true;
+    setPendingState(null);
+    setDraftTarget(null);
+    setDraftMode(null);
+    bridge
+      .getPaneTranslationState?.(pane.id)
+      .then((next) => {
+        if (alive && next) {
+          setFetchedState({ paneId: pane.id, state: next });
+        }
+      })
+      .catch((error) => {
+        if (alive) {
+          console.error('[tilde] getPaneTranslationState failed', error);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, pane.id]);
+
+  useEffect(() => {
+    setPendingState(null);
+  }, [pane.id, pane.translation]);
+
+  const translation: PaneTranslationState | null =
+    (pendingState?.paneId === pane.id ? pendingState.state : null) ??
+    pane.translation ??
+    (fetchedState?.paneId === pane.id ? fetchedState.state : null);
+
+  const resolvedDefaultTarget = normalizePreferredLanguageTag(
+    translation?.targetLanguage || workspace.settings?.translationPreferredLanguage,
+    DEFAULT_TRANSLATION_LANGUAGE,
+  );
+  const resolvedDefaultMode: TranslationDisplayMode =
+    translation?.mode ?? workspace.settings?.translationDefaultMode ?? 'replace';
+
+  useEffect(() => {
+    setDraftTarget(null);
+  }, [pane.id, resolvedDefaultTarget]);
+
+  useEffect(() => {
+    setDraftMode(null);
+  }, [pane.id, resolvedDefaultMode]);
+
+  const targetLanguage = draftTarget ?? resolvedDefaultTarget;
+  const displayMode = draftMode ?? resolvedDefaultMode;
+
+  const languageOptions = useMemo(
+    () =>
+      mergeTranslationLanguages(languages, [
+        targetLanguage,
+        workspace.settings?.translationPreferredLanguage,
+      ]),
+    [languages, targetLanguage, workspace.settings?.translationPreferredLanguage],
+  );
+
+  const targetSelectOptions = useMemo(
+    () =>
+      languageOptions.map((option) => ({
+        value: option.code,
+        label: formatLanguageOptionLabel(option),
+      })),
+    [languageOptions],
+  );
+
+  const selectedTargetOption = useMemo(
+    () =>
+      languageOptions.find((option) => option.code.toLowerCase() === targetLanguage.toLowerCase()) ??
+      null,
+    [languageOptions, targetLanguage],
+  );
+
+  const detectedCode = translation?.sourceLanguage || translation?.detectedLanguage || null;
+  const sourceLabel = detectedCode
+    ? formatLanguageName(detectedCode, languageOptions)
+    : 'Auto-detect';
+  const targetLabel = formatLanguageName(targetLanguage, languageOptions);
+
+  const siteHost = useMemo(() => {
+    const parsed = safeParseUrl(pane.url);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return '';
+    }
+    return parsed.hostname.toLowerCase().replace(/\.$/, '');
+  }, [pane.url]);
+
+  const siteNeverTranslate = Boolean(
+    translation?.siteNeverTranslate ||
+      (siteHost && (workspace.settings?.translationNeverTranslateSites ?? []).includes(siteHost)),
+  );
+  const languageNeverTranslate = Boolean(
+    translation?.languageNeverTranslate ||
+      (detectedCode &&
+        (workspace.settings?.translationNeverTranslateLanguages ?? []).some((tag) =>
+          areSameTranslationLanguage(tag, detectedCode),
+        )),
+  );
+
+  const status = translation?.status ?? 'idle';
+  const isActive = isTranslationActiveState(status);
+  const isBusy = isTranslationBusyState(status);
+  const isTranslated = status === 'translated';
+  const isDownloadingPack = status === 'downloading-pack';
+  const isTranslating = status === 'translating';
+  const isDetecting = status === 'detecting';
+  const isError = status === 'error';
+
+  const translatedBlocks = translation?.translatedBlockCount ?? 0;
+  const totalBlocks = translation?.totalBlockCount ?? 0;
+  const hasDeterminateProgress = isTranslating && totalBlocks > 0;
+  const progressPct = hasDeterminateProgress
+    ? clamp(Math.round((translatedBlocks / totalBlocks) * 100), 0, 100)
+    : null;
+
+  const showStatusStrip = isDownloadingPack || isTranslating || isDetecting || isError;
+  const estimatedHeight = 252 + (showStatusStrip ? 48 : 0);
+
+  const style = useMemo(
+    () => computeAnchoredMenuStyle(topPopover.anchorRect, viewport, 304, estimatedHeight, 'right'),
+    [topPopover.anchorRect, viewport, estimatedHeight],
+  );
+
+  const handleTranslate = async (): Promise<void> => {
+    if (busyAction || !bridge.translatePane) {
+      return;
+    }
+    setBusyAction('translate');
+    try {
+      const next = await bridge.translatePane(pane.id, {
+        sourceLanguage: detectedCode,
+        targetLanguage,
+        mode: displayMode,
+      });
+      if (mountedRef.current && next) {
+        setPendingState({ paneId: pane.id, state: next });
+      }
+    } catch (error) {
+      console.error('[tilde] translatePane failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleRevert = async (): Promise<void> => {
+    if (busyAction || !bridge.revertPaneTranslation) {
+      return;
+    }
+    setBusyAction('revert');
+    try {
+      const next = await bridge.revertPaneTranslation(pane.id);
+      if (mountedRef.current && next) {
+        setPendingState({ paneId: pane.id, state: next });
+      }
+    } catch (error) {
+      console.error('[tilde] revertPaneTranslation failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleTargetLanguageChange = async (nextTarget: string): Promise<void> => {
+    setDraftTarget(nextTarget);
+    if (!bridge.setPaneTranslationTargetLanguage) {
+      return;
+    }
+    try {
+      const next = await bridge.setPaneTranslationTargetLanguage(pane.id, nextTarget);
+      if (mountedRef.current && next) {
+        setPendingState({ paneId: pane.id, state: next });
+      }
+    } catch (error) {
+      console.error('[tilde] setPaneTranslationTargetLanguage failed', error);
+    }
+  };
+
+  const handleDisplayModeChange = async (nextMode: TranslationDisplayMode): Promise<void> => {
+    setDraftMode(nextMode);
+    if (!bridge.setPaneTranslationMode) {
+      return;
+    }
+    try {
+      const next = await bridge.setPaneTranslationMode(pane.id, nextMode);
+      if (mountedRef.current && next) {
+        setPendingState({ paneId: pane.id, state: next });
+      }
+    } catch (error) {
+      console.error('[tilde] setPaneTranslationMode failed', error);
+    }
+  };
+
+  const handleToggleNeverSite = async (): Promise<void> => {
+    if (!siteHost || busyAction || !bridge.setNeverTranslateSite) {
+      return;
+    }
+    const nextValue = !siteNeverTranslate;
+    setBusyAction('never-site');
+    try {
+      await bridge.setNeverTranslateSite(siteHost, nextValue, pane.id);
+      if (mountedRef.current && nextValue) {
+        onClose();
+      }
+    } catch (error) {
+      console.error('[tilde] setNeverTranslateSite failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleToggleNeverLanguage = async (): Promise<void> => {
+    if (!detectedCode || busyAction || !bridge.setNeverTranslateLanguage) {
+      return;
+    }
+    const nextValue = !languageNeverTranslate;
+    setBusyAction('never-lang');
+    try {
+      await bridge.setNeverTranslateLanguage(detectedCode, nextValue, pane.id);
+      if (mountedRef.current && nextValue) {
+        onClose();
+      }
+    } catch (error) {
+      console.error('[tilde] setNeverTranslateLanguage failed', error);
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  return (
+    <PopoverSurface
+      className="tilde-top-popover-translation"
+      style={style}
+      role="dialog"
+      aria-label="Page Translation"
+      data-no-drag
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <div className="tilde-tr-header">
+        <div className="tilde-tr-title-group">
+          <LanguagesIcon
+            size={15}
+            className={`tilde-tr-header__icon${isActive ? ' is-active' : ''}`}
+          />
+          <span className="tilde-tr-title">{isTranslated ? 'Translated' : 'Translate'}</span>
+        </div>
+        <IconButton label="Close Translation" title="Close (Esc)" onClick={onClose}>
+          <XIcon size={14} />
+        </IconButton>
+      </div>
+
+      <div className="tilde-tr-body">
+        <div className="tilde-tr-languages">
+          <span className="tilde-tr-source" title={sourceLabel}>
+            {sourceLabel}
+          </span>
+          <ArrowRightIcon size={13} className="tilde-tr-arrow" />
+          <Select
+            aria-label="Target language"
+            wrapperClassName="tilde-tr-target-wrap"
+            className="tilde-tr-target-select"
+            value={targetLanguage}
+            options={targetSelectOptions}
+            disabled={isBusy}
+            onValueChange={(value) => void handleTargetLanguageChange(value)}
+          />
+        </div>
+
+        <div className="tilde-tr-mode">
+          <SegmentedControl<TranslationDisplayMode>
+            aria-label="Translation display mode"
+            className="tilde-tr-segmented"
+            value={displayMode}
+            onValueChange={(value) => void handleDisplayModeChange(value)}
+            options={[
+              { value: 'replace', label: 'Replace' },
+              { value: 'bilingual', label: 'Bilingual' },
+            ]}
+          />
+          <p className="tilde-tr-hint">
+            {displayMode === 'replace'
+              ? 'Hold ⌥ to peek original'
+              : 'Shows translation alongside original text'}
+          </p>
+        </div>
+
+        {isDownloadingPack || isTranslating || isDetecting ? (
+          <div className="tilde-tr-status" role="status" aria-live="polite">
+            <div className="tilde-tr-status__row">
+              <span className="tilde-tr-spinner" aria-hidden="true" />
+              <span className="tilde-tr-status__text">
+                {isDownloadingPack
+                  ? `Downloading ${targetLabel} language pack…`
+                  : isDetecting
+                    ? 'Detecting page language…'
+                    : hasDeterminateProgress
+                      ? `Translating ${translatedBlocks} of ${totalBlocks} blocks…`
+                      : `Translating to ${targetLabel}…`}
+              </span>
+              {progressPct !== null ? (
+                <span className="tilde-tr-status__pct">{progressPct}%</span>
+              ) : null}
+            </div>
+            <div
+              className={`tilde-tr-progress${progressPct === null ? ' is-indeterminate' : ''}`}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct !== null ? progressPct : undefined}
+            >
+              <div
+                className="tilde-tr-progress__fill"
+                style={progressPct !== null ? { width: `${progressPct}%` } : undefined}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {isError ? (
+          <div className="tilde-tr-error" role="alert">
+            <AlertTriangleIcon size={14} className="tilde-tr-error__icon" />
+            <span className="tilde-tr-error__text">
+              {translation?.error?.trim() || 'Could not translate this page.'}
+            </span>
+          </div>
+        ) : null}
+
+        {!showStatusStrip && selectedTargetOption?.installed === false && !isTranslated ? (
+          <p className="tilde-tr-pack-note">
+            Downloads on-device {targetLabel} pack on first use
+          </p>
+        ) : null}
+
+        <div className="tilde-tr-actions">
+          {isTranslated || isBusy ? (
+            <Button
+              variant="secondary"
+              className="tilde-tr-primary-btn"
+              disabled={busyAction === 'revert' || !bridge.revertPaneTranslation}
+              onClick={() => void handleRevert()}
+            >
+              Show Original
+            </Button>
+          ) : (
+            <Button
+              variant="default"
+              className="tilde-tr-primary-btn"
+              disabled={busyAction === 'translate' || !bridge.translatePane}
+              onClick={() => void handleTranslate()}
+            >
+              {isError ? 'Try Again' : 'Translate'}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {siteHost || detectedCode ? (
+        <div className="tilde-tr-footer">
+          {siteHost ? (
+            <button
+              type="button"
+              className="tilde-tr-footer-btn"
+              disabled={busyAction !== null || !bridge.setNeverTranslateSite}
+              onClick={() => void handleToggleNeverSite()}
+            >
+              <span>
+                {siteNeverTranslate
+                  ? 'Allow translating this site'
+                  : 'Never translate this site'}
+              </span>
+              {siteNeverTranslate ? (
+                <CheckIcon size={13} className="tilde-tr-footer-check" />
+              ) : null}
+            </button>
+          ) : null}
+          {detectedCode ? (
+            <button
+              type="button"
+              className="tilde-tr-footer-btn"
+              disabled={busyAction !== null || !bridge.setNeverTranslateLanguage}
+              onClick={() => void handleToggleNeverLanguage()}
+            >
+              <span>
+                {languageNeverTranslate
+                  ? `Allow translating ${sourceLabel}`
+                  : `Never translate ${sourceLabel}`}
+              </span>
+              {languageNeverTranslate ? (
+                <CheckIcon size={13} className="tilde-tr-footer-check" />
+              ) : null}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </PopoverSurface>
+  );
+}
+
 /**
  * Unified top-layer transparent overlay host (`index.html#top-popover`)
  * rendered strictly above all tiled and floating native `WebContentsView`s.
@@ -3528,7 +4008,8 @@ export function TopPopoverHost({
     popoverKind === 'pane-overflow-menu' ||
     popoverKind === 'tabbar-overflow-menu' ||
     popoverKind === 'profile-switcher' ||
-    popoverKind === 'password-autofill';
+    popoverKind === 'password-autofill' ||
+    popoverKind === 'translation';
 
   const contextMenuTab =
     popoverKind === 'tab-context-menu' && topPopover?.tabId
@@ -3543,6 +4024,14 @@ export function TopPopoverHost({
   const overflowPane =
     popoverKind === 'pane-overflow-menu'
       ? findPaneById(state, topPopover?.paneId || state?.activePaneId)
+      : null;
+
+  const translationPane =
+    popoverKind === 'translation'
+      ? findPaneById(
+          state,
+          topPopover?.translationTargetPaneId || topPopover?.paneId || state?.activePaneId,
+        )
       : null;
 
   const siteInfoPaneId =
@@ -3606,7 +4095,8 @@ export function TopPopoverHost({
       popoverKind === 'pane-devtools-menu' ||
       popoverKind === 'pane-overflow-menu' ||
       popoverKind === 'tabbar-overflow-menu' ||
-      popoverKind === 'profile-switcher';
+      popoverKind === 'profile-switcher' ||
+      popoverKind === 'translation';
     if (
       !handlesGlobalEsc ||
       state?.pendingHttpAuth ||
@@ -3923,6 +4413,17 @@ export function TopPopoverHost({
 
       {popoverKind === 'profile-switcher' && topPopover && state ? (
         <TopProfileSwitcherMenu
+          workspace={state}
+          topPopover={topPopover}
+          viewport={effectiveViewport}
+          bridge={bridge}
+          onClose={handleCloseTopPopover}
+        />
+      ) : null}
+
+      {popoverKind === 'translation' && topPopover && translationPane && state ? (
+        <TopTranslationPopover
+          pane={translationPane}
           workspace={state}
           topPopover={topPopover}
           viewport={effectiveViewport}
