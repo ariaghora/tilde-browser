@@ -562,7 +562,7 @@ private final class SwiftUITranslationWindowHost {
     return try await withCheckedThrowingContinuation { continuation in
       var settled = false
       var activeSession: TranslationSession?
-      var sessionTask: Task<Void, Never>?
+      var sessionTask: Task<Result<SwiftUISessionOutcome, Error>, Never>?
 
       let finish: (Result<SwiftUISessionOutcome, Error>) -> Void = { [weak self] result in
         guard !settled else { return }
