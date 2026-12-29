@@ -16,10 +16,17 @@ import { invoke } from '../bridge';
 import { displayTitle, formatZoomPercent } from '../shared/format';
 import { Favicon } from '../shared/Favicon';
 import {
+  buildTranslateTooltip,
+  isTranslationActiveState,
+  isTranslationBusyState,
+  shouldShowPaneTranslateTrigger,
+} from '../shared/translation';
+import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   InfoIcon,
+  LanguagesIcon,
   Minimize2Icon,
   MoonIcon,
   MoreHorizontalIcon,
@@ -304,6 +311,10 @@ export function PaneHeader({
   const overflowMenuOpen =
     workspace?.topPopover?.kind === 'pane-overflow-menu' &&
     workspace.topPopover.paneId === pane.id;
+  const translationPopoverOpen =
+    workspace?.topPopover?.kind === 'translation' &&
+    (workspace.topPopover.translationTargetPaneId === pane.id ||
+      workspace.topPopover.paneId === pane.id);
   const progressBar = useLoadingProgressBar(pane.id, pane.isLoading, pane.loadingProgress);
 
   const clearBlurTimer = useCallback((): void => {
@@ -349,10 +360,10 @@ export function PaneHeader({
   });
 
   useEffect(() => {
-    if (editingUrl && overflowMenuOpen) {
+    if (editingUrl && (overflowMenuOpen || translationPopoverOpen)) {
       invoke(bridge.closeTopPopover?.());
     }
-  }, [editingUrl, overflowMenuOpen, bridge]);
+  }, [editingUrl, overflowMenuOpen, translationPopoverOpen, bridge]);
 
   const handleOverflowButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
@@ -365,6 +376,29 @@ export function PaneHeader({
       bridge.openTopPopover?.({
         kind: 'pane-overflow-menu',
         paneId: pane.id,
+        anchorRect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        placement: 'below',
+      }),
+    );
+  };
+
+  const handleTranslateButtonClick = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    event.stopPropagation();
+    if (translationPopoverOpen) {
+      invoke(bridge.closeTopPopover?.());
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    invoke(
+      bridge.openTopPopover?.({
+        kind: 'translation',
+        paneId: pane.id,
+        translationTargetPaneId: pane.id,
         anchorRect: {
           x: Math.round(rect.left),
           y: Math.round(rect.top),
@@ -653,6 +687,14 @@ export function PaneHeader({
       activePendingInstall.extensionId.toLowerCase() === cwsExtensionId &&
       activePendingInstall.stage !== 'error',
   );
+  const translationState = pane.translation ?? null;
+  const showTranslateTrigger =
+    !editingUrl &&
+    (shouldShowPaneTranslateTrigger(pane, workspace?.settings) || translationPopoverOpen);
+  const isTranslationActive = isTranslationActiveState(translationState?.status);
+  const isTranslationBusy = isTranslationBusyState(translationState?.status);
+  const isTranslationError = translationState?.status === 'error';
+  const translateLabel = buildTranslateTooltip(translationState, workspace?.settings);
 
   return (
     <div
@@ -822,7 +864,10 @@ export function PaneHeader({
       />
 
       {!editingUrl ? (
-        <div className={`pane-actions${overflowMenuOpen ? ' is-menu-open' : ''}`} data-no-drag>
+        <div
+          className={`pane-actions${overflowMenuOpen || translationPopoverOpen ? ' is-menu-open' : ''}`}
+          data-no-drag
+        >
           <button
             type="button"
             className="pane-action"
@@ -898,6 +943,20 @@ export function PaneHeader({
                 <span>Add Extension</span>
               </button>
             )
+          ) : null}
+          {showTranslateTrigger ? (
+            <button
+              type="button"
+              className={`pane-action pane-translate-btn${isTranslationActive ? ' is-active' : ''}${isTranslationBusy ? ' is-translating' : ''}${isTranslationError ? ' is-error' : ''}${translationPopoverOpen ? ' is-open' : ''}`}
+              title={translateLabel}
+              aria-label={translateLabel}
+              aria-expanded={translationPopoverOpen}
+              aria-haspopup="dialog"
+              aria-pressed={isTranslationActive}
+              onClick={handleTranslateButtonClick}
+            >
+              <LanguagesIcon size={14} />
+            </button>
           ) : null}
           <button
             type="button"

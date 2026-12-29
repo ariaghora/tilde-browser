@@ -152,12 +152,14 @@ export function FloatingPaneHeaderApp({ mockMode }: FloatingPaneHeaderProps = {}
       (state.topPopover.kind === 'site-info' ||
         state.topPopover.kind === 'url-autocomplete' ||
         state.topPopover.kind === 'pane-devtools-menu' ||
-        state.topPopover.kind === 'pane-overflow-menu') &&
-      state.topPopover.paneId === pane.id,
+        state.topPopover.kind === 'pane-overflow-menu' ||
+        state.topPopover.kind === 'translation') &&
+      (state.topPopover.paneId === pane.id ||
+        state.topPopover.translationTargetPaneId === pane.id),
   );
 
   // Keep the floating titlebar mounted while editing the URL or while a
-  // top-layer popover (site info or URL autocomplete) is anchored to it.
+  // top-layer popover (site info, translation, or URL autocomplete) is anchored to it.
   useEffect(() => {
     invoke(bridge.holdPaneHeader(editing || topPopoverForPane));
   }, [bridge, editing, topPopoverForPane]);

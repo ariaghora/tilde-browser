@@ -263,6 +263,49 @@
   }
 }
 
+/* Quiet native macOS translation trigger in pane header */
+.pane-translate-btn {
+  color: var(--color-text-secondary);
+}
+
+.pane-translate-btn.is-open {
+  background: var(--color-pressed);
+  color: var(--color-text);
+}
+
+.pane-translate-btn.is-active {
+  color: var(--color-accent);
+}
+
+.pane-translate-btn.is-active:hover:not(:disabled),
+.pane-translate-btn.is-active.is-open {
+  background: var(--color-accent-fill);
+  color: var(--color-accent);
+}
+
+.pane-translate-btn.is-error {
+  color: var(--color-warning);
+}
+
+.pane-translate-btn.is-error:hover:not(:disabled) {
+  background: var(--color-warning-fill);
+  color: var(--color-warning);
+}
+
+.pane-translate-btn.is-translating svg {
+  animation: pane-translate-pulse 1.1s var(--ease-fast-out) infinite;
+}
+
+@keyframes pane-translate-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pane-progress-bar,
   .pane-progress-bar__fill {
@@ -278,6 +321,10 @@
   }
 
   .pane-cws-pill__spinner {
+    animation: none !important;
+  }
+
+  .pane-translate-btn.is-translating svg {
     animation: none !important;
   }
 }

@@ -138,12 +138,22 @@ export function PaneIsland({
   // Auto-hide in Electron: the page view covers the whole island, and the
   // titlebar is a separate view above it (FloatingPaneHeader). In the browser
   // preview there is no page view, so the titlebar floats here with CSS.
+  const topPopoverHeldForPane = Boolean(
+    workspace?.topPopover &&
+      (workspace.topPopover.kind === 'translation' ||
+        workspace.topPopover.kind === 'site-info' ||
+        workspace.topPopover.kind === 'pane-overflow-menu' ||
+        workspace.topPopover.kind === 'pane-devtools-menu' ||
+        workspace.topPopover.kind === 'url-autocomplete') &&
+      (workspace.topPopover.paneId === pane.id ||
+        workspace.topPopover.translationTargetPaneId === pane.id),
+  );
   let titlebar = header;
   if (autoHide) {
     titlebar = mockMode ? (
       <>
         <div className="pane-float-hotzone" aria-hidden="true" />
-        <div className={`pane-float${editingUrl ? ' is-held' : ''}`}>{header}</div>
+        <div className={`pane-float${editingUrl || topPopoverHeldForPane ? ' is-held' : ''}`}>{header}</div>
       </>
     ) : (
       <></>
