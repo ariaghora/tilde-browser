@@ -498,18 +498,19 @@ test('coalesces rapid block extractions, prioritizes viewport blocks, deduplicat
   await service.translatePane('pane-batch');
   const sessionId = messenger.startCalls[0]!.payload.sessionId;
 
-  // Send two rapid bursts within the coalesce window: offscreen first, then viewport + duplicate.
+  // Send two rapid bursts within the coalesce window: an offscreen block first (below maxBatchItems),
+  // followed immediately by viewport blocks including duplicates.
   service.handleExtractedBlocks('pane-batch', {
     sessionId,
     blocks: [
       { id: 'off-1', text: 'フッターの項目', inViewport: false },
-      { id: 'dup-1', text: '続きを読む', inViewport: true },
     ],
     totalDiscoveredBlocks: 4,
   });
   service.handleExtractedBlocks('pane-batch', {
     sessionId,
     blocks: [
+      { id: 'dup-1', text: '続きを読む', inViewport: true },
       { id: 'vis-1', text: '最初の見出し', inViewport: true },
       { id: 'dup-2', text: '続きを読む', inViewport: true },
     ],
@@ -832,4 +833,66 @@ test('handlePaneClosed and dispose clean up timers, panes, cache, and backend cl
   // Dispose is idempotent.
   service.dispose();
   assert.equal(backend.disposedCount, 1);
+});
+
+test('setTargetLanguage re-translates active pane, caches listLanguages, and ignores non-HTTP URLs', async () => {
+  const backend = new FakeTranslationBackend();
+  const messenger = new FakePaneMessenger();
+  let nowMs = 1_000;
+
+  const service = createTranslationService({
+    backend,
+    paneMessenger: messenger,
+    config: { preferredLanguage: 'en' },
+    batchCoalesceMs: 0,
+    languagesCacheTtlMs: 60_000,
+    now: () => nowMs,
+  });
+
+  // Non-HTTP pages stay idle and unavailable.
+  const blankState = await service.handleSampleReport('pane-blank', {
+    url: 'about:blank',
+    htmlLang: 'ja',
+    sampleText: '日本語のサンプル',
+  });
+  assert.equal(blankState.status, 'idle');
+  assert.equal(blankState.available, false);
+  assert.equal(blankState.detectedLanguage, null);
+
+  // listLanguages caches within TTL.
+  const langs1 = await service.listLanguages('en');
+  const langs2 = await service.listLanguages('en');
+  assert.equal(backend.listLanguagesCalls.length, 1);
+  assert.equal(langs1.length, 3);
+  assert.equal(langs2.length, 3);
+  assert.equal(langs1.find((l) => l.code === 'ja')?.installed, true);
+  assert.equal(langs1.find((l) => l.code === 'ko')?.installed, false);
+
+  // Active translated pane switches target language and triggers a fresh translation session.
+  await service.handleSampleReport('pane-lang', {
+    url: 'https://example.jp/story',
+    htmlLang: 'ja',
+    sampleText: 'これは物語の始まりです。',
+  });
+  await service.translatePane('pane-lang');
+  service.handleExtractedBlocks('pane-lang', {
+    sessionId: messenger.startCalls[0]!.payload.sessionId,
+    blocks: [{ id: 's1', text: '物語の始まり', inViewport: true }],
+    totalDiscoveredBlocks: 1,
+  });
+  await service.waitForPaneIdle('pane-lang');
+  assert.equal(service.getPaneState('pane-lang')?.status, 'translated');
+
+  const switched = await service.setTargetLanguage('pane-lang', 'ko');
+  assert.equal(switched?.targetLanguage, 'ko');
+  assert.equal(switched?.status, 'translating');
+  assert.equal(messenger.startCalls.length, 2);
+  assert.equal(messenger.startCalls[1]!.payload.targetLanguage, 'ko');
+
+  // Advance clock past TTL to verify listLanguages refreshes cleanly.
+  nowMs += 61_000;
+  await service.listLanguages('en');
+  assert.equal(backend.listLanguagesCalls.length, 2);
+
+  service.dispose();
 });
