@@ -17059,7 +17059,7 @@ process.on('SIGTERM', () => process.exit(0));
               mutationObserverNative: Function.prototype.toString.call(window.MutationObserver).includes('[native code]'),
               intersectionObserverNative: Function.prototype.toString.call(window.IntersectionObserver).includes('[native code]'),
               nodeProtoExtraSymbols: Object.getOwnPropertySymbols(Node.prototype).filter((s) => s !== Symbol.toStringTag).length,
-              elementProtoExtraSymbols: Object.getOwnPropertySymbols(Element.prototype).filter((s) => s !== Symbol.toStringTag).length,
+              elementProtoExtraSymbols: Object.getOwnPropertySymbols(Element.prototype).filter((s) => s !== Symbol.toStringTag && s !== Symbol.unscopables).length,
               htmlElementProtoExtraSymbols: Object.getOwnPropertySymbols(HTMLElement.prototype).filter((s) => s !== Symbol.toStringTag).length,
               hasTildeGlobal: 'tilde' in window,
               hasTranslationGlobal: '__tildeTranslation' in window,

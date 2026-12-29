@@ -1215,6 +1215,19 @@ export function SettingsModal({
     });
   }, [profiles]);
 
+  const preferredTranslationLanguage = normalizePreferredLanguageTag(
+    settings.translationPreferredLanguage,
+    DEFAULT_TRANSLATION_LANGUAGE,
+  );
+  const defaultTranslationMode: TranslationDisplayMode =
+    settings.translationDefaultMode === 'bilingual' ? 'bilingual' : 'replace';
+  const neverTranslateSites = settings.translationNeverTranslateSites ?? [];
+  const neverTranslateLanguages = settings.translationNeverTranslateLanguages ?? [];
+  const translationLanguageOptions = useMemo(
+    () => mergeTranslationLanguages(translationLanguages, [preferredTranslationLanguage]),
+    [translationLanguages, preferredTranslationLanguage],
+  );
+
   if (!open) {
     return null;
   }
@@ -1390,20 +1403,6 @@ export function SettingsModal({
       ),
     });
   };
-
-  const preferredTranslationLanguage = normalizePreferredLanguageTag(
-    settings.translationPreferredLanguage,
-    DEFAULT_TRANSLATION_LANGUAGE,
-  );
-  const defaultTranslationMode: TranslationDisplayMode =
-    settings.translationDefaultMode === 'bilingual' ? 'bilingual' : 'replace';
-  const neverTranslateSites = settings.translationNeverTranslateSites ?? [];
-  const neverTranslateLanguages = settings.translationNeverTranslateLanguages ?? [];
-
-  const translationLanguageOptions = useMemo(
-    () => mergeTranslationLanguages(translationLanguages, [preferredTranslationLanguage]),
-    [translationLanguages, preferredTranslationLanguage],
-  );
 
   const handleRemoveNeverTranslateSite = (siteToRemove: string): void => {
     handlePatch({
