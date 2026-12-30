@@ -105,6 +105,8 @@ export interface BrowserIdentitySessionLike {
               referrer?: string;
               resourceType?: string;
               webContentsId?: number;
+              webContents?: WebContents;
+              uploadData?: ReadonlyArray<unknown>;
               requestHeaders: Record<string, string>;
             },
             callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
@@ -138,6 +140,7 @@ interface PendingGoogleAuthPopup {
 interface SessionIdentityTracker {
   readonly profile: BrowserIdentityProfile;
   readonly googleAuthWebContentsIds: Set<number>;
+  readonly webContentsById: Map<number, WebContents>;
   readonly pendingGoogleAuthPopups: PendingGoogleAuthPopup[];
   readonly isGoogleAuthUrl: (url: string | undefined | null) => boolean;
 }
@@ -177,6 +180,7 @@ const BRAND_ORDERS: readonly (readonly [number, number, number])[] = [
 
 const sessionTrackers = new WeakMap<object, SessionIdentityTracker>();
 const trackedWebContents = new WeakSet<object>();
+const uaHandoffStates = new WeakMap<object, WebContentsUaHandoffState>();
 const recentUaHandoffUntil = new WeakMap<object, number>();
 let webContentsCreatedHookInstalled = false;
 
@@ -644,6 +648,21 @@ interface WebContentsUaHandoffState {
   lastKey: string;
   lastAt: number;
   recentTimestamps: number[];
+  pendingNavigationUrl: string;
+}
+
+function getOrCreateUaHandoffState(wc: WebContents): WebContentsUaHandoffState {
+  let state = uaHandoffStates.get(wc as unknown as object);
+  if (!state) {
+    state = {
+      lastKey: '',
+      lastAt: 0,
+      recentTimestamps: [],
+      pendingNavigationUrl: '',
+    };
+    uaHandoffStates.set(wc as unknown as object, state);
+  }
+  return state;
 }
 
 function resolveDesiredUserAgent(
@@ -659,13 +678,33 @@ function resolveDesiredUserAgent(
   return null;
 }
 
-function isSamlPostPath(rawUrl: string): boolean {
-  try {
-    const pathname = new URL(rawUrl).pathname.toLowerCase();
-    return /(?:^|\/)(?:acs|saml)(?:\/|$)/.test(pathname);
-  } catch {
+function stripUrlFragment(rawUrl: string): string {
+  const hashIndex = rawUrl.indexOf('#');
+  return hashIndex === -1 ? rawUrl : rawUrl.slice(0, hashIndex);
+}
+
+function resolveHandoffTargetUrl(
+  requestUrl: string,
+  state: WebContentsUaHandoffState,
+): string {
+  const pending = state.pendingNavigationUrl;
+  if (pending && pending.includes('#') && stripUrlFragment(pending) === requestUrl) {
+    return pending;
+  }
+  return requestUrl;
+}
+
+function isBodylessGetRequest(details: {
+  method?: string;
+  uploadData?: ReadonlyArray<unknown>;
+}): boolean {
+  if (typeof details.method !== 'string' || details.method.toUpperCase() !== 'GET') {
     return false;
   }
+  if (Array.isArray(details.uploadData) && details.uploadData.length > 0) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -688,36 +727,54 @@ function syncWebContentsIdentityForUrl(
 }
 
 /**
- * Performs a one-shot, loop-guarded User-Agent handoff when a main-frame
- * navigation or HTTP redirect crosses the boundary between normal browsing
- * (desktop Chrome UA) and Google Auth hosts (desktop macOS Safari UA).
+ * Performs a one-shot, loop-guarded User-Agent handoff when a body-less
+ * main-frame HTTP `GET` request (initial navigation or redirect hop) crosses
+ * the boundary between normal browsing (desktop Chrome UA) and Google Auth
+ * hosts (generic desktop macOS WebKit UA).
  *
  * WHY THIS PATTERN (Electron 45 / Chromium 156):
+ * - Electron 45's `will-navigate` and `will-redirect` events do NOT expose the
+ *   HTTP method, POST upload body, or redirect status code. Calling
+ *   `event.preventDefault()` + `wc.loadURL(url)` in `will-navigate` or
+ *   `will-redirect` silently turns POST form submissions (such as Google
+ *   Workspace `/accounts/SetOSID`, `/accounts/SetSID`, OIDC `form_post`, SAML
+ *   ACS, or 307/308 POST redirects) into bare `GET` requests, stripping the
+ *   POST body and triggering `400 Bad Request`.
+ * - `webRequest.onBeforeSendHeaders` fires for every HTTP(S) main-frame request
+ *   and redirect hop BEFORE bytes hit the wire, with authoritative `method` and
+ *   `uploadData`. Non-`GET` requests and requests with `uploadData` NEVER
+ *   trigger a cancel/reload handoff: they proceed intact with normalized HTTP
+ *   headers, and either hand off cleanly on a subsequent `302`->`GET` hop or
+ *   restore `wc.setUserAgent(desiredUa)` asynchronously in `did-navigate`.
  * - Keeping `navigator.userAgent` as Chrome while sending Safari in HTTP headers
  *   causes Google BotGuard to reject sign-in with `/v3/signin/rejected?rrk=46`.
- * - Calling `wc.setUserAgent(...)` synchronously inside `will-redirect` or
- *   `did-redirect-navigation` either aborts the in-flight navigation into an
- *   infinite redirect loop or crashes Electron 45 with `SIGTRAP`.
- * - Instead, ONLY when crossing the boundary (`wc.getUserAgent() !== desiredUa`),
- *   we cancel the in-flight redirect/navigation via `event.preventDefault()` and
- *   defer `wc.setUserAgent(desiredUa)` + `wc.loadURL(url)` consecutively onto
- *   `setImmediate`. Running `setUserAgent` + `loadURL` back-to-back outside
- *   Chromium's synchronous navigation callback stack avoids `SIGTRAP`, prevents
- *   intermediate reloads of the prior page, completes in 1 hop with zero loops,
- *   and keeps HTTP `User-Agent` and renderer `navigator.userAgent` 100% aligned.
+ * - Calling `wc.setUserAgent(...)` synchronously inside an in-flight navigation
+ *   or `webRequest` callback aborts the navigation and reloads the prior page
+ *   (or crashes Electron 45 with `SIGTRAP`).
+ * - Instead, ONLY for body-less main-frame `GET` requests crossing the boundary
+ *   (`wc.getUserAgent() !== desiredUa`), we defer `wc.setUserAgent(desiredUa)` +
+ *   `wc.loadURL(targetUrl)` BEFORE invoking `callback({ cancel: true })` inside
+ *   `setImmediate`. Starting the replacement `loadURL` first causes Chromium's
+ *   NavigationController to supersede the paused request with normal
+ *   `ERR_ABORTED (-3)` (zero `ERR_BLOCKED_BY_CLIENT` / zero `did-fail-load`),
+ *   preserves any `#fragment` captured from `will-navigate`/`will-redirect`,
+ *   completes in 1 hop with zero duplicate server hits, and keeps HTTP
+ *   `User-Agent` and renderer `navigator.userAgent` 100% aligned.
  */
-function handoffWebContentsUserAgentIfNeeded(
+function handoffMainFrameGetUserAgentIfNeeded(
   wc: WebContents,
-  event: unknown,
-  url: string,
+  details: {
+    url: string;
+    method?: string;
+    uploadData?: ReadonlyArray<unknown>;
+  },
   tracker: SessionIdentityTracker,
-  state: WebContentsUaHandoffState,
-  source: 'will-redirect' | 'will-navigate',
+  callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
 ): boolean {
-  if (!url || wc.isDestroyed()) return false;
-  syncWebContentsIdentityForUrl(wc, url, tracker);
+  if (!details.url || wc.isDestroyed()) return false;
+  if (!isBodylessGetRequest(details)) return false;
 
-  const desiredUa = resolveDesiredUserAgent(url, tracker);
+  const desiredUa = resolveDesiredUserAgent(details.url, tracker);
   if (!desiredUa) return false;
   if (
     typeof wc.getUserAgent !== 'function' ||
@@ -727,10 +784,12 @@ function handoffWebContentsUserAgentIfNeeded(
     return false;
   }
   if (wc.getUserAgent() === desiredUa) return false;
-  if (source === 'will-navigate' && isSamlPostPath(url)) return false;
+
+  const state = getOrCreateUaHandoffState(wc);
+  const targetUrl = resolveHandoffTargetUrl(details.url, state);
 
   const now = Date.now();
-  const key = `${desiredUa}|${url}`;
+  const key = `${desiredUa}|${targetUrl}`;
   if (key === state.lastKey && now - state.lastAt < UA_HANDOFF_DEDUPE_WINDOW_MS) {
     return false;
   }
@@ -746,23 +805,29 @@ function handoffWebContentsUserAgentIfNeeded(
   state.lastKey = key;
   state.lastAt = now;
   state.recentTimestamps.push(now);
+  state.pendingNavigationUrl = targetUrl;
 
   recentUaHandoffUntil.set(wc as unknown as object, now + UA_HANDOFF_REJECTION_GRACE_MS);
-  const preventable = event as { preventDefault?: () => void } | null | undefined;
-  preventable?.preventDefault?.();
 
   setImmediate(() => {
-    if (wc.isDestroyed()) return;
     try {
-      if (wc.getUserAgent() !== desiredUa) {
-        wc.setUserAgent(desiredUa);
-      }
-      const loadPromise = wc.loadURL(url);
-      if (loadPromise && typeof loadPromise.catch === 'function') {
-        loadPromise.catch(() => undefined);
+      if (!wc.isDestroyed()) {
+        if (wc.getUserAgent() !== desiredUa) {
+          wc.setUserAgent(desiredUa);
+        }
+        const loadPromise = wc.loadURL(targetUrl);
+        if (loadPromise && typeof loadPromise.catch === 'function') {
+          loadPromise.catch(() => undefined);
+        }
       }
     } catch {
       // ignore destroyed/malformed webContents
+    } finally {
+      try {
+        callback({ cancel: true });
+      } catch {
+        // ignore if request was already aborted by Chromium
+      }
     }
   });
 
@@ -800,17 +865,18 @@ function attachScopedGoogleAuthListeners(
 ): void {
   if (trackedWebContents.has(wc)) return;
   trackedWebContents.add(wc);
-  const handoffState: WebContentsUaHandoffState = {
-    lastKey: '',
-    lastAt: 0,
-    recentTimestamps: [],
-  };
+  if (typeof wc.id === 'number') {
+    tracker.webContentsById.set(wc.id, wc);
+  }
+  const handoffState = getOrCreateUaHandoffState(wc);
   let lastDidNavigateSyncKey = '';
+  let lastDidNavigateSyncAt = 0;
 
   wc.on('will-navigate', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
-      handoffWebContentsUserAgentIfNeeded(wc, event, url, tracker, handoffState, 'will-navigate');
+      handoffState.pendingNavigationUrl = url;
+      syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
       // ignore destroyed/malformed navigation events
     }
@@ -818,7 +884,8 @@ function attachScopedGoogleAuthListeners(
   wc.on('will-redirect', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
-      handoffWebContentsUserAgentIfNeeded(wc, event, url, tracker, handoffState, 'will-redirect');
+      handoffState.pendingNavigationUrl = url;
+      syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
       // ignore
     }
@@ -826,32 +893,43 @@ function attachScopedGoogleAuthListeners(
   wc.on('did-start-navigation', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
     try {
+      handoffState.pendingNavigationUrl = url;
       syncWebContentsIdentityForUrl(wc, url, tracker);
     } catch {
       // ignore
     }
   });
   // Keep header tracking and renderer UA accurate across bfcache/back/forward
-  // restores where `will-navigate` does not fire.
+  // restores and direct `POST` -> `200 OK` responses (e.g. OIDC `form_post` or
+  // SAML ACS) where no `GET` handoff occurred.
   wc.on('did-navigate', (_event, url) => {
     try {
+      handoffState.pendingNavigationUrl = '';
       syncWebContentsIdentityForUrl(wc, url, tracker);
       const desiredUa = resolveDesiredUserAgent(url, tracker);
       if (
         desiredUa &&
         typeof wc.getUserAgent === 'function' &&
-        typeof wc.setUserAgent === 'function' &&
-        wc.getUserAgent() !== desiredUa
+        typeof wc.setUserAgent === 'function'
       ) {
-        const syncKey = `${desiredUa}|${url}`;
-        if (syncKey !== lastDidNavigateSyncKey) {
-          lastDidNavigateSyncKey = syncKey;
-          setImmediate(() => {
-            if (wc.isDestroyed()) return;
-            if (wc.getUserAgent() !== desiredUa) {
-              wc.setUserAgent(desiredUa);
-            }
-          });
+        if (wc.getUserAgent() !== desiredUa) {
+          const now = Date.now();
+          const syncKey = `${desiredUa}|${url}`;
+          if (
+            syncKey !== lastDidNavigateSyncKey ||
+            now - lastDidNavigateSyncAt >= UA_HANDOFF_DEDUPE_WINDOW_MS
+          ) {
+            lastDidNavigateSyncKey = syncKey;
+            lastDidNavigateSyncAt = now;
+            setImmediate(() => {
+              if (wc.isDestroyed()) return;
+              if (wc.getUserAgent() !== desiredUa) {
+                wc.setUserAgent(desiredUa);
+              }
+            });
+          }
+        } else {
+          lastDidNavigateSyncKey = '';
         }
       }
     } catch {
@@ -916,6 +994,9 @@ function attachScopedGoogleAuthListeners(
   });
   wc.on('destroyed', () => {
     tracker.googleAuthWebContentsIds.delete(wc.id);
+    if (tracker.webContentsById.get(wc.id) === wc) {
+      tracker.webContentsById.delete(wc.id);
+    }
   });
 }
 
@@ -969,6 +1050,7 @@ export function prepareWebContentsForUrl(wc: WebContents, url: string): string |
   const tracker = sessionTrackers.get(wc.session as unknown as object);
   if (!tracker) return null;
   attachScopedGoogleAuthListeners(wc, tracker);
+  getOrCreateUaHandoffState(wc).pendingNavigationUrl = url;
   syncWebContentsIdentityForUrl(wc, url, tracker);
   const desiredUa = resolveDesiredUserAgent(url, tracker);
   if (
@@ -1083,6 +1165,7 @@ export function configureBrowserIdentitySession(
   const tracker: SessionIdentityTracker = {
     profile,
     googleAuthWebContentsIds: new Set<number>(),
+    webContentsById: new Map<number, WebContents>(),
     pendingGoogleAuthPopups: [],
     isGoogleAuthUrl,
   };
@@ -1136,11 +1219,26 @@ export function configureBrowserIdentitySession(
     try {
       sessionObj.webRequest.onBeforeSendHeaders((details, callback) => {
         try {
-          if (details.resourceType === 'mainFrame' && typeof details.webContentsId === 'number') {
-            if (tracker.isGoogleAuthUrl(details.url)) {
-              tracker.googleAuthWebContentsIds.add(details.webContentsId);
-            } else if (isHttpOrHttpsUrl(details.url)) {
-              tracker.googleAuthWebContentsIds.delete(details.webContentsId);
+          if (details.resourceType === 'mainFrame') {
+            if (typeof details.webContentsId === 'number') {
+              if (tracker.isGoogleAuthUrl(details.url)) {
+                tracker.googleAuthWebContentsIds.add(details.webContentsId);
+              } else if (isHttpOrHttpsUrl(details.url)) {
+                tracker.googleAuthWebContentsIds.delete(details.webContentsId);
+              }
+            }
+            const wc =
+              details.webContents ??
+              (typeof details.webContentsId === 'number'
+                ? tracker.webContentsById.get(details.webContentsId)
+                : undefined);
+            if (wc) {
+              if (!trackedWebContents.has(wc)) {
+                attachScopedGoogleAuthListeners(wc, tracker);
+              }
+              if (handoffMainFrameGetUserAgentIfNeeded(wc, details, tracker, callback)) {
+                return;
+              }
             }
           }
 
@@ -1190,6 +1288,8 @@ export function detachBrowserIdentitySession(
 ): void {
   if (!targetSession) return;
   const sessionObj = targetSession as BrowserIdentitySessionLike & object;
+  const tracker = sessionTrackers.get(sessionObj);
+  tracker?.webContentsById.clear();
   sessionTrackers.delete(sessionObj);
   try {
     sessionObj.webRequest?.onBeforeSendHeaders(null);

@@ -554,7 +554,7 @@ test('configureBrowserIdentitySession tracks Accept-CH, scopes Safari per auth W
   assert.deepEqual(extResponse, {});
 });
 
-test('will-redirect ignores subframe Google auth redirects and performs one-shot deferred UA handoff only on main-frame boundary crossings', async () => {
+test('cross-boundary UA handoff ignores subframe Google auth redirects and performs one-shot deferred GET handoff with fragment preservation only on main-frame boundary crossings', async () => {
   const profile = identity.buildBrowserIdentityProfile({
     chromeVersion: '156.0.8078.109',
     platform: 'darwin',
@@ -570,9 +570,10 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
           referrer?: string;
           resourceType?: string;
           webContentsId?: number;
+          uploadData?: ReadonlyArray<unknown>;
           requestHeaders: Record<string, string>;
         },
-        callback: (response: { requestHeaders?: Record<string, string> }) => void,
+        callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
       ) => void)
     | null = null;
 
@@ -624,8 +625,22 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
   for (const fn of listeners.get('will-redirect') ?? []) {
     fn({ preventDefault: () => { subframePrevented = true; } }, 'https://accounts.google.com/o/oauth2/iframerpc', false, false);
   }
+  let subframeCancel: boolean | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://accounts.google.com/o/oauth2/iframerpc',
+      method: 'GET',
+      resourceType: 'subFrame',
+      webContentsId: 77,
+      requestHeaders: { 'User-Agent': profile.userAgent },
+    },
+    (res) => {
+      subframeCancel = res.cancel;
+    },
+  );
   await new Promise((r) => setImmediate(r));
   assert.equal(subframePrevented, false);
+  assert.equal(subframeCancel, undefined);
   assert.equal(setUserAgentCalls.length, 0);
   assert.equal(loadUrlCalls.length, 0);
 
@@ -646,9 +661,9 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
   assert.equal(mslHeaders['User-Agent'], profile.userAgent);
   assert.equal(mslHeaders['Sec-CH-UA'], profile.secChUa);
 
-  // By contrast, a main-frame redirect to accounts.google.com cancels the in-flight redirect
-  // synchronously and defers setUserAgent(Safari) + loadURL(target) onto setImmediate so
-  // HTTP headers and renderer navigator.userAgent both become Safari without redirect loops.
+  // By contrast, a main-frame GET redirect to accounts.google.com never calls preventDefault()
+  // in will-redirect (which lacks HTTP method metadata); instead onBeforeSendHeaders defers
+  // setUserAgent(Safari) + loadURL(target) + callback({ cancel: true }) onto setImmediate.
   let authRedirectPrevented = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
     fn(
@@ -658,14 +673,29 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
       true,
     );
   }
-  assert.equal(authRedirectPrevented, true);
+  assert.equal(authRedirectPrevented, false);
+  let authHandoffResp: { cancel?: boolean; requestHeaders?: Record<string, string> } | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://accounts.google.com/v3/signin/identifier',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 77,
+      requestHeaders: { 'User-Agent': profile.userAgent },
+    },
+    (res) => {
+      authHandoffResp = res;
+    },
+  );
   assert.equal(identity.hasRecentUserAgentHandoff(fakeWc as never), true);
-  // Must NOT call setUserAgent synchronously inside will-redirect.
+  // Must NOT call setUserAgent or cancel synchronously inside onBeforeSendHeaders.
   assert.equal(setUserAgentCalls.length, 0);
+  assert.equal(authHandoffResp, undefined);
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(setUserAgentCalls, [identity.GOOGLE_AUTH_SAFARI_USER_AGENT]);
   assert.deepEqual(loadUrlCalls, ['https://accounts.google.com/v3/signin/identifier']);
   assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.deepEqual(authHandoffResp, { cancel: true });
 
   let authSubHeaders: Record<string, string> | undefined;
   beforeSendCb!(
@@ -689,21 +719,49 @@ test('will-redirect ignores subframe Google auth redirects and performs one-shot
   for (const fn of listeners.get('will-redirect') ?? []) {
     fn({ preventDefault: () => { intraAuthPrevented = true; } }, 'https://accounts.google.com/v3/signin/challenge/pwd', false, true);
   }
+  let intraAuthResp: { cancel?: boolean; requestHeaders?: Record<string, string> } | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://accounts.google.com/v3/signin/challenge/pwd',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 77,
+      requestHeaders: { 'User-Agent': identity.GOOGLE_AUTH_SAFARI_USER_AGENT },
+    },
+    (res) => {
+      intraAuthResp = res;
+    },
+  );
   await new Promise((r) => setImmediate(r));
   assert.equal(intraAuthPrevented, false);
+  assert.equal(intraAuthResp?.cancel, undefined);
   assert.equal(setUserAgentCalls.length, 1);
   assert.equal(loadUrlCalls.length, 1);
 
-  // Crossing back to netflix.com performs one-shot handoff restoring Chrome UA.
+  // Crossing back to netflix.com performs one-shot GET handoff restoring Chrome UA and preserving #fragment.
   let exitRedirectPrevented = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
-    fn({ preventDefault: () => { exitRedirectPrevented = true; } }, 'https://www.netflix.com/browse', false, true);
+    fn({ preventDefault: () => { exitRedirectPrevented = true; } }, 'https://www.netflix.com/browse#profile=1', false, true);
   }
-  assert.equal(exitRedirectPrevented, true);
+  assert.equal(exitRedirectPrevented, false);
+  let exitHandoffResp: { cancel?: boolean } | undefined;
+  beforeSendCb!(
+    {
+      url: 'https://www.netflix.com/browse',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 77,
+      requestHeaders: { 'User-Agent': identity.GOOGLE_AUTH_SAFARI_USER_AGENT },
+    },
+    (res) => {
+      exitHandoffResp = res;
+    },
+  );
   await new Promise((r) => setImmediate(r));
   assert.equal(currentUa, profile.userAgent);
   assert.equal(setUserAgentCalls.length, 2);
-  assert.equal(loadUrlCalls[1], 'https://www.netflix.com/browse');
+  assert.equal(loadUrlCalls[1], 'https://www.netflix.com/browse#profile=1');
+  assert.deepEqual(exitHandoffResp, { cancel: true });
   let restoredHeaders: Record<string, string> | undefined;
   beforeSendCb!(
     {
@@ -822,9 +880,10 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
           referrer?: string;
           resourceType?: string;
           webContentsId?: number;
+          uploadData?: ReadonlyArray<unknown>;
           requestHeaders: Record<string, string>;
         },
-        callback: (response: { requestHeaders?: Record<string, string> }) => void,
+        callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
       ) => void)
     | null = null;
 
@@ -866,29 +925,36 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
 
   const send = (details: {
     url: string;
+    method?: string;
     resourceType: string;
     referrer?: string;
+    uploadData?: ReadonlyArray<unknown>;
     requestHeaders?: Record<string, string>;
-  }): Record<string, string> => {
+  }): { headers: Record<string, string>; cancelled: boolean; callbackInvoked: boolean } => {
     let out = details.requestHeaders ?? {
       'User-Agent': profile.userAgent,
       'Sec-CH-UA': profile.secChUa,
       'Sec-CH-UA-Platform': profile.secChUaPlatform,
     };
+    let cancelled = false;
+    let callbackInvoked = false;
     beforeSendCb!(
       {
         url: details.url,
-        method: 'GET',
+        method: details.method ?? 'GET',
         resourceType: details.resourceType,
         referrer: details.referrer,
+        uploadData: details.uploadData,
         webContentsId: 101,
         requestHeaders: out,
       },
       (res) => {
+        callbackInvoked = true;
+        if (res.cancel) cancelled = true;
         if (res.requestHeaders) out = res.requestHeaders;
       },
     );
-    return out;
+    return { headers: out, cancelled, callbackInvoked };
   };
 
   // 1. Navigate to meet.google.com/new -> already Chrome UA, zero setUserAgent calls
@@ -896,11 +962,11 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
   for (const fn of listeners.get('did-start-navigation') ?? []) {
     fn({ isMainFrame: true, isSameDocument: false }, 'https://meet.google.com/new', false, true);
   }
-  const meetReq = send({ url: 'https://meet.google.com/new', resourceType: 'mainFrame' });
+  const meetReq = send({ url: 'https://meet.google.com/new', resourceType: 'mainFrame' }).headers;
   assert.equal(meetReq['User-Agent'], profile.userAgent);
   assert.equal(meetReq['Sec-CH-UA'], profile.secChUa);
 
-  // 2. 302 redirect to accounts.google.com/ServiceLogin -> one-shot deferred Safari handoff + zero Sec-CH-UA*
+  // 2. 302 redirect to accounts.google.com/ServiceLogin -> one-shot deferred GET handoff + zero Sec-CH-UA*
   let preventedToAuth = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
     fn(
@@ -910,15 +976,29 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
       true,
     );
   }
-  assert.equal(preventedToAuth, true);
+  assert.equal(preventedToAuth, false);
+  let toAuthCancel = false;
+  beforeSendCb!(
+    {
+      url: 'https://accounts.google.com/ServiceLogin?ltmpl=meet',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 101,
+      requestHeaders: { 'User-Agent': profile.userAgent },
+    },
+    (res) => {
+      toAuthCancel = Boolean(res.cancel);
+    },
+  );
   await new Promise((r) => setImmediate(r));
+  assert.equal(toAuthCancel, true);
   assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(loadUrlCalls[0], 'https://accounts.google.com/ServiceLogin?ltmpl=meet');
 
   const serviceLoginReq = send({
     url: 'https://accounts.google.com/ServiceLogin?ltmpl=meet',
     resourceType: 'mainFrame',
-  });
+  }).headers;
   assert.equal(serviceLoginReq['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(serviceLoginReq['Sec-CH-UA'], undefined);
 
@@ -932,19 +1012,24 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
       true,
     );
   }
+  const repeatRes = send({
+    url: 'https://accounts.google.com/v3/signin/identifier?ltmpl=meet',
+    resourceType: 'mainFrame',
+  });
   await new Promise((r) => setImmediate(r));
   assert.equal(repeatPrevented, false);
+  assert.equal(repeatRes.cancelled, false);
   assert.equal(loadUrlCalls.length, 1);
 
   // Subresource while on accounts.google.com keeps Safari UA and stripped Sec-CH-UA*
   const authJsReq = send({
     url: 'https://www.gstatic.com/_/mss/boq-identity/signin.js',
     resourceType: 'script',
-  });
+  }).headers;
   assert.equal(authJsReq['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(authJsReq['Sec-CH-UA'], undefined);
 
-  // 3. Post-login 302 redirect back to meet.google.com -> one-shot deferred handoff restores Chrome UA + Sec-CH-UA*
+  // 3. Post-login 302 redirect back to meet.google.com -> one-shot deferred GET handoff restores Chrome UA + Sec-CH-UA*
   let preventedBackToMeet = false;
   for (const fn of listeners.get('will-redirect') ?? []) {
     fn(
@@ -954,26 +1039,40 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
       true,
     );
   }
-  assert.equal(preventedBackToMeet, true);
+  assert.equal(preventedBackToMeet, false);
+  let backToMeetCancel = false;
+  beforeSendCb!(
+    {
+      url: 'https://meet.google.com/abc-defg-hij',
+      method: 'GET',
+      resourceType: 'mainFrame',
+      webContentsId: 101,
+      requestHeaders: { 'User-Agent': identity.GOOGLE_AUTH_SAFARI_USER_AGENT },
+    },
+    (res) => {
+      backToMeetCancel = Boolean(res.cancel);
+    },
+  );
   await new Promise((r) => setImmediate(r));
+  assert.equal(backToMeetCancel, true);
   assert.equal(currentUa, profile.userAgent);
   assert.equal(loadUrlCalls[1], 'https://meet.google.com/abc-defg-hij');
   const postLoginMeetReq = send({
     url: 'https://meet.google.com/abc-defg-hij',
     resourceType: 'mainFrame',
     referrer: 'https://accounts.google.com/',
-  });
+  }).headers;
   assert.equal(postLoginMeetReq['User-Agent'], profile.userAgent);
   assert.equal(postLoginMeetReq['Sec-CH-UA'], profile.secChUa);
 
   const meetApiReq = send({
     url: 'https://meet.google.com/$rpc/google.rtc.meetings.v1.MeetingSpaceService/ResolveMeetingSpace',
     resourceType: 'xhr',
-  });
+  }).headers;
   assert.equal(meetApiReq['User-Agent'], profile.userAgent);
   assert.equal(meetApiReq['Sec-CH-UA'], profile.secChUa);
 
-  // 4. SAML ACS POST via will-navigate must NOT call preventDefault() or loadURL (preserves POST body).
+  // 4. SAML ACS POST via will-navigate + onBeforeSendHeaders must NOT cancel or call loadURL (preserves POST body).
   let samlPrevented = false;
   for (const fn of listeners.get('will-navigate') ?? []) {
     fn(
@@ -983,8 +1082,18 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
       true,
     );
   }
+  const samlPostRes = send({
+    url: 'https://accounts.google.com/a/corp.example.com/acs',
+    method: 'POST',
+    resourceType: 'mainFrame',
+    uploadData: [{ bytes: Buffer.from('SAMLResponse=abc') }],
+  });
   await new Promise((r) => setImmediate(r));
   assert.equal(samlPrevented, false);
+  assert.equal(samlPostRes.callbackInvoked, true);
+  assert.equal(samlPostRes.cancelled, false);
+  assert.equal(samlPostRes.headers['User-Agent'], identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
+  assert.equal(samlPostRes.headers['Sec-CH-UA'], undefined);
   assert.equal(loadUrlCalls.length, 2);
 
   // 5. Direct programmatic navigation to accounts.google.com syncs Safari UA before loadURL,
@@ -992,7 +1101,7 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
   identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/v3/signin/identifier');
   assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   assert.equal(
-    send({ url: 'https://play.google.com/log', resourceType: 'xhr' })['User-Agent'],
+    send({ url: 'https://play.google.com/log', resourceType: 'xhr' }).headers['User-Agent'],
     identity.GOOGLE_AUTH_SAFARI_USER_AGENT,
   );
   for (const fn of listeners.get('did-navigate') ?? []) {
@@ -1000,7 +1109,7 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
   }
   await new Promise((r) => setImmediate(r));
   assert.equal(currentUa, profile.userAgent);
-  const docsApiReq = send({ url: 'https://docs.google.com/document/u/0/bind', resourceType: 'xhr' });
+  const docsApiReq = send({ url: 'https://docs.google.com/document/u/0/bind', resourceType: 'xhr' }).headers;
   assert.equal(docsApiReq['User-Agent'], profile.userAgent);
   assert.equal(docsApiReq['Sec-CH-UA'], profile.secChUa);
 
@@ -1009,4 +1118,233 @@ test('Google Workspace apps (Meet/Gmail/Docs/Drive/Calendar) redirect cycle, dir
   assert.equal(currentUa, identity.GOOGLE_AUTH_SAFARI_USER_AGENT);
   identity.prepareWebContentsForUrl(fakeWc as never, 'https://www.youtube.com/watch?v=123');
   assert.equal(currentUa, profile.userAgent);
+});
+
+test('cross-boundary POST form submissions (Google Docs SetOSID, SetSID, CheckCookie, OIDC form_post, 307/308 redirects, arbitrary POST) are never converted to GET', async () => {
+  const profile = identity.buildBrowserIdentityProfile({
+    chromeVersion: '156.0.8078.109',
+    platform: 'darwin',
+    arch: 'arm64',
+    osVersion: '15.3.1',
+  });
+
+  let beforeSendCb:
+    | ((
+        details: {
+          url: string;
+          method?: string;
+          referrer?: string;
+          resourceType?: string;
+          webContentsId?: number;
+          uploadData?: ReadonlyArray<unknown>;
+          requestHeaders: Record<string, string>;
+        },
+        callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
+      ) => void)
+    | null = null;
+
+  const mockSession: BrowserIdentityModule.BrowserIdentitySessionLike = {
+    setUserAgent() {},
+    webRequest: {
+      onHeadersReceived() {},
+      onBeforeSendHeaders(listener) {
+        beforeSendCb = listener;
+      },
+    },
+  };
+
+  identity.configureBrowserIdentitySession(mockSession, { profile });
+
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  let currentUa = profile.userAgent;
+  const loadUrlCalls: string[] = [];
+  const fakeWc = {
+    id: 202,
+    session: mockSession,
+    isDestroyed: () => false,
+    getUserAgent: () => currentUa,
+    setUserAgent: (ua: string) => {
+      currentUa = ua;
+    },
+    loadURL: (url: string) => {
+      loadUrlCalls.push(url);
+      return Promise.resolve();
+    },
+    on: (event: string, fn: (...args: unknown[]) => void) => {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
+  };
+
+  const fireBeforeSend = (details: {
+    url: string;
+    method?: string;
+    resourceType?: string;
+    referrer?: string;
+    uploadData?: ReadonlyArray<unknown>;
+    requestHeaders?: Record<string, string>;
+  }): { response: { cancel?: boolean; requestHeaders?: Record<string, string> } | undefined } => {
+    const state: { response: { cancel?: boolean; requestHeaders?: Record<string, string> } | undefined } = {
+      response: undefined,
+    };
+    beforeSendCb!(
+      {
+        url: details.url,
+        method: details.method,
+        resourceType: details.resourceType ?? 'mainFrame',
+        referrer: details.referrer,
+        uploadData: details.uploadData,
+        webContentsId: 202,
+        requestHeaders: details.requestHeaders ?? {
+          'User-Agent': currentUa,
+          'Sec-CH-UA': profile.secChUa,
+        },
+      },
+      (res) => {
+        state.response = res;
+      },
+    );
+    return state;
+  };
+
+  // 1. Enter Google Auth via docs.google.com -> accounts.google.com/ServiceLogin?service=wise&osid=1
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/ServiceLogin?service=wise&osid=1');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_USER_AGENT);
+
+  // 2. accounts.google.com auto-submits POST form to https://docs.google.com/accounts/SetOSID
+  let setOsidPrevented = false;
+  for (const fn of listeners.get('will-navigate') ?? []) {
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { setOsidPrevented = true; } },
+      'https://docs.google.com/accounts/SetOSID',
+      false,
+      true,
+    );
+  }
+  assert.equal(setOsidPrevented, false);
+  const setOsidRes = fireBeforeSend({
+    url: 'https://docs.google.com/accounts/SetOSID',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('osidt=secret&continue=https%3A%2F%2Fdocs.google.com%2Fdocument%2Fu%2F0%2F') }],
+  });
+  assert.ok(setOsidRes.response);
+  assert.equal(setOsidRes.response.cancel, undefined);
+  assert.equal(setOsidRes.response.requestHeaders?.['User-Agent'], profile.userAgent);
+  assert.equal(setOsidRes.response.requestHeaders?.['Sec-CH-UA'], profile.secChUa);
+  assert.equal(loadUrlCalls.length, 0);
+
+  // 3. SetOSID responds 302 -> GET https://docs.google.com/document/u/0/#heading=h.1
+  let redirectPrevented = false;
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn(
+      { isMainFrame: true, isSameDocument: false, preventDefault: () => { redirectPrevented = true; } },
+      'https://docs.google.com/document/u/0/#heading=h.1',
+      false,
+      true,
+    );
+  }
+  assert.equal(redirectPrevented, false);
+  const docsRedirectRes = fireBeforeSend({
+    url: 'https://docs.google.com/document/u/0/',
+    method: 'GET',
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(docsRedirectRes.response, { cancel: true });
+  assert.equal(currentUa, profile.userAgent);
+  assert.deepEqual(loadUrlCalls, ['https://docs.google.com/document/u/0/#heading=h.1']);
+
+  // 4. Direct POST -> 200 OK (OIDC response_mode=form_post on arbitrary path) preserves POST and
+  //    restores Chrome UA via did-navigate without calling loadURL.
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_USER_AGENT);
+  for (const fn of listeners.get('will-navigate') ?? []) {
+    fn({ isMainFrame: true, isSameDocument: false, preventDefault: () => { assert.fail('must not prevent POST'); } }, 'https://rp.example.com/oidc/callback', false, true);
+  }
+  const oidcPost = fireBeforeSend({
+    url: 'https://rp.example.com/oidc/callback',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('code=xyz&state=123') }],
+  });
+  assert.equal(oidcPost.response?.cancel, undefined);
+  assert.equal(oidcPost.response?.requestHeaders?.['User-Agent'], profile.userAgent);
+  assert.equal(loadUrlCalls.length, 1);
+  for (const fn of listeners.get('did-navigate') ?? []) {
+    fn({}, 'https://rp.example.com/oidc/callback');
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
+  assert.equal(loadUrlCalls.length, 1);
+
+  // Repeating a second POST -> 200 OK to the exact same URL after re-entering Google Auth
+  // must STILL restore Chrome UA via did-navigate.
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_USER_AGENT);
+  const oidcPost2 = fireBeforeSend({
+    url: 'https://rp.example.com/oidc/callback',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('code=second') }],
+  });
+  assert.equal(oidcPost2.response?.cancel, undefined);
+  for (const fn of listeners.get('did-navigate') ?? []) {
+    fn({}, 'https://rp.example.com/oidc/callback');
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
+  assert.equal(loadUrlCalls.length, 1);
+
+  // 5. 307/308 POST redirect across boundary preserves POST on both hops without cancelling.
+  identity.prepareWebContentsForUrl(fakeWc as never, 'https://accounts.google.com/ServiceLogin');
+  assert.equal(currentUa, identity.GOOGLE_AUTH_USER_AGENT);
+  const hop1 = fireBeforeSend({
+    url: 'https://drive.google.com/accounts/SetSID',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('sid=1') }],
+  });
+  assert.equal(hop1.response?.cancel, undefined);
+  assert.equal(hop1.response?.requestHeaders?.['User-Agent'], profile.userAgent);
+  for (const fn of listeners.get('will-redirect') ?? []) {
+    fn({ isMainFrame: true, isSameDocument: false, preventDefault: () => { assert.fail('must not prevent 307 POST'); } }, 'https://drive.google.com/accounts/CheckCookie', false, true);
+  }
+  const hop2 = fireBeforeSend({
+    url: 'https://drive.google.com/accounts/CheckCookie',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('sid=1') }],
+  });
+  assert.equal(hop2.response?.cancel, undefined);
+  assert.equal(hop2.response?.requestHeaders?.['User-Agent'], profile.userAgent);
+  assert.equal(loadUrlCalls.length, 1);
+  for (const fn of listeners.get('did-navigate') ?? []) {
+    fn({}, 'https://drive.google.com/accounts/CheckCookie');
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(currentUa, profile.userAgent);
+
+  // 6. Arbitrary POST entering Google Auth (not matching /acs or /saml) is never cancelled
+  //    and carries Google Auth HTTP headers with zero Sec-CH-UA*.
+  const enterPost = fireBeforeSend({
+    url: 'https://accounts.google.com/signin/v2/custom-post-endpoint',
+    method: 'POST',
+    uploadData: [{ bytes: Buffer.from('assertion=ok') }],
+  });
+  assert.equal(enterPost.response?.cancel, undefined);
+  assert.equal(enterPost.response?.requestHeaders?.['User-Agent'], identity.GOOGLE_AUTH_USER_AGENT);
+  assert.equal(enterPost.response?.requestHeaders?.['Sec-CH-UA'], undefined);
+  assert.equal(loadUrlCalls.length, 1);
+
+  // 7. Non-GET methods (HEAD/PUT) or GET with uploadData are never cancelled.
+  for (const method of ['HEAD', 'PUT', 'PATCH', 'DELETE']) {
+    const nonGet = fireBeforeSend({
+      url: 'https://accounts.google.com/signin/non-get',
+      method,
+    });
+    assert.equal(nonGet.response?.cancel, undefined);
+  }
+  const getWithBody = fireBeforeSend({
+    url: 'https://accounts.google.com/signin/get-with-body',
+    method: 'GET',
+    uploadData: [{ bytes: Buffer.from('unexpected') }],
+  });
+  assert.equal(getWithBody.response?.cancel, undefined);
+  assert.equal(loadUrlCalls.length, 1);
 });
