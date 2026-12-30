@@ -857,3 +857,48 @@ test('build-translate-helper.sh compiles cleanly, --self-test passes, and live h
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('tilde-translate-helper.swift also compiles cleanly without macOS 26 SDK symbols (macOS 15 SDK compat)', async () => {
+  if (process.platform !== 'darwin') return;
+
+  const swiftSource = path.join(desktopDir, 'native', 'tilde-translate-helper.swift');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tilde-translate-helper-sdk15-'));
+  const outBin = path.join(tempRoot, 'tilde-translate-helper-sdk15');
+
+  try {
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+    const sdkPath = execFileSync('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }).trim();
+    const args = [
+      'swiftc',
+      '-O',
+      '-target',
+      `${arch}-apple-macos13.0`,
+      ...(sdkPath ? ['-sdk', sdkPath] : []),
+      '-framework',
+      'NaturalLanguage',
+      '-framework',
+      'Translation',
+      '-framework',
+      'SwiftUI',
+      '-framework',
+      'AppKit',
+      '-framework',
+      'Foundation',
+      swiftSource,
+      '-o',
+      outBin,
+    ];
+    // Intentionally omit -D TILDE_HAS_MACOS26_SDK to verify macOS 15 SDK compatibility
+    execFileSync('xcrun', args, { encoding: 'utf8', stdio: 'pipe' });
+
+    const selfTest = await helperMod.runTranslationHelperSelfTest({
+      helperBinaryPath: outBin,
+    });
+    assert.equal(selfTest.ok, true, `sdk15 self-test failed: ${selfTest.error ?? 'unknown'}`);
+    assert.equal(selfTest.capabilities?.naturalLanguage, true);
+    assert.equal(selfTest.capabilities?.headlessInstalled, false);
+    assert.equal(selfTest.detectedLanguage, 'en');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

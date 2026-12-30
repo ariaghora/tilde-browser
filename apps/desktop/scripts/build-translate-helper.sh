@@ -139,6 +139,13 @@ if [[ -n "${SDK_PATH}" ]]; then
   SDK_ARGS=(-sdk "${SDK_PATH}")
 fi
 
+SDK_VERSION="$(xcrun --show-sdk-version 2>/dev/null || true)"
+SDK_MAJOR="${SDK_VERSION%%.*}"
+SDK_DEFINES=()
+if [[ "${SDK_MAJOR}" =~ ^[0-9]+$ ]] && (( SDK_MAJOR >= 26 )); then
+  SDK_DEFINES=(-D TILDE_HAS_MACOS26_SDK)
+fi
+
 OUT_DIR="$(dirname "${OUT_BIN}")"
 mkdir -p "${OUT_DIR}"
 
@@ -155,6 +162,7 @@ compile_slice() {
     -O \
     -target "${slice_arch}-apple-macos13.0" \
     ${SDK_ARGS[@]+"${SDK_ARGS[@]}"} \
+    ${SDK_DEFINES[@]+"${SDK_DEFINES[@]}"} \
     -framework NaturalLanguage \
     -framework Translation \
     -framework SwiftUI \

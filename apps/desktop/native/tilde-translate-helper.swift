@@ -79,11 +79,15 @@ private struct HelperCapabilities: Encodable, Sendable {
       hasTranslation = false
     }
     let hasHeadless: Bool
+    #if TILDE_HAS_MACOS26_SDK
     if #available(macOS 26.0, *) {
       hasHeadless = true
     } else {
       hasHeadless = false
     }
+    #else
+    hasHeadless = false
+    #endif
     return HelperCapabilities(
       naturalLanguage: true,
       translationFramework: hasTranslation,
@@ -331,6 +335,7 @@ private func mapTranslationError(_ error: Error) -> HelperCommandError {
   if let helperError = error as? HelperCommandError {
     return helperError
   }
+  #if TILDE_HAS_MACOS26_SDK
   if #available(macOS 26.0, *) {
     if TranslationError.alreadyCancelled ~= error {
       return HelperCommandError(code: "cancelled", message: error.localizedDescription)
@@ -339,6 +344,7 @@ private func mapTranslationError(_ error: Error) -> HelperCommandError {
       return HelperCommandError(code: "not_installed", message: error.localizedDescription)
     }
   }
+  #endif
   if TranslationError.unsupportedSourceLanguage ~= error {
     return HelperCommandError(code: "unsupported_source_language", message: error.localizedDescription)
   }
@@ -426,6 +432,7 @@ private func executeBatchOnSession(
 
 // MARK: - macOS 26+ Headless Session Pool
 
+#if TILDE_HAS_MACOS26_SDK
 @available(macOS 26.0, *)
 private final class UncheckedSendableSession: @unchecked Sendable {
   let session: TranslationSession
@@ -469,6 +476,7 @@ private actor HeadlessSessionPool {
     lruKeys.removeAll()
   }
 }
+#endif
 
 // MARK: - On-Demand SwiftUI .translationTask Window Host (macOS 15+ / Language Pack Download)
 
@@ -561,7 +569,9 @@ private final class SwiftUITranslationWindowHost {
 
     return try await withCheckedThrowingContinuation { continuation in
       var settled = false
+      #if TILDE_HAS_MACOS26_SDK
       var activeSession: TranslationSession?
+      #endif
       var sessionTask: Task<Result<SwiftUISessionOutcome, Error>, Never>?
 
       let finish: (Result<SwiftUISessionOutcome, Error>) -> Void = { [weak self] result in
@@ -571,10 +581,12 @@ private final class SwiftUITranslationWindowHost {
         sessionTask?.cancel()
         sessionTask = nil
 
+        #if TILDE_HAS_MACOS26_SDK
         if #available(macOS 26.0, *), let s = activeSession {
           s.cancel()
         }
         activeSession = nil
+        #endif
 
         if let self = self {
           self.activeCancel = nil
@@ -611,9 +623,11 @@ private final class SwiftUITranslationWindowHost {
 
       let config = TranslationSession.Configuration(source: source, target: target)
       let hostView = TranslationHostView(configuration: config) { session in
+        #if TILDE_HAS_MACOS26_SDK
         await MainActor.run {
           activeSession = session
         }
+        #endif
 
         let workTask = Task { () -> Result<SwiftUISessionOutcome, Error> in
           do {
@@ -717,11 +731,15 @@ private final class TranslateHelperDaemon: @unchecked Sendable {
 
   init(idleTimeoutSeconds: Double) {
     self.idleTimeoutSeconds = idleTimeoutSeconds
+    #if TILDE_HAS_MACOS26_SDK
     if #available(macOS 26.0, *) {
       self.headlessPoolBox = HeadlessSessionPool()
     } else {
       self.headlessPoolBox = nil
     }
+    #else
+    self.headlessPoolBox = nil
+    #endif
   }
 
   func start() {
@@ -1385,6 +1403,7 @@ private final class TranslateHelperDaemon: @unchecked Sendable {
       )
     }
 
+    #if TILDE_HAS_MACOS26_SDK
     // Fast path: macOS 26+ headless TranslationSession(installedSource:target:)
     if #available(macOS 26.0, *), status == .installed, let pool = headlessPoolBox as? HeadlessSessionPool {
       let sessionBox = await pool.checkout(source: sourceLang, target: targetLang)
@@ -1416,6 +1435,7 @@ private final class TranslateHelperDaemon: @unchecked Sendable {
         }
       }
     }
+    #endif
 
     // Fallback path: SwiftUI .translationTask window (macOS 15 or on-demand language-pack download sheet)
     let needsDownload = status == .supported

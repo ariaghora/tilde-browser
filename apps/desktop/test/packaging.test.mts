@@ -811,7 +811,7 @@ test('GitHub Actions macOS release workflow triggers, cleans up, and uses only d
   assert.ok(workflow.includes('workflow_dispatch:'), 'workflow must support manual workflow_dispatch');
   assert.match(workflow, /default:\s*['"]?arm64['"]?/, 'workflow_dispatch arch default must be arm64');
   assert.ok(workflow.includes('- arm64') && workflow.includes('- x64') && workflow.includes('- universal'), 'workflow must expose arm64, x64, and universal arch options');
-  assert.ok(workflow.includes('runs-on: macos-15'), 'workflow must run on macos-15');
+  assert.ok(workflow.includes('runs-on: macos-26'), 'workflow must run on macos-26');
   assert.ok(workflow.includes('contents: write'), 'workflow must request contents: write permission');
   assert.ok(
     workflow.includes('bash apps/desktop/scripts/release-mac.sh') && workflow.includes('--no-sandbox'),
