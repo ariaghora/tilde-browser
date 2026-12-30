@@ -1,6 +1,6 @@
 {
   "name": "tilde",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "description": "Tilde — tiling browser for macOS",
