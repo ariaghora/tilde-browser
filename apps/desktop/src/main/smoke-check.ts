@@ -314,6 +314,19 @@ function startSmokeHttpServer(): Promise<{
     subresource: number;
     callback: number;
     appLoaded: number;
+    docsStart: number;
+    docsServiceLogin: number;
+    setOsid: number;
+    setOsidMethod: string;
+    setOsidBody: string;
+    setOsidStatus: number;
+    docsDocument: number;
+    docsDocumentCookie: string;
+    oidcFormPage: number;
+    oidcFormPost: number;
+    oidcFormPostMethod: string;
+    oidcFormPostBody: string;
+    oidcFormPostStatus: number;
     headers: Record<string, { ua: string; hasSecCh: boolean }>;
   };
 }> {
@@ -335,6 +348,19 @@ function startSmokeHttpServer(): Promise<{
       subresource: 0,
       callback: 0,
       appLoaded: 0,
+      docsStart: 0,
+      docsServiceLogin: 0,
+      setOsid: 0,
+      setOsidMethod: '',
+      setOsidBody: '',
+      setOsidStatus: 0,
+      docsDocument: 0,
+      docsDocumentCookie: '',
+      oidcFormPage: 0,
+      oidcFormPost: 0,
+      oidcFormPostMethod: '',
+      oidcFormPostBody: '',
+      oidcFormPostStatus: 0,
       headers: {} as Record<string, { ua: string; hasSecCh: boolean }>,
     };
     const recordAuthFlowHeaders = (key: string, reqHeaders: http.IncomingHttpHeaders): void => {
@@ -524,6 +550,114 @@ function startSmokeHttpServer(): Promise<{
         res.end(
           `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Meet Loaded</title></head><body><h1>Meet Ready</h1></body></html>`,
         );
+        return;
+      }
+      if (urlPath === '/google-docs-start') {
+        googleAuthFlowHits.docsStart += 1;
+        recordAuthFlowHeaders('docsStart', req.headers);
+        res.writeHead(302, { Location: '/mock-google-auth/docs-service-login', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (urlPath === '/mock-google-auth/docs-service-login') {
+        googleAuthFlowHits.docsServiceLogin += 1;
+        recordAuthFlowHeaders('docsServiceLogin', req.headers);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Docs Auth</title></head><body>` +
+            `<form id="set-osid-form" method="POST" action="/accounts/SetOSID">` +
+            `<input type="hidden" name="osidt" value="smoke-osid-token-42" />` +
+            `<input type="hidden" name="continue" value="/document/u/0/" />` +
+            `</form>` +
+            `<script>document.getElementById('set-osid-form').submit();</script>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/accounts/SetOSID') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += String(chunk);
+        });
+        req.on('end', () => {
+          googleAuthFlowHits.setOsid += 1;
+          googleAuthFlowHits.setOsidMethod = req.method ?? '';
+          googleAuthFlowHits.setOsidBody = body;
+          recordAuthFlowHeaders('setOsid', req.headers);
+          if (
+            req.method !== 'POST' ||
+            !body.includes('osidt=smoke-osid-token-42') ||
+            !body.includes('continue=%2Fdocument%2Fu%2F0%2F')
+          ) {
+            googleAuthFlowHits.setOsidStatus = 400;
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end('400 Bad Request');
+            return;
+          }
+          googleAuthFlowHits.setOsidStatus = 302;
+          res.writeHead(302, {
+            'Set-Cookie': 'OSID=smoke_osid_cookie_ok; Path=/; HttpOnly',
+            Location: '/document/u/0/',
+            'Cache-Control': 'no-store',
+          });
+          res.end();
+        });
+        return;
+      }
+      if (urlPath === '/document/u/0/') {
+        googleAuthFlowHits.docsDocument += 1;
+        googleAuthFlowHits.docsDocumentCookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+        recordAuthFlowHeaders('docsDocument', req.headers);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google Docs Loaded</title></head><body>` +
+            `<h1>Docs Ready</h1>` +
+            `<script>window.__DOCS_NAV_UA = navigator.userAgent;</script>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/mock-google-auth/oidc-form-post-start') {
+        googleAuthFlowHits.oidcFormPage += 1;
+        recordAuthFlowHeaders('oidcFormPage', req.headers);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Mock OIDC Form Post</title></head><body>` +
+            `<form id="oidc-form" method="POST" action="/oidc-form-post-callback">` +
+            `<input type="hidden" name="code" value="oidc-smoke-code-99" />` +
+            `<input type="hidden" name="state" value="csrf-ok" />` +
+            `</form>` +
+            `<script>document.getElementById('oidc-form').submit();</script>` +
+            `</body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/oidc-form-post-callback') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += String(chunk);
+        });
+        req.on('end', () => {
+          googleAuthFlowHits.oidcFormPost += 1;
+          googleAuthFlowHits.oidcFormPostMethod = req.method ?? '';
+          googleAuthFlowHits.oidcFormPostBody = body;
+          recordAuthFlowHeaders('oidcFormPost', req.headers);
+          if (
+            req.method !== 'POST' ||
+            !body.includes('code=oidc-smoke-code-99') ||
+            !body.includes('state=csrf-ok')
+          ) {
+            googleAuthFlowHits.oidcFormPostStatus = 400;
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end('400 Bad Request');
+            return;
+          }
+          googleAuthFlowHits.oidcFormPostStatus = 200;
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(
+            `<!doctype html><html><head><meta charset="utf-8"><title>Mock OIDC Form Post Complete</title></head><body><h1>OIDC Complete</h1></body></html>`,
+          );
+        });
         return;
       }
       if (urlPath === '/hn-style') {
@@ -1029,6 +1163,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let browserIdentityPopupConsistent = false;
   let googleAuthCrossBoundaryRedirectNoLoop = false;
   let googleAuthCrossBoundaryRedirectReport: Record<string, unknown> = {};
+  let googleAuthCrossBoundaryPostPreserved = false;
+  let googleAuthCrossBoundaryPostReport: Record<string, unknown> = {};
   let multiHopRedirectNoLoop = false;
   let multiHopRedirectReport: Record<string, unknown> = {};
   let realClickE2eNavigationStable = false;
@@ -1309,6 +1445,19 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       subresource: 0,
       callback: 0,
       appLoaded: 0,
+      docsStart: 0,
+      docsServiceLogin: 0,
+      setOsid: 0,
+      setOsidMethod: '',
+      setOsidBody: '',
+      setOsidStatus: 0,
+      docsDocument: 0,
+      docsDocumentCookie: '',
+      oidcFormPage: 0,
+      oidcFormPost: 0,
+      oidcFormPostMethod: '',
+      oidcFormPostBody: '',
+      oidcFormPostStatus: 0,
       headers: {} as Record<string, { ua: string; hasSecCh: boolean }>,
     };
 
@@ -4292,6 +4441,159 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
         } finally {
           try {
             if (!authFlowWc.isDestroyed()) authFlowWc.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Cross-boundary Google Docs SetOSID POST -> 302 -> /document/u/0/ AND
+      // direct OIDC form_post POST -> 200 OK verification (regression guard for
+      // POST-to-GET conversion causing 400 Bad Request on /accounts/SetOSID).
+      // -----------------------------------------------------------------------
+      {
+        const postFlowSession = session.fromPartition(`temp:smoke-gauth-post-flow-${Date.now()}`);
+        const expectedIdentity = buildBrowserIdentityProfile();
+        configureBrowserIdentitySession(postFlowSession, {
+          profile: expectedIdentity,
+          log: () => {},
+          isGoogleAuthUrl: (rawUrl) => {
+            if (typeof rawUrl !== 'string') return false;
+            try {
+              return new URL(rawUrl).pathname.startsWith('/mock-google-auth/');
+            } catch {
+              return false;
+            }
+          },
+        });
+        const postFlowView = new WebContentsView({
+          webPreferences: {
+            session: postFlowSession,
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+          },
+        });
+        const postFlowWc = postFlowView.webContents;
+        const postFlowFailures: Array<{ code: number; desc: string; url: string }> = [];
+        postFlowWc.on('did-fail-load', (_event, code, desc, url, isMainFrame) => {
+          if (isMainFrame) postFlowFailures.push({ code, desc, url });
+        });
+        try {
+          // 1. Docs -> 302 -> Google Auth -> auto-submit POST /accounts/SetOSID -> 302 (Set-Cookie OSID) -> /document/u/0/
+          const docsStartUrl = `${baseUrl}/google-docs-start`;
+          prepareWebContentsForUrl(postFlowWc, docsStartUrl);
+          await postFlowWc.loadURL(docsStartUrl).catch((error: unknown) => {
+            const errLike = error as { code?: unknown; errno?: unknown } | null;
+            if (
+              errLike?.code === 'ERR_ABORTED' ||
+              errLike?.errno === -3 ||
+              ((errLike?.code === 'ERR_FAILED' || errLike?.errno === -2) &&
+                hasRecentUserAgentHandoff(postFlowWc))
+            ) {
+              return;
+            }
+            throw error;
+          });
+          const docsSettled = await waitFor(
+            () =>
+              !postFlowWc.isLoading() &&
+              postFlowWc.getURL() === `${baseUrl}/document/u/0/` &&
+              postFlowWc.getTitle() === 'Mock Google Docs Loaded',
+            6000,
+            50,
+          );
+          await delay(200);
+          const docsNavUa = docsSettled
+            ? await evaluate<string>(postFlowWc, 'window.__DOCS_NAV_UA || navigator.userAgent')
+            : '';
+
+          // 2. Direct cross-boundary POST -> 200 OK (OIDC response_mode=form_post) without 302
+          const oidcStartUrl = `${baseUrl}/mock-google-auth/oidc-form-post-start`;
+          prepareWebContentsForUrl(postFlowWc, oidcStartUrl);
+          await postFlowWc.loadURL(oidcStartUrl).catch((error: unknown) => {
+            const errLike = error as { code?: unknown; errno?: unknown } | null;
+            if (errLike?.code === 'ERR_ABORTED' || errLike?.errno === -3) return;
+            throw error;
+          });
+          const oidcSettled = await waitFor(
+            () =>
+              !postFlowWc.isLoading() &&
+              postFlowWc.getURL() === `${baseUrl}/oidc-form-post-callback` &&
+              postFlowWc.getTitle() === 'Mock OIDC Form Post Complete',
+            6000,
+            50,
+          );
+          await delay(250);
+          const oidcPostWcUa = postFlowWc.getUserAgent();
+
+          const ph = googleAuthFlowHits.headers;
+          googleAuthCrossBoundaryPostPreserved = Boolean(
+            docsSettled &&
+              oidcSettled &&
+              postFlowFailures.length === 0 &&
+              googleAuthFlowHits.docsStart === 1 &&
+              googleAuthFlowHits.docsServiceLogin === 1 &&
+              googleAuthFlowHits.setOsid === 1 &&
+              googleAuthFlowHits.setOsidMethod === 'POST' &&
+              googleAuthFlowHits.setOsidStatus === 302 &&
+              googleAuthFlowHits.setOsidBody.includes('osidt=smoke-osid-token-42') &&
+              googleAuthFlowHits.docsDocument === 1 &&
+              googleAuthFlowHits.docsDocumentCookie.includes('OSID=smoke_osid_cookie_ok') &&
+              ph.docsStart?.ua === expectedIdentity.userAgent &&
+              ph.docsStart?.hasSecCh === true &&
+              ph.docsServiceLogin?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              ph.docsServiceLogin?.hasSecCh === false &&
+              ph.setOsid?.ua === expectedIdentity.userAgent &&
+              ph.setOsid?.hasSecCh === true &&
+              ph.docsDocument?.ua === expectedIdentity.userAgent &&
+              ph.docsDocument?.hasSecCh === true &&
+              docsNavUa === expectedIdentity.userAgent &&
+              googleAuthFlowHits.oidcFormPage === 1 &&
+              googleAuthFlowHits.oidcFormPost === 1 &&
+              googleAuthFlowHits.oidcFormPostMethod === 'POST' &&
+              googleAuthFlowHits.oidcFormPostStatus === 200 &&
+              googleAuthFlowHits.oidcFormPostBody.includes('code=oidc-smoke-code-99') &&
+              ph.oidcFormPage?.ua === GOOGLE_AUTH_SAFARI_USER_AGENT &&
+              ph.oidcFormPage?.hasSecCh === false &&
+              ph.oidcFormPost?.ua === expectedIdentity.userAgent &&
+              ph.oidcFormPost?.hasSecCh === true &&
+              oidcPostWcUa === expectedIdentity.userAgent,
+          );
+          googleAuthCrossBoundaryPostReport = {
+            ok: googleAuthCrossBoundaryPostPreserved,
+            docsSettled,
+            oidcSettled,
+            failures: postFlowFailures,
+            docsStart: googleAuthFlowHits.docsStart,
+            docsServiceLogin: googleAuthFlowHits.docsServiceLogin,
+            setOsid: {
+              hits: googleAuthFlowHits.setOsid,
+              method: googleAuthFlowHits.setOsidMethod,
+              status: googleAuthFlowHits.setOsidStatus,
+              body: googleAuthFlowHits.setOsidBody,
+              headers: ph.setOsid,
+            },
+            docsDocument: {
+              hits: googleAuthFlowHits.docsDocument,
+              cookie: googleAuthFlowHits.docsDocumentCookie,
+              headers: ph.docsDocument,
+              navUa: docsNavUa,
+            },
+            oidcFormPost: {
+              pageHits: googleAuthFlowHits.oidcFormPage,
+              postHits: googleAuthFlowHits.oidcFormPost,
+              method: googleAuthFlowHits.oidcFormPostMethod,
+              status: googleAuthFlowHits.oidcFormPostStatus,
+              body: googleAuthFlowHits.oidcFormPostBody,
+              headers: ph.oidcFormPost,
+              restoredWcUa: oidcPostWcUa,
+            },
+          };
+        } finally {
+          try {
+            if (!postFlowWc.isDestroyed()) postFlowWc.close();
           } catch {
             // ignore
           }
@@ -18033,10 +18335,12 @@ process.on('SIGTERM', () => process.exit(0));
       browserIdentityJsConsistent,
       browserIdentityPopupConsistent,
       googleAuthCrossBoundaryRedirectNoLoop,
+      googleAuthCrossBoundaryPostPreserved,
     });
     details.identity = {
       browserIdentity: browserIdentityReport,
       googleAuthCrossBoundaryRedirect: googleAuthCrossBoundaryRedirectReport,
+      googleAuthCrossBoundaryPost: googleAuthCrossBoundaryPostReport,
     };
   }
 

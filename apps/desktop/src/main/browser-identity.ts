@@ -649,6 +649,8 @@ interface WebContentsUaHandoffState {
   lastAt: number;
   recentTimestamps: number[];
   pendingNavigationUrl: string;
+  lastDidNavigateSyncKey: string;
+  lastDidNavigateSyncAt: number;
 }
 
 function getOrCreateUaHandoffState(wc: WebContents): WebContentsUaHandoffState {
@@ -659,6 +661,8 @@ function getOrCreateUaHandoffState(wc: WebContents): WebContentsUaHandoffState {
       lastAt: 0,
       recentTimestamps: [],
       pendingNavigationUrl: '',
+      lastDidNavigateSyncKey: '',
+      lastDidNavigateSyncAt: 0,
     };
     uaHandoffStates.set(wc as unknown as object, state);
   }
@@ -806,6 +810,7 @@ function handoffMainFrameGetUserAgentIfNeeded(
   state.lastAt = now;
   state.recentTimestamps.push(now);
   state.pendingNavigationUrl = targetUrl;
+  state.lastDidNavigateSyncKey = '';
 
   recentUaHandoffUntil.set(wc as unknown as object, now + UA_HANDOFF_REJECTION_GRACE_MS);
 
@@ -869,8 +874,6 @@ function attachScopedGoogleAuthListeners(
     tracker.webContentsById.set(wc.id, wc);
   }
   const handoffState = getOrCreateUaHandoffState(wc);
-  let lastDidNavigateSyncKey = '';
-  let lastDidNavigateSyncAt = 0;
 
   wc.on('will-navigate', (event, url, isInPlace, isMainFrame) => {
     if (!isMainFrameDocumentNavigation(event, isInPlace, isMainFrame)) return;
@@ -916,11 +919,11 @@ function attachScopedGoogleAuthListeners(
           const now = Date.now();
           const syncKey = `${desiredUa}|${url}`;
           if (
-            syncKey !== lastDidNavigateSyncKey ||
-            now - lastDidNavigateSyncAt >= UA_HANDOFF_DEDUPE_WINDOW_MS
+            syncKey !== handoffState.lastDidNavigateSyncKey ||
+            now - handoffState.lastDidNavigateSyncAt >= UA_HANDOFF_DEDUPE_WINDOW_MS
           ) {
-            lastDidNavigateSyncKey = syncKey;
-            lastDidNavigateSyncAt = now;
+            handoffState.lastDidNavigateSyncKey = syncKey;
+            handoffState.lastDidNavigateSyncAt = now;
             setImmediate(() => {
               if (wc.isDestroyed()) return;
               if (wc.getUserAgent() !== desiredUa) {
@@ -929,7 +932,7 @@ function attachScopedGoogleAuthListeners(
             });
           }
         } else {
-          lastDidNavigateSyncKey = '';
+          handoffState.lastDidNavigateSyncKey = '';
         }
       }
     } catch {
@@ -1050,7 +1053,9 @@ export function prepareWebContentsForUrl(wc: WebContents, url: string): string |
   const tracker = sessionTrackers.get(wc.session as unknown as object);
   if (!tracker) return null;
   attachScopedGoogleAuthListeners(wc, tracker);
-  getOrCreateUaHandoffState(wc).pendingNavigationUrl = url;
+  const handoffState = getOrCreateUaHandoffState(wc);
+  handoffState.pendingNavigationUrl = url;
+  handoffState.lastDidNavigateSyncKey = '';
   syncWebContentsIdentityForUrl(wc, url, tracker);
   const desiredUa = resolveDesiredUserAgent(url, tracker);
   if (
