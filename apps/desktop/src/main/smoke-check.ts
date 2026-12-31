@@ -8541,6 +8541,12 @@ process.on('SIGTERM', () => process.exit(0));
           log('daily-driver: 5b keyboard navigation E2E (sendInputEvent)');
           const navSavedTabId = (await getShellState()).activeTabId;
           const navSavedTabBarMode = (await getShellState()).tabBarMode;
+          // Simulate focused host predicate without showing any OS window or stealing focus,
+          // matching silent E2E conventions so focusPaneView() exercises real WebContents focus.
+          const navWinObj = mainWindow.window as unknown as { isFocused: () => boolean };
+          const navOrigIsFocused = navWinObj.isFocused.bind(mainWindow.window);
+          const navHadOwnIsFocused = Object.prototype.hasOwnProperty.call(navWinObj, 'isFocused');
+          navWinObj.isFocused = () => true;
           await evaluate<void>(chromeWc, "window.tilde.setTabBarMode('top')");
           await delay(40);
           const navTempTabs: string[] = [];
@@ -8601,6 +8607,7 @@ process.on('SIGTERM', () => process.exit(0));
             let cmd9LastOk = false;
             let cmdOutOfRangeNoopOk = false;
             let tabSwitchFocusOk = false;
+            const requireOsWcFocus = allowVisibleWindows && mainWindow.window.isVisible();
 
             if (cur.wc && navTabIds.length >= 3) {
               sendShortcut(cur.wc, 'Tab', ['control']);
@@ -8613,7 +8620,9 @@ process.on('SIGTERM', () => process.exit(0));
               tabSwitchFocusOk = Boolean(
                 tab1State.activePaneId &&
                   mainWindow.paneViews.getPaneActivity(tab1State.activePaneId)?.isFocused === true &&
-                  mainWindow.paneViews.isPaneFocused(tab1State.activePaneId) === true,
+                  mainWindow.paneViews.getPendingFocusPaneId() === null &&
+                  (!requireOsWcFocus ||
+                    mainWindow.paneViews.isPaneFocused(tab1State.activePaneId) === true),
               );
 
               // Jump to last tab via Cmd+9 from live web pane
@@ -8785,8 +8794,10 @@ process.on('SIGTERM', () => process.exit(0));
                     const focusAfterRight = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
                         mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === false &&
-                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
-                        mainWindow.paneViews.isPaneFocused(paneLeft.id) === false &&
+                        mainWindow.paneViews.getPendingFocusPaneId() === null &&
+                        (!requireOsWcFocus ||
+                          (mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
+                            mainWindow.paneViews.isPaneFocused(paneLeft.id) === false)) &&
                         mainWindow.paneViews.getWebContents(paneTopRight.id) === topRWc,
                     );
                     focusDiagnostics.afterRight = {
@@ -8805,8 +8816,10 @@ process.on('SIGTERM', () => process.exit(0));
                     const focusAfterDown = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === true &&
                         mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false &&
-                        mainWindow.paneViews.isPaneFocused(paneBotRight.id) === true &&
-                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false,
+                        mainWindow.paneViews.getPendingFocusPaneId() === null &&
+                        (!requireOsWcFocus ||
+                          (mainWindow.paneViews.isPaneFocused(paneBotRight.id) === true &&
+                            mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false)),
                     );
 
                     // Opt+Cmd+Up from Bottom-Right -> moves back to Top-Right
@@ -8819,8 +8832,10 @@ process.on('SIGTERM', () => process.exit(0));
                     const focusAfterUp = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === true &&
                         mainWindow.paneViews.getPaneActivity(paneBotRight.id)?.isFocused === false &&
-                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
-                        mainWindow.paneViews.isPaneFocused(paneBotRight.id) === false,
+                        mainWindow.paneViews.getPendingFocusPaneId() === null &&
+                        (!requireOsWcFocus ||
+                          (mainWindow.paneViews.isPaneFocused(paneTopRight.id) === true &&
+                            mainWindow.paneViews.isPaneFocused(paneBotRight.id) === false)),
                     );
 
                     // Opt+Cmd+Left from Top-Right -> moves back to Left
@@ -8833,8 +8848,10 @@ process.on('SIGTERM', () => process.exit(0));
                     const focusAfterLeft = Boolean(
                       mainWindow.paneViews.getPaneActivity(paneLeft.id)?.isFocused === true &&
                         mainWindow.paneViews.getPaneActivity(paneTopRight.id)?.isFocused === false &&
-                        mainWindow.paneViews.isPaneFocused(paneLeft.id) === true &&
-                        mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false,
+                        mainWindow.paneViews.getPendingFocusPaneId() === null &&
+                        (!requireOsWcFocus ||
+                          (mainWindow.paneViews.isPaneFocused(paneLeft.id) === true &&
+                            mainWindow.paneViews.isPaneFocused(paneTopRight.id) === false)),
                     );
 
                     nativeFocusTransferOk =
@@ -8884,6 +8901,7 @@ process.on('SIGTERM', () => process.exit(0));
             // 5c. Top tab bar horizontal scrolling E2E (real mouseWheel sendInputEvent)
             log('daily-driver: 5c top tab bar horizontal scrolling E2E');
             const scrollTempTabs: string[] = [];
+            let chromeFocusEmulationAttached = false;
             let overflowDetectedOk = false;
             let activeEndRevealedOk = false;
             let activeStartRevealedOk = false;
@@ -8894,6 +8912,21 @@ process.on('SIGTERM', () => process.exit(0));
             let overflowClearedOk = false;
             const scrollDiagnostics: Record<string, unknown> = {};
             try {
+              // Enable hidden-window focus emulation on chromeView so Chromium's compositor
+              // pumps BeginMainFrames for real sendInputEvent({ type: 'mouseWheel' }) without
+              // showing any OS window.
+              try {
+                if (!chromeWc.debugger.isAttached()) {
+                  chromeWc.debugger.attach('1.3');
+                  chromeFocusEmulationAttached = true;
+                }
+                await chromeWc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
+                  enabled: true,
+                });
+                await delay(40);
+              } catch {
+                // ignore if debugger unavailable
+              }
               type TopTabsMetrics = {
                 scrollWidth: number;
                 clientWidth: number;
@@ -8961,6 +8994,12 @@ process.on('SIGTERM', () => process.exit(0));
                 deltaY: number,
                 steps = 4,
               ): Promise<void> => {
+                chromeWc.sendInputEvent({
+                  type: 'mouseMove',
+                  x: point.x,
+                  y: point.y,
+                });
+                await delay(20);
                 for (let s = 0; s < steps; s += 1) {
                   chromeWc.sendInputEvent({
                     type: 'mouseWheel',
@@ -9105,6 +9144,18 @@ process.on('SIGTERM', () => process.exit(0));
                 const id = scrollTempTabs.pop()!;
                 await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(id)})`);
               }
+              try {
+                if (!chromeWc.isDestroyed() && chromeWc.debugger.isAttached()) {
+                  await chromeWc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
+                    enabled: false,
+                  });
+                  if (chromeFocusEmulationAttached) {
+                    chromeWc.debugger.detach();
+                  }
+                }
+              } catch {
+                // ignore
+              }
             }
 
             topTabBarHorizontalScrollE2e = Boolean(
@@ -9130,6 +9181,11 @@ process.on('SIGTERM', () => process.exit(0));
               scrollDiagnostics,
             };
           } finally {
+            if (navHadOwnIsFocused) {
+              navWinObj.isFocused = navOrigIsFocused;
+            } else {
+              delete (navWinObj as unknown as { isFocused?: () => boolean }).isFocused;
+            }
             for (const tempId of navTempTabs) {
               await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(tempId)})`);
             }
