@@ -171,9 +171,19 @@ img {
   height: 100%;
   margin: 0 -6px;
   padding: 0 6px;
-  overflow-x: clip;
-  overflow-y: visible;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
   -webkit-app-region: drag;
+}
+
+.top-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.top-tabs.is-overflowing {
+  -webkit-app-region: no-drag;
 }
 
 .top-tab-bar__actions {

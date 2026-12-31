@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent } from 'react';
 import type { TildeShellBridge, WorkspaceSnapshot } from '../bridge-types';
 import { invoke } from '../bridge';
@@ -24,6 +24,64 @@ export function TopTabBar({
   const { topBarRect } = state;
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const [dropBeforeTabId, setDropBeforeTabId] = useState<string | null>(null);
+  const tabsListRef = useRef<HTMLDivElement | null>(null);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const activeTabId =
+    state.activeTabId ?? state.tabs.find((tab) => tab.isActive)?.id ?? null;
+
+  useLayoutEffect(() => {
+    const el = tabsListRef.current;
+    if (!el) return;
+    const next = el.scrollWidth > el.clientWidth + 1;
+    setIsOverflowing((prev) => (prev === next ? prev : next));
+  }, [state.tabs, topBarRect.width, renamingTabId]);
+
+  useEffect(() => {
+    const el = tabsListRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateOverflow = (): void => {
+      const next = el.scrollWidth > el.clientWidth + 1;
+      setIsOverflowing((prev) => (prev === next ? prev : next));
+    };
+    const observer = new ResizeObserver(updateOverflow);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const el = tabsListRef.current;
+    if (!el) return;
+    const handleWheel = (event: WheelEvent): void => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const absY = Math.abs(event.deltaY);
+      const absX = Math.abs(event.deltaX);
+      if (absY <= absX || event.deltaY === 0) {
+        // Preserve native macOS horizontal trackpad scrolling and momentum.
+        return;
+      }
+      let delta = event.deltaY;
+      if (event.deltaMode === 1) {
+        delta *= 16;
+      } else if (event.deltaMode === 2) {
+        delta *= el.clientWidth;
+      }
+      el.scrollLeft += delta;
+      event.preventDefault();
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!activeTabId) return;
+    const el = tabsListRef.current;
+    if (!el) return;
+    const activeEl = el.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    if (!activeEl) return;
+    activeEl.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId]);
 
   const clearDrag = (): void => {
     setDraggingTabId(null);
@@ -171,7 +229,8 @@ export function TopTabBar({
       <div className="top-tab-bar__clearance" aria-hidden="true" />
 
       <div
-        className="top-tabs"
+        ref={tabsListRef}
+        className={`top-tabs${isOverflowing ? ' is-overflowing' : ''}`}
         role="tablist"
         aria-label="Window tabs"
         onDragOver={(event) => {

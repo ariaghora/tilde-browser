@@ -1229,6 +1229,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let unfocusedHoverNoFocusStealReport: Record<string, unknown> = {};
   let keyboardNavigationE2e = false;
   let keyboardNavigationE2eReport: Record<string, unknown> = {};
+  let topTabBarHorizontalScrollE2e = false;
+  let topTabBarHorizontalScrollE2eReport: Record<string, unknown> = {};
   let dailyDriverReport: Record<string, unknown> = {};
   let flatSidebarZeroGroupsOk = false;
   let legacyWorkspaceMigrationOk = false;
@@ -8877,6 +8879,255 @@ process.on('SIGTERM', () => process.exit(0));
               optCmdLeftOk,
               nativeFocusTransferOk,
               focusDiagnostics,
+            };
+
+            // 5c. Top tab bar horizontal scrolling E2E (real mouseWheel sendInputEvent)
+            log('daily-driver: 5c top tab bar horizontal scrolling E2E');
+            const scrollTempTabs: string[] = [];
+            let overflowDetectedOk = false;
+            let activeEndRevealedOk = false;
+            let activeStartRevealedOk = false;
+            let wheelHorizLeftOk = false;
+            let wheelHorizRightOk = false;
+            let wheelVertLeftOk = false;
+            let wheelVertRightOk = false;
+            let overflowClearedOk = false;
+            const scrollDiagnostics: Record<string, unknown> = {};
+            try {
+              type TopTabsMetrics = {
+                scrollWidth: number;
+                clientWidth: number;
+                scrollLeft: number;
+                hasOverflowClass: boolean;
+                appRegion: string;
+                stripRect: { left: number; right: number; top: number; bottom: number; width: number; height: number };
+                activeTabRect: { left: number; right: number; top: number; bottom: number } | null;
+                pillPoint: { x: number; y: number } | null;
+                gapPoint: { x: number; y: number } | null;
+                tabCount: number;
+              };
+              const readTopTabsMetrics = (): Promise<TopTabsMetrics | null> =>
+                evaluate<TopTabsMetrics | null>(
+                  chromeWc,
+                  `(() => {
+                    const strip = document.querySelector('.top-tabs');
+                    if (!strip) return null;
+                    const cs = getComputedStyle(strip);
+                    const appRegion = (cs.getPropertyValue('-webkit-app-region') || cs.webkitAppRegion || '').trim();
+                    const sr = strip.getBoundingClientRect();
+                    const active = strip.querySelector('[role="tab"][aria-selected="true"]');
+                    const ar = active ? active.getBoundingClientRect() : null;
+                    const tabs = Array.from(strip.querySelectorAll('[role="tab"]'));
+                    const visibleRects = tabs
+                      .map((el) => el.getBoundingClientRect())
+                      .filter((r) => r.right > sr.left + 8 && r.left < sr.right - 8);
+                    let pillPoint = null;
+                    for (const r of visibleRects) {
+                      const visLeft = Math.max(r.left, sr.left + 4);
+                      const visRight = Math.min(r.right, sr.right - 4);
+                      if (visRight - visLeft >= 24) {
+                        pillPoint = { x: Math.round((visLeft + visRight) / 2), y: Math.round((sr.top + sr.bottom) / 2) };
+                        break;
+                      }
+                    }
+                    let gapPoint = null;
+                    for (let i = 0; i < visibleRects.length - 1; i += 1) {
+                      const a = visibleRects[i];
+                      const b = visibleRects[i + 1];
+                      const midX = (a.right + b.left) / 2;
+                      if (b.left > a.right && midX > sr.left + 4 && midX < sr.right - 4) {
+                        gapPoint = { x: Math.round(midX), y: Math.round((sr.top + sr.bottom) / 2) };
+                        break;
+                      }
+                    }
+                    return {
+                      scrollWidth: strip.scrollWidth,
+                      clientWidth: strip.clientWidth,
+                      scrollLeft: strip.scrollLeft,
+                      hasOverflowClass: strip.classList.contains('is-overflowing'),
+                      appRegion,
+                      stripRect: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, width: sr.width, height: sr.height },
+                      activeTabRect: ar ? { left: ar.left, right: ar.right, top: ar.top, bottom: ar.bottom } : null,
+                      pillPoint,
+                      gapPoint,
+                      tabCount: tabs.length,
+                    };
+                  })()`,
+                );
+
+              const sendWheelSteps = async (
+                point: { x: number; y: number },
+                deltaX: number,
+                deltaY: number,
+                steps = 4,
+              ): Promise<void> => {
+                for (let s = 0; s < steps; s += 1) {
+                  chromeWc.sendInputEvent({
+                    type: 'mouseWheel',
+                    x: point.x,
+                    y: point.y,
+                    deltaX,
+                    deltaY,
+                    canScroll: true,
+                  });
+                  await delay(25);
+                }
+              };
+
+              const beforeScrollSnap = await getShellState();
+              const targetScrollTabCount = Math.max(14, beforeScrollSnap.tabs.length + 10);
+              const tabsToCreate = Math.max(0, targetScrollTabCount - beforeScrollSnap.tabs.length);
+              for (let i = 0; i < tabsToCreate; i += 1) {
+                const beforeIds = new Set((await getShellState()).tabs.map((t) => t.id));
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.createTab(${JSON.stringify({ url: i % 2 === 0 ? alphaUrl : betaUrl })})`,
+                );
+                await delay(25);
+                const afterSnap = await getShellState();
+                const created = afterSnap.tabs.find((t) => !beforeIds.has(t.id));
+                if (created) scrollTempTabs.push(created.id);
+              }
+
+              // Wait for overflow state and active end-tab auto-reveal
+              overflowDetectedOk = await waitForAsync(async () => {
+                const m = await readTopTabsMetrics();
+                return Boolean(
+                  m &&
+                    m.scrollWidth > m.clientWidth + 1 &&
+                    m.hasOverflowClass &&
+                    m.appRegion === 'no-drag',
+                );
+              }, 3000, 40);
+
+              const afterOpenMetrics = await readTopTabsMetrics();
+              scrollDiagnostics.afterOpen = afterOpenMetrics;
+              activeEndRevealedOk = Boolean(
+                afterOpenMetrics &&
+                  afterOpenMetrics.scrollLeft > 0 &&
+                  afterOpenMetrics.activeTabRect &&
+                  afterOpenMetrics.activeTabRect.left >= afterOpenMetrics.stripRect.left - 1 &&
+                  afterOpenMetrics.activeTabRect.right <= afterOpenMetrics.stripRect.right + 1,
+              );
+
+              // Selecting the first tab scrolls it into view; selecting the last tab scrolls back to the end
+              const allScrollTabIds = (await getShellState()).tabs.map((t) => t.id);
+              const firstScrollTabId = allScrollTabIds[0];
+              const lastScrollTabId = allScrollTabIds[allScrollTabIds.length - 1];
+              if (firstScrollTabId && lastScrollTabId && firstScrollTabId !== lastScrollTabId) {
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.selectTab(${JSON.stringify(firstScrollTabId)})`,
+                );
+                activeStartRevealedOk = await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(
+                    m &&
+                      m.activeTabRect &&
+                      m.activeTabRect.left >= m.stripRect.left - 1 &&
+                      m.activeTabRect.right <= m.stripRect.right + 1 &&
+                      m.scrollLeft < (afterOpenMetrics?.scrollLeft ?? 1),
+                  );
+                }, 2000, 40);
+
+                // Jump back to last tab so we start near the far right end for wheel tests
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.selectTab(${JSON.stringify(lastScrollTabId)})`,
+                );
+                await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(m && m.scrollLeft > 40);
+                }, 2000, 40);
+              }
+
+              // 1) Horizontal mouseWheel (deltaX) over a tab pill -> scroll left (scrollLeft decreases)
+              const mBeforeHLeft = await readTopTabsMetrics();
+              if (mBeforeHLeft?.pillPoint && mBeforeHLeft.scrollLeft > 0) {
+                await sendWheelSteps(mBeforeHLeft.pillPoint, 120, 0);
+                wheelHorizLeftOk = await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(m && m.scrollLeft < mBeforeHLeft.scrollLeft - 5);
+                }, 2000, 40);
+              }
+              const mAfterHLeft = await readTopTabsMetrics();
+              scrollDiagnostics.afterHorizLeft = mAfterHLeft;
+
+              // 2) Horizontal mouseWheel (deltaX) over an inter-tab gap -> scroll right (scrollLeft increases)
+              if (mAfterHLeft?.gapPoint) {
+                await sendWheelSteps(mAfterHLeft.gapPoint, -120, 0);
+                wheelHorizRightOk = await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(m && m.scrollLeft > mAfterHLeft.scrollLeft + 5);
+                }, 2000, 40);
+              }
+              const mAfterHRight = await readTopTabsMetrics();
+              scrollDiagnostics.afterHorizRight = mAfterHRight;
+
+              // 3) Vertical mouseWheel (deltaY) over an inter-tab gap -> scroll left (scrollLeft decreases)
+              if (mAfterHRight?.gapPoint && mAfterHRight.scrollLeft > 0) {
+                await sendWheelSteps(mAfterHRight.gapPoint, 0, 120);
+                wheelVertLeftOk = await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(m && m.scrollLeft < mAfterHRight.scrollLeft - 5);
+                }, 2000, 40);
+              }
+              const mAfterVLeft = await readTopTabsMetrics();
+              scrollDiagnostics.afterVertLeft = mAfterVLeft;
+
+              // 4) Vertical mouseWheel (deltaY) over a tab pill -> scroll right (scrollLeft increases)
+              if (mAfterVLeft?.pillPoint) {
+                await sendWheelSteps(mAfterVLeft.pillPoint, 0, -120);
+                wheelVertRightOk = await waitForAsync(async () => {
+                  const m = await readTopTabsMetrics();
+                  return Boolean(m && m.scrollLeft > mAfterVLeft.scrollLeft + 5);
+                }, 2000, 40);
+              }
+              scrollDiagnostics.afterVertRight = await readTopTabsMetrics();
+
+              // Close extra scroll tabs and verify .is-overflowing clears (restoring -webkit-app-region: drag)
+              while (scrollTempTabs.length > 0) {
+                const id = scrollTempTabs.pop()!;
+                await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(id)})`);
+              }
+              overflowClearedOk = await waitForAsync(async () => {
+                const m = await readTopTabsMetrics();
+                return Boolean(
+                  m &&
+                    m.scrollWidth <= m.clientWidth + 1 &&
+                    !m.hasOverflowClass &&
+                    m.appRegion === 'drag',
+                );
+              }, 3000, 40);
+              scrollDiagnostics.afterClose = await readTopTabsMetrics();
+            } finally {
+              while (scrollTempTabs.length > 0) {
+                const id = scrollTempTabs.pop()!;
+                await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(id)})`);
+              }
+            }
+
+            topTabBarHorizontalScrollE2e = Boolean(
+              overflowDetectedOk &&
+                activeEndRevealedOk &&
+                activeStartRevealedOk &&
+                wheelHorizLeftOk &&
+                wheelHorizRightOk &&
+                wheelVertLeftOk &&
+                wheelVertRightOk &&
+                overflowClearedOk,
+            );
+            topTabBarHorizontalScrollE2eReport = {
+              ok: topTabBarHorizontalScrollE2e,
+              overflowDetectedOk,
+              activeEndRevealedOk,
+              activeStartRevealedOk,
+              wheelHorizLeftOk,
+              wheelHorizRightOk,
+              wheelVertLeftOk,
+              wheelVertRightOk,
+              overflowClearedOk,
+              scrollDiagnostics,
             };
           } finally {
             for (const tempId of navTempTabs) {
@@ -18439,8 +18690,12 @@ process.on('SIGTERM', () => process.exit(0));
   if (hasSuite('navigation')) {
     Object.assign(checks, {
       keyboardNavigationE2e,
+      topTabBarHorizontalScrollE2e,
     });
-    details.navigation = keyboardNavigationE2eReport;
+    details.navigation = {
+      ...keyboardNavigationE2eReport,
+      topTabBarHorizontalScroll: topTabBarHorizontalScrollE2eReport,
+    };
   }
 
   if (hasSuite('profiles')) {
