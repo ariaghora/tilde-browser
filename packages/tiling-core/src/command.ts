@@ -463,7 +463,7 @@ function buildActionDefinitions(
     {
       actionId: 'hard-reload-pane',
       title: 'Hard Reload Pane',
-      keywords: 'hard force reload refresh cache bypass',
+      keywords: 'hard force reload refresh bypass cache',
       shortcut: '⇧⌘R',
     },
     {

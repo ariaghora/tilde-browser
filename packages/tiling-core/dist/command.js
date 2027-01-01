@@ -352,7 +352,7 @@ function buildActionDefinitions(state, activeIsFloating, paneHeaderAutoHide) {
         {
             actionId: 'hard-reload-pane',
             title: 'Hard Reload Pane',
-            keywords: 'hard force reload refresh cache bypass',
+            keywords: 'hard force reload refresh bypass cache',
             shortcut: '⇧⌘R',
         },
         {
