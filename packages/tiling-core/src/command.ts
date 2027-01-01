@@ -25,6 +25,7 @@ export type CommandActionId =
   | 'new-tab'
   | 'focus-url'
   | 'reload-pane'
+  | 'hard-reload-pane'
   | 'close-pane';
 
 export type CommandGroupKey = 'open' | 'actions' | 'navigate';
@@ -458,6 +459,12 @@ function buildActionDefinitions(
       title: 'Reload active pane',
       keywords: 'refresh page reload',
       shortcut: '⌘R',
+    },
+    {
+      actionId: 'hard-reload-pane',
+      title: 'Hard Reload Pane',
+      keywords: 'hard force reload refresh cache bypass',
+      shortcut: '⇧⌘R',
     },
     {
       actionId: 'close-pane',

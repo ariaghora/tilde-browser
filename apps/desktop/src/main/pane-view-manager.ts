@@ -1710,7 +1710,7 @@ export class PaneViewManager {
     }
   }
 
-  reload(paneId: string): void {
+  reload(paneId: string, options?: { ignoreCache?: boolean }): void {
     if (this.sleepingPanes.has(paneId)) {
       this.wakePaneView(paneId);
       return;
@@ -1726,9 +1726,15 @@ export class PaneViewManager {
     const currentUrl = safeWebContentsUrl(wc) || record?.requestedUrl || '';
     this.translationService?.handlePaneNavigation(paneId, currentUrl, { isInPage: false });
     try {
-      wc.reload();
+      if (options?.ignoreCache) {
+        wc.reloadIgnoringCache();
+      } else {
+        wc.reload();
+      }
     } catch (error) {
-      this.log(`reload failed for pane ${paneId}: ${String(error)}`);
+      this.log(
+        `${options?.ignoreCache ? 'hard reload' : 'reload'} failed for pane ${paneId}: ${String(error)}`,
+      );
     }
   }
 
@@ -3941,6 +3947,7 @@ export class PaneViewManager {
       goBack: () => this.goBack(paneId),
       goForward: () => this.goForward(paneId),
       reload: () => this.reload(paneId),
+      hardReload: () => this.reload(paneId, { ignoreCache: true }),
       ...(this.callbacks.onOpenSiteInfo
         ? { openSiteInfo: () => this.callbacks.onOpenSiteInfo?.(paneId) }
         : {}),

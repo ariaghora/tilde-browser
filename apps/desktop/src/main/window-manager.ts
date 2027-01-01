@@ -2199,6 +2199,11 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (snapshot.activePaneId) this.paneViews.reload(snapshot.activePaneId);
   }
 
+  hardReloadActivePane(): void {
+    const snapshot = this.controller.getSnapshot();
+    if (snapshot.activePaneId) this.paneViews.reload(snapshot.activePaneId, { ignoreCache: true });
+  }
+
   goBackActivePane(): void {
     const snapshot = this.controller.getSnapshot();
     if (snapshot.activePaneId) this.paneViews.goBack(snapshot.activePaneId);
@@ -5580,6 +5585,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         closeWindow: () => this.closeWindow(),
         focusUrl: () => this.focusActiveUrlBar(),
         reloadPane: () => this.reloadActivePane(),
+        hardReloadPane: () => this.hardReloadActivePane(),
         devToolsCompanionSplit: () => this.toggleDevToolsActivePane('companion-split'),
         devToolsDetached: () => this.openDevTools(activeId, 'detached'),
         toggleBookmark: () => this.toggleBookmark(),
@@ -6890,12 +6896,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
     if (this.disposed || this.window.isDestroyed()) return false;
     const paneId = this.findPaneIdByWebContentsId(tabId);
     if (!paneId) return false;
-    const wc = this.paneViews.getWebContents(paneId);
-    if (bypassCache && wc && !wc.isDestroyed()) {
-      wc.reloadIgnoringCache();
-    } else {
-      this.paneViews.reload(paneId);
-    }
+    this.paneViews.reload(paneId, { ignoreCache: bypassCache });
     return true;
   }
 
@@ -8239,6 +8240,21 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         return;
       }
 
+      // ⇧⌘R: hard reload active pane ignoring HTTP cache (handled in
+      // before-input-event so web pages cannot swallow it and real
+      // Shift+Meta+R input matches macOS Shift+Cmd+R).
+      if (
+        input.type === 'keyDown' &&
+        mod &&
+        !input.alt &&
+        input.shift &&
+        (input.code === 'KeyR' || input.key.toLowerCase() === 'r')
+      ) {
+        event.preventDefault();
+        this.hardReloadActivePane();
+        return;
+      }
+
       // ⌥⌘R: rotate split orientation of active pane.
       if (
         input.type === 'keyDown' &&
@@ -8988,8 +9004,12 @@ export function registerShellIpcHandlers(): void {
 
   ipcMain.handle(
     S.reloadPane,
-    shellHandler((win, paneId: unknown) => {
-      win.paneViews.reload(asString(paneId));
+    shellHandler((win, paneId: unknown, options?: unknown) => {
+      const ignoreCache =
+        typeof options === 'object' &&
+        options !== null &&
+        (options as { ignoreCache?: unknown }).ignoreCache === true;
+      win.paneViews.reload(asString(paneId), ignoreCache ? { ignoreCache: true } : undefined);
     }),
   );
 
@@ -10976,6 +10996,7 @@ export function buildApplicationMenu(
       stepFindInPage: (forward) => withWindow((win) => win.stepFindInPage(forward))(),
       focusUrlBar: withWindow((win) => win.focusActiveUrlBar()),
       reloadPane: withWindow((win) => win.reloadActivePane()),
+      hardReloadPane: withWindow((win) => win.hardReloadActivePane()),
       zoomIn: withWindow((win) => win.zoomInActivePane()),
       zoomOut: withWindow((win) => win.zoomOutActivePane()),
       resetZoom: withWindow((win) => win.resetZoomActivePane()),

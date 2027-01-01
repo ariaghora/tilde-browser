@@ -118,6 +118,7 @@ test('rankCommandItems exposes all Slice 2 action IDs and toggles float-active-p
     'new-tab',
     'focus-url',
     'reload-pane',
+    'hard-reload-pane',
     'close-pane',
   ];
   assert.deepEqual(tiledIds, expectedTiled);
@@ -133,6 +134,16 @@ test('rankCommandItems exposes all Slice 2 action IDs and toggles float-active-p
     (item) => item.request.actionId === 'toggle-pin-tab',
   );
   assert.equal(pinItem?.title, 'Unpin active tab');
+
+  const hardReloadItem = rankCommandItems(initial, '> hard reload').items.find(
+    (item) => item.request.actionId === 'hard-reload-pane',
+  );
+  assert.equal(hardReloadItem?.title, 'Hard Reload Pane');
+  assert.equal(hardReloadItem?.shortcut, '⇧⌘R');
+  const bypassCacheItem = rankCommandItems(initial, '> bypass cache').items.find(
+    (item) => item.request.actionId === 'hard-reload-pane',
+  );
+  assert.equal(bypassCacheItem?.request.actionId, 'hard-reload-pane');
 
   const floated = floatPane(initial, initial.activePaneId);
   const floatedActions = rankCommandItems(floated, '>');

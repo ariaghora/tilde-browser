@@ -77,6 +77,7 @@ function createRecordingCallbacks(): {
     stepFindInPage: (forward) => calls.push(`stepFindInPage:${forward ? 'next' : 'prev'}`),
     focusUrlBar: () => calls.push('focusUrlBar'),
     reloadPane: () => calls.push('reloadPane'),
+    hardReloadPane: () => calls.push('hardReloadPane'),
     zoomIn: () => calls.push('zoomIn'),
     zoomOut: () => calls.push('zoomOut'),
     resetZoom: () => calls.push('resetZoom'),
@@ -208,6 +209,12 @@ test('buildAppMenuTemplate builds complete macOS menu bar with all existing and 
     // View
     { menu: 'View', label: 'Focus URL Bar', accelerator: 'CommandOrControl+L', expectedCall: 'focusUrlBar' },
     { menu: 'View', label: 'Reload Pane', accelerator: 'CommandOrControl+R', expectedCall: 'reloadPane' },
+    {
+      menu: 'View',
+      label: 'Hard Reload Pane',
+      accelerator: 'CommandOrControl+Shift+R',
+      expectedCall: 'hardReloadPane',
+    },
     { menu: 'View', label: 'Zoom In', accelerator: 'CommandOrControl+=', expectedCall: 'zoomIn' },
     { menu: 'View', label: 'Zoom Out', accelerator: 'CommandOrControl+-', expectedCall: 'zoomOut' },
     { menu: 'View', label: 'Actual Size', accelerator: 'CommandOrControl+0', expectedCall: 'resetZoom' },

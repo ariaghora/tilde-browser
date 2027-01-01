@@ -48,6 +48,7 @@ export type CommandBarActionId =
   | 'close-window'
   | 'focus-url'
   | 'reload-pane'
+  | 'hard-reload-pane'
   | 'devtools-companion-split'
   | 'devtools-detached'
   | 'toggle-bookmark'
@@ -97,6 +98,7 @@ export const COMMAND_BAR_ACTION_IDS: readonly CommandBarActionId[] = Object.free
   'close-window',
   'focus-url',
   'reload-pane',
+  'hard-reload-pane',
   'devtools-companion-split',
   'devtools-detached',
   'toggle-bookmark',
@@ -147,6 +149,7 @@ export interface CommandBarActionHandlers {
   closeWindow?: () => void;
   focusUrl?: () => void;
   reloadPane?: () => void;
+  hardReloadPane?: () => void;
   devToolsCompanionSplit?: () => void;
   devToolsDetached?: () => void;
   toggleBookmark?: () => void;
@@ -231,6 +234,9 @@ export function executeCommandBarAction(
       return { handled: true, restoreFocus: false };
     case 'reload-pane':
       handlers.reloadPane?.();
+      return { handled: true, restoreFocus: true };
+    case 'hard-reload-pane':
+      handlers.hardReloadPane?.();
       return { handled: true, restoreFocus: true };
     case 'devtools-companion-split':
       handlers.devToolsCompanionSplit?.();

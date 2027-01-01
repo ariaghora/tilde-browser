@@ -429,6 +429,13 @@ export function CommandBar({ bridge: propBridge, standalone = false }: CommandBa
         icon: <ReloadIcon size={16} />,
       },
       {
+        actionId: 'hard-reload-pane',
+        title: 'Hard Reload Pane',
+        keywords: 'hard force reload refresh cache bypass',
+        shortcut: '⇧⌘R',
+        icon: <ReloadIcon size={16} />,
+      },
+      {
         actionId: 'devtools-companion-split',
         title:
           activePane?.devToolsOpen && activePane.devToolsMode === 'companion-split'

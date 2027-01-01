@@ -186,6 +186,7 @@ test('buildPaneContextMenuTemplate includes link, image, navigation, and inspect
       goBack: () => calls.push('back'),
       goForward: () => calls.push('forward'),
       reload: () => calls.push('reload'),
+      hardReload: () => calls.push('hard-reload'),
       inspectElement: (x, y) => calls.push(`inspect:${x},${y}`),
     },
   );
@@ -200,6 +201,7 @@ test('buildPaneContextMenuTemplate includes link, image, navigation, and inspect
     'Back',
     'Forward',
     'Reload',
+    'Hard Reload',
     'Inspect Element',
   ]) {
     assert.ok(labels.includes(expected), `expected context menu item: ${expected}`);
@@ -214,6 +216,7 @@ test('buildPaneContextMenuTemplate includes link, image, navigation, and inspect
   byLabel('Open Link in New Tab')?.click?.(undefined as never, undefined, undefined as never);
   byLabel('Copy Link')?.click?.(undefined as never, undefined, undefined as never);
   byLabel('Save Image')?.click?.(undefined as never, undefined, undefined as never);
+  byLabel('Hard Reload')?.click?.(undefined as never, undefined, undefined as never);
   byLabel('Inspect Element')?.click?.(undefined as never, undefined, undefined as never);
 
   assert.deepEqual(calls, [
@@ -222,6 +225,7 @@ test('buildPaneContextMenuTemplate includes link, image, navigation, and inspect
     'new-tab:https://tilde.browser/guide',
     'copy:https://tilde.browser/guide',
     'save-img:https://tilde.browser/hero.png',
+    'hard-reload',
     'inspect:42,84',
   ]);
 });

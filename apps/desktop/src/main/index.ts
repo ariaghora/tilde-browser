@@ -1258,6 +1258,7 @@ function installApplicationMenu(): void {
       stepFindInPage: (forward) => withFocusedWindow((win) => win.stepFindInPage(forward))(),
       focusUrlBar: withFocusedWindow((win) => win.focusActiveUrlBar()),
       reloadPane: withFocusedWindow((win) => win.reloadActivePane()),
+      hardReloadPane: withFocusedWindow((win) => win.hardReloadActivePane()),
       zoomIn: withFocusedWindow((win) => win.zoomInActivePane()),
       zoomOut: withFocusedWindow((win) => win.zoomOutActivePane()),
       resetZoom: withFocusedWindow((win) => win.resetZoomActivePane()),

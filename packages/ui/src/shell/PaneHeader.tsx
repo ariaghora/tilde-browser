@@ -891,9 +891,11 @@ export function PaneHeader({
           <button
             type="button"
             className="pane-action"
-            title="Reload"
+            title="Reload (⇧-click for Hard Reload)"
             aria-label="Reload"
-            onClick={() => invoke(bridge.reloadPane(pane.id))}
+            onClick={(e) =>
+              invoke(bridge.reloadPane(pane.id, e.shiftKey ? { ignoreCache: true } : undefined))
+            }
           >
             <ReloadIcon />
           </button>

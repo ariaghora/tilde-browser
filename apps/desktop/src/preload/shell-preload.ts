@@ -273,8 +273,10 @@ const bridge: Required<TildeShellBridge> = {
     return invokeVoid(CH.navigatePane, paneId, input);
   },
 
-  reloadPane(paneId: string): Promise<void> {
-    return invokeVoid(CH.reloadPane, paneId);
+  reloadPane(paneId: string, options?: { ignoreCache?: boolean }): Promise<void> {
+    return options
+      ? invokeVoid(CH.reloadPane, paneId, options)
+      : invokeVoid(CH.reloadPane, paneId);
   },
 
   goBack(paneId: string): Promise<void> {

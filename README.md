@@ -120,6 +120,7 @@ Primary macOS shortcuts from `apps/desktop/src/main/app-menu.ts`:
 | Command Bar | `⌘K` |
 | Focus URL Bar | `⌘L` |
 | Reload Pane | `⌘R` |
+| Hard Reload Pane | `⇧⌘R` |
 | Back / Forward | `⌘[` / `⌘]` |
 | Bookmark Active Page | `⌘B` |
 | Copy Current URL | `⇧⌘C` |

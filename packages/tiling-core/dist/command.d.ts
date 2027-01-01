@@ -4,7 +4,7 @@
  */
 import type { WorkspaceState } from './types.js';
 export type CommandOpenTarget = 'current' | 'split' | 'floating';
-export type CommandActionId = 'toggle-tab-bar' | 'toggle-tab-bar-orientation' | 'float-active-pane' | 'dock-active-pane' | 'split-right' | 'split-down' | 'toggle-zoom-pane' | 'equalize-splits' | 'rotate-split' | 'toggle-pin-tab' | 'rename-tab' | 'duplicate-tab' | 'duplicate-pane' | 'toggle-pane-header-autohide' | 'new-tab' | 'focus-url' | 'reload-pane' | 'close-pane';
+export type CommandActionId = 'toggle-tab-bar' | 'toggle-tab-bar-orientation' | 'float-active-pane' | 'dock-active-pane' | 'split-right' | 'split-down' | 'toggle-zoom-pane' | 'equalize-splits' | 'rotate-split' | 'toggle-pin-tab' | 'rename-tab' | 'duplicate-tab' | 'duplicate-pane' | 'toggle-pane-header-autohide' | 'new-tab' | 'focus-url' | 'reload-pane' | 'hard-reload-pane' | 'close-pane';
 export type CommandGroupKey = 'open' | 'actions' | 'navigate';
 export interface CommandHistoryEntry {
     url: string;

@@ -307,6 +307,15 @@ function startSmokeHttpServer(): Promise<{
     redirectHop2: number;
     redirectFinal: number;
   };
+  hardReloadCacheHits: {
+    count: number;
+    requests: Array<{
+      hit: number;
+      cacheControl: string;
+      pragma: string;
+      ifNoneMatch: string;
+    }>;
+  };
   googleAuthFlowHits: {
     appStart: number;
     serviceLogin: number;
@@ -340,6 +349,15 @@ function startSmokeHttpServer(): Promise<{
       redirectHop1: 0,
       redirectHop2: 0,
       redirectFinal: 0,
+    };
+    const hardReloadCacheHits = {
+      count: 0,
+      requests: [] as Array<{
+        hit: number;
+        cacheControl: string;
+        pragma: string;
+        ifNoneMatch: string;
+      }>,
     };
     const googleAuthFlowHits = {
       appStart: 0,
@@ -424,6 +442,35 @@ function startSmokeHttpServer(): Promise<{
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(
           `<!doctype html><html><head><meta charset="utf-8"><title>${isSpaVideo2 ? 'Redirect SPA Video 2' : 'Redirect Final Target'}</title></head><body><h1>${isSpaVideo2 ? 'Redirect SPA Video 2' : 'Redirect Final Target'}</h1></body></html>`,
+        );
+        return;
+      }
+      if (urlPath === '/hard-reload-cache-test') {
+        const cacheControl =
+          typeof req.headers['cache-control'] === 'string' ? req.headers['cache-control'] : '';
+        const pragma =
+          typeof req.headers['pragma'] === 'string' ? req.headers['pragma'] : '';
+        const ifNoneMatch =
+          typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : '';
+        if (ifNoneMatch === '"hard-reload-v1"') {
+          res.writeHead(304, {
+            'Cache-Control': 'public, max-age=3600',
+            ETag: '"hard-reload-v1"',
+          });
+          res.end();
+          return;
+        }
+        hardReloadCacheHits.count += 1;
+        const hit = hardReloadCacheHits.count;
+        hardReloadCacheHits.requests.push({ hit, cacheControl, pragma, ifNoneMatch });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+          ETag: '"hard-reload-v1"',
+        });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Hard Reload Cache Test #${hit}</title></head>` +
+            `<body><h1 id="cache-hit" data-hit="${hit}">Hit #${hit}</h1></body></html>`,
         );
         return;
       }
@@ -857,6 +904,7 @@ function startSmokeHttpServer(): Promise<{
         baseUrl: `http://127.0.0.1:${addr.port}`,
         redirectHits,
         e2eNavHits,
+        hardReloadCacheHits,
         googleAuthFlowHits,
       });
     });
@@ -1231,6 +1279,8 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
   let keyboardNavigationE2eReport: Record<string, unknown> = {};
   let topTabBarHorizontalScrollE2e = false;
   let topTabBarHorizontalScrollE2eReport: Record<string, unknown> = {};
+  let hardReloadCacheBypassE2e = false;
+  let hardReloadCacheBypassE2eReport: Record<string, unknown> = {};
   let dailyDriverReport: Record<string, unknown> = {};
   let flatSidebarZeroGroupsOk = false;
   let legacyWorkspaceMigrationOk = false;
@@ -1439,6 +1489,10 @@ export async function runSmokeCheck(options: SmokeCheckOptions): Promise<boolean
       redirectHop1: 0,
       redirectHop2: 0,
       redirectFinal: 0,
+    };
+    const hardReloadCacheHits = startedHttpServer?.hardReloadCacheHits ?? {
+      count: 0,
+      requests: [],
     };
     const googleAuthFlowHits = startedHttpServer?.googleAuthFlowHits ?? {
       appStart: 0,
@@ -9179,6 +9233,126 @@ process.on('SIGTERM', () => process.exit(0));
               wheelVertRightOk,
               overflowClearedOk,
               scrollDiagnostics,
+            };
+
+            // 5d. Hard Reload Pane (⇧⌘R & bridge reloadPane({ ignoreCache: true }))
+            //     verifies HTTP cache bypass (Cache-Control: public, max-age=3600 + ETag)
+            //     updates DOM cleanly from Hit #1 -> #2 (⇧⌘R) -> #3 (bridge ignoreCache).
+            log('daily-driver: 5d hard reload cache bypass E2E (⇧⌘R & bridge)');
+            const hardReloadUrl = `${baseUrl}/hard-reload-cache-test`;
+            const beforeHrTabIds = new Set((await getShellState()).tabs.map((t) => t.id));
+            let hrTabId: string | null = null;
+            let hrInitialHitOk = false;
+            let hrShortcutHitOk = false;
+            let hrShortcutBypassHeaderOk = false;
+            let hrBridgeHitOk = false;
+            let hrBridgeBypassHeaderOk = false;
+            const hrDomHits: Array<string | null> = [];
+            try {
+              await evaluate<void>(
+                chromeWc,
+                `window.tilde.createTab(${JSON.stringify({ url: hardReloadUrl })})`,
+              );
+              await waitForAsync(async () => {
+                const s = await getShellState();
+                const created = s.tabs.find((t) => !beforeHrTabIds.has(t.id));
+                if (created) {
+                  hrTabId = created.id;
+                  return true;
+                }
+                return false;
+              }, 3000, 40);
+
+              const hrSnap = await getShellState();
+              const hrPaneId = hrSnap.activePaneId;
+              const hrWc = hrPaneId
+                ? await waitForPaneWebContents(mainWindow!, hrPaneId, 4000)
+                : null;
+
+              const readCacheHitAttr = async (wc: WebContents): Promise<string | null> => {
+                try {
+                  const val = await wc.executeJavaScript(
+                    `document.getElementById('cache-hit')?.getAttribute('data-hit') ?? null`,
+                    true,
+                  );
+                  return typeof val === 'string' ? val : null;
+                } catch {
+                  return null;
+                }
+              };
+
+              if (hrPaneId && hrWc) {
+                // 1. Initial load fetches hit #1
+                hrInitialHitOk = await waitForAsync(async () => {
+                  if (hrWc.isLoading()) return false;
+                  const hitAttr = await readCacheHitAttr(hrWc);
+                  return hitAttr === '1' && hardReloadCacheHits.count === 1;
+                }, 6000, 50);
+                hrDomHits.push(await readCacheHitAttr(hrWc));
+
+                // 2. Real ⇧⌘R keyboard input bypasses HTTP cache -> hit #2
+                mainWindow.paneViews.focusPaneView(hrPaneId);
+                await delay(40);
+                sendShortcut(hrWc, 'R', ['meta', 'shift']);
+                hrShortcutHitOk = await waitForAsync(async () => {
+                  if (hrWc.isLoading()) return false;
+                  const hitAttr = await readCacheHitAttr(hrWc);
+                  return hitAttr === '2' && hardReloadCacheHits.count === 2;
+                }, 6000, 50);
+                hrDomHits.push(await readCacheHitAttr(hrWc));
+                const req2 = hardReloadCacheHits.requests[1];
+                hrShortcutBypassHeaderOk = Boolean(
+                  req2 &&
+                    (req2.cacheControl.toLowerCase().includes('no-cache') ||
+                      req2.pragma.toLowerCase().includes('no-cache')) &&
+                    req2.ifNoneMatch === '',
+                );
+
+                // 3. Bridge reloadPane(paneId, { ignoreCache: true }) (⇧-click path) -> hit #3
+                await evaluate<void>(
+                  chromeWc,
+                  `window.tilde.reloadPane(${JSON.stringify(hrPaneId)}, { ignoreCache: true })`,
+                );
+                hrBridgeHitOk = await waitForAsync(async () => {
+                  if (hrWc.isLoading()) return false;
+                  const hitAttr = await readCacheHitAttr(hrWc);
+                  return hitAttr === '3' && hardReloadCacheHits.count === 3;
+                }, 6000, 50);
+                hrDomHits.push(await readCacheHitAttr(hrWc));
+                const req3 = hardReloadCacheHits.requests[2];
+                hrBridgeBypassHeaderOk = Boolean(
+                  req3 &&
+                    (req3.cacheControl.toLowerCase().includes('no-cache') ||
+                      req3.pragma.toLowerCase().includes('no-cache')) &&
+                    req3.ifNoneMatch === '',
+                );
+              }
+            } finally {
+              if (hrTabId) {
+                await evaluate<void>(chromeWc, `window.tilde.closeTab(${JSON.stringify(hrTabId)})`);
+                await delay(40);
+              }
+            }
+
+            hardReloadCacheBypassE2e = Boolean(
+              hrInitialHitOk &&
+                hrShortcutHitOk &&
+                hrShortcutBypassHeaderOk &&
+                hrBridgeHitOk &&
+                hrBridgeBypassHeaderOk,
+            );
+            hardReloadCacheBypassE2eReport = {
+              ok: hardReloadCacheBypassE2e,
+              hrInitialHitOk,
+              hrShortcutHitOk,
+              hrShortcutBypassHeaderOk,
+              hrBridgeHitOk,
+              hrBridgeBypassHeaderOk,
+              hrDomHits,
+              serverHits: {
+                count: hardReloadCacheHits.count,
+                requests: [...hardReloadCacheHits.requests],
+              },
             };
           } finally {
             if (navHadOwnIsFocused) {
@@ -18747,10 +18921,12 @@ process.on('SIGTERM', () => process.exit(0));
     Object.assign(checks, {
       keyboardNavigationE2e,
       topTabBarHorizontalScrollE2e,
+      hardReloadCacheBypassE2e,
     });
     details.navigation = {
       ...keyboardNavigationE2eReport,
       topTabBarHorizontalScroll: topTabBarHorizontalScrollE2eReport,
+      hardReloadCacheBypass: hardReloadCacheBypassE2eReport,
     };
   }
 

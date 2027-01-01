@@ -3358,7 +3358,7 @@ export function createMockShellBridge(): TildeShellBridge {
       runMockLoad(pane, 550);
     },
 
-    async reloadPane(paneId) {
+    async reloadPane(paneId, _options) {
       const location = findPaneLocation(store, paneId);
       if (!location) {
         return;
@@ -6235,6 +6235,11 @@ export function createMockCommandBridge(): TildeCommandBridge {
         case 'reload-pane':
           if (activeId) {
             await shell.reloadPane(activeId);
+          }
+          break;
+        case 'hard-reload-pane':
+          if (activeId) {
+            await shell.reloadPane(activeId, { ignoreCache: true });
           }
           break;
         case 'toggle-bookmark':

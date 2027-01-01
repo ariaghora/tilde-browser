@@ -976,7 +976,7 @@ export interface TildeShellBridge {
   resizeSidebar(width: number): Promise<void>;
   focusPane(paneId: string): Promise<void>;
   navigatePane(paneId: string, input: string): Promise<void>;
-  reloadPane(paneId: string): Promise<void>;
+  reloadPane(paneId: string, options?: { ignoreCache?: boolean }): Promise<void>;
   goBack(paneId: string): Promise<void>;
   goForward(paneId: string): Promise<void>;
   splitPane(paneId: string, direction: DockDirection, url?: string): Promise<void>;

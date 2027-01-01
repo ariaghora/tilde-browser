@@ -272,6 +272,7 @@ export interface PaneContextMenuActions {
   goBack(): void;
   goForward(): void;
   reload(): void;
+  hardReload?(): void;
   inspectElement(x: number, y: number): void;
   openSiteInfo?(): void;
   copyPageUrl?(): void;
@@ -415,6 +416,9 @@ export function buildPaneContextMenuTemplate(
     { label: 'Back', enabled: actions.canGoBack, click: () => actions.goBack() },
     { label: 'Forward', enabled: actions.canGoForward, click: () => actions.goForward() },
     { label: 'Reload', click: () => actions.reload() },
+    ...(actions.hardReload
+      ? [{ label: 'Hard Reload', click: () => actions.hardReload?.() }]
+      : []),
   );
 
   const pageItems: MenuItemConstructorOptions[] = [];

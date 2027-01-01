@@ -43,6 +43,7 @@ export interface AppMenuCallbacks {
   // View menu
   focusUrlBar?: () => void;
   reloadPane?: () => void;
+  hardReloadPane?: () => void;
   zoomIn?: () => void;
   zoomOut?: () => void;
   resetZoom?: () => void;
@@ -319,6 +320,13 @@ export function buildAppMenuTemplate(
           accelerator: 'CommandOrControl+R',
           click: () => {
             callbacks.reloadPane?.();
+          },
+        },
+        {
+          label: 'Hard Reload Pane',
+          accelerator: 'CommandOrControl+Shift+R',
+          click: () => {
+            callbacks.hardReloadPane?.();
           },
         },
         { type: 'separator' },
