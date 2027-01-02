@@ -121,7 +121,11 @@ import { PassiveHudController } from './passive-hud-window';
 import { DownloadManager } from './download-manager';
 import { SwipeIndicatorController } from './swipe-indicator-window';
 import { installAppMenu } from './app-menu';
-import type { ClearDataRange, SiteDataManager } from './site-data-manager';
+import {
+  resolveHostClearTargets,
+  type ClearDataRange,
+  type SiteDataManager,
+} from './site-data-manager';
 import type { PermissionManager } from './permission-manager';
 import type { PasswordManager } from './password-manager';
 import type { TranslationService } from './translation-service';
@@ -201,6 +205,7 @@ import {
   DEFAULT_PROFILE_NAME,
   DEFAULT_TILDE_SETTINGS,
   generateStrongPassword,
+  matchesHostOrSubdomain,
   normalizeOrigin,
   normalizeUrlKey,
   type BrowsingStore,
@@ -3366,10 +3371,9 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       const cats = request.categories ?? {};
       const nowMs = Date.now();
       const sinceMs = contractRangeToSinceMs(request.range, nowMs);
-      const hostOrigin = request.host
-        ? normalizeOrigin(request.host.includes('://') ? request.host : `https://${request.host}`) ??
-          undefined
-        : undefined;
+      const hostTargets = resolveHostClearTargets(request.host);
+      const targetOrigins = hostTargets.origins;
+      const targetHostname = hostTargets.hostname;
 
       let clearedHistoryCount = 0;
       let clearedDownloadsCount = 0;
@@ -3379,44 +3383,68 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         request.range === 'fourWeeks' && Boolean(cats.history) && Boolean(this.browsingStore);
 
       if (this.siteDataManager) {
-        const res = await this.siteDataManager.clearBrowsingData({
-          range: mapContractRangeToSiteDataRange(request.range),
-          ...(hostOrigin ? { origin: hostOrigin } : {}),
-          categories: {
-            cookies: Boolean(cats.cookiesAndSiteData),
-            storage: Boolean(cats.cookiesAndSiteData),
-            cache: Boolean(cats.cache),
-            history: Boolean(cats.history) && !handleFourWeeksHistoryDirectly,
-            downloads: Boolean(cats.downloads),
-          },
-        });
-        clearedHistoryCount += res.counts.historyRemoved;
-        clearedDownloadsCount += res.counts.downloadsCleared;
-        if (res.origin) clearedOrigins.push(res.origin);
+        if (targetOrigins.length > 0) {
+          for (let i = 0; i < targetOrigins.length; i += 1) {
+            const origin = targetOrigins[i]!;
+            const isFirst = i === 0;
+            if (!isFirst && !cats.cookiesAndSiteData && !cats.cache) {
+              continue;
+            }
+            const res = await this.siteDataManager.clearBrowsingData({
+              range: mapContractRangeToSiteDataRange(request.range),
+              origin,
+              categories: {
+                cookies: Boolean(cats.cookiesAndSiteData),
+                storage: Boolean(cats.cookiesAndSiteData),
+                cache: Boolean(cats.cache),
+                history: isFirst && Boolean(cats.history) && !handleFourWeeksHistoryDirectly,
+                downloads: isFirst && Boolean(cats.downloads),
+              },
+            });
+            clearedHistoryCount += res.counts.historyRemoved;
+            clearedDownloadsCount += res.counts.downloadsCleared;
+            if (res.origin && !clearedOrigins.includes(res.origin)) {
+              clearedOrigins.push(res.origin);
+            }
+          }
+        } else {
+          const res = await this.siteDataManager.clearBrowsingData({
+            range: mapContractRangeToSiteDataRange(request.range),
+            categories: {
+              cookies: Boolean(cats.cookiesAndSiteData),
+              storage: Boolean(cats.cookiesAndSiteData),
+              cache: Boolean(cats.cache),
+              history: Boolean(cats.history) && !handleFourWeeksHistoryDirectly,
+              downloads: Boolean(cats.downloads),
+            },
+          });
+          clearedHistoryCount += res.counts.historyRemoved;
+          clearedDownloadsCount += res.counts.downloadsCleared;
+          if (res.origin) clearedOrigins.push(res.origin);
+        }
       } else if (cats.history && this.browsingStore) {
-        if (request.host) {
+        if (targetHostname) {
           clearedHistoryCount +=
             sinceMs > 0
-              ? this.browsingStore.clearHistoryForHost(request.host, { sinceMs })
-              : this.browsingStore.clearHistoryForHost(request.host);
+              ? this.browsingStore.clearHistoryForHost(targetHostname, { sinceMs })
+              : this.browsingStore.clearHistoryForHost(targetHostname);
         } else {
           clearedHistoryCount += this.browsingStore.clearHistorySince(sinceMs);
         }
       }
 
       if (handleFourWeeksHistoryDirectly && this.browsingStore) {
-        if (request.host) {
-          clearedHistoryCount += this.browsingStore.clearHistoryForHost(request.host, { sinceMs });
+        if (targetHostname) {
+          clearedHistoryCount += this.browsingStore.clearHistoryForHost(targetHostname, { sinceMs });
         } else {
           clearedHistoryCount += this.browsingStore.clearHistorySince(sinceMs);
         }
       }
 
       if (cats.history) {
-        if (request.host) {
-          const lowerHost = request.host.toLowerCase();
+        if (targetHostname) {
           this.history = this.history.filter(
-            (entry) => !hostnameOf(entry.url).toLowerCase().endsWith(lowerHost),
+            (entry) => !matchesHostOrSubdomain(hostnameOf(entry.url), targetHostname),
           );
         } else {
           this.history = [];
@@ -3431,8 +3459,10 @@ export class MainWindow implements RegistrableWindow<WebContents> {
       }
 
       if (cats.permissions && this.permissionManager) {
-        if (hostOrigin) {
-          this.permissionManager.store.clearOrigin(hostOrigin);
+        if (targetOrigins.length > 0) {
+          for (const origin of targetOrigins) {
+            this.permissionManager.store.clearOrigin(origin);
+          }
         } else {
           this.permissionManager.store.clearAll();
         }
@@ -3495,7 +3525,7 @@ export class MainWindow implements RegistrableWindow<WebContents> {
         clearedDownloadsCount = res.counts.downloadsCleared;
       }
       if (reloadPaneId && this.controller.getAllPaneIds().includes(reloadPaneId)) {
-        this.paneViews.reload(reloadPaneId);
+        this.paneViews.reload(reloadPaneId, { ignoreCache: true });
       }
       const displayHost = hostnameOf(normalized) || normalized;
       this.pushToast(`Cleared site data for ${displayHost}`, 'success');

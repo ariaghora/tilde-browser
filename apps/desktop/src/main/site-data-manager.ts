@@ -68,13 +68,16 @@ export type SiteDataStorageType =
   | 'indexdb'
   | 'localstorage'
   | 'shadercache'
-  | 'websql'
   | 'serviceworkers'
   | 'cachestorage';
 
 export interface SiteDataClearStorageOptions {
   origin?: string;
   storages?: SiteDataStorageType[];
+}
+
+export interface SiteDataClearCodeCachesOptions {
+  urls?: string[];
 }
 
 export interface SiteDataCookieLike {
@@ -111,6 +114,8 @@ export interface SiteDataSessionLike {
   getStoragePath?(): string | null;
   clearStorageData(options?: SiteDataClearStorageOptions): Promise<void>;
   clearCache(): Promise<void>;
+  /** Clears V8 / WASM compiled code caches (`Session.clearCodeCaches`). */
+  clearCodeCaches?(options: SiteDataClearCodeCachesOptions): Promise<void>;
   cookies: SiteDataCookiesLike;
 }
 
@@ -150,9 +155,15 @@ void (0 as unknown as _VerifyElectronSessionAssignable);
 export const SITE_STORAGE_TYPES: readonly SiteDataStorageType[] = [
   'localstorage',
   'indexdb',
+  'filesystem',
   'serviceworkers',
   'cachestorage',
-  'websql',
+  'shadercache',
+];
+
+export const CACHE_STORAGE_TYPES: readonly SiteDataStorageType[] = [
+  'cachestorage',
+  'shadercache',
 ];
 
 export const FORBIDDEN_SHELL_PARTITIONS: readonly string[] = [
@@ -236,6 +247,45 @@ export function normalizeSiteOrigin(rawOrigin: string): string {
     throw new Error(`Origin must include a valid hostname: ${rawOrigin}`);
   }
   return parsed.origin;
+}
+
+export interface HostClearTargets {
+  /** Resolved `http://` and/or `https://` origins to clear (empty when unscoped). */
+  origins: string[];
+  /** Bare lowercased hostname (without scheme or port) for history matching. */
+  hostname?: string;
+}
+
+/**
+ * Resolves an optional Clear Browsing Data host filter into concrete web
+ * origin(s) and a bare hostname:
+ * - Explicit `http://` or `https://` URL/origin -> that exact normalized origin.
+ * - Bare `host` or `host:port` (no scheme) -> both `https://<host>` and `http://<host>`.
+ * - Non-http(s) schemes or malformed non-empty inputs throw to fail closed.
+ */
+export function resolveHostClearTargets(rawHost?: string): HostClearTargets {
+  const trimmed = rawHost?.trim() ?? '';
+  if (!trimmed) {
+    return { origins: [] };
+  }
+  if (trimmed.includes('://')) {
+    const origin = normalizeSiteOrigin(trimmed);
+    return {
+      origins: [origin],
+      hostname: new URL(origin).hostname.toLowerCase(),
+    };
+  }
+  const hostPart = trimmed.replace(/[/?#].*$/, '').trim();
+  if (!hostPart) {
+    throw new Error(`Invalid site host filter: ${rawHost}`);
+  }
+  const httpsOrigin = normalizeSiteOrigin(`https://${hostPart}`);
+  const httpOrigin = normalizeSiteOrigin(`http://${hostPart}`);
+  const origins = httpsOrigin === httpOrigin ? [httpsOrigin] : [httpsOrigin, httpOrigin];
+  return {
+    origins,
+    hostname: new URL(httpsOrigin).hostname.toLowerCase(),
+  };
 }
 
 function loadDefaultBrowsingSession(): SiteDataSessionLike | null {
@@ -425,6 +475,22 @@ export class SiteDataManager {
     const session = needsSession ? this.requireSafeSession() : null;
 
     if (session) {
+      const storageSet = new Set<SiteDataStorageType>();
+      if (wantCookies) {
+        storageSet.add('cookies');
+      }
+      if (wantStorage) {
+        for (const storageType of SITE_STORAGE_TYPES) {
+          storageSet.add(storageType);
+        }
+      }
+      if (wantCache) {
+        for (const storageType of CACHE_STORAGE_TYPES) {
+          storageSet.add(storageType);
+        }
+      }
+      const storagesToClear = Array.from(storageSet);
+
       if (normalizedOrigin) {
         if (wantCookies) {
           const matchingCookies = await this.getMatchingCookiesForOrigin(session, normalizedOrigin);
@@ -436,13 +502,6 @@ export class SiteDataManager {
           cleared.cookies = true;
         }
 
-        const storagesToClear: SiteDataStorageType[] = [];
-        if (wantCookies) {
-          storagesToClear.push('cookies');
-        }
-        if (wantStorage) {
-          storagesToClear.push(...SITE_STORAGE_TYPES);
-        }
         if (storagesToClear.length > 0) {
           await session.clearStorageData({
             origin: normalizedOrigin,
@@ -458,13 +517,6 @@ export class SiteDataManager {
           counts.cookiesRemoved = allCookies.length;
         }
 
-        const storagesToClear: SiteDataStorageType[] = [];
-        if (wantCookies) {
-          storagesToClear.push('cookies');
-        }
-        if (wantStorage) {
-          storagesToClear.push(...SITE_STORAGE_TYPES);
-        }
         if (storagesToClear.length > 0) {
           await session.clearStorageData({ storages: storagesToClear });
           if (wantCookies) {
@@ -478,6 +530,7 @@ export class SiteDataManager {
 
       if (wantCache) {
         await session.clearCache();
+        await session.clearCodeCaches?.({});
         cleared.cache = true;
       }
     }
@@ -518,9 +571,10 @@ export class SiteDataManager {
   }
 
   /**
-   * Clears cookies, web storage (`localstorage`, `indexdb`, `serviceworkers`,
-   * `cachestorage`, `websql`), cache for a single web origin, and optionally
-   * matching host/subdomain browsing history.
+   * Clears cookies, web storage (`localstorage`, `indexdb`, `filesystem`,
+   * `serviceworkers`, `cachestorage`, `shadercache`), HTTP & V8/WASM code
+   * caches for a single web origin, and optionally matching host/subdomain
+   * browsing history.
    */
   async clearSiteDataForOrigin(
     origin: string,

@@ -85,13 +85,28 @@ const DEFAULT_CATEGORIES: Record<CategoryKey, boolean> = {
   permissions: false,
 };
 
-function normalizeHostFilter(raw: string): string | undefined {
+export function normalizeHostFilter(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) {
     return undefined;
   }
-  const withoutProtocol = trimmed.replace(/^https?:\/\//i, '');
-  const hostOnly = withoutProtocol.replace(/[/?#].*$/, '').trim().toLowerCase();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const protocol = parsed.protocol.toLowerCase();
+      if (
+        (protocol === 'http:' || protocol === 'https:') &&
+        parsed.hostname &&
+        parsed.origin !== 'null'
+      ) {
+        return parsed.origin.toLowerCase();
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+  const hostOnly = trimmed.replace(/[/?#].*$/, '').trim().toLowerCase();
   return hostOnly.length > 0 ? hostOnly : undefined;
 }
 
